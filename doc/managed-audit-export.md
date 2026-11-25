@@ -106,20 +106,14 @@ replicas, with at most 32 active snapshots per operator. The quota counts only
 unexpired snapshots matching the current source epoch and retention cutoff.
 Creation returns `429 principal_snapshot_limit` at the operator limit or
 `429 active_snapshot_limit` at the company limit. Resume an existing snapshot
-or retry after an active snapshot expires. A new snapshot reclaims at most 128 rows
-that are expired or invalidated by the current source epoch or retention
-cutoff. Page access records follow their separate retention rules. The quota
-is company-wide; per-operator fairness and epoch/retention-aware capacity
-policy are enforced during admission. Retired checkpoints keep their original
-expiry and empty membership with `invalidated=true`; readers still receive
-`source_epoch_changed` or `retention_window_expired` before the invalidation
-fence, while a matching current scope receives `snapshot_incomplete`. A normal
-expired marker returns `409 snapshot_expired` for 24 hours in marker-aware,
-same-epoch deployments; older replicas may remove it earlier during rollout or
-rollback, after which the cursor returns `404 snapshot_missing`. Permanent
-invalidation, rollout coordination, and losing-writer behavior are owned by
-#385. Retirement activity/summary and peak-cost evidence remain explicitly
-deferred to #386.
+or retry after an active snapshot expires. A new snapshot retires older-epoch or
+retention-invalidated rows before admission. Page access records follow their
+separate retention rules. The quota is company-wide; per-operator fairness and
+epoch/retention-aware capacity policy are enforced during admission. Retired
+checkpoints keep their original expiry and durable `invalidated=true` marker;
+readers still receive `source_epoch_changed` or `retention_window_expired`
+before the invalidation fence, while a matching current scope receives
+`snapshot_incomplete`.
 
 Rolling out a changed limit does not rebalance existing active snapshots that
 still match the current source epoch and retention boundary. If the new limit
@@ -138,10 +132,22 @@ the bound. A source-epoch rotation or retention-cutoff advance similarly
 requires all export-serving instances to receive the new configuration before
 relying on bounded invalidation reclaim.
 
-A source epoch change or an expired
-snapshot also requires a new export after reconciliation. Snapshots expire
-after 24 hours. Starting a new export clears a bounded batch of expired or
-otherwise invalidated snapshots for its company.
+A successful create processes at most eight expired or retired snapshots for
+cleanup. This includes deleting markers beyond retention and clearing retained
+memberships of up to 20,000 IDs each. Each clear commits with a terminal
+marker, and later creates continue the cleanup. Retired snapshots do not
+consume active capacity. The protected `company_exports_retired` receipt
+records the company, operator, source and number of retired snapshots.
+
+The API keeps an owner-scoped marker for 24 hours after expiry. A reader in the
+current epoch and retention window returns `409 snapshot_expired` after the
+original expiry. A slower reader that still considers a cleared snapshot live
+returns `409 snapshot_incomplete`. Once cleanup removes the marker, the cursor
+returns `404 snapshot_missing`. Page access records follow separate retention
+rules.
+
+A source epoch change, a retired checkpoint, or an expired snapshot requires a
+new export after reconciliation. Snapshots expire after 24 hours.
 
 Keep permissible evidence in the independent archive under the archive's access,
 retention and erasure policy. Company deletion can remove product-side records.
