@@ -125,7 +125,7 @@ async function runExportTransaction<T>(
     }, { rejectWhenBudgetExhausted: true, deadlineMs: EXPORT_CONNECTION_DEADLINE_MS });
   } catch (error) {
     if (error instanceof DbConnectionBudgetExhaustedError || error instanceof DbConnectionDeadlineExceededError
-      || ["57014", "53300"].includes(postgresErrorCode(error) ?? "") || isTransientLockContention(error)) {
+      || ["40001", "57014", "53300"].includes(postgresErrorCode(error) ?? "") || isTransientLockContention(error)) {
       throw new ManagedAuditExportUnavailableError();
     }
     throw error;
@@ -392,7 +392,11 @@ export async function readManagedAuditExportPage(
       eq(managedAuditExports.companyId, scope.companyId),
       eq(managedAuditExports.userId, userId),
     );
-    const [snapshot] = await tx.select(snapshotColumns).from(managedAuditExports).where(ownedSnapshot);
+    // Coordinate validation, page receipts, and invalidation on the snapshot
+    // row. NO KEY UPDATE serializes competing readers without the lock-upgrade
+    // deadlocks that shared locks can cause when a reader invalidates.
+    const [snapshot] = await tx.select(snapshotColumns).from(managedAuditExports)
+      .where(ownedSnapshot).for("no key update");
     if (!snapshot) throw notFound("Managed audit export is unavailable", { reasonCode: "snapshot_missing" });
     if (snapshot.sourceEpoch !== scope.sourceEpoch) {
       throw conflict("Audit source epoch changed. Reconcile the archived checkpoint before creating an export.", { reasonCode: "source_epoch_changed" });
@@ -431,7 +435,7 @@ export async function readManagedAuditExportPage(
             action: "audit.managed_export_invalidated",
             entityType: "company",
             entityId: scope.companyId,
-            details: { exportId: invalidated.id },
+            details: { exportId: invalidated.id, source: "tool_gateway" },
           }, publications);
         }
         return null;
