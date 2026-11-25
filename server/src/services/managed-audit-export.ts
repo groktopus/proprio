@@ -17,6 +17,7 @@ const EXPORT_CONNECTION_DEADLINE_MS = 7_000;
 const EXPORT_QUEUE_TIMEOUT_MS = 25_000;
 const MAX_WAITING_COMPANIES = 3;
 const SNAPSHOT_TTL_MS = 24 * 60 * 60 * 1000;
+const EXPIRED_SNAPSHOT_MARKER_TTL_MS = 24 * 60 * 60 * 1000;
 
 type ExportScope = {
   companyId: string;
@@ -214,6 +215,32 @@ function assertRetainedWindow(scope: ExportScope, from: Date) {
   }
 }
 
+async function cleanExpiredSnapshots(tx: DbTransaction, companyId: string, now: Date) {
+  const markerCutoff = new Date(now.getTime() - EXPIRED_SNAPSHOT_MARKER_TTL_MS);
+  const ordinals = [asc(managedAuditExports.expiresAt), asc(managedAuditExports.id)] as const;
+  const pastMarkerRetention = tx.select({ id: managedAuditExports.id }).from(managedAuditExports)
+    .where(and(eq(managedAuditExports.companyId, companyId), lte(managedAuditExports.expiresAt, markerCutoff)))
+    .orderBy(...ordinals)
+    .limit(MAX_ACTIVE_COMPANY_SNAPSHOTS);
+  await tx.delete(managedAuditExports).where(inArray(managedAuditExports.id, pastMarkerRetention));
+
+  // Keep the owner, source epoch and expiration long enough to distinguish an
+  // ordinary expiry from a snapshot lost across restore. Release the membership.
+  const recentExpirations = await tx.select(snapshotColumns).from(managedAuditExports)
+    .where(and(
+      eq(managedAuditExports.companyId, companyId),
+      gt(managedAuditExports.expiresAt, markerCutoff),
+      lte(managedAuditExports.expiresAt, now),
+    )).orderBy(...ordinals)
+    .limit(MAX_ACTIVE_COMPANY_SNAPSHOTS);
+  const recentExpirationIds = recentExpirations.filter(snapshot => snapshot.eventCount > 0).map(snapshot => snapshot.id);
+  if (recentExpirationIds.length === 0) return;
+  // Mark the row invalid before releasing membership. Readers must never see
+  // an expiry marker with the old membership and return a complete page.
+  await tx.update(managedAuditExports).set({ invalidated: true, eventIds: [] })
+    .where(inArray(managedAuditExports.id, recentExpirationIds));
+}
+
 export async function createManagedAuditExport(
   db: Db,
   scope: ExportScope & { captureFrom: Date },
@@ -233,8 +260,9 @@ export async function createManagedAuditExport(
     // A source-epoch rotation or a retention advance invalidates old
     // snapshots just like expiry. Reclaim only a bounded batch so a single
     // request cannot turn quota admission into an unbounded cleanup job.
+    const markerCutoff = new Date(now.getTime() - EXPIRED_SNAPSHOT_MARKER_TTL_MS);
     const invalidated = or(
-      lte(managedAuditExports.expiresAt, now),
+      lte(managedAuditExports.expiresAt, markerCutoff),
       not(eq(managedAuditExports.sourceEpoch, scope.sourceEpoch)),
       scope.retainAfter ? lt(managedAuditExports.from, scope.retainAfter) : sql`false`,
     );
@@ -261,6 +289,7 @@ export async function createManagedAuditExport(
         reasonCode: "active_snapshot_limit",
       });
     }
+    await cleanExpiredSnapshots(tx, scope.companyId, now);
     await assertSourceBindingsAvailable(tx, scope, window);
     const visible = await visibleEvents(tx, scope);
     const rows = await tx.select({ id: managedAuditEvents.id }).from(managedAuditEvents)
