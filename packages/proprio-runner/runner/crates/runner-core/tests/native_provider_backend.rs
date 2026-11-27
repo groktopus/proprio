@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 const CODEX_ACPX_DIGEST: &str =
     "sha256:443491f4e814501a5dc47347e4510e84faeec9c9382e2d4e53bfe69386d5aabc";
 const PI_ACPX_DIGEST: &str =
-    "sha256:dfe6231f72bc7cc32e7015f13429d26b36d32d2496d6e2db816ad7c0a96f1c74";
+    "sha256:e799aaf706fc971c4a7e3d6ab27185e74d17cfc95ab5f243a3566294d7c539a6";
 const PI_ACPX_PREVIOUS_DIGEST: &str =
     "sha256:d22aeb0b796f6af2a72d8856bad15f26752e77162a015012b498050686ae15ec";
 

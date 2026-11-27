@@ -53,7 +53,7 @@ const { resolveProprioRunnerBinary } = await import(pathToFileURL(join(server, '
 const { createCapabilityRunnerdCodexTransport } = await import(pathToFileURL(join(server, 'dist/vendor/proprio-runner/live/runnerd-codex-transport.js')));
 const { QUALIFIED_ACPX_PROFILES } = await import(pathToFileURL(join(server, 'dist/vendor/proprio-runner/drivers/acpx/qualified-profiles.js')));
 assert.equal(QUALIFIED_ACPX_PROFILES.pi.agentProfileVersion, 37);
-assert.equal(QUALIFIED_ACPX_PROFILES.pi.commandDigest, 'sha256:dfe6231f72bc7cc32e7015f13429d26b36d32d2496d6e2db816ad7c0a96f1c74');
+assert.equal(QUALIFIED_ACPX_PROFILES.pi.commandDigest, 'sha256:e799aaf706fc971c4a7e3d6ab27185e74d17cfc95ab5f243a3566294d7c539a6');
 assert.equal(Object.hasOwn(QUALIFIED_ACPX_PROFILES.pi, 'qualificationModel'), false);
 assert.equal(Object.hasOwn(QUALIFIED_ACPX_PROFILES.pi, 'reportedModelId'), false);
 const daemon = resolveProprioRunnerBinary();
