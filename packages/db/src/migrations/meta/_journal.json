@@ -3606,6 +3606,20 @@
       "when": 1795873422805,
       "tag": "0516_uneven_ironclad",
       "breakpoints": true
+    },
+    {
+      "idx": 517,
+      "version": "7",
+      "when": 1795889646417,
+      "tag": "0517_mixed_liz_osborn",
+      "breakpoints": true
+    },
+    {
+      "idx": 518,
+      "version": "7",
+      "when": 1795902985842,
+      "tag": "0518_complex_dazzler",
+      "breakpoints": true
     }
   ]
 }

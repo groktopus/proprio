@@ -1,5 +1,5 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import { DbConnectionBudgetExhaustedError, DbConnectionDeadlineExceededError, heartbeatRuns, issues, managedAuditEvents, managedAuditExportPageAccess, managedAuditExports, withDedicatedDbConnection, type Db, type DbTransaction } from "@groktopus/db";
+import { DbConnectionBudgetExhaustedError, DbConnectionDeadlineExceededError, companies, heartbeatRuns, issues, managedAuditEvents, managedAuditExportPageAccess, managedAuditExports, managedAuditTransitionReceipts, withDedicatedDbConnection, type Db, type DbTransaction } from "@groktopus/db";
 import { and, asc, count, eq, exists, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, not, or, sql, type SQL } from "drizzle-orm";
 import { HttpError, ManagedAuditExportUnavailableError, conflict, forbidden, notFound, payloadTooLarge, tooManyRequests } from "../errors.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
@@ -125,7 +125,7 @@ async function runExportTransaction<T>(
     }, { rejectWhenBudgetExhausted: true, deadlineMs: EXPORT_CONNECTION_DEADLINE_MS });
   } catch (error) {
     if (error instanceof DbConnectionBudgetExhaustedError || error instanceof DbConnectionDeadlineExceededError
-      || ["57014", "53300"].includes(postgresErrorCode(error) ?? "") || isTransientLockContention(error)) {
+      || ["40001", "57014", "53300"].includes(postgresErrorCode(error) ?? "") || isTransientLockContention(error)) {
       throw new ManagedAuditExportUnavailableError();
     }
     throw error;
@@ -384,15 +384,24 @@ export async function readManagedAuditExportPage(
   cursor?: string,
   recordAccess = true,
 ) {
-  const publications: ActivityPublication[] = [];
   const page = await runExportTransaction(db, scope, async tx => {
     const userId = await assertCurrentAuditAuthority(tx, scope);
+    // Read the company before locking the snapshot. Split-role runtime users
+    // have SELECT on companies but intentionally do not have UPDATE, which is
+    // required by PostgreSQL for a row-locking clause on this table.
+    const [company] = await tx.select({ present: sql<number>`1` }).from(companies)
+      .where(eq(companies.id, scope.companyId));
+    if (!company) throw notFound("Managed audit export is unavailable", { reasonCode: "snapshot_missing" });
     const ownedSnapshot = and(
       eq(managedAuditExports.id, exportId),
       eq(managedAuditExports.companyId, scope.companyId),
       eq(managedAuditExports.userId, userId),
     );
-    const [snapshot] = await tx.select(snapshotColumns).from(managedAuditExports).where(ownedSnapshot);
+    // Coordinate validation, page receipts, and invalidation on the snapshot
+    // row. NO KEY UPDATE serializes competing readers without the lock-upgrade
+    // deadlocks that shared locks can cause when a reader invalidates.
+    const [snapshot] = await tx.select(snapshotColumns).from(managedAuditExports)
+      .where(ownedSnapshot).for("no key update");
     if (!snapshot) throw notFound("Managed audit export is unavailable", { reasonCode: "snapshot_missing" });
     if (snapshot.sourceEpoch !== scope.sourceEpoch) {
       throw conflict("Audit source epoch changed. Reconcile the archived checkpoint before creating an export.", { reasonCode: "source_epoch_changed" });
@@ -424,15 +433,15 @@ export async function readManagedAuditExportPage(
           .where(and(ownedSnapshot, eq(managedAuditExports.invalidated, false)))
           .returning({ id: managedAuditExports.id });
         if (invalidated) {
-          await logActivity(tx as unknown as Db, {
+          await tx.insert(managedAuditTransitionReceipts).values({
             companyId: scope.companyId,
-            actorType: "user",
+            transition: "export_invalidated",
             actorId: userId,
-            action: "audit.managed_export_invalidated",
-            entityType: "company",
-            entityId: scope.companyId,
-            details: { exportId: invalidated.id },
-          }, publications);
+            exportId: invalidated.id,
+            recordCount: 1,
+            source: "tool_gateway",
+            createdAt: sql`clock_timestamp()`,
+          });
         }
         return null;
       }
@@ -490,7 +499,6 @@ export async function readManagedAuditExportPage(
       complete: deliveredThrough === snapshot.eventCount,
     };
   });
-  for (const publication of publications) publishActivity(publication);
   if (!page) {
     throw conflict("Managed audit export is incomplete. Reconcile the archived checkpoint before creating an export.", {
       reasonCode: "snapshot_incomplete",
