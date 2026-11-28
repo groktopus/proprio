@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import express from "express";
 import request from "supertest";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
@@ -511,21 +511,28 @@ describePostgres("agent action audit routes", () => {
       const afterCleanup = await board.get(exportPath).expect(409);
       expect(afterCleanup.body).toMatchObject({ details: { reasonCode: "snapshot_expired" } });
       expect(afterCleanup.body).not.toHaveProperty("eventCount");
-      const [marker] = await db.select({
-        expiresAt: managedAuditExports.expiresAt,
-        eventIds: managedAuditExports.eventIds,
-        invalidated: managedAuditExports.invalidated,
-      })
+      const [marker] = await db.select({ expiresAt: managedAuditExports.expiresAt, eventIds: managedAuditExports.eventIds,
+        invalidated: managedAuditExports.invalidated, membershipCleared: managedAuditExports.membershipCleared })
         .from(managedAuditExports).where(row);
-      expect(marker).toEqual({ expiresAt: expired, eventIds: [], invalidated: true });
+      expect(marker).toEqual({ expiresAt: expired, eventIds: [], invalidated: true, membershipCleared: true });
       expect((await otherBoard.get(exportPath).expect(404)).body)
         .toMatchObject({ details: { reasonCode: "snapshot_missing" } });
 
-      await db.update(managedAuditExports).set({ expiresAt: new Date(0) }).where(row);
+      // An API replica behind the cleanup writer still sees an incomplete snapshot.
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(expired.getTime() - 60_000);
+      expect((await board.get(exportPath).expect(409)).body)
+        .toMatchObject({ details: { reasonCode: "snapshot_incomplete" } });
+      // An older writer may have cleared the array without setting a marker.
+      await db.update(managedAuditExports).set({ invalidated: false, membershipCleared: false }).where(row);
+      expect((await board.get(exportPath).expect(409)).body)
+        .toMatchObject({ details: { reasonCode: "snapshot_incomplete" } });
+      await db.update(managedAuditExports).set({ expiresAt: new Date(expired.getTime() - 25 * 60 * 60 * 1000) }).where(row);
       await board.post(path).send(window).expect(201);
       expect((await board.get(exportPath).expect(404)).body)
         .toMatchObject({ details: { reasonCode: "snapshot_missing" } });
     } finally {
+      vi.useRealTimers();
       vi.unstubAllEnvs();
     }
   });
@@ -746,13 +753,35 @@ describePostgres("agent action audit routes", () => {
     const currentEpoch = randomUUID();
     const window = { from: "2026-07-17T00:00:01.000Z", to: "2026-07-17T00:00:02.000Z" };
     const oldStart = "2026-07-17T00:00:00.000Z";
-    const [oldEpochRow, oldRetentionRow] = await db.insert(managedAuditExports).values(
+    const originalExpiresAt = new Date(Date.now() + 60_000);
+    const snapshotRows = await db.insert(managedAuditExports).values(
       Array.from({ length: 128 }, (_, index) => ({
         companyId: company.id, userId, sourceEpoch: index % 2 ? currentEpoch : oldEpoch,
         from: new Date(index % 2 ? oldStart : window.from), to: new Date(window.to),
-        eventIds: [randomUUID()], watermark: "fixture", expiresAt: new Date(Date.now() + 60_000),
+        eventIds: [randomUUID()], watermark: "fixture", expiresAt: originalExpiresAt,
       })),
     ).returning({ id: managedAuditExports.id });
+    const [oldEpochRow, oldRetentionRow] = snapshotRows;
+    // Make all 128 rows carry the supported maximum membership using real,
+    // distinct UUID values generated in PostgreSQL. This avoids sending a
+    // 40MB fixture over the test connection while preserving realistic array
+    // detoast and update work in the operation under test.
+    await db.execute(sql`
+      update managed_audit_exports
+      set event_ids = (
+        select array_agg(md5(value::text)::uuid order by value)
+        from generate_series(1, 20000) as generated(value)
+      )
+      where company_id = ${company.id}
+    `);
+    // Purging a stale marker and clearing recent or retired memberships all
+    // spend the same eight-row budget.
+    const pastRetention = snapshotRows[2]!.id;
+    const recentlyExpiredIds = snapshotRows.slice(3, 6).map(row => row.id);
+    await db.update(managedAuditExports).set({ expiresAt: new Date(Date.now() - 25 * 60 * 60 * 1000) })
+      .where(eq(managedAuditExports.id, pastRetention));
+    await db.update(managedAuditExports).set({ expiresAt: new Date(Date.now() - 1_000) })
+      .where(inArray(managedAuditExports.id, recentlyExpiredIds));
     vi.stubEnv("PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH", currentEpoch);
     vi.stubEnv("PROPRIO_MANAGED_AUDIT_CAPTURE_FROM", oldStart);
     vi.stubEnv("PROPRIO_MANAGED_AUDIT_RETAIN_AFTER", window.from);
@@ -768,11 +797,47 @@ describePostgres("agent action audit routes", () => {
         expect(marker.invalidated).toBe(true);
         expect(marker.expiresAt.getTime()).toBeGreaterThan(Date.now());
       }
+      const [retirementReceipt] = await db.select().from(managedAuditTransitionReceipts)
+        .where(and(eq(managedAuditTransitionReceipts.companyId, company.id),
+          eq(managedAuditTransitionReceipts.transition, "company_exports_retired")));
+      expect(retirementReceipt).toMatchObject({
+        companyId: company.id,
+        actorId: userId,
+        recordCount: 124,
+        source: "tool_gateway",
+        exportId: null,
+      });
+      const storage = await db.select({
+        id: managedAuditExports.id,
+        invalidated: managedAuditExports.invalidated,
+        membershipCleared: managedAuditExports.membershipCleared,
+        eventCount: sql<number>`cardinality(${managedAuditExports.eventIds})`,
+      }).from(managedAuditExports).where(eq(managedAuditExports.companyId, company.id));
+      const originalIds = new Set(snapshotRows.map(row => row.id));
+      expect(storage.some(row => row.id === pastRetention)).toBe(false);
+      expect(storage.filter(row => originalIds.has(row.id) && row.invalidated && row.membershipCleared && row.eventCount === 0)).toHaveLength(7);
+      expect(storage.filter(row => recentlyExpiredIds.includes(row.id) && row.membershipCleared)).toHaveLength(3);
+      const clearedRetired = storage.filter(row =>
+        originalIds.has(row.id) && row.invalidated && row.membershipCleared && !recentlyExpiredIds.includes(row.id));
+      expect(clearedRetired).toHaveLength(4);
+      expect(storage.filter(row => row.invalidated && !row.membershipCleared && row.eventCount === 20_000)).toHaveLength(120);
+      await board.post(path).send(window).expect(201);
+      const nextBatch = await db.select({
+        id: managedAuditExports.id,
+        invalidated: managedAuditExports.invalidated,
+        membershipCleared: managedAuditExports.membershipCleared,
+        eventCount: sql<number>`cardinality(${managedAuditExports.eventIds})`,
+      }).from(managedAuditExports).where(eq(managedAuditExports.companyId, company.id));
+      expect(nextBatch.filter(row => originalIds.has(row.id) && row.membershipCleared && row.eventCount === 0)).toHaveLength(15);
+      expect(nextBatch.filter(row => row.invalidated && !row.membershipCleared && row.eventCount === 20_000)).toHaveLength(112);
+      expect(await db.select().from(managedAuditTransitionReceipts)
+        .where(and(eq(managedAuditTransitionReceipts.companyId, company.id),
+          eq(managedAuditTransitionReceipts.transition, "company_exports_retired")))).toHaveLength(1);
+      const [cleared] = await db.select({ sourceEpoch: managedAuditExports.sourceEpoch })
+        .from(managedAuditExports).where(eq(managedAuditExports.id, clearedRetired[0]!.id));
       vi.stubEnv("PROPRIO_MANAGED_AUDIT_RETAIN_AFTER", undefined);
-      expect((await board.get(`${path}/${oldRetentionRow.id}`).expect(409)).body)
-        .toMatchObject({ details: { reasonCode: "snapshot_incomplete" } });
-      vi.stubEnv("PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH", oldEpoch);
-      expect((await board.get(`${path}/${oldEpochRow.id}`).expect(409)).body)
+      vi.stubEnv("PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH", cleared!.sourceEpoch);
+      expect((await board.get(`${path}/${clearedRetired[0]!.id}`).expect(409)).body)
         .toMatchObject({ details: { reasonCode: "snapshot_incomplete" } });
     } finally {
       vi.unstubAllEnvs();
@@ -1198,8 +1263,9 @@ describePostgres("agent action audit routes", () => {
       expect(resumed.body).not.toHaveProperty("events");
       const [snapshot] = await db.select({
         invalidated: managedAuditExports.invalidated, eventIds: managedAuditExports.eventIds,
+        membershipCleared: managedAuditExports.membershipCleared,
       }).from(managedAuditExports).where(eq(managedAuditExports.id, created.body.exportId));
-      expect(snapshot).toEqual({ invalidated: true, eventIds: [] });
+      expect(snapshot).toEqual({ invalidated: true, eventIds: [], membershipCleared: true });
       expect((await db.select().from(activityLog))
         .filter(row => row.action === "audit.managed_export_invalidated")).toHaveLength(0);
       const receipts = await db.select().from(managedAuditTransitionReceipts)
@@ -1439,6 +1505,59 @@ describePostgres("agent action audit routes", () => {
     }
   });
 
+  it("sanitizes protected transition receipt failures and preserves retryable SQLSTATEs", async () => {
+    const { company, agent } = await seed();
+    const userId = randomUUID();
+    await db.insert(companyMemberships).values({
+      companyId: company.id, principalType: "user", principalId: userId, membershipRole: "operator", status: "active",
+    });
+    await db.insert(principalPermissionGrants).values({
+      companyId: company.id, principalType: "user", principalId: userId, permissionKey: "audit:view_agent_actions",
+    });
+    const board = request(await createApp(db, { type: "board", source: "session", userId, companyIds: [company.id] }));
+    const path = `/api/companies/${company.id}/audit/managed-exports`;
+    const from = "2026-07-17T00:00:00.000Z";
+    const to = "2026-07-17T00:00:02.000Z";
+    const [event] = await db.insert(managedAuditEvents).values({
+      companyId: company.id, actorType: "agent", actorId: agent.id, source: "tool_gateway",
+      occurredAt: new Date("2026-07-17T00:00:01.000Z"), eventType: "invocation_decision_recorded",
+      phase: "policy_decision", decision: "allow", status: "authorized", invocationId: randomUUID(),
+    }).returning({ id: managedAuditEvents.id });
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH", randomUUID());
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_CAPTURE_FROM", from);
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_RETAIN_AFTER", undefined);
+    let renamed = false;
+    try {
+      const created = await board.post(path).send({ from, to }).expect(201);
+      const exportPath = `${path}/${created.body.exportId}`;
+      await board.get(exportPath).expect(200);
+      await db.delete(managedAuditEvents).where(eq(managedAuditEvents.id, event!.id));
+      await db.execute(sql`create function public.proprio_test_fail_managed_audit_receipt() returns trigger language plpgsql as $$ begin raise exception 'private receipt fixture' using errcode = '40001'; return new; end $$`);
+      await db.execute(sql`create trigger proprio_test_fail_managed_audit_receipt before insert on managed_audit_transition_receipts for each row execute function public.proprio_test_fail_managed_audit_receipt()`);
+      const retryable = await board.get(exportPath).expect(503);
+      expect(retryable.body).toMatchObject({ details: { reasonCode: "export_retry_required" } });
+      expect(retryable.text).not.toContain("private receipt fixture");
+      for (const privateValue of [company.id, userId, created.body.exportId]) expect(retryable.text).not.toContain(privateValue);
+      await db.execute(sql`drop trigger proprio_test_fail_managed_audit_receipt on managed_audit_transition_receipts`);
+      await db.execute(sql`drop function public.proprio_test_fail_managed_audit_receipt()`);
+
+      await db.execute(sql`alter table managed_audit_transition_receipts rename to unavailable_transition_receipts`);
+      renamed = true;
+      const unavailable = await board.get(exportPath).expect(500);
+      expect(unavailable.body).toMatchObject({ error: "Managed audit transition receipt could not be recorded" });
+      expect(unavailable.text).not.toContain(company.id);
+      expect(unavailable.text).not.toContain(userId);
+      expect(unavailable.text).not.toContain(created.body.exportId);
+    } finally {
+      if (renamed) {
+        await db.execute(sql`alter table unavailable_transition_receipts rename to managed_audit_transition_receipts`);
+      }
+      await db.execute(sql`drop trigger if exists proprio_test_fail_managed_audit_receipt on managed_audit_transition_receipts`);
+      await db.execute(sql`drop function if exists public.proprio_test_fail_managed_audit_receipt()`);
+      vi.unstubAllEnvs();
+    }
+  }, 30_000);
+
   it("does not release a page from a repeatable-read snapshot after concurrent invalidation wins", async () => {
     const { company, agent } = await seed();
     const userId = randomUUID();
@@ -1476,7 +1595,7 @@ describePostgres("agent action audit routes", () => {
         writerPid = owner!.pid;
         locked.resolve();
         await release.promise;
-        await tx.update(managedAuditExports).set({ invalidated: true, eventIds: [] })
+        await tx.update(managedAuditExports).set({ invalidated: true, eventIds: [], membershipCleared: true })
           .where(eq(managedAuditExports.id, created.body.exportId));
       });
       await Promise.race([locked.promise, locker]);
@@ -1494,6 +1613,10 @@ describePostgres("agent action audit routes", () => {
       const response = await pendingRead;
       expect(response.status).toBe(503);
       expect(response.body).toMatchObject({ details: { reasonCode: "export_retry_required" } });
+      const [committedMarker] = await db.select({ invalidated: managedAuditExports.invalidated,
+        eventIds: managedAuditExports.eventIds, membershipCleared: managedAuditExports.membershipCleared })
+        .from(managedAuditExports).where(eq(managedAuditExports.id, created.body.exportId));
+      expect(committedMarker).toEqual({ invalidated: true, eventIds: [], membershipCleared: true });
       expect(await db.select().from(managedAuditExportPageAccess)
         .where(eq(managedAuditExportPageAccess.exportId, created.body.exportId))).toHaveLength(0);
       await board.get(exportPath).expect(409);
