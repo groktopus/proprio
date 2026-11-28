@@ -1,0 +1,35 @@
+name: Proprio queue environment trial
+on:
+  pull_request:
+    branches: [ci/review-environment-trial]
+  merge_group:
+    branches: [ci/review-environment-trial]
+    types: [checks_requested]
+permissions: {}
+jobs:
+  provision-auto-review:
+    if: github.event_name == 'merge_group'
+    runs-on: ubuntu-24.04
+    environment: droid-review
+    steps:
+      - run: echo 'The automatic review environment unexpectedly allowed a queue ref.'
+  provision-manual-droid:
+    if: github.event_name == 'merge_group'
+    runs-on: ubuntu-24.04
+    environment: droid-tag
+    steps:
+      - run: echo 'The manual Droid environment unexpectedly allowed a queue ref.'
+  environment-trial-gate:
+    if: always()
+    needs: [provision-auto-review, provision-manual-droid]
+    runs-on: ubuntu-24.04
+    env:
+      AUTO_RESULT: ${{ needs.provision-auto-review.result }}
+      MANUAL_RESULT: ${{ needs.provision-manual-droid.result }}
+    steps:
+      - run: |
+          if [[ "$GITHUB_EVENT_NAME" == merge_group ]]; then
+            [[ "$AUTO_RESULT" == failure && "$MANUAL_RESULT" == failure ]]
+          else
+            [[ "$AUTO_RESULT" == skipped && "$MANUAL_RESULT" == skipped ]]
+          fi
