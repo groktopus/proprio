@@ -15,7 +15,7 @@ on:
 permissions: {}
 
 jobs:
-  droid:
+  issue-command:
     if: |
       github.repository == 'groktopus/proprio' &&
       github.ref == 'refs/heads/main' &&
@@ -25,6 +25,31 @@ jobs:
         (github.event_name == 'issue_comment' && github.event.issue.pull_request == null && contains(github.event.comment.body, '@droid')) ||
         (github.event_name == 'issues' && github.event.issue.user.login == 'magnus919' && (contains(github.event.issue.body, '@droid') || contains(github.event.issue.title, '@droid')))
       )
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      requested: ${{ steps.command.outputs.requested }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check for an exact Droid tag before granting keys
+        id: command
+        run: |
+          node --input-type=module <<'NODE'
+          import { appendFileSync, readFileSync } from 'node:fs';
+          import { droidRequest } from './scripts/ci/review-pr-diff.mjs';
+          const event = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
+          const text = process.env.GITHUB_EVENT_NAME === 'issue_comment'
+            ? event.comment.body : `${event.issue.title ?? ''}\n${event.issue.body ?? ''}`;
+          appendFileSync(process.env.GITHUB_OUTPUT, `requested=${Boolean(droidRequest(text))}\n`);
+          NODE
+
+  droid:
+    needs: issue-command
+    if: needs.issue-command.outputs.requested == 'true'
     runs-on: ubuntu-latest
     environment: droid-tag
     permissions:

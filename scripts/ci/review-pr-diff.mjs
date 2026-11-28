@@ -34,6 +34,7 @@ export async function resolveDroidRequest({ eventName, event, githubToken, fetch
   let number;
   let body;
   let head;
+  let requestMarker;
   if (eventName === "issue_comment" && event.action === "created" && event.issue?.pull_request
       && event.comment?.user?.login === maintainer) {
     number = event.issue.number;
@@ -62,23 +63,31 @@ export async function resolveDroidRequest({ eventName, event, githubToken, fetch
     if (!signal) return null;
     const [, subject, kind, id] = signal;
     if (run.event !== (kind === "inline" ? "pull_request_review_comment" : "pull_request_review")) return null;
+    number = Number(subject);
+    if (!Number.isSafeInteger(number)) return null;
+    if (run.pull_requests?.length) {
+      if (!run.pull_requests.some((pr) => pr.number === number)) return null;
+    } else {
+      const pr = await github(`pulls/${number}`);
+      if (!shaPattern.test(run.head_sha ?? "") || pr.head?.sha !== run.head_sha || pr.head?.ref !== run.head_branch) return null;
+    }
     const request = await github(kind === "inline" ? `pulls/comments/${id}` : `pulls/${subject}/reviews/${id}`);
     const timestamp = Date.parse(request.created_at ?? request.submitted_at ?? "");
     const runCreated = Date.parse(run.created_at ?? "");
     if (request.user?.login !== maintainer || request.pull_request_url !== `https://api.github.com/repos/${repo}/pulls/${subject}`
         || (kind === "inline" && request.updated_at !== request.created_at)
         || !(Math.abs(runCreated - timestamp) <= 300_000)) return null;
-    number = Number(subject);
     body = request.body;
     head = request.commit_id;
+    requestMarker = `<!-- droid-request:${kind}:${id} -->`;
   }
   const mode = droidRequest(body);
   if (!mode || !Number.isSafeInteger(number) || number < 1) return null;
   head ??= (await github(`pulls/${number}`)).head?.sha;
-  return shaPattern.test(head ?? "") ? { number, head, mode } : null;
+  return shaPattern.test(head ?? "") ? { number, head, mode, ...(requestMarker ? { requestMarker } : {}) } : null;
 }
 
-export async function reviewPullRequest({ repository, number, head, mode = "automatic", githubToken, reviewKey, fetchRequest = fetch }) {
+export async function reviewPullRequest({ repository, number, head, mode = "automatic", requestMarker, githubToken, reviewKey, fetchRequest = fetch }) {
   if (repository !== repo || !Number.isSafeInteger(number) || number < 1 || !shaPattern.test(head ?? "")) {
     throw new Error("Expected an exact Proprio pull request head");
   }
@@ -95,6 +104,16 @@ export async function reviewPullRequest({ repository, number, head, mode = "auto
   if (!eligible(initial)) return "skipped";
   const base = initial.base.sha;
   if (!shaPattern.test(base ?? "")) throw new Error("Expected an exact target commit");
+
+  let previous;
+  for (let page = 1; page <= 10; page += 1) {
+    const comments = await github(`issues/${number}/comments?per_page=100&page=${page}`);
+    previous = comments.find((comment) => comment.user?.login === "github-actions[bot]"
+      && comment.body?.startsWith(marker));
+    if (previous || comments.length < 100) break;
+    if (page === 10) return "comment-search-limit";
+  }
+  if (requestMarker && previous?.body.includes(requestMarker)) return "already-reviewed";
 
   const { files } = await github(`compare/${base}...${head}?per_page=1`);
   const patches = [];
@@ -133,21 +152,13 @@ export async function reviewPullRequest({ repository, number, head, mode = "auto
     if (typeof review !== "string" || !review.trim()) throw new Error("The review service returned no review text");
   }
 
-  let previous;
-  for (let page = 1; page <= 10; page += 1) {
-    const comments = await github(`issues/${number}/comments?per_page=100&page=${page}`);
-    previous = comments.find((comment) => comment.user?.login === "github-actions[bot]"
-      && comment.body?.startsWith(marker));
-    if (previous || comments.length < 100) break;
-    if (page === 10) return "comment-search-limit";
-  }
   if (!eligible(await current())) return "skipped";
   const scope = `${patches.length} of ${initial.changed_files} changed files included in the review input`;
   const text = review.trim();
   const cutoff = text.length > 8_000 ? text.lastIndexOf("\n", 8_000) : -1;
   const safeText = text.slice(0, cutoff > 0 ? cutoff : 8_000).replaceAll("`", "ʼ");
   const truncated = partial || text.length > 8_000 ? " Some review output was omitted." : "";
-  const body = `${marker}\n### ${title}\n\nCommit \`${head}\` against \`${base}\`. ${scope}.${truncated}\n\n\`\`\`text\n${safeText}\n\`\`\``;
+  const body = `${marker}\n${requestMarker ? `${requestMarker}\n` : ""}### ${title}\n\nCommit \`${head}\` against \`${base}\`. ${scope}.${truncated}\n\n\`\`\`text\n${safeText}\n\`\`\``;
   await github(previous ? `issues/comments/${previous.id}` : `issues/${number}/comments`, {
     method: previous ? "PATCH" : "POST", body: { body },
   });
