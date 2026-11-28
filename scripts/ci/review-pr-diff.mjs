@@ -37,6 +37,10 @@ export async function reviewPullRequest({ repository, number, head, githubToken,
   if (!eligible(initial)) return "skipped";
   const base = initial.base.sha;
   if (!shaPattern.test(base ?? "")) throw new Error("Expected an exact target commit");
+  const stillCurrent = async () => {
+    const pr = await current();
+    return eligible(pr) && pr.base.sha === base;
+  };
 
   const { files } = await github(`compare/${base}...${head}?per_page=1`);
   const patches = [];
@@ -49,9 +53,10 @@ export async function reviewPullRequest({ repository, number, head, githubToken,
     patches.push(entry);
     patchBytes += size;
   }
-  if (!eligible(await current())) return "skipped";
+  if (!(await stillCurrent())) return "skipped";
 
   let review = "No text patch was available within the review size limit.";
+  let partial = false;
   if (patches.length > 0) {
     const completion = await jsonRequest(fetchRequest, "https://inference-api.nousresearch.com/v1/chat/completions", reviewKey, {
       method: "POST",
@@ -64,7 +69,9 @@ export async function reviewPullRequest({ repository, number, head, githubToken,
         ],
       },
     });
-    review = completion.choices?.[0]?.message?.content;
+    const choice = completion.choices?.[0];
+    review = choice?.message?.content;
+    partial = choice?.finish_reason === "length";
     if (typeof review !== "string" || !review.trim()) throw new Error("The review service returned no review text");
   }
 
@@ -76,10 +83,13 @@ export async function reviewPullRequest({ repository, number, head, githubToken,
     if (previous || comments.length < 100) break;
     if (page === 10) return "comment-search-limit";
   }
-  if (!eligible(await current())) return "skipped";
+  if (!(await stillCurrent())) return "skipped";
   const scope = `${patches.length} of ${initial.changed_files} changed files included in the review input`;
-  const safeText = review.trim().slice(0, 8_000).replaceAll("`", "ʼ");
-  const body = `${reviewMarker}\n### Automatic PR review\n\nCommit \`${head}\` against \`${base}\`. ${scope}.\n\n\`\`\`text\n${safeText}\n\`\`\``;
+  const text = review.trim();
+  const cutoff = text.length > 8_000 ? text.lastIndexOf("\n", 8_000) : -1;
+  const safeText = text.slice(0, cutoff > 0 ? cutoff : 8_000).replaceAll("`", "ʼ");
+  const truncated = partial || text.length > 8_000 ? " Some review output was omitted." : "";
+  const body = `${reviewMarker}\n### Automatic PR review\n\nCommit \`${head}\` against \`${base}\`. ${scope}.${truncated}\n\n\`\`\`text\n${safeText}\n\`\`\``;
   await github(previous ? `issues/comments/${previous.id}` : `issues/${number}/comments`, {
     method: previous ? "PATCH" : "POST", body: { body },
   });

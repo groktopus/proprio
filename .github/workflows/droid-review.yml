@@ -3,7 +3,7 @@ name: Automatic PR Review
 on:
   pull_request_target:
     branches: [main]
-    types: [opened, synchronize, ready_for_review, reopened]
+    types: [opened, synchronize, ready_for_review, reopened, edited]
 
 concurrency:
   group: automatic-pr-review-${{ github.event.pull_request.number }}
@@ -16,7 +16,8 @@ jobs:
     if: >-
       github.repository == 'groktopus/proprio' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      github.event.pull_request.draft == false
+      github.event.pull_request.draft == false &&
+      (github.event.action != 'edited' || github.event.changes.base.ref != null)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     environment: droid-review
