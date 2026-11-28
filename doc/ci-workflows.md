@@ -94,6 +94,12 @@ non-failing pull requests** enabled. Use a 90-minute check timeout to cover the
 existing required check. To stop the pilot, remove the queue requirement and
 retain the required `smoke` check for pull requests.
 
+After the required `smoke` check and review pass, use **Add to merge queue**
+on the pull request. Changes under `.github/workflows/` require maintainer
+review, and pushing a new commit dismisses an earlier approval. If an entry
+fails, open its merge queue check and confirm the tested SHA before fixing or
+requeueing it. An ordinary main-branch update does not require a rebase.
+
 Track conflict repairs, freshness-only pushes, and the median and 95th
 percentile time from approval or maintainer sign-off to merge. Increase queue
 build concurrency only if ready changes are waiting and runners have spare
