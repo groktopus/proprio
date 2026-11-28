@@ -63381,7 +63381,7 @@
             }
           },
           "429": {
-            "description": "The response details.reasonCode distinguishes recovery: export_busy means retry the request with backoff; active_snapshot_limit means resume a retained snapshot or retry after one expires.",
+            "description": "For export_busy, retry with backoff. For principal_snapshot_limit or active_snapshot_limit, resume a snapshot you own or retry after one expires.",
             "content": {
               "application/json": {
                 "schema": {
@@ -63836,7 +63836,7 @@
             }
           },
           "409": {
-            "description": "Export requires reconciliation. A snapshot_incomplete response permanently invalidates the snapshot. Once all export-serving replicas run this version, the owner receives snapshot_expired for at least 24 hours after expiry in the same source epoch; mixed-version rollout or rollback may remove the marker sooner. For retention_window_expired, open a new export beginning at or after the configured cutoff. For snapshot_membership_limit, open a narrower export and reconcile any interval that cannot be split.",
+            "description": "Export requires reconciliation. Retired checkpoints preserve source_epoch_changed or retention_window_expired precedence; a matching current scope receives snapshot_incomplete. Ordinary expiry returns snapshot_expired for 24 hours in marker-aware same-epoch deployments; older replicas may remove the marker earlier during rollout or rollback, after which the cursor returns snapshot_missing. For retention_window_expired, open a new export beginning at or after the configured cutoff. For snapshot_membership_limit, open a narrower export and reconcile any interval that cannot be split.",
             "content": {
               "application/json": {
                 "schema": {

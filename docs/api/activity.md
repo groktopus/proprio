@@ -62,11 +62,6 @@ missing or no longer visible, the API returns HTTP `409` with
 events, event count, or watermark. The snapshot and its cursors remain invalid
 if the missing event returns or becomes visible again. Reconcile the checkpoint
 before opening a new snapshot.
-If a snapshot expires, its owner receives `409 snapshot_expired` in the same
-source epoch for at least 24 hours after expiry once all export-serving
-replicas run the current version. During a mixed-version rollout or rollback,
-an older writer may remove the marker sooner. After cleanup removes that
-marker, the response is `404 snapshot_missing`.
 
 Both endpoints require an authenticated board session with audit access. Either
 endpoint can return HTTP `409` with `details.reasonCode` set to
@@ -77,6 +72,16 @@ the cutoff. A cursor for an expired window cannot be resumed. For
 `429 export_busy` or `503 export_retry_required`, retry the same request or
 cursor with backoff. A creation request with `429 active_snapshot_limit` has a
 different recovery: resume a retained snapshot or retry after one expires.
+At the operator limit, creation returns `429 principal_snapshot_limit`; at the
+company limit it returns `429 active_snapshot_limit`.
+Retired checkpoints keep their expiry and return the applicable source-epoch or
+retention conflict before the invalidation fence; a matching current scope
+receives `snapshot_incomplete`.
+For ordinary expiry, marker-aware same-epoch deployments return
+`409 snapshot_expired` for 24 hours; older replicas may remove the marker
+earlier during rollout or rollback, after which the cursor returns
+`404 snapshot_missing`. Retirement activity/summary and peak-cost evidence
+remain deferred to #386.
 For a creation request with `413 snapshot_membership_limit`,
 narrow the time window and consult the [export guide](../../doc/managed-audit-export.md)
 for intervals that cannot be split.
