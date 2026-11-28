@@ -94,8 +94,13 @@ is company-wide; per-operator fairness and epoch/retention-aware capacity
 policy are enforced during admission. Retired checkpoints keep their original
 expiry and empty membership with `invalidated=true`; readers still receive
 `source_epoch_changed` or `retention_window_expired` before the invalidation
-fence, while a matching current scope receives `snapshot_incomplete`. Permanent invalidation, rollout
-coordination, and losing-writer behavior are owned by #385.
+fence, while a matching current scope receives `snapshot_incomplete`. A normal
+expired marker returns `409 snapshot_expired` for 24 hours in marker-aware,
+same-epoch deployments; older replicas may remove it earlier during rollout or
+rollback, after which the cursor returns `404 snapshot_missing`. Permanent
+invalidation, rollout coordination, and losing-writer behavior are owned by
+#385. Retirement activity/summary and peak-cost evidence remain explicitly
+deferred to #386.
 
 During a rolling upgrade, this bound is enforced only by API instances running
 this version. Complete the API rollout before treating the company quota as a

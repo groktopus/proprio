@@ -77,6 +77,11 @@ company limit it returns `429 active_snapshot_limit`.
 Retired checkpoints keep their expiry and return the applicable source-epoch or
 retention conflict before the invalidation fence; a matching current scope
 receives `snapshot_incomplete`.
+For ordinary expiry, marker-aware same-epoch deployments return
+`409 snapshot_expired` for 24 hours; older replicas may remove the marker
+earlier during rollout or rollback, after which the cursor returns
+`404 snapshot_missing`. Retirement activity/summary and peak-cost evidence
+remain deferred to #386.
 For a creation request with `413 snapshot_membership_limit`,
 narrow the time window and consult the [export guide](../../doc/managed-audit-export.md)
 for intervals that cannot be split.

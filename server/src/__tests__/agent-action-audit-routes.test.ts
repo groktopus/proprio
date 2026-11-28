@@ -35,7 +35,7 @@ import {
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { readManagedAuditExportPage } from "../services/managed-audit-export.js";
-import { isTransientLockContention } from "../services/transient-lock-contention.js";
+import { isTransientLockContention, postgresErrorCode } from "../services/transient-lock-contention.js";
 import * as dbClient from "@groktopus/db";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -647,6 +647,17 @@ describePostgres("agent action audit routes", () => {
     vi.stubEnv("PROPRIO_MANAGED_AUDIT_RETAIN_AFTER", retainAfter);
     const lockDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
     const writerDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
+    const originalDedicatedConnection = dbClient.withDedicatedDbConnection;
+    let losingError: unknown;
+    const dedicatedConnection = vi.spyOn(dbClient, "withDedicatedDbConnection").mockImplementation(async (connection, action, options) =>
+      originalDedicatedConnection(connection, async dedicated => {
+        try {
+          return await action(dedicated);
+        } catch (error) {
+          losingError = error;
+          throw error;
+        }
+      }, options));
     let held = false;
     let losingRequest: Promise<{ status: number; body: Record<string, unknown>; text: string }> | undefined;
     try {
@@ -682,6 +693,7 @@ describePostgres("agent action audit routes", () => {
       const response = await losingRequest;
       expect(response.status, response.text).toBe(503);
       expect(response.body).toMatchObject({ details: { reasonCode: "export_retry_required" } });
+      expect(postgresErrorCode(losingError)).toBe("40001");
       // The route deliberately hides SQLSTATE, so pin the classifier seam used
       // by this response: serialization failure is retryable, timeout is not
       // classified as lock contention even though both map to the same 503.
@@ -699,6 +711,7 @@ describePostgres("agent action audit routes", () => {
       await db.execute(sql`drop function if exists public.proprio_test_block_managed_export_insert()`);
       await writerDb.$client.end();
       await lockDb.$client.end();
+      dedicatedConnection.mockRestore();
       vi.unstubAllEnvs();
     }
   }, 30_000);
