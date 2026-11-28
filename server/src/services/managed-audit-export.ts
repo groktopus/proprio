@@ -17,6 +17,7 @@ const EXPORT_CONNECTION_DEADLINE_MS = 7_000;
 const EXPORT_QUEUE_TIMEOUT_MS = 25_000;
 const MAX_WAITING_COMPANIES = 3;
 const SNAPSHOT_TTL_MS = 24 * 60 * 60 * 1000;
+const EXPIRED_SNAPSHOT_MARKER_TTL_MS = 24 * 60 * 60 * 1000;
 
 type ExportScope = {
   companyId: string;
@@ -214,6 +215,53 @@ function assertRetainedWindow(scope: ExportScope, from: Date) {
   }
 }
 
+async function cleanExpiredSnapshots(
+  tx: DbTransaction,
+  { companyId, sourceEpoch, retainAfter }: Pick<ExportScope, "companyId" | "sourceEpoch" | "retainAfter">,
+  now: Date,
+) {
+  const markerCutoff = new Date(now.getTime() - EXPIRED_SNAPSHOT_MARKER_TTL_MS);
+  const ordinals = [asc(managedAuditExports.expiresAt), asc(managedAuditExports.id)] as const;
+  // Reserve one shared cleanup slot for every recent marker, including an
+  // already-empty marker. Separate per-category limits could exceed the bound.
+  const recentMarkers = await tx.select({ id: managedAuditExports.id }).from(managedAuditExports)
+    .where(and(
+      eq(managedAuditExports.companyId, companyId),
+      gt(managedAuditExports.expiresAt, markerCutoff),
+      lte(managedAuditExports.expiresAt, now),
+    ))
+    .orderBy(...ordinals)
+    .limit(MAX_ACTIVE_COMPANY_SNAPSHOTS);
+  const superseded = or(
+    not(eq(managedAuditExports.sourceEpoch, sourceEpoch)),
+    retainAfter ? lt(managedAuditExports.from, retainAfter) : sql`false`,
+  );
+  const reclaimable = tx.select({ id: managedAuditExports.id }).from(managedAuditExports)
+    .where(and(
+      eq(managedAuditExports.companyId, companyId),
+      or(lte(managedAuditExports.expiresAt, markerCutoff), and(gt(managedAuditExports.expiresAt, now), superseded)),
+    ))
+    .orderBy(...ordinals)
+    .limit(Math.max(0, MAX_ACTIVE_COMPANY_SNAPSHOTS - recentMarkers.length));
+  await tx.delete(managedAuditExports).where(inArray(managedAuditExports.id, reclaimable));
+
+  // Keep the owner, source epoch and expiration long enough to distinguish an
+  // ordinary expiry from a snapshot lost across restore. Release the membership.
+  const recentExpirations = await tx.select({ id: managedAuditExports.id }).from(managedAuditExports)
+    .where(and(
+      eq(managedAuditExports.companyId, companyId),
+      gt(managedAuditExports.expiresAt, markerCutoff),
+      lte(managedAuditExports.expiresAt, now),
+      gt(snapshotColumns.eventCount, 0),
+    )).orderBy(...ordinals)
+    .limit(recentMarkers.length);
+  if (recentExpirations.length === 0) return;
+  // Mark the row invalid before releasing membership. Readers must never see
+  // an expiry marker with the old membership and return a complete page.
+  await tx.update(managedAuditExports).set({ invalidated: true, eventIds: [] })
+    .where(inArray(managedAuditExports.id, recentExpirations.map(snapshot => snapshot.id)));
+}
+
 export async function createManagedAuditExport(
   db: Db,
   scope: ExportScope & { captureFrom: Date },
@@ -230,20 +278,6 @@ export async function createManagedAuditExport(
     // The pre-transaction session lock orders quota admission for cooperating
     // current-version API replicas. SERIALIZABLE can still abort this check
     // and insert on a relevant serialization conflict.
-    // A source-epoch rotation or a retention advance invalidates old
-    // snapshots just like expiry. Reclaim only a bounded batch so a single
-    // request cannot turn quota admission into an unbounded cleanup job.
-    const invalidated = or(
-      lte(managedAuditExports.expiresAt, now),
-      not(eq(managedAuditExports.sourceEpoch, scope.sourceEpoch)),
-      scope.retainAfter ? lt(managedAuditExports.from, scope.retainAfter) : sql`false`,
-    );
-    const reclaimable = tx.select({ id: managedAuditExports.id }).from(managedAuditExports)
-      .where(and(eq(managedAuditExports.companyId, scope.companyId), invalidated))
-      .orderBy(asc(managedAuditExports.expiresAt))
-      .limit(MAX_ACTIVE_COMPANY_SNAPSHOTS);
-    await tx.delete(managedAuditExports).where(inArray(managedAuditExports.id, reclaimable));
-
     // Only the quota boundary row is needed. Do not materialize up to 128
     // UUIDs merely to decide whether the 128th active row exists.
     const activeSnapshot = and(
@@ -261,6 +295,8 @@ export async function createManagedAuditExport(
         reasonCode: "active_snapshot_limit",
       });
     }
+    // Expiry, source-epoch and retention cleanup share one bounded batch.
+    await cleanExpiredSnapshots(tx, scope, now);
     await assertSourceBindingsAvailable(tx, scope, window);
     const visible = await visibleEvents(tx, scope);
     const rows = await tx.select({ id: managedAuditEvents.id }).from(managedAuditEvents)
