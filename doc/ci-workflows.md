@@ -256,19 +256,19 @@ receives the patch text and has no GitHub credentials.
 
 ### Droid Tag
 
-`.github/workflows/droid.yml` runs Factory Droid when the maintainer invokes it
-on a PR, issue, review, or comment. The job checks both the original actor and
-rerun actor. Its separate `droid-tag` environment holds `NOUS_API_KEY` and
-`FACTORY_API_KEY`. It accepts `main` and ordinary PR merge refs
-(`refs/pull/*/merge`). The maintainer must review the exact workflow and code
-that the job will use before approving access to the environment. Queue refs
-cannot use either environment.
+`.github/workflows/droid.yml` runs from `main` when the maintainer uses a Droid
+tag. On issues it runs Factory Droid from the trusted checkout in the
+`droid-tag` environment. On pull requests it sends the requested diff as text
+to the same reviewer used for automatic reviews. A `fill` request drafts a
+PR description in an advisory comment. The maintainer can apply it after
+reviewing the text.
 
-Before enabling the queue, remove Proprio's inherited organization secrets
-after both workflows and their environment secrets are ready. Verify a new
-automatic review, a maintainer-triggered Droid Tag, and denial of environment
-access from a disposable queue run. The unused `DEEPSEEK_API_KEY` stays out of
-both environments.
+Both jobs check the original actor and the actor who reran the workflow.
+Inline PR comments and submitted reviews use a signal with no secrets. The
+main workflow checks the author, PR, and timestamp against the GitHub review
+record before processing it. It does not check out or execute the PR's code.
+Both credential environments allow only `main`. A Droid request does not need
+a second approval to use either environment. Queue refs match neither policy.
 
 ## Local verification
 

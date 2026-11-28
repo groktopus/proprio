@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { reviewPullRequest } from "./review-pr-diff.mjs";
+import { droidRequest, resolveDroidRequest, reviewPullRequest } from "./review-pr-diff.mjs";
 
 const repository = "groktopus/proprio";
 const head = "a".repeat(40);
@@ -103,4 +103,37 @@ test("reports the immutable base used and labels a partial review", async () => 
   assert.equal(await partial.run(), "posted");
   assert.match(partial.requests.find(({ endpoint, method }) => endpoint.hostname === "api.github.com" && method === "POST").body.body,
     /Some review output was omitted/);
+});
+
+test("resolves maintainer requests from a PR conversation and ignores other authors", async () => {
+  const event = { action: "created", issue: { number: 123, pull_request: {} },
+    comment: { body: "@droid security", user: { login: "magnus919" } } };
+  const fetchRequest = async (url) => {
+    assert.ok(url.endsWith("/pulls/123"));
+    return Response.json(pr);
+  };
+  assert.deepEqual(await resolveDroidRequest({ eventName: "issue_comment", event, fetchRequest }),
+    { number: 123, head, mode: "security" });
+  assert.equal(await resolveDroidRequest({ eventName: "issue_comment", event: {
+    ...event, comment: { ...event.comment, user: { login: "someone-else" } },
+  }, fetchRequest: () => assert.fail("must reject before making an API call") }), null);
+  assert.equal(droidRequest("a@droid.com"), null);
+  assert.equal(droidRequest("@droid fill"), "fill");
+});
+
+test("validates inline signals against GitHub's author, PR, and event time", async () => {
+  const event = { action: "completed", workflow_run: {
+    path: ".github/workflows/droid-pr-signal.yml", event: "pull_request_review_comment", conclusion: "success",
+    actor: { login: "magnus919" }, triggering_actor: { login: "magnus919" },
+    head_repository: { full_name: repository }, created_at: "2026-11-28T10:00:02Z", display_title: "Droid PR 123 inline 42",
+  } };
+  const comment = { user: { login: "magnus919" }, pull_request_url: `https://api.github.com/repos/${repository}/pulls/123`,
+    commit_id: head, body: "@droid review", created_at: "2026-11-28T10:00:00Z" };
+  const resolve = (record) => resolveDroidRequest({ eventName: "workflow_run", event, fetchRequest: async (url) => {
+    assert.ok(url.endsWith("/pulls/comments/42"));
+    return Response.json(record);
+  } });
+  assert.deepEqual(await resolve(comment), { number: 123, head, mode: "review" });
+  assert.equal(await resolve({ ...comment, pull_request_url: comment.pull_request_url.replace("123", "125") }), null);
+  assert.equal(await resolve({ ...comment, created_at: "2026-11-28T09:00:00Z" }), null);
 });
