@@ -121,6 +121,11 @@ invalidation, rollout coordination, and losing-writer behavior are owned by
 #385. Retirement activity/summary and peak-cost evidence remain explicitly
 deferred to #386.
 
+Rolling out a changed limit does not rebalance existing active snapshots that
+still match the current source epoch and retention boundary. If the new limit
+is lower than an operator's existing count, new creation remains capped until
+the count falls below the limit through expiry or invalidation.
+
 During a rolling upgrade, this bound is enforced only by API instances running
 this version. Complete the API rollout before treating the company quota as a
 deployment-wide invariant; older instances can still create snapshots without
