@@ -237,8 +237,8 @@ prove package compatibility and the executed tests, not live cloud acceptance.
 
 ### Automatic PR Review
 
-`.github/workflows/droid-review.yml` reviews each opened, reopened, or newly
-ready same-repository PR targeting `main`. The workflow runs from the trusted
+`.github/workflows/droid-review.yml` reviews each opened, updated, reopened,
+or newly ready same-repository PR targeting `main`. The workflow runs from the trusted
 target commit. It retrieves the proposed diff from GitHub as text and sends it
 to the existing Nous Portal review model. The model has no tools. The job
 posts one advisory comment for the exact head and reports how many files were
