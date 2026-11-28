@@ -240,7 +240,11 @@ async function cleanExpiredSnapshots(
   const reclaimable = tx.select({ id: managedAuditExports.id }).from(managedAuditExports)
     .where(and(
       eq(managedAuditExports.companyId, companyId),
-      or(lte(managedAuditExports.expiresAt, markerCutoff), and(gt(managedAuditExports.expiresAt, now), superseded)),
+      or(
+        lte(managedAuditExports.expiresAt, markerCutoff),
+        and(gt(managedAuditExports.expiresAt, now), superseded, sql`cardinality(${managedAuditExports.eventIds}) = 0`),
+        and(lte(managedAuditExports.expiresAt, now), superseded, sql`cardinality(${managedAuditExports.eventIds}) = 0`),
+      ),
     ))
     .orderBy(...ordinals)
     .limit(Math.max(0, MAX_ACTIVE_COMPANY_SNAPSHOTS - recentMarkers.length));
@@ -391,10 +395,10 @@ export async function readManagedAuditExportPage(
     if (snapshot.sourceEpoch !== scope.sourceEpoch) {
       throw conflict("Audit source epoch changed. Reconcile the archived checkpoint before creating an export.", { reasonCode: "source_epoch_changed" });
     }
+    assertRetainedWindow(scope, snapshot.from);
     if (snapshot.expiresAt <= new Date()) {
       throw conflict("Managed audit export expired", { reasonCode: "snapshot_expired" });
     }
-    assertRetainedWindow(scope, snapshot.from);
     if (snapshot.invalidated) return null;
     // Defensive fence for rows written by older code or modified outside this
     // service. It also bounds the all-member visibility revalidation below.
