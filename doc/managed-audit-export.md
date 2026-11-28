@@ -82,28 +82,28 @@ connection budget, an interrupted lease, or database contention returns
 cursor. Advance the checkpoint only after the page arrives and the collector
 persists its membership and payloads.
 
-A company can retain up to 128 active snapshots across all operators, with up
-to 32 per operator. Creation returns `429 principal_snapshot_limit` when the
-operator has reached the limit or `429 active_snapshot_limit` when the company
-has reached its limit. Resume a snapshot you own or retry after one expires.
-The limits take effect after every replica that creates exports is upgraded.
+A company can retain up to 128 active snapshots across all operators and API
+replicas. The quota counts only unexpired snapshots matching the current
+source epoch and retention cutoff. Creation returns `429
+active_snapshot_limit` at the limit. Resume an existing snapshot or retry
+after an active snapshot expires. A new snapshot reclaims at most 128 rows
+that are expired or invalidated by the current source epoch or retention
+cutoff. Page access records follow their separate retention rules. The quota
+is company-wide; per-operator fairness and epoch/retention-aware capacity
+policy are enforced during admission. Permanent invalidation, rollout
+coordination, and losing-writer behavior are owned by #385.
 
-Successful creation retires snapshot memberships from older epochs or windows
-before the configured cutoff in bounded batches. Those snapshots stop using
-active capacity. Their saved checkpoints return `source_epoch_changed` or
-`retention_window_expired` while the applicable boundary remains in force.
-Drain replicas with older settings before accepting export traffic after a
-source epoch or cutoff change.
-
-Successful creation removes expired membership in bounded batches. It keeps
-an owner-scoped marker for 24 hours after expiry. The marker returns
-`409 snapshot_expired` for the current epoch and retention window, including
-after cleanup. Later cleanup removes the marker and the cursor returns
-`404 snapshot_missing`. Page access records follow separate retention rules.
+During a rolling upgrade, this bound is enforced only by API instances running
+this version. Complete the API rollout before treating the company quota as a
+deployment-wide invariant; older instances can still create snapshots without
+the bound. A source-epoch rotation or retention-cutoff advance similarly
+requires all export-serving instances to receive the new configuration before
+relying on bounded invalidation reclaim.
 
 A source epoch change or an expired
 snapshot also requires a new export after reconciliation. Snapshots expire
-after 24 hours.
+after 24 hours. Starting a new export clears a bounded batch of expired or
+otherwise invalidated snapshots for its company.
 
 Keep permissible evidence in the independent archive under the archive's access,
 retention and erasure policy. Company deletion can remove product-side records.
@@ -134,8 +134,8 @@ database. It writes delivered page bytes and the resume checkpoint to files
 outside both databases, resumes by that checkpoint, and verifies the archived
 ID watermark after a source row is deleted. The old checkpoint reports
 `snapshot_incomplete` when its row is missing. After restoring the older backup
-and rotating `PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH`, that checkpoint and a
-retained expiry marker from the old epoch both report `source_epoch_changed`. A fresh API snapshot
+and rotating `PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH`, that checkpoint reports
+`source_epoch_changed`; it is not a new complete export. A fresh API snapshot
 uses the restored data and current access. The test rejects the expired event
 window, verifies a new page omits restricted evidence, and verifies an advanced
 retention boundary invalidates its cursor. The qualification scope is an
