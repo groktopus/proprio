@@ -253,8 +253,13 @@ action and checkout to commit SHAs and use the workflow token with OIDC disabled
 
 Both workflows use `openai/gpt-6.2-sol` through Nous Portal for code and security
 reviews. The runner registers the model in Droid's user settings and reads
-`NOUS_API_KEY` from GitHub Actions secrets. Review runs also require
-`FACTORY_API_KEY` for the Factory action.
+`NOUS_API_KEY` from the `droid-review` GitHub Actions environment. Review runs
+also require `FACTORY_API_KEY` in that environment. Allow the `main` branch
+and ordinary pull-request merge refs (`refs/pull/*/merge`) to use it. Queue
+refs do not match either rule. Before enabling the queue, verify the two
+environment secrets are present and remove Proprio's access to inherited
+organization secrets. The unused `DEEPSEEK_API_KEY` does not need an
+environment copy.
 
 ## Local verification
 
