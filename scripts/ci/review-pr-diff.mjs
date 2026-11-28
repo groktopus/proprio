@@ -37,10 +37,6 @@ export async function reviewPullRequest({ repository, number, head, githubToken,
   if (!eligible(initial)) return "skipped";
   const base = initial.base.sha;
   if (!shaPattern.test(base ?? "")) throw new Error("Expected an exact target commit");
-  const stillCurrent = async () => {
-    const pr = await current();
-    return eligible(pr) && pr.base.sha === base;
-  };
 
   const { files } = await github(`compare/${base}...${head}?per_page=1`);
   const patches = [];
@@ -53,7 +49,7 @@ export async function reviewPullRequest({ repository, number, head, githubToken,
     patches.push(entry);
     patchBytes += size;
   }
-  if (!(await stillCurrent())) return "skipped";
+  if (!eligible(await current())) return "skipped";
 
   let review = "No text patch was available within the review size limit.";
   let partial = false;
@@ -83,7 +79,7 @@ export async function reviewPullRequest({ repository, number, head, githubToken,
     if (previous || comments.length < 100) break;
     if (page === 10) return "comment-search-limit";
   }
-  if (!(await stillCurrent())) return "skipped";
+  if (!eligible(await current())) return "skipped";
   const scope = `${patches.length} of ${initial.changed_files} changed files included in the review input`;
   const text = review.trim();
   const cutoff = text.length > 8_000 ? text.lastIndexOf("\n", 8_000) : -1;

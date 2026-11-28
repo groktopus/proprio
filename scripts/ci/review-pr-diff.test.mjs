@@ -92,11 +92,12 @@ test("denies forks and skips an obsolete head before provider or comment writes"
   assert.ok(!late.requests.some(({ endpoint, method }) => endpoint.hostname === "api.github.com" && method !== "GET"));
 });
 
-test("skips a superseded base and labels a partial review", async () => {
+test("reports the immutable base used and labels a partial review", async () => {
   const movedBase = { ...pr, base: { ...pr.base, sha: "d".repeat(40) } };
   const stale = fixture({ snapshots: [pr, pr, movedBase] });
-  assert.equal(await stale.run(), "skipped");
-  assert.ok(!stale.requests.some(({ endpoint, method }) => endpoint.hostname === "api.github.com" && method !== "GET"));
+  assert.equal(await stale.run(), "posted");
+  const posted = stale.requests.find(({ method, endpoint }) => method === "POST" && endpoint.hostname === "api.github.com");
+  assert.ok(posted.body.body.includes(`against \`${base}\``));
 
   const partial = fixture({ finishReason: "length" });
   assert.equal(await partial.run(), "posted");
