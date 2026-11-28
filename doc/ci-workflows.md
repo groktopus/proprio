@@ -235,31 +235,34 @@ The runner derives lockfile ownership from `scripts/typecheck-test-programs.mjs`
 It does not resolve or rewrite stale locks during verification. These checks
 prove package compatibility and the executed tests, not live cloud acceptance.
 
-### Droid Auto Review
+### Automatic PR Review
 
-`.github/workflows/droid-review.yml` invokes Factory Droid's automatic review
-and security review for non-draft, same-repository pull requests when they are
-opened, reopened, or marked ready for review. The job gives its GitHub token
-read access to contents and write access to pull requests for review comments.
+`.github/workflows/droid-review.yml` reviews each opened, reopened, or newly
+ready same-repository PR targeting `main`. The workflow runs from the trusted
+target commit. It retrieves the proposed diff from GitHub as text and sends it
+to the existing Nous Portal review model. The model has no tools. The job
+posts one advisory comment for the exact head and reports how many files were
+included. It skips a workflow event superseded by a newer head.
+
+The `droid-review` environment holds `NOUS_API_KEY` and allows only `main`.
+GitHub Actions may read the PR and write its review comment. The review model
+receives the patch text and has no GitHub credentials.
 
 ### Droid Tag
 
-`.github/workflows/droid.yml` invokes Factory Droid when a pull request, issue,
-review, or comment contains `@droid`. The job checks that both the original actor
-and rerun actor are the maintainer before checkout or credential setup. Update
-this check when repository ownership changes. Its token has contents read and
-write permissions for issues and pull requests. Both workflows pin the Factory
-action and checkout to commit SHAs and use the workflow token with OIDC disabled.
+`.github/workflows/droid.yml` runs Factory Droid when the maintainer invokes it
+on a PR, issue, review, or comment. The job checks both the original actor and
+rerun actor. Its separate `droid-tag` environment holds `NOUS_API_KEY` and
+`FACTORY_API_KEY`. It accepts `main` and ordinary PR merge refs
+(`refs/pull/*/merge`). The maintainer must review the exact workflow and code
+that the job will use before approving access to the environment. Queue refs
+cannot use either environment.
 
-Both workflows use `openai/gpt-6.2-sol` through Nous Portal for code and security
-reviews. The runner registers the model in Droid's user settings and reads
-`NOUS_API_KEY` from the `droid-review` GitHub Actions environment. Review runs
-also require `FACTORY_API_KEY` in that environment. Allow the `main` branch
-and ordinary pull-request merge refs (`refs/pull/*/merge`) to use it. Queue
-refs do not match either rule. Before enabling the queue, verify the two
-environment secrets are present and remove Proprio's access to inherited
-organization secrets. The unused `DEEPSEEK_API_KEY` does not need an
-environment copy.
+Before enabling the queue, remove Proprio's inherited organization secrets
+after both workflows and their environment secrets are ready. Verify a new
+automatic review, a maintainer-triggered Droid Tag, and denial of environment
+access from a disposable queue run. The unused `DEEPSEEK_API_KEY` stays out of
+both environments.
 
 ## Local verification
 
