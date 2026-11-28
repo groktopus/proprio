@@ -3,41 +3,63 @@ name: Droid Tag
 on:
   issue_comment:
     types: [created]
-  pull_request_review_comment:
-    types: [created]
   issues:
     types: [opened, assigned]
-  pull_request_review:
-    types: [submitted]
-  pull_request:
+  pull_request_target:
+    branches: [main]
     types: [opened, edited]
+  workflow_run:
+    workflows: [Droid PR signal]
+    types: [completed]
 
 permissions: {}
 
 jobs:
-  droid:
+  issue-command:
     if: |
       github.repository == 'groktopus/proprio' &&
+      github.ref == 'refs/heads/main' &&
       github.actor == 'magnus919' &&
       github.triggering_actor == 'magnus919' &&
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
       (
-        (github.event_name == 'issue_comment' && contains(github.event.comment.body, '@droid')) ||
-        (github.event_name == 'pull_request_review_comment' && contains(github.event.comment.body, '@droid')) ||
-        (github.event_name == 'pull_request_review' && contains(github.event.review.body, '@droid')) ||
-        (github.event_name == 'issues' && (contains(github.event.issue.body, '@droid') || contains(github.event.issue.title, '@droid'))) ||
-        (github.event_name == 'pull_request' && (contains(github.event.pull_request.body, '@droid') || contains(github.event.pull_request.title, '@droid')))
+        (github.event_name == 'issue_comment' && github.event.issue.pull_request == null && contains(github.event.comment.body, '@droid')) ||
+        (github.event_name == 'issues' && github.event.issue.user.login == 'magnus919' && (contains(github.event.issue.body, '@droid') || contains(github.event.issue.title, '@droid')))
       )
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      requested: ${{ steps.command.outputs.requested }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check for an exact Droid tag before granting keys
+        id: command
+        run: |
+          node --input-type=module <<'NODE'
+          import { appendFileSync, readFileSync } from 'node:fs';
+          import { droidRequest } from './scripts/ci/review-pr-diff.mjs';
+          const event = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
+          const text = process.env.GITHUB_EVENT_NAME === 'issue_comment'
+            ? event.comment.body : `${event.issue.title ?? ''}\n${event.issue.body ?? ''}`;
+          appendFileSync(process.env.GITHUB_OUTPUT, `requested=${Boolean(droidRequest(text))}\n`);
+          NODE
+
+  droid:
+    needs: issue-command
+    if: needs.issue-command.outputs.requested == 'true'
     runs-on: ubuntu-latest
     environment: droid-tag
     permissions:
       contents: read
-      pull-requests: write
       issues: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 1
           persist-credentials: false
       - name: Configure Nous Portal model
@@ -72,3 +94,35 @@ jobs:
           security_model: custom:GPT-6.2-Sol-(Nous-Portal)-0
         env:
           NOUS_API_KEY: ${{ secrets.NOUS_API_KEY }}
+
+  review-request:
+    if: |
+      github.repository == 'groktopus/proprio' &&
+      github.ref == 'refs/heads/main' &&
+      (
+        (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.actor.login == 'magnus919' && github.event.workflow_run.triggering_actor.login == 'magnus919' && (github.run_attempt == '1' || github.triggering_actor == 'magnus919')) ||
+        (github.actor == 'magnus919' && github.triggering_actor == 'magnus919' &&
+          (
+            (github.event_name == 'issue_comment' && github.event.issue.pull_request != null && contains(github.event.comment.body, '@droid')) ||
+            (github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository && (contains(github.event.pull_request.body, '@droid') || contains(github.event.pull_request.title, '@droid')))
+          )
+        )
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: droid-review
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Check out the trusted target commit only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Review the requested diff as text
+        env:
+          DROID_ON_DEMAND: 'true'
+          GITHUB_TOKEN: ${{ github.token }}
+          NOUS_API_KEY: ${{ secrets.NOUS_API_KEY }}
+        run: node scripts/ci/review-pr-diff.mjs
