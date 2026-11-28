@@ -411,6 +411,67 @@ describePostgres("agent action audit routes", () => {
     }
   }, 45_000);
 
+  it("reads an audit page through a non-owner database role without company UPDATE", async () => {
+    const { company, agent } = await seed();
+    const userId = randomUUID();
+    await db.insert(companyMemberships).values({
+      companyId: company.id, principalType: "user", principalId: userId, membershipRole: "operator", status: "active",
+    });
+    await db.insert(principalPermissionGrants).values({
+      companyId: company.id, principalType: "user", principalId: userId, permissionKey: "audit:view_agent_actions",
+    });
+    const event = {
+      companyId: company.id, actorType: "agent" as const, actorId: agent.id, source: "tool_gateway" as const,
+      occurredAt: new Date("2026-07-17T00:00:01.000Z"), eventType: "invocation_decision_recorded" as const,
+      phase: "policy_decision" as const, decision: "allow" as const, status: "authorized" as const,
+      invocationId: randomUUID(),
+    };
+    const [savedEvent] = await db.insert(managedAuditEvents).values(event).returning({ id: managedAuditEvents.id });
+    const path = `/api/companies/${company.id}/audit/managed-exports`;
+    const window = { from: "2026-07-17T00:00:00.000Z", to: "2026-07-17T00:00:02.000Z" };
+    const epoch = randomUUID();
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH", epoch);
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_CAPTURE_FROM", window.from);
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_RETAIN_AFTER", undefined);
+
+    const roleName = `audit_page_reader_${randomUUID().replaceAll("-", "")}`;
+    const password = randomUUID();
+    let runtimeDb: Db | undefined;
+    try {
+      const ownerBoard = request(await createApp(db, { type: "board", source: "session", userId, companyIds: [company.id] }));
+      const created = await ownerBoard.post(path).send(window).expect(201);
+      const runtimeRole = `"${roleName}"`;
+      await db.execute(sql.raw(`create role ${runtimeRole} login password '${password}' bypassrls`));
+      await db.execute(sql.raw(`grant usage on schema public to ${runtimeRole}`));
+      await db.execute(sql.raw(`grant select on all tables in schema public to ${runtimeRole}`));
+      await db.execute(sql.raw(`grant select on table companies to ${runtimeRole}`));
+      await db.execute(sql.raw(`grant update on table managed_audit_exports to ${runtimeRole}`));
+      await db.execute(sql.raw(`grant insert on table managed_audit_export_page_access to ${runtimeRole}`));
+
+      const runtimeUrl = new URL(tempDb!.connectionString);
+      runtimeUrl.username = roleName;
+      runtimeUrl.password = password;
+      runtimeDb = createDb(runtimeUrl.toString());
+      const runtimeBoard = request(await createApp(runtimeDb, {
+        type: "board", source: "session", userId, companyIds: [company.id],
+      }));
+      const page = await runtimeBoard.get(`${path}/${created.body.exportId}`).expect(200);
+      expect(page.body).toMatchObject({ eventCount: 1, complete: true, events: [{ id: savedEvent!.id }] });
+      const [privileges] = await db.execute<{ can_select: boolean; can_update: boolean }>(sql`
+        select has_table_privilege(${roleName}, 'companies'::regclass, 'select') as can_select,
+          has_table_privilege(${roleName}, 'companies'::regclass, 'update') as can_update
+      `);
+      expect(privileges?.can_select).toBe(true);
+      expect(privileges?.can_update).toBe(false);
+      expect(await db.select().from(managedAuditExportPageAccess)
+        .where(eq(managedAuditExportPageAccess.exportId, created.body.exportId))).toHaveLength(1);
+    } finally {
+      await runtimeDb?.$client.end({ timeout: 1 });
+      await db.execute(sql.raw(`drop role if exists "${roleName}"`)).catch(() => undefined);
+      vi.unstubAllEnvs();
+    }
+  }, 30_000);
+
   it("keeps a recent snapshot expiration distinguishable after cleanup", async () => {
     const { company, agent } = await seed();
     const userId = randomUUID();

@@ -386,11 +386,11 @@ export async function readManagedAuditExportPage(
 ) {
   const page = await runExportTransaction(db, scope, async tx => {
     const userId = await assertCurrentAuditAuthority(tx, scope);
-    // Acquire the company FK lock before the snapshot row. Company deletion
-    // locks the company first and then cascades into snapshots/receipts; using
-    // the same order prevents invalidation from deadlocking with deletion.
-    const [company] = await tx.select({ id: companies.id }).from(companies)
-      .where(eq(companies.id, scope.companyId)).for("key share");
+    // Read the company before locking the snapshot. Split-role runtime users
+    // have SELECT on companies but intentionally do not have UPDATE, which is
+    // required by PostgreSQL for a row-locking clause on this table.
+    const [company] = await tx.select({ present: sql<number>`1` }).from(companies)
+      .where(eq(companies.id, scope.companyId));
     if (!company) throw notFound("Managed audit export is unavailable", { reasonCode: "snapshot_missing" });
     const ownedSnapshot = and(
       eq(managedAuditExports.id, exportId),
