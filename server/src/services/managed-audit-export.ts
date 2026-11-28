@@ -248,7 +248,8 @@ async function cleanExpiredSnapshots(
     ))
     .orderBy(...ordinals)
     .limit(Math.max(0, MAX_ACTIVE_COMPANY_SNAPSHOTS - recentMarkers.length));
-  await tx.delete(managedAuditExports).where(inArray(managedAuditExports.id, reclaimable));
+  const reclaimableRows = await reclaimable;
+  await tx.delete(managedAuditExports).where(inArray(managedAuditExports.id, reclaimableRows.map(row => row.id)));
 
   // Keep the owner, source epoch and expiration long enough to distinguish an
   // ordinary expiry from a snapshot lost across restore. Release the membership.
@@ -260,11 +261,12 @@ async function cleanExpiredSnapshots(
       gt(snapshotColumns.eventCount, 0),
     )).orderBy(...ordinals)
     .limit(recentMarkers.length);
-  if (recentExpirations.length === 0) return;
+  if (recentExpirations.length === 0) return recentMarkers.length + reclaimableRows.length;
   // Mark the row invalid before releasing membership. Readers must never see
   // an expiry marker with the old membership and return a complete page.
   await tx.update(managedAuditExports).set({ invalidated: true, eventIds: [] })
     .where(inArray(managedAuditExports.id, recentExpirations.map(snapshot => snapshot.id)));
+  return recentMarkers.length + reclaimableRows.length;
 }
 
 async function snapshotLimitReached(tx: DbTransaction, condition: SQL | undefined, limit: number) {
@@ -273,7 +275,7 @@ async function snapshotLimitReached(tx: DbTransaction, condition: SQL | undefine
   return Boolean(boundary);
 }
 
-async function retireSupersededSnapshots(tx: DbTransaction, scope: ExportScope, now: Date) {
+async function retireSupersededSnapshots(tx: DbTransaction, scope: ExportScope, now: Date, budget: number) {
   const superseded = tx.select({ id: managedAuditExports.id }).from(managedAuditExports).where(and(
     eq(managedAuditExports.companyId, scope.companyId),
     gt(managedAuditExports.expiresAt, now),
@@ -281,8 +283,8 @@ async function retireSupersededSnapshots(tx: DbTransaction, scope: ExportScope, 
       ne(managedAuditExports.sourceEpoch, scope.sourceEpoch),
       scope.retainAfter ? lt(managedAuditExports.from, scope.retainAfter) : undefined,
     ),
-  )).orderBy(asc(managedAuditExports.expiresAt), asc(managedAuditExports.id)).limit(MAX_ACTIVE_COMPANY_SNAPSHOTS);
-  await tx.update(managedAuditExports).set({ expiresAt: now, eventIds: [] })
+  )).orderBy(asc(managedAuditExports.expiresAt), asc(managedAuditExports.id)).limit(Math.max(0, budget));
+  await tx.update(managedAuditExports).set({ invalidated: true, eventIds: [] })
     .where(inArray(managedAuditExports.id, superseded));
 }
 
@@ -316,8 +318,8 @@ export async function createManagedAuditExport(
       });
     }
     // Expiry, source-epoch and retention cleanup share one bounded batch.
-    await cleanExpiredSnapshots(tx, scope, now);
-    await retireSupersededSnapshots(tx, scope, now);
+    const cleanupUsed = await cleanExpiredSnapshots(tx, scope, now);
+    await retireSupersededSnapshots(tx, scope, now, MAX_ACTIVE_COMPANY_SNAPSHOTS - cleanupUsed);
     await assertSourceBindingsAvailable(tx, scope, window);
     const visible = await visibleEvents(tx, scope);
     const rows = await tx.select({ id: managedAuditEvents.id }).from(managedAuditEvents)

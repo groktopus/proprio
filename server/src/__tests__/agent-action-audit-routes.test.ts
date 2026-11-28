@@ -35,6 +35,7 @@ import {
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { readManagedAuditExportPage } from "../services/managed-audit-export.js";
+import { isTransientLockContention } from "../services/transient-lock-contention.js";
 import * as dbClient from "@groktopus/db";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -528,16 +529,18 @@ describePostgres("agent action audit routes", () => {
         const stale = await board.get(`${path}/${row.id}`).expect(409);
         expect(stale.body).toMatchObject({ details: { reasonCode } });
         expect(stale.body).not.toHaveProperty("eventCount");
-        const [marker] = await db.select({ eventIds: managedAuditExports.eventIds }).from(managedAuditExports)
+        const [marker] = await db.select({ eventIds: managedAuditExports.eventIds, invalidated: managedAuditExports.invalidated, expiresAt: managedAuditExports.expiresAt }).from(managedAuditExports)
           .where(eq(managedAuditExports.id, row.id));
         expect(marker.eventIds).toEqual([]);
+        expect(marker.invalidated).toBe(true);
+        expect(marker.expiresAt.getTime()).toBeGreaterThan(Date.now());
       }
       vi.stubEnv("PROPRIO_MANAGED_AUDIT_RETAIN_AFTER", undefined);
       expect((await board.get(`${path}/${oldRetentionRow.id}`).expect(409)).body)
-        .toMatchObject({ details: { reasonCode: "snapshot_expired" } });
+        .toMatchObject({ details: { reasonCode: "snapshot_incomplete" } });
       vi.stubEnv("PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH", oldEpoch);
       expect((await board.get(`${path}/${oldEpochRow.id}`).expect(409)).body)
-        .toMatchObject({ details: { reasonCode: "snapshot_expired" } });
+        .toMatchObject({ details: { reasonCode: "snapshot_incomplete" } });
     } finally {
       vi.unstubAllEnvs();
     }
@@ -679,6 +682,11 @@ describePostgres("agent action audit routes", () => {
       const response = await losingRequest;
       expect(response.status, response.text).toBe(503);
       expect(response.body).toMatchObject({ details: { reasonCode: "export_retry_required" } });
+      // The route deliberately hides SQLSTATE, so pin the classifier seam used
+      // by this response: serialization failure is retryable, timeout is not
+      // classified as lock contention even though both map to the same 503.
+      expect(isTransientLockContention({ code: "40001" })).toBe(true);
+      expect(isTransientLockContention({ code: "57014" })).toBe(false);
       const snapshots = await db.select().from(managedAuditExports).where(eq(managedAuditExports.companyId, company.id));
       expect(snapshots).toHaveLength(32);
       expect(snapshots.filter(snapshot => snapshot.watermark === "winning-concurrent-quota-writer")).toHaveLength(1);

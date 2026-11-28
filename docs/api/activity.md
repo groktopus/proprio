@@ -74,6 +74,9 @@ cursor with backoff. A creation request with `429 active_snapshot_limit` has a
 different recovery: resume a retained snapshot or retry after one expires.
 At the operator limit, creation returns `429 principal_snapshot_limit`; at the
 company limit it returns `429 active_snapshot_limit`.
+Retired checkpoints keep their expiry and return the applicable source-epoch or
+retention conflict before the invalidation fence; a matching current scope
+receives `snapshot_incomplete`.
 For a creation request with `413 snapshot_membership_limit`,
 narrow the time window and consult the [export guide](../../doc/managed-audit-export.md)
 for intervals that cannot be split.

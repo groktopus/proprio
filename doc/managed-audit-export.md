@@ -83,14 +83,18 @@ cursor. Advance the checkpoint only after the page arrives and the collector
 persists its membership and payloads.
 
 A company can retain up to 128 active snapshots across all operators and API
-replicas. The quota counts only unexpired snapshots matching the current
-source epoch and retention cutoff. Creation returns `429
-active_snapshot_limit` at the limit. Resume an existing snapshot or retry
-after an active snapshot expires. A new snapshot reclaims at most 128 rows
+replicas, with at most 32 active snapshots per operator. The quota counts only
+unexpired snapshots matching the current source epoch and retention cutoff.
+Creation returns `429 principal_snapshot_limit` at the operator limit or
+`429 active_snapshot_limit` at the company limit. Resume an existing snapshot
+or retry after an active snapshot expires. A new snapshot reclaims at most 128 rows
 that are expired or invalidated by the current source epoch or retention
 cutoff. Page access records follow their separate retention rules. The quota
 is company-wide; per-operator fairness and epoch/retention-aware capacity
-policy are enforced during admission. Permanent invalidation, rollout
+policy are enforced during admission. Retired checkpoints keep their original
+expiry and empty membership with `invalidated=true`; readers still receive
+`source_epoch_changed` or `retention_window_expired` before the invalidation
+fence, while a matching current scope receives `snapshot_incomplete`. Permanent invalidation, rollout
 coordination, and losing-writer behavior are owned by #385.
 
 During a rolling upgrade, this bound is enforced only by API instances running
