@@ -128,6 +128,8 @@ the count falls below the limit through expiry or invalidation.
 Invalidating a snapshot immediately frees both its operator and company quota
 slots. Its thin invalidation marker remains available through the snapshot's
 original expiry and the marker-retention period after expiry.
+The collector should reconcile the old checkpoint, then request a replacement
+without waiting for the invalidated snapshot to expire.
 
 During a rolling upgrade, this bound is enforced only by API instances running
 this version. Complete the API rollout before treating the company quota as a
