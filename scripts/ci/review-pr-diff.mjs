@@ -40,9 +40,19 @@ export async function resolveDroidRequest({ eventName, event, githubToken, fetch
     body = event.comment.body;
   } else if (eventName === "pull_request_target" && event.sender?.login === maintainer
       && ["opened", "edited"].includes(event.action)) {
+    const pr = event.pull_request;
+    const fields = ["title", "body"];
+    if (event.action === "opened") {
+      if (pr?.user?.login !== maintainer) return null;
+      body = fields.map((field) => pr[field] ?? "").join("\n");
+    } else {
+      const changed = fields.find((field) => typeof event.changes?.[field]?.from === "string"
+        && droidRequest(pr?.[field]) && droidRequest(pr[field]) !== droidRequest(event.changes[field].from));
+      if (!changed) return null;
+      body = pr[changed];
+    }
     number = event.number;
-    body = `${event.pull_request?.title ?? ""}\n${event.pull_request?.body ?? ""}`;
-    head = event.pull_request?.head?.sha;
+    head = pr?.head?.sha;
   } else if (eventName === "workflow_run" && event.action === "completed") {
     const run = event.workflow_run;
     if (run?.path !== ".github/workflows/droid-pr-signal.yml" || run.conclusion !== "success"
@@ -56,6 +66,7 @@ export async function resolveDroidRequest({ eventName, event, githubToken, fetch
     const timestamp = Date.parse(request.created_at ?? request.submitted_at ?? "");
     const runCreated = Date.parse(run.created_at ?? "");
     if (request.user?.login !== maintainer || request.pull_request_url !== `https://api.github.com/repos/${repo}/pulls/${subject}`
+        || (kind === "inline" && request.updated_at !== request.created_at)
         || !(Math.abs(runCreated - timestamp) <= 300_000)) return null;
     number = Number(subject);
     body = request.body;

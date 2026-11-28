@@ -128,7 +128,7 @@ test("validates inline signals against GitHub's author, PR, and event time", asy
     head_repository: { full_name: repository }, created_at: "2026-11-28T10:00:02Z", display_title: "Droid PR 123 inline 42",
   } };
   const comment = { user: { login: "magnus919" }, pull_request_url: `https://api.github.com/repos/${repository}/pulls/123`,
-    commit_id: head, body: "@droid review", created_at: "2026-11-28T10:00:00Z" };
+    commit_id: head, body: "@droid review", created_at: "2026-11-28T10:00:00Z", updated_at: "2026-11-28T10:00:00Z" };
   const resolve = (record) => resolveDroidRequest({ eventName: "workflow_run", event, fetchRequest: async (url) => {
     assert.ok(url.endsWith("/pulls/comments/42"));
     return Response.json(record);
@@ -136,4 +136,16 @@ test("validates inline signals against GitHub's author, PR, and event time", asy
   assert.deepEqual(await resolve(comment), { number: 123, head, mode: "review" });
   assert.equal(await resolve({ ...comment, pull_request_url: comment.pull_request_url.replace("123", "125") }), null);
   assert.equal(await resolve({ ...comment, created_at: "2026-11-28T09:00:00Z" }), null);
+  assert.equal(await resolve({ ...comment, updated_at: "2026-11-28T10:00:03Z" }), null);
+});
+
+test("a maintainer PR edit only triggers a command they introduced", async () => {
+  const event = { action: "edited", number: 123, sender: { login: "magnus919" },
+    pull_request: { title: "Changed title", body: "existing @droid review", head: { sha: head } },
+    changes: { title: { from: "Old title" } } };
+  const resolve = (input) => resolveDroidRequest({ eventName: "pull_request_target", event: input,
+    fetchRequest: () => assert.fail("the edit already contains the head") });
+  assert.equal(await resolve(event), null);
+  assert.deepEqual(await resolve({ ...event, pull_request: { ...event.pull_request, title: "Changed title @droid security" } }),
+    { number: 123, head, mode: "security" });
 });

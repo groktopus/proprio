@@ -23,7 +23,7 @@ jobs:
       github.triggering_actor == 'magnus919' &&
       (
         (github.event_name == 'issue_comment' && github.event.issue.pull_request == null && contains(github.event.comment.body, '@droid')) ||
-        (github.event_name == 'issues' && (contains(github.event.issue.body, '@droid') || contains(github.event.issue.title, '@droid')))
+        (github.event_name == 'issues' && github.event.issue.user.login == 'magnus919' && (contains(github.event.issue.body, '@droid') || contains(github.event.issue.title, '@droid')))
       )
     runs-on: ubuntu-latest
     environment: droid-tag

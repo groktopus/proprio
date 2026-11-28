@@ -266,9 +266,14 @@ reviewing the text.
 Both jobs check the original actor and the actor who reran the workflow.
 Inline PR comments and submitted reviews use a signal with no secrets. The
 main workflow checks the author, PR, and timestamp against the GitHub review
-record before processing it. It does not check out or execute the PR's code.
+record before processing it. Conversation comments request the current PR
+head when the job starts and the reviewer records that exact SHA. It does not
+check out or execute the PR's code.
 Both credential environments allow only `main`. A Droid request does not need
 a second approval to use either environment. Queue refs match neither policy.
+Keep repository-wide Actions secrets empty and exclude Proprio from inherited
+organization secrets. The signal's token permissions do not restrict a
+repository-wide secret. Verify both secret lists before switching the workflow.
 
 ## Local verification
 
