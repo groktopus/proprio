@@ -1012,6 +1012,176 @@ describePostgres("agent action audit routes", () => {
     }
   });
 
+  it("serializes independent page transactions into one protected invalidation receipt", async () => {
+    const { company, agent, issue } = await seed();
+    const userId = randomUUID();
+    await db.insert(companyMemberships).values({
+      companyId: company.id, principalType: "user", principalId: userId, membershipRole: "operator", status: "active",
+    });
+    await db.insert(principalPermissionGrants).values({
+      companyId: company.id, principalType: "user", principalId: userId, permissionKey: "audit:view_agent_actions",
+    });
+    const board = request(await createApp(db, { type: "board", source: "session", userId, companyIds: [company.id] }));
+    const path = `/api/companies/${company.id}/audit/managed-exports`;
+    const window = { from: "2026-07-17T00:00:00.000Z", to: "2026-07-17T00:00:02.000Z" };
+    const epoch = randomUUID();
+    await db.insert(managedAuditEvents).values(Array.from({ length: 201 }, () => ({
+      companyId: company.id, actorType: "agent", actorId: agent.id, source: "tool_gateway",
+      occurredAt: new Date("2026-07-17T00:00:01.000Z"), eventType: "invocation_decision_recorded",
+      phase: "policy_decision", decision: "allow", status: "authorized", taskId: issue.id, invocationId: randomUUID(),
+    })));
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH", epoch);
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_CAPTURE_FROM", window.from);
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_RETAIN_AFTER", undefined);
+    try {
+      const created = await board.post(path).send(window).expect(201);
+      const exportPath = `${path}/${created.body.exportId}`;
+      const firstPage = await board.get(exportPath).expect(200);
+      expect(firstPage.body.nextCursor).toBeTruthy();
+
+      await db.update(issues).set({ visibility: "private", responsibleUserId: randomUUID() }).where(eq(issues.id, issue.id));
+      vi.resetModules();
+      const { readManagedAuditExportPage: readPageA } = await import("../services/managed-audit-export.js");
+      const { createDb: createDbA } = await import("@groktopus/db");
+      vi.resetModules();
+      const { readManagedAuditExportPage: readPageB } = await import("../services/managed-audit-export.js");
+      const { createDb: createDbB } = await import("@groktopus/db");
+      expect(readPageA).not.toBe(readPageB);
+
+      const pageDbA = createDbA(tempDb!.connectionString);
+      const pageDbB = createDbB(tempDb!.connectionString);
+      const lockDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
+      const locked = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      let locker: Promise<unknown> | undefined;
+      let lockPid = 0;
+      try {
+        locker = lockDb.transaction(async tx => {
+          await tx.select({ id: managedAuditExports.id }).from(managedAuditExports)
+            .where(eq(managedAuditExports.id, created.body.exportId)).for("no key update");
+          const [owner] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+          lockPid = owner!.pid;
+          locked.resolve();
+          await release.promise;
+        });
+        await Promise.race([locked.promise, locker]);
+
+        const scope = {
+          companyId: company.id,
+          sourceEpoch: epoch,
+          retainAfter: null,
+          actor: { type: "board" as const, source: "session" as const, userId, companyIds: [company.id] },
+        };
+        const attempts = [readPageA(pageDbA, scope, created.body.exportId, firstPage.body.nextCursor),
+          readPageB(pageDbB, scope, created.body.exportId, firstPage.body.nextCursor)].map(async attempt => {
+            try {
+              return { result: await attempt };
+            } catch (error) {
+              return { error };
+            }
+          });
+        await vi.waitFor(async () => {
+          const [waiting] = await db.execute<{ count: number; blockedByFixtureLock: boolean }>(sql`
+            select count(*)::int as count,
+              coalesce(bool_or(${lockPid} = any(pg_blocking_pids(activity.pid))), false) as "blockedByFixtureLock"
+            from pg_stat_activity activity
+            where activity.datname = current_database()
+              and array_length(pg_blocking_pids(activity.pid), 1) > 0
+              and activity.query like '%managed_audit_exports%'
+          `);
+          expect(waiting).toMatchObject({ count: 2, blockedByFixtureLock: true });
+        });
+        release.resolve();
+        const outcomes = await Promise.all(attempts);
+        expect(outcomes.some(outcome => "result" in outcome)).toBe(false);
+        const conflicts = outcomes.filter(outcome => "error" in outcome && outcome.error
+          && (outcome.error as { status?: number }).status === 409);
+        expect(conflicts.length).toBeGreaterThanOrEqual(1);
+        for (const outcome of outcomes) {
+          if (!("error" in outcome)) continue;
+          if ((outcome.error as { status?: number }).status === 409) {
+            expect(outcome.error).toMatchObject({ status: 409, details: { reasonCode: "snapshot_incomplete" } });
+          } else {
+            expect(outcome.error).toMatchObject({ status: 503, details: { reasonCode: "export_retry_required" } });
+          }
+        }
+      } finally {
+        release.resolve();
+        if (locker) await Promise.allSettled([locker]);
+        await lockDb.$client.end();
+        await pageDbA.$client.end();
+        await pageDbB.$client.end();
+      }
+
+      const [snapshot] = await db.select({
+        invalidated: managedAuditExports.invalidated, eventIds: managedAuditExports.eventIds,
+      }).from(managedAuditExports).where(eq(managedAuditExports.id, created.body.exportId));
+      expect(snapshot).toMatchObject({ invalidated: true, eventIds: [] });
+      expect(await db.select().from(managedAuditTransitionReceipts)
+        .where(eq(managedAuditTransitionReceipts.exportId, created.body.exportId))).toHaveLength(1);
+      expect((await db.select().from(activityLog))
+        .filter(row => row.action === "audit.managed_export_invalidated")).toHaveLength(0);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("rolls back snapshot invalidation when the protected receipt insert fails", async () => {
+    const { company, agent, issue } = await seed();
+    const userId = randomUUID();
+    await db.insert(companyMemberships).values({
+      companyId: company.id, principalType: "user", principalId: userId, membershipRole: "operator", status: "active",
+    });
+    await db.insert(principalPermissionGrants).values({
+      companyId: company.id, principalType: "user", principalId: userId, permissionKey: "audit:view_agent_actions",
+    });
+    const board = request(await createApp(db, { type: "board", source: "session", userId, companyIds: [company.id] }));
+    const path = `/api/companies/${company.id}/audit/managed-exports`;
+    const window = { from: "2026-07-17T00:00:00.000Z", to: "2026-07-17T00:00:02.000Z" };
+    const epoch = randomUUID();
+    await db.insert(managedAuditEvents).values({
+      companyId: company.id, actorType: "agent", actorId: agent.id, source: "tool_gateway",
+      occurredAt: new Date("2026-07-17T00:00:01.000Z"), eventType: "invocation_decision_recorded",
+      phase: "policy_decision", decision: "allow", status: "authorized", taskId: issue.id, invocationId: randomUUID(),
+    });
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH", epoch);
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_CAPTURE_FROM", window.from);
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_RETAIN_AFTER", undefined);
+    try {
+      const created = await board.post(path).send(window).expect(201);
+      const exportPath = `${path}/${created.body.exportId}`;
+      const original = await db.select({ eventIds: managedAuditExports.eventIds, invalidated: managedAuditExports.invalidated })
+        .from(managedAuditExports).where(eq(managedAuditExports.id, created.body.exportId));
+      await db.update(issues).set({ visibility: "private", responsibleUserId: randomUUID() }).where(eq(issues.id, issue.id));
+      await db.execute(sql`create function public.proprio_test_fail_managed_audit_receipt() returns trigger language plpgsql as $$
+        begin raise exception 'receipt failure fixture' using errcode = 'P0001'; end
+      $$`);
+      await db.execute(sql`create trigger proprio_test_fail_managed_audit_receipt
+        before insert on managed_audit_transition_receipts
+        for each row execute function public.proprio_test_fail_managed_audit_receipt()`);
+      try {
+        const failed = await board.get(exportPath).expect(500);
+        expect(failed.body).not.toHaveProperty("events");
+        expect(failed.body).not.toHaveProperty("eventCount");
+        expect(failed.body).not.toHaveProperty("watermark");
+      } finally {
+        await db.execute(sql`drop trigger if exists proprio_test_fail_managed_audit_receipt on managed_audit_transition_receipts`);
+        await db.execute(sql`drop function if exists public.proprio_test_fail_managed_audit_receipt()`);
+      }
+
+      expect(await db.select({ eventIds: managedAuditExports.eventIds, invalidated: managedAuditExports.invalidated })
+        .from(managedAuditExports).where(eq(managedAuditExports.id, created.body.exportId))).toEqual(original);
+      expect(await db.select().from(managedAuditTransitionReceipts)
+        .where(eq(managedAuditTransitionReceipts.exportId, created.body.exportId))).toHaveLength(0);
+      expect((await db.select().from(activityLog))
+        .filter(row => row.action === "audit.managed_export_invalidated")).toHaveLength(0);
+    } finally {
+      await db.execute(sql`drop trigger if exists proprio_test_fail_managed_audit_receipt on managed_audit_transition_receipts`).catch(() => undefined);
+      await db.execute(sql`drop function if exists public.proprio_test_fail_managed_audit_receipt()`).catch(() => undefined);
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("does not release a page from a repeatable-read snapshot after concurrent invalidation wins", async () => {
     const { company, agent } = await seed();
     const userId = randomUUID();
