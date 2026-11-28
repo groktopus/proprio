@@ -86,11 +86,11 @@ A company can retain up to 128 active snapshots across all operators and API
 replicas. The quota counts only unexpired snapshots matching the current
 source epoch and retention cutoff. Creation returns `429
 active_snapshot_limit` at the limit. Resume an existing snapshot or retry
-after an active snapshot expires. A new snapshot reclaims at most 128 rows
-invalidated by the current source epoch or retention cutoff, removes at most
-128 expiry markers older than 24 hours, and clears membership from at most 128
-recently expired rows while retaining an owner-scoped marker for 24 hours
-after expiry. During that period, a request in the same source epoch returns
+after an active snapshot expires. A new snapshot processes at most 128 cleanup
+rows total across expired markers and source-epoch or retention invalidations.
+It removes old expiry markers and clears membership from recently expired rows
+while retaining an owner-scoped marker for 24 hours after expiry. During that
+period, a request in the same source epoch returns
 `409 snapshot_expired` even after cleanup. Later cleanup can remove the marker
 and the cursor returns `404 snapshot_missing`. Page access records follow
 their separate retention rules. The quota is company-wide; per-operator
