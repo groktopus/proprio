@@ -226,19 +226,19 @@ async function cleanExpiredSnapshots(tx: DbTransaction, companyId: string, now: 
 
   // Keep the owner, source epoch and expiration long enough to distinguish an
   // ordinary expiry from a snapshot lost across restore. Release the membership.
-  const recentExpirations = await tx.select(snapshotColumns).from(managedAuditExports)
+  const recentExpirations = await tx.select({ id: managedAuditExports.id }).from(managedAuditExports)
     .where(and(
       eq(managedAuditExports.companyId, companyId),
       gt(managedAuditExports.expiresAt, markerCutoff),
       lte(managedAuditExports.expiresAt, now),
+      gt(snapshotColumns.eventCount, 0),
     )).orderBy(...ordinals)
     .limit(MAX_ACTIVE_COMPANY_SNAPSHOTS);
-  const recentExpirationIds = recentExpirations.filter(snapshot => snapshot.eventCount > 0).map(snapshot => snapshot.id);
-  if (recentExpirationIds.length === 0) return;
+  if (recentExpirations.length === 0) return;
   // Mark the row invalid before releasing membership. Readers must never see
   // an expiry marker with the old membership and return a complete page.
   await tx.update(managedAuditExports).set({ invalidated: true, eventIds: [] })
-    .where(inArray(managedAuditExports.id, recentExpirationIds));
+    .where(inArray(managedAuditExports.id, recentExpirations.map(snapshot => snapshot.id)));
 }
 
 export async function createManagedAuditExport(
@@ -261,10 +261,13 @@ export async function createManagedAuditExport(
     // snapshots just like expiry. Reclaim only a bounded batch so a single
     // request cannot turn quota admission into an unbounded cleanup job.
     const markerCutoff = new Date(now.getTime() - EXPIRED_SNAPSHOT_MARKER_TTL_MS);
-    const invalidated = or(
-      lte(managedAuditExports.expiresAt, markerCutoff),
+    const superseded = or(
       not(eq(managedAuditExports.sourceEpoch, scope.sourceEpoch)),
       scope.retainAfter ? lt(managedAuditExports.from, scope.retainAfter) : sql`false`,
+    );
+    const invalidated = or(
+      lte(managedAuditExports.expiresAt, markerCutoff),
+      and(gt(managedAuditExports.expiresAt, now), superseded),
     );
     const reclaimable = tx.select({ id: managedAuditExports.id }).from(managedAuditExports)
       .where(and(eq(managedAuditExports.companyId, scope.companyId), invalidated))

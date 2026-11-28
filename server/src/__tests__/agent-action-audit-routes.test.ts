@@ -198,15 +198,21 @@ describePostgres("agent action audit routes", () => {
       // Check this before retries can reclaim the remaining invalid row.
       expect(await db.select().from(managedAuditExports).where(eq(managedAuditExports.sourceEpoch, staleEpoch))).toHaveLength(0);
       expect(await db.select().from(managedAuditExports).where(eq(managedAuditExports.id, oldRetentionSnapshot!.id))).toHaveLength(1);
-      expect(await db.select().from(managedAuditExports).where(eq(managedAuditExports.expiresAt, expiredAt))).toHaveLength(0);
+      // A recent expired marker is retained for the marker window even when
+      // superseded rows consume the first reclaim batch.
+      expect(await db.select().from(managedAuditExports).where(eq(managedAuditExports.expiresAt, expiredAt))).toHaveLength(1);
       for (const _response of creates.filter(response => response.status === 429)) {
         const retry = await board.post(`/api/companies/${company.id}/audit/managed-exports`).send(window).expect(201);
         expect(retry.body.eventCount).toBe(0);
       }
-      expect(await db.select().from(managedAuditExports).where(eq(managedAuditExports.expiresAt, expiredAt))).toHaveLength(0);
+      expect(await db.select().from(managedAuditExports).where(eq(managedAuditExports.expiresAt, expiredAt))).toHaveLength(1);
       const remaining = await db.select({ id: managedAuditExports.id }).from(managedAuditExports);
       expect(remaining.map(row => row.id)).not.toContain(oldRetentionSnapshot!.id);
       expect(await db.select().from(managedAuditExports).where(eq(managedAuditExports.sourceEpoch, staleEpoch))).toHaveLength(0);
+      await db.update(managedAuditExports).set({ expiresAt: new Date(Date.now() - 25 * 60 * 60 * 1000) })
+        .where(eq(managedAuditExports.expiresAt, expiredAt));
+      await board.post(`/api/companies/${company.id}/audit/managed-exports`).send(window).expect(201);
+      expect(await db.select().from(managedAuditExports).where(eq(managedAuditExports.expiresAt, expiredAt))).toHaveLength(0);
     } finally {
       vi.unstubAllEnvs();
     }

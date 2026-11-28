@@ -105,6 +105,11 @@ the bound. A source-epoch rotation or retention-cutoff advance similarly
 requires all export-serving instances to receive the new configuration before
 relying on bounded invalidation reclaim.
 
+The 24-hour expiry-marker guarantee applies after all export-serving replicas
+run this version. During a mixed-version rollout or rollback, an older writer
+may remove an expired marker immediately; drain those replicas before relying
+on `snapshot_expired` versus `snapshot_missing` for recovery.
+
 A source epoch change or an expired snapshot also requires a new export after
 reconciliation. Snapshots expire after 24 hours. Starting a new export makes
 bounded cleanup progress for that company; it does not promise to remove all
