@@ -4353,7 +4353,20 @@ registry.registerPath({
     params: z.object({ companyId: z.string(), type: z.string() }),
     body: jsonBody(testAdapterEnvironmentSchema),
   },
-  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+  responses: {
+    200: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    429: {
+      ...r.tooManyRequests,
+      headers: {
+        "Retry-After": {
+          description: "Seconds before retrying the adapter environment test",
+          schema: { type: "integer", minimum: 1 },
+        },
+      },
+    },
+  },
 });
 
 registry.registerPath({

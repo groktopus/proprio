@@ -1799,6 +1799,75 @@ describe("agent test-environment route", () => {
     await request(app).post(path).send(body).expect(200);
     expect(testEnvironmentSpy).toHaveBeenCalledTimes(11);
   }, 20_000);
+
+  it("does not let one board user bypass the limit by cycling saved agent IDs", async () => {
+    mockAgentService.getById.mockImplementation(async (id: string) => ({
+      id,
+      companyId: "company-1",
+      adapterType: "external_test",
+      adapterConfig: {},
+      defaultEnvironmentId: null,
+    }));
+    const app = await createApp({ userId: "user-1" });
+    const path = "/api/companies/company-1/adapters/external_test/test-environment";
+
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      await request(app).post(path).send({
+        agentId: `00000000-0000-4000-8000-${attempt.toString(16).padStart(12, "0")}`,
+        adapterConfig: {},
+      }).expect(200);
+    }
+
+    const limited = await request(app).post(path).send({
+      agentId: "00000000-0000-4000-8000-00000000000a",
+      adapterConfig: {},
+    });
+    expect(limited.status).toBe(429);
+    expect(testEnvironmentSpy).toHaveBeenCalledTimes(10);
+  }, 20_000);
+
+  it("uses the socket IP fallback when no authenticated actor identity is available", async () => {
+    const app = await createApp({ userId: undefined });
+    const path = "/api/companies/company-1/adapters/external_test/test-environment";
+    const body = { adapterConfig: {} };
+
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      await request(app).post(path).send(body).expect(200);
+    }
+
+    const limited = await request(app).post(path).set("x-forwarded-for", "203.0.113.9").send(body);
+    expect(limited.status).toBe(429);
+    expect(testEnvironmentSpy).toHaveBeenCalledTimes(10);
+  }, 20_000);
+
+  it("keys agent callers by their authenticated agent identity", async () => {
+    mockAgentService.getById.mockImplementation(async (id: string) => ({ id, companyId: "company-1" }));
+    mockResolveEnvironmentExecutionTarget.mockResolvedValue({
+      kind: "remote",
+      transport: "sandbox",
+      remoteCwd: "/workspace",
+      runner: { execute: vi.fn() },
+    });
+    const actor = {
+      type: "agent",
+      agentId: "actor-agent-1",
+      companyId: "company-1",
+      source: "agent_jwt",
+      onBehalfOfUserId: "local-board",
+      onBehalfOfMemberships: [{ companyId: "company-1", membershipRole: "owner", status: "active" }],
+    };
+    const app = await createApp(actor);
+    const path = "/api/companies/company-1/adapters/external_test/test-environment";
+    const body = { adapterConfig: {}, environmentId: "11111111-1111-4111-8111-111111111111" };
+
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      await request(app).post(path).send(body).expect(200);
+    }
+    await request(app).post(path).send(body).expect(429);
+
+    actor.agentId = "actor-agent-2";
+    await request(app).post(path).send(body).expect(200);
+  }, 20_000);
 });
 
 vi.mock("../services/agent-lifecycle.js", async (importOriginal) => {

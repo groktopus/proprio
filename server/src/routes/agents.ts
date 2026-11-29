@@ -654,8 +654,7 @@ export function agentRoutes(
   // one bounded budget for the expensive probe path.
   const adapterTestRateLimiter = createInviteRateLimiter({ windowMs: 60_000, maxRequests: 10 });
 
-  function adapterTestRateLimitKey(req: Request, companyId: string, agentId?: string | null): string {
-    if (agentId) return `agent:${companyId}:${agentId}`;
+  function adapterTestRateLimitKey(req: Request, companyId: string): string {
     if (req.actor.type === "board" && req.actor.userId) return `user:${companyId}:${req.actor.userId}`;
     if (req.actor.type === "agent" && req.actor.agentId) return `agent:${companyId}:${req.actor.agentId}`;
     return `ip:${companyId}:${req.socket.remoteAddress ?? "unknown"}`;
@@ -3482,7 +3481,7 @@ export function agentRoutes(
         return;
       }
       const adapterTestRate = adapterTestRateLimiter.consume(
-        adapterTestRateLimitKey(req, companyId, savedAgent?.id),
+        adapterTestRateLimitKey(req, companyId),
       );
       if (!adapterTestRate.allowed) {
         res.setHeader("Retry-After", String(adapterTestRate.retryAfterSeconds));
