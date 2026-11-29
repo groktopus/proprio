@@ -131,6 +131,9 @@ export function storybookAuthSignal(): { status: AdapterAuthSignal } {
  */
 export function storybookEnvironmentTest(adapterType: string): unknown {
   const authenticated = onboardingFixtureState.authSignal === "present";
+  const probePrefix = adapterType.endsWith("_local")
+    ? adapterType.slice(0, -"_local".length)
+    : adapterType;
   return {
     adapterType,
     // `warn` rather than `fail`: the gate is the check code, and the wizard is
@@ -139,7 +142,11 @@ export function storybookEnvironmentTest(adapterType: string): unknown {
     // rule.
     status: authenticated ? "pass" : "warn",
     checks: authenticated
-      ? []
+      ? [{
+          code: `${probePrefix}_hello_probe_passed`,
+          level: "info",
+          message: "The selected model completed its hello probe.",
+        }]
       : [
           {
             code: ADAPTER_AUTH_MISSING_CHECK_CODE,

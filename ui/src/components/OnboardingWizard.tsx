@@ -190,7 +190,7 @@ function hasSuccessfulInference(
     ? selectedHarness.slice(0, -"_local".length)
     : selectedHarness;
   const acceptedPrefixes = result.adapterType === "proprio_runner"
-    ? [selectedHarness, harnessProbePrefix, "runner"]
+    ? [selectedHarness, harnessProbePrefix]
     : [result.adapterType, result.adapterType.endsWith("_local") ? result.adapterType.slice(0, -"_local".length) : result.adapterType];
   return result.status !== "fail" && result.checks.some((check) =>
     check.level === "info" && acceptedPrefixes.some((prefix) =>
@@ -799,6 +799,11 @@ function OnboardingWizardInner({
   // the binding cannot answer for a config that now does — see the reuse
   // check in `handleGiveHeartbeat`.
   const adapterEnvResultAppliedStoredLoginRef = useRef(false);
+  // The result has no server-side selection envelope yet, so retain the exact
+  // UI selection key that produced it. This closes the same-render race where
+  // a credential or environment changed and Connect was pressed before the
+  // invalidating effect had run.
+  const adapterEnvResultSelectionKeyRef = useRef<string | null>(null);
   /**
    * The secret a key typed on this step was stored as, remembered for the key it
    * holds. Connect can be pressed more than once — a hire that fails leaves the
@@ -1111,9 +1116,20 @@ function OnboardingWizardInner({
       null,
     [loginEnvironmentList, resolvedLoginEnvironmentId],
   );
+  const credentialBindingSelectionKey = JSON.stringify([
+    selectedApiKey?.binding,
+    savedSubscription?.binding,
+    savedKeys.storedLogin.data,
+  ]);
+  const environmentConfigSelectionKey = JSON.stringify(resolvedLoginEnvironment?.config ?? null);
   const claudeSetupSelectionKey = JSON.stringify([createdCompanyId, adapterType, runner, resolvedRunner, model, command,
-    args, url, credentialMode, apiKey, selectedSavedKey, selectedApiKey?.binding, savedSubscription?.binding,
-    resolvedLoginEnvironmentId, resolvedLoginEnvironment?.config]);
+    args, url, credentialMode, apiKey, selectedSavedKey, credentialBindingSelectionKey,
+    resolvedLoginEnvironmentId, environmentConfigSelectionKey]);
+  const adapterEnvEvidenceSelectionKey = JSON.stringify([
+    claudeSetupSelectionKey,
+    managedBindingForStep(),
+    environmentConfigSelectionKey,
+  ]);
   const claudeSetupSelectionRef = useRef(claudeSetupSelectionKey);
   claudeSetupSelectionRef.current = claudeSetupSelectionKey;
   const activeClaudeQualification = useRef<{ attempt: number; selection: string } | null>(null);
@@ -1130,9 +1146,7 @@ function OnboardingWizardInner({
   }, [claudeSetupSelectionKey]);
   const adapterSetupSelectionRef = useRef("");
   const adapterEnvErrorSelectionRef = useRef<string | null>(null);
-  adapterSetupSelectionRef.current = adapterType === "codex_local" && runner === "auto" && resolvedLoginEnvironment?.driver === "sandbox"
-    ? JSON.stringify([createdCompanyId, adapterType, runner, model, command, args, url, credentialMode, apiKey,
-      selectedSavedKey, selectedApiKey?.binding, savedSubscription?.binding, resolvedLoginEnvironmentId, resolvedLoginEnvironment.config]) : "";
+  adapterSetupSelectionRef.current = claudeSetupSelectionKey;
   // Sandbox provider capabilities for the login pseudo-terminal gate, loaded
   // only when the adapter declares a login capability — the same query the
   // agent configuration form runs (AgentConfigForm.tsx:652-658).
@@ -1804,8 +1818,9 @@ function OnboardingWizardInner({
     if (step !== 4) return;
     setAdapterEnvResult(null);
     adapterEnvResultAppliedStoredLoginRef.current = false;
+    adapterEnvResultSelectionKeyRef.current = null;
     if (adapterEnvErrorSelectionRef.current !== adapterSetupSelectionRef.current) setAdapterEnvError(null);
-  }, [step, adapterType, runner, model, command, args, url, credentialMode, apiKey, selectedSavedKey, selectedApiKey?.id, savedSubscription?.id, createdCompanyId, gatewayConnection, resolvedLoginEnvironmentId, runner === "auto" ? runnerDiscovery.data?.find(item => item.type === adapterType)?.defaultRunner : undefined]);
+  }, [step, claudeSetupSelectionKey]);
 
   /**
    * Leaving the step puts the row back to a question.
@@ -1902,6 +1917,7 @@ function OnboardingWizardInner({
     setUrl("");
     setAdapterEnvResult(null);
     adapterEnvResultAppliedStoredLoginRef.current = false;
+    adapterEnvResultSelectionKeyRef.current = null;
     setAdapterEnvError(null);
     setAdapterEnvLoading(false);
     setForceUnsetAnthropicApiKey(false);
@@ -2348,6 +2364,7 @@ function OnboardingWizardInner({
           { signal },
         );
         if (!testIsCurrent()) return null;
+        adapterEnvResultSelectionKeyRef.current = adapterEnvEvidenceSelectionKey;
         setAdapterEnvResult(result);
         adapterEnvResultAppliedStoredLoginRef.current = appliedStoredClaudeLoginBinding;
         return result;
@@ -2551,6 +2568,7 @@ function OnboardingWizardInner({
         const cachedUsable =
           !needsClaudeSetupQualification({ adapterType, runner, savedAgentId: createdAgentId, environment: resolvedLoginEnvironment }) && adapterEnvResult &&
           adapterEnvResultAppliedStoredLoginRef.current === shouldApplyStoredClaudeLogin &&
+          adapterEnvResultSelectionKeyRef.current === adapterEnvEvidenceSelectionKey &&
           !blocksAgentCreate(adapterEnvResult, adapterType, testRunner, resolvedRunner)
             ? adapterEnvResult
             : null;
@@ -2566,7 +2584,7 @@ function OnboardingWizardInner({
           const nativeCodexError = adapterType === "codex_local" && result.adapterType === "proprio_runner"
             ? result.checks.find(check => check.level === "error")?.message : undefined;
           setError(
-            nativeCodexError || adapterEnvironmentRecoveryMessage(result, adapterType, testRunner, resolvedRunner, cloudInstance),
+            nativeCodexError || adapterEnvironmentRecoveryMessage(result, adapterType, testRunner, resolvedRunner, Boolean(cloudInstance)),
           );
           return;
         }

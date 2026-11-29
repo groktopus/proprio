@@ -428,7 +428,8 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
     // its override into the next test.
     mockAgentsApi.testEnvironment.mockReset();
     mockAgentsApi.adapterModels.mockReset().mockResolvedValue([]);
-    mockAgentsApi.testEnvironment.mockImplementation(async (_companyId: string, selectedAdapterType: string) => {
+    mockAgentsApi.testEnvironment.mockImplementation(async (...args: unknown[]) => {
+      const selectedAdapterType = typeof args[1] === "string" ? args[1] : "claude_local";
       const probePrefix = selectedAdapterType.endsWith("_local")
         ? selectedAdapterType.slice(0, -"_local".length)
         : selectedAdapterType;
@@ -998,7 +999,7 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
       // happens *after* that choice, so the helper makes it.
       await pickFirstSource(clickByText);
 
-      return { root, clickByText };
+      return { root, queryClient, clickByText };
     }
 
     it("blocks the hire on a warn result that holds adapter_auth_missing, and shows the returned checks", async () => {
@@ -1082,6 +1083,23 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
 
       expect(mockAgentsApi.hire).not.toHaveBeenCalled();
       expect(document.body.textContent).toContain("evidence for a different adapter");
+
+      await act(async () => root.unmount());
+    });
+
+    it("does not treat generic runner success as provider inference", async () => {
+      mockAgentsApi.testEnvironment.mockResolvedValue({
+        adapterType: "proprio_runner",
+        status: "pass" as const,
+        checks: [{ code: "runner_hello_probe_passed", level: "info" as const, message: "Runner responded." }],
+        testedAt: new Date().toISOString(),
+      });
+      const { root, clickByText } = await openConnectStep();
+
+      await clickByText((t) => isArcPrimary(t));
+
+      expect(mockAgentsApi.hire).not.toHaveBeenCalled();
+      expect(document.body.textContent).toContain("no successful inference was recorded");
 
       await act(async () => root.unmount());
     });
@@ -4912,6 +4930,55 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
           await settle();
           expect(mockAgentsApi.hire).toHaveBeenCalledTimes(1);
           expect(document.body.textContent).toContain("is ready to work!");
+        } finally { await act(async () => root.unmount()); }
+      });
+
+      it("re-probes after a completed pass when the same environment changes configuration", async () => {
+        mockAgentsApi.hire.mockRejectedValueOnce(new Error("network went away"));
+        const { root, queryClient } = await openStep4({ adapterType: "claude_local" });
+        try {
+          await pickSource(/Claude/);
+          await detected();
+          expect(mockAgentsApi.testEnvironment).toHaveBeenCalledTimes(1);
+          expect(mockAgentsApi.hire).toHaveBeenCalledTimes(1);
+          expect(document.body.textContent).toContain("network went away");
+
+          await act(async () => queryClient.setQueryData(queryKeys.environments.list("company-new"), [
+            { ...LOCAL_ENVIRONMENT, config: { ...LOCAL_ENVIRONMENT.config, revision: "rotated" } },
+          ]));
+          await settle();
+          await click("Connect");
+
+          expect(mockAgentsApi.testEnvironment).toHaveBeenCalledTimes(2);
+          expect(mockAgentsApi.hire).toHaveBeenCalledTimes(2);
+        } finally { await act(async () => root.unmount()); }
+      });
+
+      it("re-probes after a saved subscription binding rotates", async () => {
+        mockAgentsApi.hire.mockRejectedValueOnce(new Error("network went away"));
+        const account = (grantId: string) => ({
+          id: "shared-anthropic", grantId, companyId: "company-new", provider: "anthropic",
+          method: "subscription", name: "Shared Claude", ownership: "shared", status: "connected",
+        });
+        const { root, queryClient } = await openStep4({ adapterType: "claude_local" });
+        try {
+          await act(async () => queryClient.setQueryData(["ai-connections", "company-new"], {
+            currentUserId: "user-1", connections: [account("grant-v1")],
+          }));
+          await pickSource(/Claude/);
+          await settle();
+          expect(mockAgentsApi.testEnvironment).toHaveBeenCalledTimes(1);
+          expect(mockAgentsApi.hire).toHaveBeenCalledTimes(1);
+          expect(document.body.textContent).toContain("network went away");
+
+          await act(async () => queryClient.setQueryData(["ai-connections", "company-new"], {
+            currentUserId: "user-1", connections: [account("grant-v2")],
+          }));
+          await settle();
+          await click("Connect");
+
+          expect(mockAgentsApi.testEnvironment).toHaveBeenCalledTimes(2);
+          expect(mockAgentsApi.hire).toHaveBeenCalledTimes(2);
         } finally { await act(async () => root.unmount()); }
       });
 
