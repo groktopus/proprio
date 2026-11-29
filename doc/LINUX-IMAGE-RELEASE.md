@@ -9,10 +9,11 @@ separate qualification.
 
 ## Build, qualify, and promote
 
-Use the workflow's two dispatch modes from `main`. First select `qualify` and
-leave `release_tag` empty. That run builds, signs, and Compose-tests one
-candidate digest. Record its source SHA, digest, Actions run ID, and run
-attempt from the run summary and URL.
+Use the workflow's two dispatch modes from `main`. First leave `release_tag`
+empty. That run builds, signs, and Compose-tests one candidate digest. Record
+its source SHA, digest, Actions run ID, and run attempt from the run summary
+and URL. The source SHA is the exact `main` revision checked out by that run;
+it is not necessarily the tip of `main` when promotion happens later.
 
 On a clean Linux amd64 host, anonymously pull that candidate by digest, verify
 its provenance and SPDX SBOM, then exercise the advertised Compose topology
@@ -21,16 +22,29 @@ Keep those host results with the qualification record. Only after that evidence
 is accepted, publish the matching source release `v0.0.x` at the exact
 qualified source SHA.
 
-Then dispatch `promote` from `main` with `release_tag=linux-0.0.x`, the exact
-source SHA and candidate digest, plus the qualification run ID and attempt. The
-promotion job requires that exact run to be a successful `workflow_dispatch`
-from `main` for the same SHA and attempt; it also requires its Compose
-qualification job to have succeeded and its retained build artifact to contain
-the selected digest. It verifies the published source release and lightweight
-or annotated tag, both attestations, and anonymous candidate access before
-tagging the same digest. Promotion does not build or substitute an image. A
-later `main` commit does not change the source SHA pinned by the qualification
-run and release tag.
+Then dispatch the same workflow from current `main` with
+`release_tag=linux-0.0.x`, `source_sha`, `candidate_digest`,
+`qualification_run_id`, and `qualification_attempt` set to the recorded values.
+For example:
+
+```sh
+gh workflow run linux-image-release.yml --ref main \
+  -f release_tag=linux-0.0.x \
+  -f source_sha=<qualified-source-sha> \
+  -f candidate_digest=sha256:<qualified-digest> \
+  -f qualification_run_id=<qualification-run-id> \
+  -f qualification_attempt=<qualification-attempt>
+```
+
+The promotion job requires that exact prior run to be a successful
+`workflow_dispatch` from `main` for the same SHA and attempt; it also requires
+its Compose qualification job to have succeeded and its retained build
+artifact to contain the selected digest. It verifies the published source
+release and lightweight or annotated tag, both attestations, and anonymous
+candidate access before tagging the same digest. Promotion does not build or
+substitute an image. Main may advance between the two dispatches because the
+promotion inputs and retained evidence preserve the qualified source and
+immutable digest; never replace those inputs with the current `main` SHA.
 
 The build publishes one candidate digest. It records the source revision in an
 OCI label and signs build provenance and the SPDX SBOM for the digest with

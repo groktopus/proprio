@@ -11,6 +11,18 @@ on:
       release_tag:
         description: Published tag of the form linux-0.0.x (omit to qualify a candidate only)
         type: string
+      source_sha:
+        description: Exact source SHA from the successful candidate qualification (promotion only)
+        type: string
+      candidate_digest:
+        description: Immutable candidate digest from the successful qualification (promotion only)
+        type: string
+      qualification_run_id:
+        description: Actions run ID of the successful candidate qualification (promotion only)
+        type: string
+      qualification_attempt:
+        description: Attempt number of the successful candidate qualification (promotion only)
+        type: string
 
 permissions:
   contents: read
@@ -24,6 +36,7 @@ env:
 
 jobs:
   build:
+    if: inputs.release_tag == ''
     name: Build and sign one Linux image
     runs-on: ubuntu-24.04
     timeout-minutes: 75
@@ -109,6 +122,7 @@ jobs:
           retention-days: 90
 
   qualify:
+    if: inputs.release_tag == ''
     name: Qualify the candidate digest in Compose
     needs: build
     runs-on: ubuntu-24.04
@@ -219,10 +233,10 @@ jobs:
   promote:
     name: Promote the qualified digest without rebuilding
     if: inputs.release_tag != ''
-    needs: [build, qualify]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
+      actions: read
       contents: read
       packages: write
       attestations: read
@@ -232,12 +246,56 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Verify the exact prior qualification
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          CANDIDATE_DIGEST: ${{ inputs.candidate_digest }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          QUALIFICATION_RUN_ID: ${{ inputs.qualification_run_id }}
+          QUALIFICATION_ATTEMPT: ${{ inputs.qualification_attempt }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = groktopus/proprio
+          test "$GITHUB_REF" = refs/heads/main
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$CANDIDATE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$RELEASE_TAG" =~ ^linux-0\.0\.[1-9][0-9]*$ ]]
+          [[ "$QUALIFICATION_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$QUALIFICATION_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+
+          evidence="$RUNNER_TEMP/linux-image-qualification"
+          mkdir -p "$evidence"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$QUALIFICATION_RUN_ID/attempts/$QUALIFICATION_ATTEMPT" > "$evidence/run.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$QUALIFICATION_RUN_ID/attempts/$QUALIFICATION_ATTEMPT/jobs?per_page=100" \
+            --jq '[.jobs[] | {name, status, conclusion}]' > "$evidence/jobs.json"
+
+          artifact_name="linux-image-build-$QUALIFICATION_ATTEMPT"
+          mapfile -t artifact_ids < <(
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$QUALIFICATION_RUN_ID/artifacts?per_page=100" \
+              --jq ".artifacts[] | select(.name == \"$artifact_name\" and .expired == false) | .id"
+          )
+          test "${#artifact_ids[@]}" -eq 1
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/${artifact_ids[0]}/zip" > "$evidence/build.zip"
+          unzip -q "$evidence/build.zip" -d "$evidence/artifact"
+          build_json="$(find "$evidence/artifact" -type f -name build.json -print -quit)"
+          test -n "$build_json"
+
+          QUALIFICATION_RUN_ID="$QUALIFICATION_RUN_ID" \
+          QUALIFICATION_ATTEMPT="$QUALIFICATION_ATTEMPT" \
+          SOURCE_SHA="$SOURCE_SHA" \
+          CANDIDATE_DIGEST="$CANDIDATE_DIGEST" \
+            node scripts/ci/verify-linux-image-qualification.mjs \
+              "$evidence/run.json" "$evidence/jobs.json" "$build_json"
       - name: Promote only the matching signed digest
         env:
           GH_TOKEN: ${{ github.token }}
-          BUILT_DIGEST: ${{ needs.build.outputs.digest }}
-          QUALIFIED_DIGEST: ${{ needs.qualify.outputs.digest }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          CANDIDATE_DIGEST: ${{ inputs.candidate_digest }}
           RELEASE_TAG: ${{ inputs.release_tag }}
+        shell: bash
         run: |
+          set -euo pipefail
           printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          scripts/ci/promote-linux-image.sh "$GITHUB_SHA" "$BUILT_DIGEST" "$QUALIFIED_DIGEST" "$RELEASE_TAG" | tee -a "$GITHUB_STEP_SUMMARY"
+          scripts/ci/promote-linux-image.sh "$SOURCE_SHA" "$CANDIDATE_DIGEST" "$CANDIDATE_DIGEST" "$RELEASE_TAG" | tee -a "$GITHUB_STEP_SUMMARY"

@@ -68,5 +68,7 @@ else
   exit 1
 fi
 
-[[ "$(docker --config "$anonymous" buildx imagetools inspect "$target" "${inspect_args[@]}")" == "$built_digest" ]]
+public_tag_digest="$(docker --config "$anonymous" buildx imagetools inspect "$target" "${inspect_args[@]}")"
+[[ "$public_tag_digest" == "$built_digest" ]]
+printf 'Verified public version tag %s at %s.\n' "$target" "$public_tag_digest"
 printf 'Published %s at %s from %s.\n' "$target" "$built_digest" "$source_sha"

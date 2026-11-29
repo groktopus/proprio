@@ -32,6 +32,7 @@ if [ "$3" != ls-remote ] || [ "$4" != --exit-code ] || [ "$5" != --tags ] \
   || [ "$6" != https://github.com/groktopus/proprio.git ] \
   || [ "$7" != refs/tags/v0.0.3 ] || [ "$8" != 'refs/tags/v0.0.3^{}' ]; then exit 99; fi
 if [ "$TAG_TYPE" = tag ]; then
+  if [ "$TAG_OBJECT_SHA" = "$TAG_SHA" ]; then exit 98; fi
   printf 'peeled %s %s\\n' "$TAG_OBJECT_SHA" "$TAG_SHA" >> "$LOG"
   printf '%s\\trefs/tags/v0.0.3\\n%s\\trefs/tags/v0.0.3^{}\\n' "$TAG_OBJECT_SHA" "$TAG_SHA"
 else
@@ -113,6 +114,7 @@ test("annotated release tags are resolved from their distinct tag object to the 
   const result = annotated.run(digest);
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.ok(annotated.calls().includes(`peeled ${"d".repeat(40)} ${source}`));
+  assert.match(result.stdout, /Verified public version tag ghcr\.io\/groktopus\/proprio:linux-0\.0\.3/);
 });
 
 test("a conflicting tag or private candidate blocks promotion", t => {
