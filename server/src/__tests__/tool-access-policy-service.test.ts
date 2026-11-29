@@ -992,6 +992,82 @@ describeEmbeddedPostgres("tool access policy service", () => {
     expect(await db.select().from(managedAuditEvents).where(eq(managedAuditEvents.companyId, company.id))).toHaveLength(0);
   });
 
+  it("reconstructs decision-time policy revisions after a policy edit", async () => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const run = await createRun(db, company.id, agent.id);
+    const { connection, catalogEntry } = await createTool(db, company.id);
+    const policy = await db.insert(toolPolicies).values({
+      companyId: company.id,
+      name: "Private policy name",
+      description: "Do not expose this policy description.",
+      policyType: "require_approval",
+      priority: 37,
+      selectors: { toolName: "send_email" },
+      conditions: { arguments: { fieldEquals: { body: "PRIVATE_ARGUMENT" } } },
+    }).returning().then(rows => rows[0]!);
+    const input = {
+      companyId: company.id,
+      actor: { actorType: "agent" as const, actorId: agent.id, agentId: agent.id },
+      runContext: { heartbeatRunId: run.id },
+      request: {
+        connectionId: connection.id,
+        catalogEntryId: catalogEntry.id,
+        toolName: "send_email",
+        arguments: { body: "PRIVATE_ARGUMENT" },
+        sideEffecting: true,
+        idempotencyKey: randomUUID(),
+      },
+    };
+    const service = toolAccessPolicyService(db);
+    const firstDecision = await service.decide(input, { capturePolicyProvenance: true });
+    const first = await service.recordInvocation(input, firstDecision);
+    const firstSnapshots = first.invocation.policyExplanation?.explicitMatchedPolicies;
+    if (!Array.isArray(firstSnapshots) || firstSnapshots.length !== 1) throw new Error("Expected the evaluated policy snapshot to be recorded");
+    const firstSnapshot = firstSnapshots[0] as { revisionFingerprint: string };
+    const audit = await service.writeAudit(input, firstDecision);
+    expect(audit.toolCallEvent.metadata?.policyExplanation).not.toHaveProperty("explicitMatchedPolicies");
+    expect(audit.legacyAuditEvent.details).not.toHaveProperty("policyExplanation.explicitMatchedPolicies");
+    await db.update(toolInvocations).set({ approvalState: "approved" })
+      .where(eq(toolInvocations.id, first.invocation.id));
+    await db.update(toolActionRequests).set({ status: "approved" })
+      .where(eq(toolActionRequests.invocationId, first.invocation.id));
+    await db.update(toolPolicies).set({ policyType: "allow", priority: 41, updatedAt: new Date(Date.now() + 1_000) })
+      .where(eq(toolPolicies.id, policy.id));
+    expect(await service.admitInvocation(input, first.invocation.id)).toMatchObject({ decision: "allow" });
+    const secondInput = { ...input, request: { ...input.request, idempotencyKey: randomUUID() } };
+    const secondDecision = await service.decide(secondInput, { capturePolicyProvenance: true });
+    const second = await service.recordInvocation(secondInput, secondDecision);
+    const lookup = await toolAccessService(db).getRunDecisionLookup(company.id, run.id);
+    const original = lookup.decisions.find(row => row.invocation.id === first.invocation.id)!;
+    const updated = lookup.decisions.find(row => row.invocation.id === second.invocation.id)!;
+
+    expect(original.policyProvenance).toMatchObject({
+      captureStatus: "recorded",
+      policies: [expect.objectContaining({
+        policyId: policy.id,
+        policyType: "require_approval",
+        priority: 37,
+        revisionFingerprint: expect.any(String),
+        decisionReason: "requires_approval_policy",
+        principalRole: "actor",
+        selected: true,
+      })],
+    });
+    expect(updated.policyProvenance.policies[0]).toMatchObject({ priority: 41, policyType: "allow", decisionReason: "allow_policy" });
+    expect(updated.policyProvenance.policies[0]?.revisionFingerprint).not.toBe(firstSnapshot.revisionFingerprint);
+    expect(JSON.stringify(original.policyProvenance)).not.toMatch(/PRIVATE_ARGUMENT|Private policy name|policy description|send_email/);
+
+    const [legacy] = await db.insert(toolInvocations).values({
+      companyId: company.id, runId: run.id, agentId: agent.id, toolName: "legacy_call",
+      matchedPolicyIds: [policy.id], policyDecision: "require_approval",
+    }).returning();
+    const legacyResult = await toolAccessService(db).getRunDecisionLookup(company.id, run.id);
+    expect(legacyResult.decisions.find(row => row.invocation.id === legacy.id)?.policyProvenance).toEqual({
+      captureStatus: "unknown", matchedPolicyIds: [policy.id], policies: [],
+    });
+  });
+
   it("replays side-effecting calls with the same idempotency key instead of creating a new invocation", async () => {
     const company = await createCompany(db);
     const agent = await createAgent(db, company.id);

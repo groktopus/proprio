@@ -1517,6 +1517,7 @@ export interface ToolCallEvent {
 
 export interface ToolRunDecision {
   invocation: ToolInvocation;
+  policyProvenance: ToolPolicyRunProvenance;
   actionRequest: ToolActionRequest | null;
   auditEvents: ToolCallEvent[];
   latestAuditEvent: ToolCallEvent | null;
@@ -1532,6 +1533,26 @@ export interface ToolRunDecision {
     status: ToolActionRequestStatus;
     previewMarkdown: string | null;
   } | null;
+}
+
+export interface ToolPolicyEvaluationSnapshot {
+  policyId: string;
+  policyType: ToolPolicyType;
+  priority: number;
+  revisionUpdatedAt: string;
+  /** Keyed digest of decision-relevant rule fields. Selectors and conditions are never projected. */
+  revisionFingerprint: string;
+  decisionReason: string;
+  evaluatedAt: string;
+  principalRole: "actor" | "caller" | "target";
+  selected: boolean;
+}
+
+export interface ToolPolicyRunProvenance {
+  /** Historical invocations or incomplete captures are explicitly unknown. */
+  captureStatus: "recorded" | "unknown";
+  matchedPolicyIds: string[];
+  policies: ToolPolicyEvaluationSnapshot[];
 }
 
 export interface ToolRunDecisionLookup {

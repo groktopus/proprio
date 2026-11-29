@@ -1512,7 +1512,8 @@ export function createToolGatewayService(
     database: Db = db,
   ): Promise<ToolAccessDecision> {
     const issuerId = input.runContext?.originatingAgentId;
-    if (!issuerId || !input.runContext?.gatewayId || input.actor.actorType !== "agent") return policy.decide(input, decisionOptions);
+    const captureOptions = { ...decisionOptions, capturePolicyProvenance: decisionOptions.capturePolicyProvenance ?? true };
+    if (!issuerId || !input.runContext?.gatewayId || input.actor.actorType !== "agent") return policy.decide(input, captureOptions);
     if (!input.runContext.gatewayTokenId) throw new ToolGatewayHttpError(403, "Delegated gateway token is no longer available", "gateway_token_run_context_invalid");
     let issuerCache: ToolAccessDecisionCache | undefined;
     if (decisionOptions.cache) {
@@ -1528,17 +1529,22 @@ export function createToolGatewayService(
     }
     await authority;
     if (issuerId === input.actor.agentId) {
-      const decision = await policy.decide(input, decisionOptions);
+      const decision = await policy.decide(input, captureOptions);
       return { ...decision, policyExplanation: { ...decision.policyExplanation, delegatedGatewayIssuer: issuerId } };
     }
     const issuerInput = { ...input, actor: { ...input.actor, agentId: issuerId } };
-    const issuer = await policy.decide(issuerInput, { ...decisionOptions, cache: issuerCache });
-    const target = await policy.decide(input, { ...decisionOptions, sharedRateDecision: issuer });
+    const issuer = await policy.decide(issuerInput, { ...captureOptions, cache: issuerCache });
+    const target = await policy.decide(input, { ...captureOptions, sharedRateDecision: issuer });
     const chosen = !issuer.allowed && issuer.decision !== "require_approval" ? issuer
       : !target.allowed ? target : issuer.decision === "require_approval" ? issuer : target;
     if (input.consumeRateLimit) await policy.writeAudit(issuerInput, issuer);
+    const withRole = (decision: ToolAccessDecision, principalRole: "caller" | "target") => {
+      const snapshots = decision.policyExplanation?.explicitMatchedPolicies;
+      return Array.isArray(snapshots) ? snapshots.filter(isRecord).map(snapshot => ({ ...snapshot, principalRole })) : [];
+    };
     return { ...chosen, matchedPolicyIds: [...new Set([...issuer.matchedPolicyIds, ...target.matchedPolicyIds])], policyExplanation: {
       ...chosen.policyExplanation,
+      explicitMatchedPolicies: [...withRole(issuer, "caller"), ...withRole(target, "target")],
       consumedRateAdmissions: target.policyExplanation?.consumedRateAdmissions,
       delegatedCallerConsumedRateAdmissions: issuer.policyExplanation?.consumedRateAdmissions,
       delegatedGatewayIssuer: issuerId,
@@ -12866,8 +12872,8 @@ export function createToolGatewayService(
       await assertDelegatedTestCredentialAccess(session, tool);
       const callerSession = delegatedTestCallerSession(session);
       const callerDecisionInput = callerSession ? policyInputForTool({ session: callerSession, tool, parameters: requestedParameters, consumeRateLimit: true }) : null;
-      const callerDecision = callerDecisionInput ? await policyService.decide(callerDecisionInput) : null;
-      const targetDecision = await policyService.decide(decisionInput, { sharedRateDecision: callerDecision ?? undefined });
+      const callerDecision = callerDecisionInput ? await policyService.decide(callerDecisionInput, { capturePolicyProvenance: true }) : null;
+      const targetDecision = await policyService.decide(decisionInput, { sharedRateDecision: callerDecision ?? undefined, capturePolicyProvenance: true });
       // Both principals' action controls apply. Either denial wins; either
       // Ask first decision creates the ordinary human approval request.
       const chosenDecision = callerDecision && !callerDecision.allowed && callerDecision.decision !== "require_approval" ? callerDecision
@@ -12875,6 +12881,12 @@ export function createToolGatewayService(
           : callerDecision?.decision === "require_approval" ? callerDecision : targetDecision;
       const accessDecision = { ...chosenDecision, policyExplanation: {
         ...chosenDecision.policyExplanation,
+        explicitMatchedPolicies: [
+          ...(Array.isArray(callerDecision?.policyExplanation?.explicitMatchedPolicies)
+            ? callerDecision!.policyExplanation!.explicitMatchedPolicies!.filter(isRecord).map(snapshot => ({ ...snapshot, principalRole: "caller" })) : []),
+          ...(Array.isArray(targetDecision.policyExplanation?.explicitMatchedPolicies)
+            ? targetDecision.policyExplanation.explicitMatchedPolicies.filter(isRecord).map(snapshot => ({ ...snapshot, principalRole: "target" })) : []),
+        ],
         consumedRateAdmissions: targetDecision.policyExplanation?.consumedRateAdmissions,
         delegatedCallerConsumedRateAdmissions: callerDecision?.policyExplanation?.consumedRateAdmissions,
       } };
@@ -14985,7 +14997,7 @@ export function createToolGatewayService(
         parameters: requestedParameters,
         consumeRateLimit: true,
       });
-      const accessDecision = await policyService.decide(decisionInput);
+      const accessDecision = await policyService.decide(decisionInput, { capturePolicyProvenance: true });
       const recorded = await recordToolInvocation(
         decisionInput,
         accessDecision,

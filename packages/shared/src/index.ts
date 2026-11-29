@@ -1728,6 +1728,8 @@ export type {
   ToolRiskLevel,
   ToolRunDecision,
   ToolRunDecisionLookup,
+  ToolPolicyEvaluationSnapshot,
+  ToolPolicyRunProvenance,
   ToolRuntimeKind,
   ToolRuntimeHealthSummary,
   ToolRuntimeMetricSnapshot,
