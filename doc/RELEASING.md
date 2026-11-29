@@ -26,12 +26,27 @@ known gaps in `releases/v0.0.x-qualification.md`. Link the record from the
 retained-record and rollback results, recovery time, and observed data loss.
 Identify which results use synthetic tasks and which cover provider-backed runs.
 
-Write the public notes for operators using the
-[release changelog skill](../.agents/skills/release-changelog/SKILL.md).
-Lead with what changed in the workflows they use. State supported scope and
-required upgrade or backup steps. Link the installation guide and the
-qualification record for technical evidence. The publisher uses the reviewed
-notes file as the public body. The dry run reports the verification evidence.
+## Draft and review release notes
+
+Use the [release notes skill](../.agents/skills/release-changelog/SKILL.md).
+Collect Git evidence for the exact candidate and preceding published source tag:
+
+```sh
+node scripts/release-notes-evidence.mjs --source "$candidate" --previous "$previous_tag"
+```
+
+The helper lists the resolved SHAs, the candidate-only commits, and the net
+changed paths. Inspect the diff between the two commits for what ships.
+
+Write the public Markdown outside the source checkout. Lead with required
+upgrade actions or the most relevant change for operators. State the scope of
+the prerelease and link the installation guide and qualification record. Give
+the reviewer the two SHAs, evidence for material claims, and any open
+questions. Resolve upgrade and compatibility questions before publication.
+Recheck the notes when the candidate or release metadata changes.
+
+Use the reviewed Markdown for the preview, the GitHub Release body, and
+announcement drafts.
 
 ## Preview and publish
 

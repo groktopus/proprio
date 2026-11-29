@@ -28,12 +28,15 @@ describe("release-content Cases contract", () => {
 
     expect(release).toContain("references/historical-release-content-cases.md");
     expect(releaseCases).toContain("same three cases instead of duplicating them");
-    expect(changelog).toContain("\"release_patch\": 0");
-    expect(changelog).toContain("\"stable\": true");
-    expect(changelog).toContain("\"channels\": [\"changelog\", \"blog_post\", \"tweet_storm\"]");
-    expect(changelog).toContain("\"artifacts\"");
-    expect(changelog).toContain("\"verification\"");
-    expect(changelog).toContain("\"notes\": null");
+    const historicalCases = "historical-release-content-cases.md";
+    expect(changelog).toContain(historicalCases);
+    expect(discord).toContain(historicalCases);
+    expect(releaseCases).toContain("\"release_patch\": 0");
+    expect(releaseCases).toContain("\"stable\": true");
+    expect(releaseCases).toContain("\"channels\": [\"changelog\", \"blog_post\", \"tweet_storm\"]");
+    expect(releaseCases).toContain("\"artifacts\"");
+    expect(releaseCases).toContain("\"verification\"");
+    expect(releaseCases).toContain("\"notes\": null");
     expect(announcement).toContain("\"word_count_target\": 650");
     expect(announcement).toContain("\"requires_screenshot\": false");
     expect(discord).toContain("\"needs_human_copy_paste\": true");

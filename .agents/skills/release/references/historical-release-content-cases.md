@@ -27,6 +27,7 @@ POST /api/companies/:companyId/cases
     "schema_version": 1,
     "version": "vYYYY.MDD.P",
     "release_date": "YYYY-MM-DD",
+    "release_patch": 0,
     "source_ref": "git-sha-or-ref",
     "stable": true,
     "channels": ["changelog", "blog_post", "tweet_storm"],
@@ -47,9 +48,13 @@ POST /api/companies/:companyId/cases
 
 The `fields` schema intentionally uses all generic JSON value types: strings,
 numbers, booleans, arrays, objects, and nulls. Send the complete fields object on
-each upsert because case fields replace as a whole object.
+each upsert because case fields replace as a whole object. Use the numeric
+same-day slot for `release_patch`. Preserve existing fields and status when
+refreshing the public notes.
 
-Write the parent body document immediately after the upsert:
+Mirror the reviewed Markdown into the parent body document. When replacing
+an existing body, pass its current `baseRevisionId`. Refetch and reconcile on a
+conflict.
 
 ```http
 PUT /api/cases/:releaseCaseId/documents/body
