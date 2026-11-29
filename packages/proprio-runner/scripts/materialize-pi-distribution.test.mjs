@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { stripTypeScriptTypes } from "node:module";
-import { mkdtemp, mkdir, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -71,11 +71,11 @@ function parsePiHelperPatch(patch) {
   assert.equal(oldStart, 0, "Pi helper must be an added-file hunk");
   assert.equal(oldCount, 0, "Pi helper must not claim removed source lines");
   assert.equal(newStart, 1, "Pi helper must start at line one");
+  assert.ok(body.every((line) => line.startsWith("+")), "Pi helper hunk must contain no context or deletion lines");
   assert.equal(body.filter((line) => line.startsWith(" ") || line.startsWith("-")).length, oldCount,
     "Pi helper old hunk line count must match its body");
   assert.equal(body.filter((line) => line.startsWith(" ") || line.startsWith("+")).length, newCount,
     "Pi helper new hunk line count must match its body");
-  assert.ok(body.every((line) => line.startsWith("+")), "Pi helper hunk must contain no context or deletion lines");
   return {
     source: body.map((line) => line.slice(1)).join("\n") + "\n",
     hunkHeader: helperLines[hunkStarts[0]],
@@ -89,19 +89,60 @@ test("Pi helper patch parser validates hunk ranges and later file sections", asy
   const malformed = patch.replace(helper.hunkHeader, helper.hunkHeader.replace(`,${helper.newCount}`, `,${helper.newCount - 1}`));
   assert.notEqual(malformed, patch);
   assert.throws(() => parsePiHelperPatch(malformed), /new hunk line count/);
+  const extraHunk = `${patch.trimEnd()}\n@@ -578,1 +578,1 @@\n+extra\n`;
+  assert.throws(() => parsePiHelperPatch(extraHunk), /one complete added-file hunk/);
+  const invalidOldRange = patch.replace(helper.hunkHeader, helper.hunkHeader.replace("@@ -0,0", "@@ -1,0"));
+  assert.throws(() => parsePiHelperPatch(invalidOldRange), /added-file hunk/);
+  const invalidNewStart = patch.replace(helper.hunkHeader, helper.hunkHeader.replace("+1,", "+2,"));
+  assert.throws(() => parsePiHelperPatch(invalidNewStart), /start at line one/);
+  const helperBodyStart = patch.indexOf(`${helper.hunkHeader}\n`) + helper.hunkHeader.length + 1;
+  const helperBodyEnd = patch.indexOf("\n", helperBodyStart);
+  const changeFirstHelperLine = (prefix) => `${patch.slice(0, helperBodyStart)}${prefix}${patch.slice(helperBodyStart + 1)}`;
+  assert.ok(helperBodyStart > helper.hunkHeader.length && helperBodyEnd > helperBodyStart);
+  const contextLine = changeFirstHelperLine(" ");
+  assert.throws(() => parsePiHelperPatch(contextLine), /no context or deletion/);
+  const deletionLine = changeFirstHelperLine("-");
+  assert.throws(() => parsePiHelperPatch(deletionLine), /no context or deletion/);
   const withLaterSection = `${patch.trimEnd()}\n--- a/dist/later.js\n+++ b/dist/later.js\n@@ -1 +1 @@\n-old\n+new\n`;
   assert.equal(parsePiHelperPatch(withLaterSection).source, helper.source);
 });
 
-test("Pi wrapper helper patch matches its generated source and reviewed digest", async () => {
+test("Pi materializer inputs generate helper source with the pinned Node executable", async (t) => {
+  const pinnedNodeExecutable = process.env.PROPRIO_TEST_PI_NODE_EXECUTABLE;
+  assert.ok(pinnedNodeExecutable, "set PROPRIO_TEST_PI_NODE_EXECUTABLE to the qualified Pi Node executable");
+  const { root, write } = await fixture(t);
+  const lockDirectory = join(root, "lock");
+  const binDirectory = join(root, "bin");
+  await mkdir(lockDirectory, { recursive: true });
+  await mkdir(binDirectory, { recursive: true });
+  await write("lock/package.json", JSON.stringify({ name: "fixture", version: "1.0.0" }));
+  await write("lock/package-lock.json", JSON.stringify({ name: "fixture", version: "1.0.0", lockfileVersion: 3, packages: {} }));
+  await write("bin/npm", "#!/bin/sh\nmkdir -p node_modules/@earendil-works/pi-coding-agent/node_modules/brace-expansion node_modules/pi-acp/dist\nprintf '{\"version\":\"1.0.0\",\"lockfileVersion\":3,\"packages\":{}}\\n' > node_modules/@earendil-works/pi-coding-agent/npm-shrinkwrap.json\nprintf 'stub' > node_modules/pi-acp/dist/index.js\nprintf 'stub' > node_modules/pi-acp/dist/proprio-runtime.js\n");
+  await write("bin/git", "#!/bin/sh\nexit 0\n");
+  await chmod(join(binDirectory, "npm"), 0o755);
+  await chmod(join(binDirectory, "git"), 0o755);
+  const patchPath = fileURLToPath(new URL("../../../patches/pi-acp@0.0.33.patch", import.meta.url));
+  const securityPatchPath = fileURLToPath(new URL("../../../patches/brace-expansion@5.0.9.patch", import.meta.url));
+  const helperSourcePath = fileURLToPath(new URL("../src/drivers/acpx/pi-acp-runtime.ts", import.meta.url));
+  const originalPath = process.env.PATH;
+  process.env.PATH = `${binDirectory}:${originalPath ?? ""}`;
+  try {
+    await assert.rejects(materializePiDistribution({
+      outputRoot: join(root, "output"), nodeExecutable: pinnedNodeExecutable, npmExecutable: join(binDirectory, "npm"),
+      inputs: { lockDirectory, patchPath, securityPatchPath, helperSourcePath },
+      checkCancelled: () => {},
+    }), /does not match its qualified source/);
+  } finally {
+    process.env.PATH = originalPath;
+  }
+});
+
+test("Pi wrapper helper patch has its reviewed digest", async () => {
   const patch = await readFile(new URL("../../../patches/pi-acp@0.0.33.patch", import.meta.url), "utf8");
   const patchedHelper = parsePiHelperPatch(patch).source;
-  const helperSource = await readFile(new URL("../src/drivers/acpx/pi-acp-runtime.ts", import.meta.url), "utf8");
-  const generatedHelper = stripTypeScriptTypes(helperSource).split("\n").map(line => line.trimEnd()).join("\n");
   const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 
   assert.equal(digest(patchedHelper), PI_DISTRIBUTION_PINS.helperSha256);
-  assert.equal(patchedHelper, generatedHelper);
 });
 
 test("only the exact brace-expansion security correction may differ from Pi's shrinkwrap", async (t) => {
