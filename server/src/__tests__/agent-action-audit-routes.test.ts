@@ -1387,29 +1387,31 @@ describePostgres("agent action audit routes", () => {
       })));
     }
     await db.execute(sql`analyze managed_audit_events`);
-    const requestDb = createDb(tempDb!.connectionString, { maxConnections: 1, dedicatedConnectionMax: 1 });
-    const lockDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
-    const board = request(await createApp(requestDb, { type: "board", source: "session", userId, companyIds: [company.id] }));
-    const siblingBoard = request(await createApp(requestDb, {
-      type: "board", source: "session", userId: siblingUserId, companyIds: [siblingCompany.id],
-    }));
     const path = `/api/companies/${company.id}/audit/managed-exports`;
     const window = { from: "2026-07-17T00:00:00.000Z", to: "2026-07-17T00:00:02.000Z" };
-    vi.stubEnv("PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH", randomUUID());
-    vi.stubEnv("PROPRIO_MANAGED_AUDIT_CAPTURE_FROM", window.from);
-    vi.stubEnv("PROPRIO_MANAGED_AUDIT_RETAIN_AFTER", undefined);
     const locked = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
+    let requestDb: Db | undefined;
+    let lockDb: Db | undefined;
     let locker: Promise<unknown> | undefined;
     let pendingRead: Promise<
       | { ok: true; response: request.Response }
       | { ok: false; error: unknown }
     > | undefined;
     try {
+      const requestClient = requestDb = createDb(tempDb!.connectionString, { maxConnections: 1, dedicatedConnectionMax: 1 });
+      const lockClient = lockDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
+      const board = request(await createApp(requestClient, { type: "board", source: "session", userId, companyIds: [company.id] }));
+      const siblingBoard = request(await createApp(requestClient, {
+        type: "board", source: "session", userId: siblingUserId, companyIds: [siblingCompany.id],
+      }));
+      vi.stubEnv("PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH", randomUUID());
+      vi.stubEnv("PROPRIO_MANAGED_AUDIT_CAPTURE_FROM", window.from);
+      vi.stubEnv("PROPRIO_MANAGED_AUDIT_RETAIN_AFTER", undefined);
       const receipt = await board.post(path).send(window).expect(201);
       const exportPath = `${path}/${receipt.body.exportId}`;
       let lockerPid = 0;
-      locker = lockDb.transaction(async tx => {
+      locker = lockClient.transaction(async tx => {
         await tx.execute(sql`lock table managed_audit_events in access exclusive mode`);
         const [backend] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
         lockerPid = backend!.pid;
@@ -1425,8 +1427,8 @@ describePostgres("agent action audit routes", () => {
       // fixture lock before checking ordinary-pool responsiveness.
       await vi.waitFor(async () => {
         const waiting = await db.execute(sql`select pid from pg_stat_activity
-          where datname = current_database() and query like '%managed_audit_events%'
-            and position('count(' in query) > 0
+          where datname = current_database() and lower(query) like '%managed_audit_events%'
+            and state = 'active' and pid <> ${lockerPid}
             and ${lockerPid} = any(pg_blocking_pids(pid))`);
         expect(waiting).toHaveLength(1);
       }, { timeout: 1_500, interval: 20 });
@@ -1473,8 +1475,11 @@ describePostgres("agent action audit routes", () => {
     } finally {
       release.resolve();
       await Promise.allSettled([locker, pendingRead]);
-      await Promise.all([lockDb.$client.end(), requestDb.$client.end()]);
-      vi.unstubAllEnvs();
+      try {
+        await Promise.allSettled([lockDb?.$client.end(), requestDb?.$client.end()]);
+      } finally {
+        vi.unstubAllEnvs();
+      }
     }
   }, 30_000);
 
