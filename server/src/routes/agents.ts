@@ -3478,6 +3478,19 @@ export function agentRoutes(
 
       let releaseStatus: "released" | "failed" = "released";
       try {
+        if (req.actor.type === "agent" && requestedEnvironmentId && requestedEnvironment?.driver !== "local" && !executionTarget) {
+          const checks = fallbackChecks.length > 0 ? fallbackChecks : [{
+            code: "environment_target_unavailable",
+            level: "error" as const,
+            message: "The selected environment did not provide an execution target. The test did not run.",
+          }];
+          const status: AdapterEnvironmentTestResult["status"] = checks.some(check => check.level === "error")
+            ? "fail"
+            : checks.some(check => check.level === "warn") ? "warn" : "fail";
+          if (status === "fail") releaseStatus = "failed";
+          res.json({ adapterType: type, status, testedAt: new Date().toISOString(), checks });
+          return;
+        }
         assertAgentHostProbeAuthorized(req, providerApiTest, executionTarget);
         const normalizedAdapterConfig = await secretsSvc.normalizeAdapterConfigForPersistence(
           companyId,

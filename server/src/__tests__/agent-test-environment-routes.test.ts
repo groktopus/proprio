@@ -994,6 +994,39 @@ describe("agent test-environment route", () => {
     }
   });
 
+  it("returns an unavailable remote target diagnostic to an agent without resolving credentials or probing the host", async () => {
+    mockAgentService.getById.mockResolvedValue({
+      id: "agent-actor",
+      companyId: "company-1",
+      adapterType: "external_test",
+      adapterConfig: {},
+      runtimeConfig: {},
+    });
+    mockResolveEnvironmentExecutionTarget.mockResolvedValue(null);
+    const app = await createApp({
+      type: "agent",
+      agentId: "agent-actor",
+      companyId: "company-1",
+      source: "agent_jwt",
+      onBehalfOfUserId: "local-board",
+      onBehalfOfMemberships: [{ companyId: "company-1", membershipRole: "owner", status: "active" }],
+    });
+    const response = await request(app)
+      .post("/api/companies/company-1/adapters/external_test/test-environment")
+      .send({ environmentId: "11111111-1111-4111-8111-111111111111", adapterConfig: {} });
+
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    expect(response.body).toMatchObject({
+      adapterType: "external_test",
+      status: "warn",
+      checks: [expect.objectContaining({ code: "environment_target_unsupported", level: "warn" })],
+    });
+    expect(testEnvironmentSpy).not.toHaveBeenCalled();
+    expect(mockSecretService.normalizeAdapterConfigForPersistence).not.toHaveBeenCalled();
+    expect(mockSecretService.resolveAdapterConfigForRuntime).not.toHaveBeenCalled();
+    expect(mockReleaseRunLease).toHaveBeenCalledWith(expect.objectContaining({ status: "failed" }));
+  });
+
   it("does not treat request-supplied managed runtime markers as selected auth", async () => {
     const { registerServerAdapter, getServerAdapter, unregisterServerAdapter } = await import("../adapters/index.js");
     const previous = getServerAdapter("codex_local");
