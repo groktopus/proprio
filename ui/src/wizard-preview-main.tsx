@@ -171,7 +171,7 @@ function respond(pathname: string, method: string): Response {
     return json({
       adapterType: "claude_local",
       status: "pass",
-      checks: [],
+      checks: [{ code: "claude_hello_probe_passed", level: "info", message: "Claude login probe succeeded." }],
       testedAt: new Date().toISOString(),
     });
   if (has("/agent-hires")) return json({ agent: { id: "agent-preview" }, approval: null });
