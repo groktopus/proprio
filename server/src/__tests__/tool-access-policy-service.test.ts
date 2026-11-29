@@ -1321,6 +1321,35 @@ describeEmbeddedPostgres("tool access policy service", () => {
     expect(reused.policyExplanation?.explicitMatchedPolicies).toEqual([]);
   });
 
+  it("does not claim a consumed slot for a read-only rate-limit evaluation", async () => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { connection } = await createTool(db, company.id);
+    await db.insert(principalPermissionGrants).values(sendEmailGrantRow(company, agent));
+    const [ratePolicy] = await db.insert(toolPolicies).values({
+      companyId: company.id,
+      name: "Read-only send quota",
+      policyType: "rate_limit",
+      selectors: { toolName: "send_email" },
+      config: { limit: 1, windowSeconds: 60, keyBy: ["tool"] },
+    }).returning();
+    const input = {
+      companyId: company.id,
+      actor: { actorType: "agent" as const, actorId: agent.id, agentId: agent.id },
+      request: { connectionId: connection.id, toolName: "send_email" },
+      consumeRateLimit: false,
+    };
+    const result = await toolAccessPolicyService(db).decide(input, { capturePolicyProvenance: true });
+
+    expect(result.policyExplanation?.explicitMatchedPolicies).toEqual(expect.arrayContaining([
+      expect.objectContaining({ policyId: ratePolicy!.id, decisionReason: "rate_limit_evaluated" }),
+    ]));
+    expect(result.policyExplanation?.explicitMatchedPolicies).not.toEqual(expect.arrayContaining([
+      expect.objectContaining({ policyId: ratePolicy!.id, decisionReason: "rate_limit_enforced" }),
+    ]));
+    expect(result.policyExplanation).not.toHaveProperty("consumedRateAdmissions");
+  });
+
   it("atomically consumes the final rate-limit slot", async () => {
     const company = await createCompany(db);
     const agent = await createAgent(db, company.id);

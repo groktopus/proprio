@@ -1683,7 +1683,13 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         ? ("unsupportedConditions" in policyMatch ? [policyMatch.unsupportedConditions] : policyMatch.matching)
           .filter(({ policy }) => matchedPolicyIds.includes(policy.id) || ratePoliciesEvaluated.has(policy.id))
           .map(({ policy }) => ({
-            ...policyEvaluationSnapshot(policy, matchedPolicyIds.includes(policy.id) ? reasonCode : "rate_limit_enforced", resolveDecisionSigningSecret()),
+            ...policyEvaluationSnapshot(
+              policy,
+              matchedPolicyIds.includes(policy.id)
+                ? reasonCode
+                : input.consumeRateLimit === true ? "rate_limit_enforced" : "rate_limit_evaluated",
+              resolveDecisionSigningSecret(),
+            ),
             selected: matchedPolicyIds.includes(policy.id),
           }))
         : null;
