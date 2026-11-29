@@ -399,6 +399,12 @@ export type AcpxTerminalFailureClassification = Pick<
 export interface AcpxEngineExecutorOptions {
   createRuntime?: AcpxRuntimeFactory;
   now?: () => number;
+  /**
+   * Skip the Proprio callback bridge only when ACPX uses a remote process-session
+   * target. The process-session bridge and its launch environment remain active.
+   * Defaults to false so existing callers keep current behavior.
+   */
+  skipProprioCallbackBridgeForRemoteProcessSession?: boolean;
   /** Inspect terminal provider text in memory; return only recovery labels and a timestamp. */
   classifyTerminalSessionFailure?: (
     failure: AcpxTerminalSessionFailure,
@@ -2554,7 +2560,9 @@ async function buildRuntime(input: {
           "[proprio] Reusing the staged in-sandbox runtime for this resumed session (no workspace re-ship / managed-home re-seed).\n",
         ),
       startProprioBridge: (runtimeRootDir) =>
-        startAdapterExecutionTargetProprioBridge({
+        input.deps.skipProprioCallbackBridgeForRemoteProcessSession && useRemoteProcessSession
+          ? Promise.resolve(null)
+          : startAdapterExecutionTargetProprioBridge({
           runId,
           target: remoteTarget.transport === "sandbox" ? { ...remoteTarget, streamRunLogs: false } : remoteTarget,
           runtimeRootDir,

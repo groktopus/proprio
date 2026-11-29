@@ -198,6 +198,7 @@ async function runExecutor(
     executionTarget?: Record<string, unknown>;
     runtimeMcp?: AdapterRuntimeMcpAccess;
     prepareRemoteManagedHome?: AcpxEngineExecutorOptions["prepareRemoteManagedHome"];
+    skipProprioCallbackBridgeForRemoteProcessSession?: AcpxEngineExecutorOptions["skipProprioCallbackBridgeForRemoteProcessSession"];
     startupTraceContext?: AdapterExecutionContext["startupTraceContext"];
   } = {},
 ) {
@@ -220,6 +221,9 @@ async function runExecutor(
     ...(options.stagedRuntimes ? { stagedRuntimes: options.stagedRuntimes } : {}),
     ...(options.prepareRemoteManagedHome
       ? { prepareRemoteManagedHome: options.prepareRemoteManagedHome }
+      : {}),
+    ...(options.skipProprioCallbackBridgeForRemoteProcessSession
+      ? { skipProprioCallbackBridgeForRemoteProcessSession: true }
       : {}),
     createRuntime: (runtimeInput) => {
       runtimeOptions.push(runtimeInput as unknown as Record<string, unknown>);
@@ -4337,6 +4341,28 @@ describe("ACPX engine remote sandbox staging seam (PR 1: workspace + cwd)", () =
     expect(payloadEnv.PROPRIO_API_KEY).not.toBe("real-run-jwt");
     expect(bridgeExecEnv?.PROPRIO_SANDBOX_EXEC_CHANNEL).toBe("bridge");
     expect(bridgeExecEnv?.PROPRIO_API_KEY).toBeUndefined();
+  });
+
+  it("can skip the unused Proprio bridge while keeping the remote process-session bridge", async () => {
+    const { stateDir, localCwd, executionTarget } = await setupRemoteSandbox();
+    vi.mocked(startAdapterExecutionTargetProcessSessionBridge).mockResolvedValueOnce({
+      agentCommand: "/fixture/agent-proxy.cjs",
+      stop: async () => {},
+    });
+
+    const { result } = await runExecutor(
+      { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir, cwd: localCwd },
+      {
+        authToken: "real-run-jwt",
+        executionTarget,
+        skipProprioCallbackBridgeForRemoteProcessSession: true,
+      },
+    );
+
+    expect(result.exitCode).toBe(0);
+    expect(startAdapterExecutionTargetProprioBridge).not.toHaveBeenCalled();
+    expect(startAdapterExecutionTargetProcessSessionBridge).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(startAdapterExecutionTargetProcessSessionBridge).mock.calls[0]![0].env).toBeTypeOf("function");
   });
 
   it("publishes referenced-project workspace hints repointed at their staged sandbox directories", async () => {
