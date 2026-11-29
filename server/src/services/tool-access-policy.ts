@@ -1,5 +1,5 @@
 import type { ConnectionManagementContext } from "./connection-management.js";
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
 import type { ToolApprovalClaim } from "./tool-approval-execution.js";
 import { and, asc, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
@@ -49,6 +49,7 @@ import type {
 } from "@groktopus/shared";
 import { toolPolicyConditionsSchema } from "@groktopus/shared";
 import { badRequest, conflict, notFound, unprocessable } from "../errors.js";
+import { resolveDecisionSigningSecret } from "./decision-signing.js";
 import {
   effectiveToolProfileBindings,
   isConnectionAccessProfile,
@@ -207,6 +208,48 @@ function stableStringify(value: unknown): string {
 
 function sha256(value: unknown): string {
   return createHash("sha256").update(stableStringify(value)).digest("hex");
+}
+
+function policyExplanationForAudit(value: unknown): Record<string, unknown> | null {
+  if (!isRecord(value)) return null;
+  const {
+    explicitMatchedPolicies: _privateSnapshots,
+    policyProvenanceCapture: _privateCaptureStatus,
+    ...publicExplanation
+  } = value;
+  return publicExplanation;
+}
+
+function policyEvaluationSnapshot(
+  policy: typeof toolPolicies.$inferSelect,
+  decisionReason: string,
+  signingSecret: string,
+) {
+  const config = isRecord(policy.config) ? policy.config : {};
+  const trustRule = policy.policyType === "trust_rule" && isRecord(config.trustRule)
+    ? Object.fromEntries(Object.entries(config.trustRule).filter(([key]) => key !== "hitCount" && key !== "lastHitAt"))
+    : config.trustRule;
+  const revision = stableStringify({
+    policyId: policy.id,
+    policyType: policy.policyType,
+    priority: policy.priority,
+    enabled: policy.enabled,
+    selectors: policy.selectors,
+    conditions: policy.conditions,
+    config: policy.policyType === "trust_rule" ? { ...config, trustRule } : policy.config,
+  });
+  return {
+    policyId: policy.id,
+    policyType: policy.policyType,
+    priority: policy.priority,
+    revisionUpdatedAt: policy.updatedAt.toISOString(),
+    revisionFingerprint: createHmac("sha256", signingSecret)
+      .update("tool-policy-revision-v1:").update(revision).digest("hex"),
+    decisionReason,
+    evaluatedAt: new Date().toISOString(),
+    principalRole: "actor" as const,
+    selected: false,
+  };
 }
 
 type ConsumedRateAdmission = { policyId: string; versionHash: string; bucketKey?: string };
@@ -1582,7 +1625,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
    */
   async function decide(
     input: ToolAccessDecisionInput,
-    options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: ToolAccessDecision } = {},
+    options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: ToolAccessDecision; capturePolicyProvenance?: boolean } = {},
   ): Promise<ToolAccessDecision> {
     const consumedRateAdmissions: ConsumedRateAdmission[] = [];
     const result = await decideInternal(input, options, consumedRateAdmissions);
@@ -1593,7 +1636,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
 
   async function decideInternal(
     input: ToolAccessDecisionInput,
-    options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: ToolAccessDecision },
+    options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: ToolAccessDecision; capturePolicyProvenance?: boolean },
     consumedRateAdmissions: ConsumedRateAdmission[],
   ): Promise<ToolAccessDecision> {
     // A decision that consumes a rate limit can also record a trust-rule hit
@@ -1628,13 +1671,42 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     const enabledPolicies = await cachedRead(cache, `enabled-policies:${ctx.companyId}`, async () => indexEnabledToolPolicies(
       await db.select().from(toolPolicies).where(and(eq(toolPolicies.companyId, ctx.companyId), eq(toolPolicies.enabled, true))).orderBy(asc(toolPolicies.priority), asc(toolPolicies.createdAt))));
     const policyMatch = matchEnabledToolPolicies(enabledPolicies, ctx);
+    const ratePoliciesEvaluated = new Set<string>();
+    const policyDecision = (
+      kind: ToolPolicyDecision,
+      reasonCode: ToolAccessReasonCode,
+      explanation: string,
+      matchedPolicyIds: string[],
+      extra: Partial<ToolAccessDecision> = {},
+    ) => {
+      const explicitMatchedPolicies = options.capturePolicyProvenance === true
+        ? ("unsupportedConditions" in policyMatch ? [policyMatch.unsupportedConditions] : policyMatch.matching)
+          .filter(({ policy }) => matchedPolicyIds.includes(policy.id) || ratePoliciesEvaluated.has(policy.id))
+          .map(({ policy }) => ({
+            ...policyEvaluationSnapshot(
+              policy,
+              matchedPolicyIds.includes(policy.id)
+                ? reasonCode
+                : input.consumeRateLimit === true ? "rate_limit_enforced" : "rate_limit_evaluated",
+              resolveDecisionSigningSecret(),
+            ),
+            selected: matchedPolicyIds.includes(policy.id),
+          }))
+        : null;
+      return decision(kind, reasonCode, explanation, effectiveProfileIds, matchedPolicyIds, {
+        ...extra,
+        ...(explicitMatchedPolicies ? { policyExplanation: {
+          ...(isRecord(extra.policyExplanation) ? extra.policyExplanation : {}),
+          explicitMatchedPolicies,
+        } } : {}),
+      });
+    };
     if ("unsupportedConditions" in policyMatch) {
       const { policy, issues } = policyMatch.unsupportedConditions;
-      return decision(
+      return policyDecision(
         "deny",
         "deny_policy_block",
         "Tool access denied because a matching policy uses unsupported runtime conditions.",
-        effectiveProfileIds,
         [policy.id],
         {
           redactionPlan: redaction.redactionPlan,
@@ -1657,25 +1729,23 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         conditionsMatched: conditionEvaluation.matchedGroups,
       };
       if (unsupportedRuntimePolicyType(policy.policyType)) {
-        return decision(
+        return policyDecision(
           "deny",
           "deny_policy_block",
           "Tool access denied because a matching policy uses unsupported runtime semantics.",
-          effectiveProfileIds,
           [policy.id],
           { redactionPlan: redaction.redactionPlan, policyExplanation },
         );
       }
       if (policy.policyType === "block") {
-        return decision("deny", "deny_policy_block", policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
+        return policyDecision("deny", "deny_policy_block", policy.description ?? "Tool access is blocked by policy.", [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
       }
       if (policy.policyType === "rate_limit") {
         if (!rateLimitRule(policy)) {
-          return decision(
+          return policyDecision(
             "deny",
             "deny_policy_block",
             "Tool access denied because a matching rate-limit policy has invalid runtime config.",
-            effectiveProfileIds,
             [policy.id],
             { redactionPlan: redaction.redactionPlan, policyExplanation },
           );
@@ -1692,8 +1762,9 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           continue;
         }
         const state = await enforceRateLimit(policy, ctx, input.consumeRateLimit === true);
+        if (state) ratePoliciesEvaluated.add(policy.id);
         if (state?.limited) {
-          return decision("rate_limited", "rate_limited", "Tool access rate limit exceeded.", effectiveProfileIds, [policy.id], { rateLimitState: state, redactionPlan: redaction.redactionPlan, policyExplanation });
+          return policyDecision("rate_limited", "rate_limited", "Tool access rate limit exceeded.", [policy.id], { rateLimitState: state, redactionPlan: redaction.redactionPlan, policyExplanation });
         }
         if (state && input.consumeRateLimit === true) consumedRateAdmissions.push({ policyId: policy.id, versionHash, bucketKey: state.bucketKey });
         continue;
@@ -1704,14 +1775,13 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         if (!argumentFiltersMatch(rule.argumentFilters, ctx)) continue;
         // Remembered permissions cannot override an explicit block. Preserve
         // priority semantics for ordinary allow/require-approval policies.
-        if (explicitBlock) return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
+        if (explicitBlock) return policyDecision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
 
         if (trustRuleNeedsReview(policy, ctx)) {
-          return decision(
+          return policyDecision(
             "require_approval",
             "requires_review_changed_tool",
             "Tool definition changed or was quarantined after this trust rule was created; review is required.",
-            effectiveProfileIds,
             [policy.id],
             { redactionPlan: redaction.redactionPlan, policyExplanation },
           );
@@ -1719,19 +1789,19 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         if (input.consumeRateLimit === true && !options.admittedInvocationId) {
           await recordTrustRuleHit(policy, ctx, redaction);
         }
-        return decision("allow", "allow_trust_rule", policy.description ?? "Tool access allowed by trust rule.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
+        return policyDecision("allow", "allow_trust_rule", policy.description ?? "Tool access allowed by trust rule.", [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
       }
       if (policy.policyType === "require_approval") {
         // The connection's Ask first control restricts an existing action grant;
         // it must never grant access to agents outside that connection's profile.
         if (["app_gallery_finish", "connection_intent"].includes(String(policy.config?.source)) && !permittedByProfile) continue;
         if (policy.config?.source === "connection_intent" && explicitBlock) {
-          return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
+          return policyDecision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
         }
-        return decision("require_approval", "requires_approval_policy", policy.description ?? "Tool access requires approval.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
+        return policyDecision("require_approval", "requires_approval_policy", policy.description ?? "Tool access requires approval.", [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
       }
       if (policy.policyType === "allow") {
-        return decision("allow", "allow_policy", "Tool access allowed by policy.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
+        return policyDecision("allow", "allow_policy", "Tool access allowed by policy.", [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
       }
     }
     // A connection's profile decides which of its actions agents may call. An
@@ -1747,7 +1817,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       || profileState.entries.some((entry) => entry.connectionId === ctx.connectionId || profileEntryMatches(entry, ctx))
     );
     if (await explicitGrant(ctx, cache, { toolTargetedOnly: governedByConnectionProfile })) {
-      return decision("allow", "allow_explicit_grant", "Tool access allowed by explicit grant.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
+      return policyDecision("allow", "allow_explicit_grant", "Tool access allowed by explicit grant.", [], { redactionPlan: redaction.redactionPlan });
     }
 
     const entriesByProfile = new Map<string, Array<typeof toolProfileEntries.$inferSelect>>();
@@ -1761,11 +1831,11 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       const matchingEntries = entries.filter((entry) => profileEntryMatches(entry, ctx));
       if (matchingEntries.some((entry) => entry.effect === "exclude")) continue;
       if (profile.defaultAction === "allow" || matchingEntries.some((entry) => entry.effect === "include")) {
-        return decision("allow", "allow_profile", "Tool access allowed by effective profile.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
+        return policyDecision("allow", "allow_profile", "Tool access allowed by effective profile.", [], { redactionPlan: redaction.redactionPlan });
       }
     }
 
-    return decision("deny", "deny_default", "No effective tool profile, grant, or allow policy permits this call.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
+    return policyDecision("deny", "deny_default", "No effective tool profile, grant, or allow policy permits this call.", [], { redactionPlan: redaction.redactionPlan });
   }
 
   async function writeAudit(
@@ -1818,7 +1888,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           riskLevel: ctx.riskLevel,
           argumentsSummary: redaction.summary,
           redactionPlan: redaction.redactionPlan,
-          policyExplanation: accessDecision.policyExplanation ?? null,
+          policyExplanation: policyExplanationForAudit(accessDecision.policyExplanation),
           rateLimitState: accessDecision.rateLimitState ?? null,
         },
       }).returning();
@@ -1847,7 +1917,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           legacyAuditEventId: legacyAuditEvent.id,
           effectiveProfileIds: accessDecision.effectiveProfileIds,
           explanation: accessDecision.explanation,
-          policyExplanation: accessDecision.policyExplanation ?? null,
+          policyExplanation: policyExplanationForAudit(accessDecision.policyExplanation),
           providerType: ctx.providerType,
           applicationKey: ctx.applicationKey,
           upstreamToolName: ctx.upstreamToolName,
