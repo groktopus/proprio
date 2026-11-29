@@ -197,7 +197,7 @@ describe("OnboardingWizard — which step it lands on", () => {
     mockAgentsApi.testEnvironment.mockResolvedValue({
       adapterType: "claude_local",
       status: "pass",
-      checks: [],
+      checks: [{ code: "claude_hello_probe_passed", level: "info", message: "Claude hello probe succeeded." }],
       testedAt: new Date("2026-03-02T00:00:00Z").toISOString(),
     });
     // Onboarding applies a stored Claude login automatically; this suite is
