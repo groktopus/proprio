@@ -198,10 +198,15 @@ describePostgres("agent action audit routes", () => {
       expect(creates.map(response => response.status).sort((left, right) => left - right)).toEqual([201, 429, 429, 429]);
       const firstCreate = creates.find(response => response.status === 201)!;
       expect(firstCreate.body.eventCount).toBe(0);
-      // The first successful creation reclaimed only one bounded batch.
-      // Check this before retries can reclaim the remaining invalid row.
-      expect(await db.select().from(managedAuditExports).where(eq(managedAuditExports.sourceEpoch, staleEpoch))).toHaveLength(0);
-      expect(await db.select().from(managedAuditExports).where(eq(managedAuditExports.id, oldRetentionSnapshot!.id))).toHaveLength(1);
+      // The first successful creation retires the superseded rows, but only
+      // clears a bounded membership batch. Durable rows remain for receipt and
+      // auditability rather than being deleted as quota cleanup.
+      expect(await db.select({ id: managedAuditExports.id }).from(managedAuditExports)
+        .where(and(eq(managedAuditExports.sourceEpoch, staleEpoch), eq(managedAuditExports.invalidated, true))))
+        .toHaveLength(127);
+      expect(await db.select({ id: managedAuditExports.id }).from(managedAuditExports)
+        .where(and(eq(managedAuditExports.id, oldRetentionSnapshot!.id), eq(managedAuditExports.invalidated, true))))
+        .toHaveLength(1);
       // A recent expired marker is retained for the marker window even when
       // superseded rows consume the first reclaim batch.
       expect(await db.select().from(managedAuditExports).where(eq(managedAuditExports.expiresAt, expiredAt))).toHaveLength(1);
@@ -211,8 +216,9 @@ describePostgres("agent action audit routes", () => {
       }
       expect(await db.select().from(managedAuditExports).where(eq(managedAuditExports.expiresAt, expiredAt))).toHaveLength(1);
       const remaining = await db.select({ id: managedAuditExports.id }).from(managedAuditExports);
-      expect(remaining.map(row => row.id)).not.toContain(oldRetentionSnapshot!.id);
-      expect(await db.select().from(managedAuditExports).where(eq(managedAuditExports.sourceEpoch, staleEpoch))).toHaveLength(0);
+      expect(remaining.map(row => row.id)).toContain(oldRetentionSnapshot!.id);
+      expect(await db.select({ id: managedAuditExports.id }).from(managedAuditExports)
+        .where(eq(managedAuditExports.sourceEpoch, staleEpoch))).toHaveLength(127);
       await db.update(managedAuditExports).set({ expiresAt: new Date(Date.now() - 25 * 60 * 60 * 1000) })
         .where(eq(managedAuditExports.expiresAt, expiredAt));
       await board.post(`/api/companies/${company.id}/audit/managed-exports`).send(window).expect(201);
@@ -738,6 +744,218 @@ describePostgres("agent action audit routes", () => {
     }
   }, 15_000);
 
+  it("rolls back expired-marker deletion and terminal membership clearing when export insert fails", async () => {
+    const { company } = await seed();
+    const userId = randomUUID();
+    await db.insert(companyMemberships).values({
+      companyId: company.id, principalType: "user", principalId: userId, membershipRole: "operator", status: "active",
+    });
+    await db.insert(principalPermissionGrants).values({
+      companyId: company.id, principalType: "user", principalId: userId, permissionKey: "audit:view_agent_actions",
+    });
+    const board = request(await createApp(db, { type: "board", source: "session", userId, companyIds: [company.id] }));
+    const path = `/api/companies/${company.id}/audit/managed-exports`;
+    const window = { from: "2026-07-17T00:00:00.000Z", to: "2026-07-17T00:00:02.000Z" };
+    const epoch = randomUUID();
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH", epoch);
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_CAPTURE_FROM", window.from);
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_RETAIN_AFTER", undefined);
+    const [expiredMarker, terminalMembership] = await db.insert(managedAuditExports).values([
+      {
+        companyId: company.id, userId, sourceEpoch: epoch,
+        from: new Date(window.from), to: new Date(window.to), eventIds: [],
+        membershipCleared: true, invalidated: true, watermark: "expired-marker-rollback",
+        expiresAt: new Date(Date.now() - 25 * 60 * 60 * 1000),
+      },
+      {
+        companyId: company.id, userId, sourceEpoch: epoch,
+        from: new Date(window.from), to: new Date(window.to), eventIds: [randomUUID()],
+        membershipCleared: false, invalidated: true, watermark: "terminal-membership-rollback",
+        expiresAt: new Date(Date.now() + 60_000),
+      },
+    ]).returning();
+    const originalTerminalIds = terminalMembership!.eventIds;
+    try {
+      await db.execute(sql`create function public.proprio_test_fail_managed_export_insert() returns trigger language plpgsql as $$
+        begin raise exception 'cleanup rollback fixture'; end
+      $$`);
+      await db.execute(sql`create trigger proprio_test_fail_managed_export_insert
+        before insert on managed_audit_exports for each row execute function public.proprio_test_fail_managed_export_insert()`);
+
+      const failed = await board.post(path).send(window);
+      expect(failed.status, failed.text).toBe(500);
+      const [afterExpiredFailure] = await db.select({
+        eventIds: managedAuditExports.eventIds,
+        invalidated: managedAuditExports.invalidated,
+        membershipCleared: managedAuditExports.membershipCleared,
+      }).from(managedAuditExports).where(eq(managedAuditExports.id, expiredMarker!.id));
+      expect(afterExpiredFailure).toEqual({ eventIds: [], invalidated: true, membershipCleared: true });
+      const [afterTerminalFailure] = await db.select({
+        eventIds: managedAuditExports.eventIds,
+        invalidated: managedAuditExports.invalidated,
+        membershipCleared: managedAuditExports.membershipCleared,
+      }).from(managedAuditExports).where(eq(managedAuditExports.id, terminalMembership!.id));
+      expect(afterTerminalFailure).toEqual({
+        eventIds: originalTerminalIds, invalidated: true, membershipCleared: false,
+      });
+    } finally {
+      await db.execute(sql`drop trigger if exists proprio_test_fail_managed_export_insert on managed_audit_exports`);
+      await db.execute(sql`drop function if exists public.proprio_test_fail_managed_export_insert()`);
+      vi.unstubAllEnvs();
+    }
+
+    try {
+      vi.stubEnv("PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH", epoch);
+      vi.stubEnv("PROPRIO_MANAGED_AUDIT_CAPTURE_FROM", window.from);
+      vi.stubEnv("PROPRIO_MANAGED_AUDIT_RETAIN_AFTER", undefined);
+      const retry = await board.post(path).send(window).expect(201);
+      expect(retry.body).toHaveProperty("exportId");
+      expect(await db.select().from(managedAuditExports).where(eq(managedAuditExports.id, expiredMarker!.id)))
+        .toHaveLength(0);
+      const [afterRetry] = await db.select({
+        eventIds: managedAuditExports.eventIds,
+        invalidated: managedAuditExports.invalidated,
+        membershipCleared: managedAuditExports.membershipCleared,
+      }).from(managedAuditExports).where(eq(managedAuditExports.id, terminalMembership!.id));
+      expect(afterRetry).toEqual({ eventIds: [], invalidated: true, membershipCleared: true });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("rolls back cleanup when the retirement receipt fails", async () => {
+    const { company } = await seed();
+    const userId = randomUUID();
+    await db.insert(companyMemberships).values({
+      companyId: company.id, principalType: "user", principalId: userId, membershipRole: "operator", status: "active",
+    });
+    await db.insert(principalPermissionGrants).values({
+      companyId: company.id, principalType: "user", principalId: userId, permissionKey: "audit:view_agent_actions",
+    });
+    const board = request(await createApp(db, { type: "board", source: "session", userId, companyIds: [company.id] }));
+    const path = `/api/companies/${company.id}/audit/managed-exports`;
+    const window = { from: "2026-07-17T00:00:00.000Z", to: "2026-07-17T00:00:02.000Z" };
+    const oldEpoch = randomUUID();
+    const currentEpoch = randomUUID();
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH", currentEpoch);
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_CAPTURE_FROM", window.from);
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_RETAIN_AFTER", undefined);
+    const [oldSnapshot, expiredMarker] = await db.insert(managedAuditExports).values([
+      {
+        companyId: company.id, userId, sourceEpoch: oldEpoch,
+        from: new Date(window.from), to: new Date(window.to), eventIds: [randomUUID()],
+        membershipCleared: false, invalidated: false, watermark: "receipt-rollback",
+        expiresAt: new Date(Date.now() + 60_000),
+      },
+      {
+        companyId: company.id, userId, sourceEpoch: currentEpoch,
+        from: new Date(window.from), to: new Date(window.to), eventIds: [],
+        membershipCleared: true, invalidated: true, watermark: "receipt-expired-marker",
+        expiresAt: new Date(Date.now() - 25 * 60 * 60 * 1000),
+      },
+    ]).returning();
+    const originalIds = oldSnapshot!.eventIds;
+    try {
+      await db.execute(sql`create function public.proprio_test_fail_retirement_receipt() returns trigger language plpgsql as $$
+        begin raise exception 'retirement receipt rollback fixture'; end
+      $$`);
+      await db.execute(sql`create trigger proprio_test_fail_retirement_receipt
+        before insert on managed_audit_transition_receipts for each row execute function public.proprio_test_fail_retirement_receipt()`);
+
+      const failed = await board.post(path).send(window);
+      expect(failed.status, failed.text).toBe(500);
+      const [afterFailure] = await db.select({
+        eventIds: managedAuditExports.eventIds,
+        invalidated: managedAuditExports.invalidated,
+        membershipCleared: managedAuditExports.membershipCleared,
+      }).from(managedAuditExports).where(eq(managedAuditExports.id, oldSnapshot!.id));
+      expect(afterFailure).toEqual({ eventIds: originalIds, invalidated: false, membershipCleared: false });
+      expect(await db.select().from(managedAuditExports).where(eq(managedAuditExports.id, expiredMarker!.id)))
+        .toHaveLength(1);
+      expect(await db.select().from(managedAuditTransitionReceipts)
+        .where(eq(managedAuditTransitionReceipts.companyId, company.id))).toHaveLength(0);
+    } finally {
+      await db.execute(sql`drop trigger if exists proprio_test_fail_retirement_receipt on managed_audit_transition_receipts`);
+      await db.execute(sql`drop function if exists public.proprio_test_fail_retirement_receipt()`);
+      vi.unstubAllEnvs();
+    }
+
+    try {
+      vi.stubEnv("PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH", currentEpoch);
+      vi.stubEnv("PROPRIO_MANAGED_AUDIT_CAPTURE_FROM", window.from);
+      vi.stubEnv("PROPRIO_MANAGED_AUDIT_RETAIN_AFTER", undefined);
+      const retry = await board.post(path).send(window).expect(201);
+      expect(retry.body).toHaveProperty("exportId");
+      const [afterRetry] = await db.select({
+        eventIds: managedAuditExports.eventIds,
+        invalidated: managedAuditExports.invalidated,
+        membershipCleared: managedAuditExports.membershipCleared,
+      }).from(managedAuditExports).where(eq(managedAuditExports.id, oldSnapshot!.id));
+      expect(afterRetry).toEqual({ eventIds: [], invalidated: true, membershipCleared: true });
+      expect(await db.select().from(managedAuditExports).where(eq(managedAuditExports.id, expiredMarker!.id)))
+        .toHaveLength(0);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("keeps snapshot cleanup scoped to the requested company", async () => {
+    const { company } = await seed();
+    const { company: otherCompany } = await seed();
+    const userId = randomUUID();
+    await db.insert(companyMemberships).values({
+      companyId: company.id, principalType: "user", principalId: userId, membershipRole: "operator", status: "active",
+    });
+    await db.insert(principalPermissionGrants).values({
+      companyId: company.id, principalType: "user", principalId: userId, permissionKey: "audit:view_agent_actions",
+    });
+    const board = request(await createApp(db, { type: "board", source: "session", userId, companyIds: [company.id] }));
+    const path = `/api/companies/${company.id}/audit/managed-exports`;
+    const window = { from: "2026-07-17T00:00:00.000Z", to: "2026-07-17T00:00:02.000Z" };
+    const epoch = randomUUID();
+    const oldExpiredAt = new Date(Date.now() - 25 * 60 * 60 * 1000);
+    const futureExpiredAt = new Date(Date.now() + 60_000);
+    const [companyMarker, companyMembership, otherMarker, otherMembership] = await db.insert(managedAuditExports).values([
+      {
+        companyId: company.id, userId, sourceEpoch: epoch, from: new Date(window.from), to: new Date(window.to),
+        eventIds: [], membershipCleared: true, invalidated: true, watermark: "company-marker", expiresAt: oldExpiredAt,
+      },
+      {
+        companyId: company.id, userId, sourceEpoch: epoch, from: new Date(window.from), to: new Date(window.to),
+        eventIds: [randomUUID()], membershipCleared: false, invalidated: true, watermark: "company-membership", expiresAt: futureExpiredAt,
+      },
+      {
+        companyId: otherCompany.id, userId, sourceEpoch: epoch, from: new Date(window.from), to: new Date(window.to),
+        eventIds: [], membershipCleared: true, invalidated: true, watermark: "other-marker", expiresAt: oldExpiredAt,
+      },
+      {
+        companyId: otherCompany.id, userId, sourceEpoch: epoch, from: new Date(window.from), to: new Date(window.to),
+        eventIds: [randomUUID()], membershipCleared: false, invalidated: true, watermark: "other-membership", expiresAt: futureExpiredAt,
+      },
+    ]).returning();
+    const otherMembershipIds = otherMembership!.eventIds;
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH", epoch);
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_CAPTURE_FROM", window.from);
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_RETAIN_AFTER", undefined);
+    try {
+      await board.post(path).send(window).expect(201);
+      expect(await db.select().from(managedAuditExports).where(eq(managedAuditExports.id, companyMarker!.id)))
+        .toHaveLength(0);
+      const [cleared] = await db.select({ eventIds: managedAuditExports.eventIds, membershipCleared: managedAuditExports.membershipCleared })
+        .from(managedAuditExports).where(eq(managedAuditExports.id, companyMembership!.id));
+      expect(cleared).toEqual({ eventIds: [], membershipCleared: true });
+
+      const [untouchedMarker] = await db.select({ expiresAt: managedAuditExports.expiresAt, watermark: managedAuditExports.watermark })
+        .from(managedAuditExports).where(eq(managedAuditExports.id, otherMarker!.id));
+      expect(untouchedMarker).toEqual({ expiresAt: oldExpiredAt, watermark: "other-marker" });
+      const [untouchedMembership] = await db.select({ eventIds: managedAuditExports.eventIds, membershipCleared: managedAuditExports.membershipCleared })
+        .from(managedAuditExports).where(eq(managedAuditExports.id, otherMembership!.id));
+      expect(untouchedMembership).toEqual({ eventIds: otherMembershipIds, membershipCleared: false });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("reclaims quota after an epoch or retention change while keeping old checkpoints fenced", async () => {
     const { company } = await seed();
     const userId = randomUUID();
@@ -791,11 +1009,15 @@ describePostgres("agent action audit routes", () => {
         const stale = await board.get(`${path}/${row.id}`).expect(409);
         expect(stale.body).toMatchObject({ details: { reasonCode } });
         expect(stale.body).not.toHaveProperty("eventCount");
-        const [marker] = await db.select({ eventIds: managedAuditExports.eventIds, invalidated: managedAuditExports.invalidated, expiresAt: managedAuditExports.expiresAt }).from(managedAuditExports)
+        const [marker] = await db.select({ eventIds: managedAuditExports.eventIds, invalidated: managedAuditExports.invalidated,
+          membershipCleared: managedAuditExports.membershipCleared, expiresAt: managedAuditExports.expiresAt }).from(managedAuditExports)
           .where(eq(managedAuditExports.id, row.id));
-        expect(marker.eventIds).toEqual([]);
         expect(marker.invalidated).toBe(true);
         expect(marker.expiresAt.getTime()).toBeGreaterThan(Date.now());
+        // Retirement invalidates up to 128 rows, while this create's cleanup
+        // may clear only the eight earliest terminal memberships.
+        if (marker.membershipCleared) expect(marker.eventIds).toEqual([]);
+        else expect(marker.eventIds).toHaveLength(20_000);
       }
       const [retirementReceipt] = await db.select().from(managedAuditTransitionReceipts)
         .where(and(eq(managedAuditTransitionReceipts.companyId, company.id),
@@ -812,6 +1034,7 @@ describePostgres("agent action audit routes", () => {
         invalidated: managedAuditExports.invalidated,
         membershipCleared: managedAuditExports.membershipCleared,
         eventCount: sql<number>`cardinality(${managedAuditExports.eventIds})`,
+        eventBytes: sql<number>`pg_column_size(${managedAuditExports.eventIds})::int`,
       }).from(managedAuditExports).where(eq(managedAuditExports.companyId, company.id));
       const originalIds = new Set(snapshotRows.map(row => row.id));
       expect(storage.some(row => row.id === pastRetention)).toBe(false);
@@ -821,6 +1044,14 @@ describePostgres("agent action audit routes", () => {
         originalIds.has(row.id) && row.invalidated && row.membershipCleared && !recentlyExpiredIds.includes(row.id));
       expect(clearedRetired).toHaveLength(4);
       expect(storage.filter(row => row.invalidated && !row.membershipCleared && row.eventCount === 20_000)).toHaveLength(120);
+      const uncleared = storage.filter(row => row.invalidated && !row.membershipCleared && row.eventCount === 20_000);
+      const clearedRows = storage.filter(row => row.membershipCleared && row.eventCount === 0);
+      // Quantitative TOAST evidence: every untouched 20,000-UUID membership
+      // remains a large value, while each bounded clear leaves only the empty
+      // array. This proves one create rewrote only 7 of 128 payloads while
+      // consuming the eighth cleanup slot on marker deletion.
+      expect(Math.min(...uncleared.map(row => row.eventBytes))).toBeGreaterThan(100_000);
+      expect(Math.max(...clearedRows.map(row => row.eventBytes))).toBeLessThan(100);
       await board.post(path).send(window).expect(201);
       const nextBatch = await db.select({
         id: managedAuditExports.id,

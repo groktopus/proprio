@@ -132,12 +132,20 @@ the bound. A source-epoch rotation or retention-cutoff advance similarly
 requires all export-serving instances to receive the new configuration before
 relying on bounded invalidation reclaim.
 
-A successful create processes at most eight expired or retired snapshots for
-cleanup. This includes deleting markers beyond retention and clearing retained
-memberships of up to 20,000 IDs each. Each clear commits with a terminal
-marker, and later creates continue the cleanup. Retired snapshots do not
-consume active capacity. The protected `company_exports_retired` receipt
-records the company, operator, source and number of retired snapshots.
+A successful create updates up to 128 eligible snapshots to set their durable
+retirement marker and records one protected `company_exports_retired` receipt.
+That retirement update is separate from cleanup: marker deletion and terminal
+membership clearing share one eight-row per-create budget. Cleanup clears at
+most eight memberships, each of which may contain up to 20,000 UUIDs, and
+deletes marker rows beyond retention within that same budget. Later creates
+continue cleanup. Retired snapshots do not consume active capacity.
+
+The distinction keeps the worst retained payload explicit: a company may have
+128 retired snapshots whose memberships are each 20,000 UUIDs, but one create
+rewrites at most eight membership arrays (or deletes eight marker rows). The
+remaining arrays stay untouched until later creates. Cleanup is transactional;
+an export insert or retirement-receipt failure rolls back both marker deletion
+and membership clearing, so retrying observes the same bounded work.
 
 The API keeps an owner-scoped marker for 24 hours after expiry. A reader in the
 current epoch and retention window returns `409 snapshot_expired` after the
@@ -145,6 +153,14 @@ original expiry. A slower reader that still considers a cleared snapshot live
 returns `409 snapshot_incomplete`. Once cleanup removes the marker, the cursor
 returns `404 snapshot_missing`. Page access records follow separate retention
 rules.
+
+The route qualification test exercises 128 snapshots with 20,000 UUIDs each.
+It verifies that the first create leaves 120 large memberships untouched while
+consuming eight cleanup slots (one marker deletion and seven membership
+clears), and checks `pg_column_size(event_ids)` for the untouched and empty
+arrays as quantitative TOAST evidence. The same journey retries the create
+after a failed transaction and verifies that the next bounded batch is
+available without relying on wall-clock duration or WAL-volume thresholds.
 
 A source epoch change, a retired checkpoint, or an expired snapshot requires a
 new export after reconciliation. Snapshots expire after 24 hours.
