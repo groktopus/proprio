@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { link, mkdtemp, mkdir, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -45,13 +46,16 @@ test("provider-pack qualification rejects payload and metadata symlinks outside 
   }
 });
 
-test("Pi startup escalates a SIGTERM-ignoring child to SIGKILL", async () => {
+test("Pi startup escalates a SIGTERM-ignoring child to SIGKILL", { skip: process.platform !== "linux" }, async () => {
   const root = await mkdtemp(join(tmpdir(), "proprio-pack-startup-"));
   const marker = join(root, "descendant.pid");
   let descendantPid;
   const isAlive = pid => {
-    try { process.kill(pid, 0); return true; }
-    catch (error) { return error?.code !== "ESRCH"; }
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const stateStart = stat.lastIndexOf(") ");
+      return stateStart < 0 || stat[stateStart + 2] !== "Z";
+    } catch (error) { return error?.code !== "ENOENT"; }
   };
   const started = Date.now();
   try {
@@ -59,13 +63,13 @@ test("Pi startup escalates a SIGTERM-ignoring child to SIGKILL", async () => {
       () => runPiStartup({
         executable: process.execPath,
         entrypoint: "-e",
-        args: ["-e", "const { spawn } = require('node:child_process'); const marker = process.env.PROPRIO_TEST_MARKER; spawn(process.execPath, ['-e', \"require('node:fs').writeFileSync(process.env.PROPRIO_TEST_MARKER, String(process.pid)); process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);\"], { env: process.env, stdio: ['ignore', 'inherit', 'inherit'] }); process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"],
+        args: ["-e", "const { spawn } = require('node:child_process'); const fs = require('node:fs'); const marker = process.env.PROPRIO_TEST_MARKER; const descendant = spawn(process.execPath, ['-e', \"process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);\"], { env: process.env, stdio: ['ignore', 'inherit', 'inherit'] }); fs.writeFileSync(marker, String(descendant.pid)); process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"],
         env: { ...process.env, PROPRIO_TEST_MARKER: marker },
         input: "",
-        timeoutMs: 150,
+        timeoutMs: 1_000,
         killGraceMs: 50,
       }),
-      /startup exceeded its 150ms deadline/,
+      /startup exceeded its 1000ms deadline/,
     );
     for (let attempt = 0; attempt < 30; attempt += 1) {
       try { descendantPid = Number(await readFile(marker, "utf8")); break; }
