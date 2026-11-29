@@ -154,12 +154,14 @@ deleted during rollout stays missing after the last old replica drains. The
 checkpoint then returns `404 snapshot_missing` and needs reconciliation.
 
 For a retained marker in the current epoch and retention window, expiry returns
-`409 snapshot_expired`. An upgraded reader that still considers a cleared
-snapshot live returns `409 snapshot_incomplete`. During a mixed-version
-rollout, an older reader can report `200` with zero events and `complete: true`
-after membership is cleared. Verify the page metadata and archived membership
-against the saved creation receipt before accepting completion. Page access
-records follow separate retention rules.
+`409 snapshot_expired`. After source-epoch, retention-window and expiry checks,
+a retired checkpoint matching the current scope returns `409 snapshot_incomplete`.
+An upgraded reader that still considers a cleared snapshot live returns the same
+response. While any replica still runs the older reader, during rollout or
+rollback and after rollback, it can report `200` with zero events and
+`complete: true` after membership is cleared. Before advancing the checkpoint,
+compare the archived export's response metadata and membership with the saved
+creation receipt. Page access records follow separate retention rules.
 
 The route qualification test exercises 128 snapshots with 20,000 UUIDs each.
 It verifies that the first create leaves 120 large memberships untouched while
