@@ -25,6 +25,10 @@ export function resolveContainedPath(root, base, path, label) {
 }
 
 export function resolveContainedFile(root, base, path, label) {
+  const lexical = resolve(base, path);
+  if (!contained(root, lexical)) throw new Error(`${label} path escapes the provider-pack root`);
+  const lexicalStat = lstatSync(lexical);
+  if (!lexicalStat.isFile() || lexicalStat.isSymbolicLink()) throw new Error(`${label} must be a regular non-symlink file`);
   const physical = resolveContainedPath(root, base, path, label);
   if (!lstatSync(physical).isFile()) throw new Error(`${label} is not a regular file`);
   return physical;
@@ -132,12 +136,19 @@ export function parseInitializeResponse(stdout, requestId) {
 }
 
 export async function runPiStartup({ executable, entrypoint, args = [entrypoint], input, timeoutMs = 20_000, killGraceMs = 250 }) {
-  const child = spawn(executable, args, { stdio: ["pipe", "pipe", "pipe"] });
+  const child = spawn(executable, args, { detached: process.platform === "linux", stdio: ["pipe", "pipe", "pipe"] });
   let stdout = "";
   let stderr = "";
   child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
   child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
   child.stdin.on("error", () => {});
+  const signalProbe = signal => {
+    if (process.platform === "linux" && child.pid) {
+      try { process.kill(-child.pid, signal); return; }
+      catch (error) { if (error?.code !== "ESRCH") throw error; }
+    }
+    child.kill(signal);
+  };
   const closed = new Promise(resolveClosed => {
     child.once("error", error => resolveClosed({ error }));
     child.once("close", (status, signal) => resolveClosed({ status, signal }));
@@ -149,10 +160,10 @@ export async function runPiStartup({ executable, entrypoint, args = [entrypoint]
     new Promise(resolveDeadline => { timeout = setTimeout(() => resolveDeadline({ timedOut: true }), timeoutMs); }),
   ]);
   if (outcome.timedOut) {
-    child.kill("SIGTERM");
+    signalProbe("SIGTERM");
     const grace = await Promise.race([closed, delay(killGraceMs).then(() => ({ graceExpired: true }))]);
     if (grace.graceExpired) {
-      child.kill("SIGKILL");
+      signalProbe("SIGKILL");
       child.stdin.destroy();
       child.stdout.destroy();
       child.stderr.destroy();

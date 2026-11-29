@@ -3,7 +3,7 @@ import { link, mkdtemp, mkdir, rm, symlink, unlink, writeFile } from "node:fs/pr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { assertNativeClosureDigest, contained, hashTree, nativeClosureDigest, parseInitializeResponse, resolveContainedDirectory, resolveContainedPath, runPiStartup } from "./provider-pack-qualification-utils.mjs";
+import { assertNativeClosureDigest, contained, hashTree, nativeClosureDigest, parseInitializeResponse, resolveContainedDirectory, resolveContainedFile, resolveContainedPath, runPiStartup } from "./provider-pack-qualification-utils.mjs";
 
 test("provider-pack qualification rejects payload and metadata symlinks outside the pack", async () => {
   const root = await mkdtemp(join(tmpdir(), "proprio-pack-links-"));
@@ -14,6 +14,13 @@ test("provider-pack qualification rejects payload and metadata symlinks outside 
     await mkdir(payload, { recursive: true });
     await mkdir(outside);
     await writeFile(join(outside, "payload.txt"), "outside\n");
+    await writeFile(join(payload, "metadata-target.json"), "inside\n");
+    await symlink(join(payload, "metadata-target.json"), join(payload, "pi-distribution.json"));
+    assert.throws(
+      () => resolveContainedFile(payload, payload, "pi-distribution.json", "Pi distribution metadata"),
+      /regular non-symlink file/,
+    );
+    await unlink(join(payload, "pi-distribution.json"));
     await symlink(outside, join(pack, "provider-assets", "pi", "escape"));
     assert.throws(
       () => resolveContainedPath(pack, pack, "provider-assets/pi/escape", "Pi payload"),
@@ -44,7 +51,7 @@ test("Pi startup escalates a SIGTERM-ignoring child to SIGKILL", async () => {
     () => runPiStartup({
       executable: process.execPath,
       entrypoint: "-e",
-      args: ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"],
+      args: ["-e", "const { spawn } = require('node:child_process'); spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: ['ignore', 'inherit', 'inherit'] }); process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"],
       input: "",
       timeoutMs: 100,
       killGraceMs: 50,

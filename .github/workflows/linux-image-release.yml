@@ -144,6 +144,7 @@ jobs:
           docker run --rm --entrypoint npm "$reference" ls --global --depth=0 --json | node scripts/check-self-hosted-image-pins.mjs --installed
           if [[ "$BUILD_PROVIDER_PACK" == "true" ]]; then
             docker run --rm --mount "type=bind,src=$PWD/scripts/ci/qualify-linux-image-provider-pack.mjs,dst=/tmp/qualify-linux-image-provider-pack.mjs,readonly" \
+              --mount "type=bind,src=$PWD/scripts/ci/provider-pack-qualification-utils.mjs,dst=/tmp/provider-pack-qualification-utils.mjs,readonly" \
               --mount "type=bind,src=$PWD/packages/proprio-runner/acpx-profiles.json,dst=/tmp/acpx-profiles.json,readonly" \
               --mount "type=bind,src=$PWD/packages/proprio-runner/src/drivers/acpx/pi-closure-pins.ts,dst=/tmp/pi-closure-pins.ts,readonly" \
               --entrypoint node "$reference" /tmp/qualify-linux-image-provider-pack.mjs "$GITHUB_SHA" /tmp/acpx-profiles.json /tmp/pi-closure-pins.ts

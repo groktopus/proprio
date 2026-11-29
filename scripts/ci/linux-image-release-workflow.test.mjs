@@ -14,6 +14,8 @@ test("Linux image provider-pack qualification is opt-in and pins only the checke
   assert.match(workflow, /if \[\[ "\$BUILD_PROVIDER_PACK" == "true" \]\]; then\n\s+docker run[\s\S]*?qualify-linux-image-provider-pack\.mjs "\$GITHUB_SHA"/);
   assert.match(workflow, /src=\$PWD\/packages\/proprio-runner\/acpx-profiles\.json/);
   assert.match(workflow, /src=\$PWD\/packages\/proprio-runner\/src\/drivers\/acpx\/pi-closure-pins\.ts/);
+  assert.match(workflow, /src=\$PWD\/scripts\/ci\/provider-pack-qualification-utils\.mjs,dst=\/tmp\/provider-pack-qualification-utils\.mjs/);
+  assert.match(qualification, /from "\.\/provider-pack-qualification-utils\.mjs"/);
   assert.match(qualification, /runnerSourceRevision, expectedRevision/);
   assert.match(qualification, /hashTree\(piRoot, providerPackRoot\), pi\.sha256/);
   assert.match(qualification, /assertNativeClosureDigest\(piRuntimeRoot/);
@@ -23,7 +25,7 @@ test("Linux image provider-pack qualification is opt-in and pins only the checke
   assert.match(qualification, /resolveContainedPath\(providerPackRoot, providerPackRoot, pi\.path/);
   assert.match(qualification, /resolveContainedFile\(piRoot, piRoot, "pi-distribution\.json"/);
   assert.match(qualification, /runPiStartup/);
-  assert.match(qualificationUtils, /child\.kill\("SIGKILL"\)/);
+  assert.match(qualificationUtils, /process\.kill\(-child\.pid, signal\)/);
   assert.match(qualificationUtils, /dangling symlink/);
   assert.match(qualificationUtils, /must not be a symlink/);
   assert.match(qualificationUtils, /nlink !== 1/);
