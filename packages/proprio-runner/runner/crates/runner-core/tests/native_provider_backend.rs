@@ -3423,6 +3423,63 @@ fn pi_legacy_saved_descriptor_without_a_digest_substitution_is_refused_and_prese
 
 #[test]
 #[cfg_attr(windows, ignore = "verified launch is not supported on Windows yet")]
+fn pi_legacy_saved_duplicate_digest_substitutions_are_refused_and_preserved() {
+    let directory = temporary_directory("pi-legacy-duplicate-digest");
+    let mut current = pi_current_upgrade_config(&directory, "bootstrap");
+    current
+        .acpx_launch_profile
+        .as_mut()
+        .unwrap()
+        .args
+        .push(PI_ACPX_DIGEST.to_owned());
+    let mut payload = pi_prepare_payload(&directory, "bootstrap");
+    payload["provider"]["sidecarArgs"] =
+        json!(current.acpx_launch_profile.as_ref().unwrap().args.clone());
+    let mut runner = NativeProviderCommandExecutor::with_runner_config(&directory, &current);
+    runner
+        .execute(&command(1, "run.prepare", payload))
+        .unwrap();
+    runner
+        .execute(&command(2, "session.open", json!({})))
+        .unwrap();
+    drop(runner);
+
+    let state_path = directory.join("acpx-provider-state.json");
+    let mut tampered: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    tampered["descriptor"]["commandDigest"] = json!(PI_ACPX_PREVIOUS_DIGEST);
+    tampered["descriptor"]["sidecarArgs"] = json!(
+        tampered["descriptor"]["sidecarArgs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|argument| {
+                if argument.as_str() == Some(PI_ACPX_DIGEST) {
+                    json!(PI_ACPX_PREVIOUS_DIGEST)
+                } else {
+                    argument.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+    );
+    tampered["identity"]["profileDigest"] = json!(PI_ACPX_PREVIOUS_DIGEST);
+    tampered["launchProfileDigest"] = json!(format!("sha256:{}", "0".repeat(64)));
+    let tampered_bytes = serde_json::to_vec_pretty(&tampered).unwrap();
+    fs::write(&state_path, &tampered_bytes).unwrap();
+
+    let mut upgraded_payload = pi_prepare_payload(&directory, "bootstrap");
+    upgraded_payload["provider"]["sidecarArgs"] =
+        json!(current.acpx_launch_profile.as_ref().unwrap().args.clone());
+    let mut upgraded = NativeProviderCommandExecutor::with_runner_config(&directory, &current);
+    let error = upgraded
+        .execute(&command(3, "run.prepare", upgraded_payload))
+        .expect_err("duplicate legacy digest substitutions must not migrate");
+    assert_eq!(error.classification(), Some(PROVIDER_STATE_INCOMPATIBLE));
+    assert_eq!(fs::read(&state_path).unwrap(), tampered_bytes);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+#[cfg_attr(windows, ignore = "verified launch is not supported on Windows yet")]
 fn pi_malformed_legacy_state_is_not_rewritten_before_validation() {
     let directory = temporary_directory("pi-malformed-legacy-state");
     let state_path = seed_pi_previous_profile_state(&directory);
