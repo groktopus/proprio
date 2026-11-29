@@ -14,10 +14,16 @@ const COMPUTED = Object.keys(manifest.profiles).filter(agent => ACPX_RELEASE_ATT
 const packageFiles = [
   "acpx-profiles.json", "package.json", "cursor-distributions.json", "cursor-contract.json", "antigravity-distributions.json",
   "scripts/acpx-release-attestations.mjs", "scripts/generate-acpx-profiles.mjs",
+  "scripts/pi-distribution/package-lock.json",
   "src/providers/grok/launcher.cjs", "src/drivers/acpx/copilot-closure-pins.ts",
   "src/drivers/acpx/pi-closure-pins.ts", "src/drivers/acpx/pi-node-pins.ts",
   "src/drivers/acpx/kimi-closure-pins.ts",
   "src/drivers/acpx/generated-profiles.ts", "runner/crates/runner-core/src/generated_acpx_profiles.rs",
+];
+const localPiFiles = [
+  ["src/drivers/acpx/pi-acp-runtime.ts", "src/drivers/acpx/pi-acp-runtime.ts"],
+  ["src/drivers/acpx/pi-runtime-extension.ts", "src/drivers/acpx/pi-runtime-extension.ts"],
+  ["../../patches/pi-acp@0.0.33.patch", "patches/pi-acp@0.0.33.patch"],
 ];
 
 /** A relocated runner package containing only the attestation and generator
@@ -30,6 +36,10 @@ function relocatedPackage(t) {
   for (const path of packageFiles) {
     mkdirSync(dirname(join(relocated, path)), { recursive: true });
     copyFileSync(join(packageRoot, path), join(relocated, path));
+  }
+  for (const [source, destination] of localPiFiles) {
+    mkdirSync(dirname(join(relocated, destination)), { recursive: true });
+    copyFileSync(resolve(packageRoot, source), join(relocated, destination));
   }
   return relocated;
 }
@@ -70,8 +80,9 @@ test("the attestations bind no Proprio source beyond the Grok launcher", async (
   for (const agent of ["copilot", "pi", "kimi"]) {
     const { declaration } = await acpxReleaseAttestation(agent, packageRoot);
     assert.deepEqual(Object.keys(declaration).filter(key => /source/iu.test(key)), [], agent);
-    assert.deepEqual(Object.keys(declaration.closure).sort(), agent === "kimi"
+    if (agent !== "pi") assert.deepEqual(Object.keys(declaration.closure).sort(), agent === "kimi"
       ? ["darwin-arm64", "linux-x64"] : ["darwin-arm64", "darwin-x64", "linux-x64"]);
+    else assert.equal(Object.hasOwn(declaration, "agentProfileVersion"), true);
   }
 });
 
@@ -84,9 +95,37 @@ for (const [name, agents, edit] of [
     const path = join(root, "src/drivers/acpx/copilot-closure-pins.ts");
     writeFileSync(path, readFileSync(path, "utf8").replace(/"linux-x64": "[a-f0-9]{64}"/u, `"linux-x64": "${"0".repeat(64)}"`));
   }],
-  ["a Pi platform closure", ["pi"], root => {
+  ["a Pi platform closure", [], root => {
     const path = join(root, "src/drivers/acpx/pi-closure-pins.ts");
     writeFileSync(path, readFileSync(path, "utf8").replace(/"linux-x64": "[a-f0-9]{64}"/u, `"linux-x64": "${"0".repeat(64)}"`));
+  }],
+  ["the Pi upstream lock", ["pi"], root => {
+    const path = join(root, "scripts/pi-distribution/package-lock.json");
+    writeFileSync(path, `${readFileSync(path, "utf8")}\n`);
+  }],
+  ["a Pi official Node pin", ["pi"], root => {
+    const path = join(root, "src/drivers/acpx/pi-node-pins.ts");
+    writeFileSync(path, readFileSync(path, "utf8").replace(/PI_NODE_VERSION = "[^"]+"/u, 'PI_NODE_VERSION = "24.21.1"'));
+  }],
+  ["the Pi profile reset token", ["pi"], root => {
+    const path = join(root, "acpx-profiles.json"); const value = JSON.parse(readFileSync(path, "utf8"));
+    value.profiles.pi.agentProfileVersion += 1; writeFileSync(path, JSON.stringify(value));
+  }],
+  ["a Pi upstream package version", ["pi"], root => {
+    const path = join(root, "acpx-profiles.json"); const value = JSON.parse(readFileSync(path, "utf8"));
+    value.profiles.pi.agentRuntimeVersion = "9.9.9"; writeFileSync(path, JSON.stringify(value));
+  }],
+  ["Pi helper source", [], root => {
+    const path = join(root, "src/drivers/acpx/pi-acp-runtime.ts");
+    writeFileSync(path, `${readFileSync(path, "utf8")}\n// local helper change\n`);
+  }],
+  ["Pi extension source", [], root => {
+    const path = join(root, "src/drivers/acpx/pi-runtime-extension.ts");
+    writeFileSync(path, `${readFileSync(path, "utf8")}\n// local extension change\n`);
+  }],
+  ["Pi wrapper patch", [], root => {
+    const path = join(root, "patches/pi-acp@0.0.33.patch");
+    writeFileSync(path, `${readFileSync(path, "utf8")}\n# local patch change\n`);
   }],
   ["a Kimi platform closure", ["kimi"], root => {
     const path = join(root, "src/drivers/acpx/kimi-closure-pins.ts");

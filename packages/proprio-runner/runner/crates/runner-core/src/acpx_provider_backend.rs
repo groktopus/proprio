@@ -301,6 +301,11 @@ fn only_registered_asset_text_changed(
 // is moved to the current release. The launch profile rebind and validation
 // still decide whether that session resumes.
 const CARRIED_ACPX_RELEASES: &[&str] = &["0.13.1"];
+// Pi profile 37 was previously derived from the complete Proprio-owned
+// closure. It is admitted only through the exact persisted-state migration
+// below; it is never accepted as a current descriptor identity.
+const PI_PROFILE_37_PREVIOUS_COMMAND_DIGEST: &str =
+    "sha256:d22aeb0b796f6af2a72d8856bad15f26752e77162a015012b498050686ae15ec";
 
 impl AcpxProviderDescriptor {
     fn carry_forward_acpx_release(&mut self) {
@@ -1182,6 +1187,75 @@ impl AcpxCommandExecutor {
         prior.canonical_digest()
     }
 
+    /// Migrate only the one Pi profile-37 identity written by the previous
+    /// main release. This runs on persisted state, never on a fresh
+    /// controller descriptor. The complete old tuple (qualified package
+    /// identity, old command digest, sidecar shape and a well-formed persisted
+    /// launch-profile digest) must match before any bytes are rewritten. The
+    /// opaque prior launch digest cannot be recomputed after an absolute-path
+    /// relocation; current artifact verification remains the evidence boundary.
+    fn migrate_known_pi_profile_37(
+        &self,
+        state: &mut AcpxDurableState,
+    ) -> Result<bool, DurableRunnerError> {
+        let Some(profile) = self.launch_profile.as_ref() else {
+            return Ok(false);
+        };
+        if profile.candidate_admission.is_some()
+            || state.descriptor.agent != "pi"
+            || state.descriptor.command_digest != PI_PROFILE_37_PREVIOUS_COMMAND_DIGEST
+        {
+            return Ok(false);
+        }
+        match state.identity.as_ref() {
+            Some(identity)
+                if identity.profile_digest == PI_PROFILE_37_PREVIOUS_COMMAND_DIGEST => {}
+            Some(_) => return Ok(false),
+            None if matches!(state.lifecycle.as_str(), "prepared" | "closed") => {}
+            None => return Ok(false),
+        }
+        let Some(expected) = acpx_release_profile("pi") else {
+            return Ok(false);
+        };
+        if state.descriptor.provider_version != QUALIFIED_ACPX_VERSION
+            || state.descriptor.acpx_version != QUALIFIED_ACPX_VERSION
+            || state.descriptor.agent_server_package != expected.agent_server_package
+            || state.descriptor.agent_server_version != expected.agent_server_version
+            || state.descriptor.agent_runtime_package.as_deref() != expected.agent_runtime_package
+            || state.descriptor.agent_runtime_version.as_deref() != expected.agent_runtime_version
+        {
+            return Ok(false);
+        }
+        let mut previous = profile.clone();
+        let mut digest_argument = false;
+        for argument in &mut previous.args {
+            if argument == expected.command_digest {
+                if digest_argument {
+                    return Ok(false);
+                }
+                *argument = PI_PROFILE_37_PREVIOUS_COMMAND_DIGEST.to_owned();
+                digest_argument = true;
+            }
+        }
+        if !same_launch_shape(&state.descriptor, &previous)
+            || state.launch_profile_digest.len() != 71
+            || !state.launch_profile_digest.starts_with("sha256:")
+            || !state.launch_profile_digest[7..]
+                .bytes()
+                .all(|value| value.is_ascii_hexdigit())
+        {
+            return Ok(false);
+        }
+        state.descriptor.command_digest = expected.command_digest.to_owned();
+        state.descriptor.sidecar_command = profile.command.clone();
+        state.descriptor.sidecar_args = profile.args.clone();
+        state.launch_profile_digest = profile.canonical_digest()?;
+        if let Some(identity) = state.identity.as_mut() {
+            identity.profile_digest = expected.command_digest.to_owned();
+        }
+        Ok(true)
+    }
+
     // A deploy changes the provider-pack authority and the sidecar and Node
     // artifact digests, so a saved digest from the previous build never
     // matches. The digest is a hash, so restore cannot tell which part
@@ -1303,6 +1377,7 @@ impl AcpxCommandExecutor {
             DurableRunnerError::invalid(format!("ACPX provider state is malformed: {error}"))
         })?;
         state.descriptor.carry_forward_acpx_release();
+        let migrated_pi_profile = self.migrate_known_pi_profile_37(&mut state)?;
         let launch_profile_digest = self.restore_launch_profile_digest(&state)?;
         let digest_changed = state.launch_profile_digest != launch_profile_digest;
         let rebind_blockers = if digest_changed {
@@ -1323,6 +1398,12 @@ impl AcpxCommandExecutor {
             state.descriptor.sidecar_args = profile.args.clone();
         }
         state.validate_restored(&self.context, &launch_profile_digest, &rebind_blockers)?;
+        if migrated_pi_profile {
+            // Validate the complete normalized state before replacing the
+            // persisted bytes. A malformed legacy-shaped record remains
+            // untouched on every refusal path.
+            self.write_state(&state)?;
+        }
         self.state = Some(state);
         Ok(())
     }
