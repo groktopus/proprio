@@ -6,6 +6,11 @@ import { setTimeout as delay } from "node:timers/promises";
 
 function hash(value) { return createHash("sha256").update(value).digest("hex"); }
 
+function safeRelative(path) {
+  return path.length > 0 && !isAbsolute(path) && !/[\0\r\n\\]/u.test(path)
+    && path.split("/").every(part => part !== "" && part !== "." && part !== "..");
+}
+
 export function contained(root, path) {
   const suffix = relative(root, path);
   return suffix !== ".." && !suffix.startsWith(`..${sep}`) && !isAbsolute(suffix);
@@ -32,6 +37,56 @@ export function resolveContainedFile(root, base, path, label) {
   const physical = resolveContainedPath(root, base, path, label);
   if (!lstatSync(physical).isFile()) throw new Error(`${label} is not a regular file`);
   return physical;
+}
+
+export function runtimeManifestEntries(root) {
+  const physicalRoot = realpathSync(root);
+  const entries = [];
+  const visit = (directory, prefix = "") => {
+    for (const entry of readdirSync(directory, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const path = join(directory, entry.name);
+      const relativePath = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) visit(path, relativePath);
+      else if (entry.isFile()) {
+        entries.push({ path: relativePath, kind: "file", sha256: `sha256:${readRegularSingleLinkFile(path, relativePath).sha256}` });
+      } else if (entry.isSymbolicLink()) {
+        let physical;
+        try { physical = realpathSync(path); }
+        catch (error) { throw new Error(`Pi runtime symlink is missing or dangling: ${relativePath}`, { cause: error }); }
+        if (!contained(physicalRoot, physical)) throw new Error(`Pi runtime symlink escapes its payload: ${relativePath}`);
+        const target = readlinkSync(path);
+        if (isAbsolute(target)) throw new Error(`Pi runtime symlink has an absolute target: ${relativePath}`);
+        entries.push({ path: relativePath, kind: "symlink", target, sha256: `sha256:${hash(target)}` });
+      } else throw new Error(`Pi runtime contains a non-file entry: ${relativePath}`);
+    }
+  };
+  visit(physicalRoot);
+  entries.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+  return entries;
+}
+
+function canonicalManifestEntries(entries) {
+  if (!Array.isArray(entries) || entries.length === 0) throw new Error("Pi runtime manifest entries are missing");
+  const seen = new Set();
+  return entries.map(entry => {
+    if (!entry || typeof entry !== "object" || !safeRelative(entry.path) || seen.has(entry.path)) throw new Error("Pi runtime manifest entry path is invalid or duplicated");
+    seen.add(entry.path);
+    if (!/^sha256:[a-f0-9]{64}$/u.test(entry.sha256) || !["file", "symlink"].includes(entry.kind)) throw new Error("Pi runtime manifest entry is invalid");
+    const keys = Object.keys(entry).sort();
+    const expectedKeys = entry.kind === "file" ? ["kind", "path", "sha256"] : ["kind", "path", "sha256", "target"];
+    if (JSON.stringify(keys) !== JSON.stringify(expectedKeys)) throw new Error("Pi runtime manifest entry schema is invalid");
+    if (entry.kind === "symlink" && (typeof entry.target !== "string" || isAbsolute(entry.target))) throw new Error("Pi runtime manifest symlink target is invalid");
+    return entry.kind === "file"
+      ? { path: entry.path, kind: entry.kind, sha256: entry.sha256 }
+      : { path: entry.path, kind: entry.kind, target: entry.target, sha256: entry.sha256 };
+  }).sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+}
+
+export function assertRuntimeManifestMatches(root, manifestEntries) {
+  const expected = canonicalManifestEntries(manifestEntries);
+  const actual = runtimeManifestEntries(root);
+  if (JSON.stringify(actual) !== JSON.stringify(expected)) throw new Error("Pi runtime manifest does not match the installed files");
+  return actual;
 }
 
 export function resolveContainedDirectory(root, base, path, label) {

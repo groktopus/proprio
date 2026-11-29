@@ -4,6 +4,7 @@ import test from "node:test";
 
 const workflow = readFileSync(new URL("../../.github/workflows/linux-image-release.yml", import.meta.url), "utf8");
 const qualification = readFileSync(new URL("./qualify-linux-image-provider-pack.mjs", import.meta.url), "utf8");
+const startupQualification = readFileSync(new URL("./probe-linux-image-provider-pack-startup.mjs", import.meta.url), "utf8");
 const qualificationUtils = readFileSync(new URL("./provider-pack-qualification-utils.mjs", import.meta.url), "utf8");
 
 test("Linux image provider-pack qualification is opt-in and pins only the checked-out revision", () => {
@@ -11,13 +12,19 @@ test("Linux image provider-pack qualification is opt-in and pins only the checke
   assert.match(workflow, /build_args=\(\)\n\s+if \[\[ "\$BUILD_PROVIDER_PACK" == "true" \]\]; then\n\s+build_args\+=\(--build-arg "PROPRIO_BUILD_COMMIT=\$GITHUB_SHA"\)\n\s+fi/);
   assert.ok(workflow.includes('            "${build_args[@]}" .'));
   assert.doesNotMatch(workflow, /inputs\.[A-Za-z0-9_]*sha|inputs\.[A-Za-z0-9_]*commit/i);
-  assert.match(workflow, /if \[\[ "\$BUILD_PROVIDER_PACK" == "true" \]\]; then\n\s+docker run[\s\S]*?qualify-linux-image-provider-pack\.mjs "\$GITHUB_SHA"/);
-  assert.match(workflow, /src=\$PWD\/packages\/proprio-runner\/acpx-profiles\.json/);
-  assert.match(workflow, /src=\$PWD\/packages\/proprio-runner\/src\/drivers\/acpx\/pi-closure-pins\.ts/);
+  assert.match(workflow, /uses: actions\/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1[\s\S]*?node-version-file: \.nvmrc/);
+  assert.match(workflow, /docker create --platform linux\/amd64 "\$reference"/);
+  assert.match(workflow, /docker cp "\$container_id:\/opt\/proprio-runner\/provider-pack\/\." "\$pack_root\//);
+  assert.match(workflow, /node scripts\/ci\/qualify-linux-image-provider-pack\.mjs "\$GITHUB_SHA"[\s\S]*?"\$pack_root"/);
+  assert.doesNotMatch(workflow, /--entrypoint node "\$reference" \/tmp\/qualify-linux-image-provider-pack\.mjs/);
+  assert.match(workflow, /docker run --rm --network none[\s\S]*?probe-linux-image-provider-pack-startup\.mjs/);
+  assert.match(workflow, /src=\$PWD\/scripts\/ci\/probe-linux-image-provider-pack-startup\.mjs,dst=\/tmp\/probe-linux-image-provider-pack-startup\.mjs/);
+  assert.match(workflow, /node scripts\/ci\/qualify-linux-image-provider-pack\.mjs "\$GITHUB_SHA" packages\/proprio-runner\/acpx-profiles\.json packages\/proprio-runner\/src\/drivers\/acpx\/pi-closure-pins\.ts/);
   assert.match(workflow, /src=\$PWD\/scripts\/ci\/provider-pack-qualification-utils\.mjs,dst=\/tmp\/provider-pack-qualification-utils\.mjs/);
   assert.match(qualification, /from "\.\/provider-pack-qualification-utils\.mjs"/);
   assert.match(qualification, /runnerSourceRevision, expectedRevision/);
   assert.match(qualification, /hashTree\(piRoot, providerPackRoot\), pi\.sha256/);
+  assert.match(qualification, /assertRuntimeManifestMatches\(piRuntimeRoot, distribution\.manifest\.files\)/);
   assert.match(qualification, /assertNativeClosureDigest\(piRuntimeRoot/);
   assert.match(qualification, /realpathSync/);
   assert.match(qualification, /Resolved Pi runtime root escapes the Pi payload root/);
@@ -30,8 +37,10 @@ test("Linux image provider-pack qualification is opt-in and pins only the checke
   assert.match(qualificationUtils, /must not be a symlink/);
   assert.match(qualificationUtils, /nlink !== 1/);
   assert.match(qualificationUtils, /parseInitializeResponse/);
-  assert.match(qualification, /method: "initialize"/);
-  assert.match(qualification, /parseInitializeResponse\(startup\.stdout, initializeRequestId\)/);
+  assert.match(qualificationUtils, /runtimeManifestEntries/);
+  assert.match(qualification, /args: \["--version"\]/);
+  assert.match(startupQualification, /method: "initialize"/);
+  assert.match(startupQualification, /parseInitializeResponse\(startup\.stdout, requestId\)/);
   assert.match(qualificationUtils, /message\?\.id === requestId/);
   assert.match(qualificationUtils, /initialize response is invalid/);
   assert.match(qualification, /candidateProviders\?\.pi, pi/);

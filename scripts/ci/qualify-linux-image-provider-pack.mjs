@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
-import { assertNativeClosureDigest, hashTree, contained, parseInitializeResponse, resolveContainedDirectory, resolveContainedFile, resolveContainedPath, runPiStartup } from "./provider-pack-qualification-utils.mjs";
+import { assertNativeClosureDigest, assertRuntimeManifestMatches, hashTree, contained, resolveContainedDirectory, resolveContainedFile, resolveContainedPath, runPiStartup } from "./provider-pack-qualification-utils.mjs";
 
-const [expectedRevision, profilesPath, closurePinsPath] = process.argv.slice(2);
+const [expectedRevision, profilesPath, closurePinsPath, packRootArg] = process.argv.slice(2);
 assert.match(expectedRevision ?? "", /^[0-9a-f]{40}$/, "Expected the checked-out full Git SHA");
 assert.ok(profilesPath && closurePinsPath, "Expected checked-out Pi profile and closure pins");
 const profiles = JSON.parse(readFileSync(profilesPath, "utf8"));
@@ -13,7 +12,7 @@ const closurePinsSource = readFileSync(closurePinsPath, "utf8");
 const linuxClosurePin = /"linux-x64"\s*:\s*"([0-9a-f]{64})"/.exec(closurePinsSource)?.[1];
 assert.match(linuxClosurePin ?? "", /^[0-9a-f]{64}$/, "Checked-out Pi Linux x64 closure pin is missing");
 
-const packRoot = "/opt/proprio-runner/provider-pack";
+const packRoot = packRootArg ?? "/opt/proprio-runner/provider-pack";
 assert.ok(lstatSync(packRoot).isDirectory(), "Provider-pack root must be a real directory");
 const providerPackRoot = realpathSync(packRoot);
 const packManifestPath = resolveContainedFile(providerPackRoot, providerPackRoot, "provider-pack.json", "Provider-pack manifest");
@@ -68,22 +67,14 @@ assert.ok(contained(piPayloadRoot, runtimeRootPath), "Pi runtime root escapes th
 const piRuntimeRoot = resolveContainedDirectory(piPayloadRoot, piPayloadRoot, distribution.runtimeRoot, "Pi runtime root");
 assert.ok(contained(piPayloadRoot, piRuntimeRoot), "Resolved Pi runtime root escapes the Pi payload root");
 assert.ok(lstatSync(piRuntimeRoot).isDirectory(), "Pi runtime root is not a directory");
+assertRuntimeManifestMatches(piRuntimeRoot, distribution.manifest.files);
 const piNode = resolveContainedFile(piPayloadRoot, piRuntimeRoot, distribution.manifest.node, "Pi Node");
-const piEntrypoint = resolveContainedFile(piPayloadRoot, piRuntimeRoot, "pi-entry.cjs", "Pi ACP entrypoint");
 resolveContainedFile(piPayloadRoot, piRuntimeRoot, distribution.manifest.piEntrypoint, "Pi runtime entrypoint");
 resolveContainedFile(piPayloadRoot, piRuntimeRoot, distribution.manifest.wrapperEntrypoint, "Pi wrapper entrypoint");
 const installedNativeClosure = assertNativeClosureDigest(piRuntimeRoot, `sha256:${linuxClosurePin}`);
 assert.equal(installedNativeClosure, `sha256:${linuxClosurePin}`);
-const nodeVersion = execFileSync(piNode, ["--version"], { encoding: "utf8", timeout: 15_000, stdio: ["ignore", "pipe", "pipe"] }).trim();
+const nodeProbe = await runPiStartup({ executable: piNode, args: ["--version"], input: "", timeoutMs: 15_000 });
+assert.equal(nodeProbe.status, 0, `Pi Node version probe failed: ${nodeProbe.stderr || "no details"}`);
+const nodeVersion = nodeProbe.stdout.trim();
 assert.equal(nodeVersion, `v${distribution.pins.nodeVersion}`);
-const initializeRequestId = 1;
-const initializeRequest = JSON.stringify({
-  jsonrpc: "2.0",
-  id: initializeRequestId,
-  method: "initialize",
-  params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "proprio-provider-pack-qualification", version: "1" } },
-}) + "\n";
-const startup = await runPiStartup({ executable: piNode, entrypoint: piEntrypoint, input: initializeRequest });
-assert.equal(startup.status, 0, `Pi ACP entrypoint did not start cleanly: ${startup.stderr || "no details"}`);
-parseInitializeResponse(startup.stdout, initializeRequestId);
-console.log(`Verified provider pack ${expectedRevision}; Pi ${pi.version} payload and ACP entrypoint passed.`);
+console.log(`Verified provider pack ${expectedRevision}; Pi ${pi.version} payload and provenance passed.`);

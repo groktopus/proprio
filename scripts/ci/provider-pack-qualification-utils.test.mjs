@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { assertNativeClosureDigest, contained, hashTree, nativeClosureDigest, parseInitializeResponse, resolveContainedDirectory, resolveContainedFile, resolveContainedPath, runPiStartup } from "./provider-pack-qualification-utils.mjs";
+import { assertNativeClosureDigest, assertRuntimeManifestMatches, contained, hashTree, nativeClosureDigest, parseInitializeResponse, resolveContainedDirectory, resolveContainedFile, resolveContainedPath, runPiStartup, runtimeManifestEntries } from "./provider-pack-qualification-utils.mjs";
 
 test("provider-pack qualification rejects payload and metadata symlinks outside the pack", async () => {
   const root = await mkdtemp(join(tmpdir(), "proprio-pack-links-"));
@@ -87,6 +87,19 @@ test("Pi startup escalates a SIGTERM-ignoring child to SIGKILL", { skip: process
   }
 });
 
+test("bundled Node version probe has the same hard deadline", { skip: process.platform !== "linux" }, async () => {
+  await assert.rejects(
+    () => runPiStartup({
+      executable: process.execPath,
+      args: ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);", "--", "--version"],
+      input: "",
+      timeoutMs: 100,
+      killGraceMs: 50,
+    }),
+    /startup exceeded its 100ms deadline/,
+  );
+});
+
 test("qualification rejects a symlinked runtime root", async () => {
   const root = await mkdtemp(join(tmpdir(), "proprio-pack-runtime-link-"));
   try {
@@ -128,4 +141,26 @@ test("ACP initialize qualification requires a matching valid response", () => {
   assert.throws(() => parseInitializeResponse(valid, 8), /request ID/);
   assert.throws(() => parseInitializeResponse(JSON.stringify({ jsonrpc: "2.0", id: 7, result: { protocolVersion: 2 } }), 7), /response is invalid/);
   assert.throws(() => parseInitializeResponse(JSON.stringify({ jsonrpc: "2.0", id: 7, error: { code: -1 } }), 7), /returned an error/);
+});
+
+test("runtime manifest qualification matches actual files and rejects drift", async () => {
+  const root = await mkdtemp(join(tmpdir(), "proprio-pack-manifest-"));
+  try {
+    const file = join(root, "node");
+    await writeFile(file, "native\n");
+    const expected = runtimeManifestEntries(root);
+    assert.deepEqual(assertRuntimeManifestMatches(root, expected), expected);
+    await writeFile(file, "tampered\n");
+    assert.throws(() => assertRuntimeManifestMatches(root, expected), /does not match the installed files/);
+    await writeFile(file, "native\n");
+    await unlink(file);
+    assert.throws(() => assertRuntimeManifestMatches(root, expected), /does not match the installed files/);
+    await writeFile(file, "native\n");
+    await writeFile(join(root, "unexpected"), "extra\n");
+    assert.throws(() => assertRuntimeManifestMatches(root, expected), /does not match the installed files/);
+    await unlink(join(root, "unexpected"));
+    assert.throws(() => assertRuntimeManifestMatches(root, [{ ...expected[0], sha256: `sha256:${"0".repeat(64)}` }]), /does not match the installed files/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

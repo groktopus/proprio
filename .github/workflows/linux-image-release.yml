@@ -125,6 +125,10 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Set up pinned Node for host qualification
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
       - name: Install and smoke test the candidate by digest
         id: smoke
         env:
@@ -143,11 +147,19 @@ jobs:
           test "$(docker image inspect "$reference" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" = "$GITHUB_SHA"
           docker run --rm --entrypoint npm "$reference" ls --global --depth=0 --json | node scripts/check-self-hosted-image-pins.mjs --installed
           if [[ "$BUILD_PROVIDER_PACK" == "true" ]]; then
-            docker run --rm --mount "type=bind,src=$PWD/scripts/ci/qualify-linux-image-provider-pack.mjs,dst=/tmp/qualify-linux-image-provider-pack.mjs,readonly" \
+            pack_root="$RUNNER_TEMP/provider-pack"
+            mkdir -p "$pack_root"
+            container_id="$(docker create --platform linux/amd64 "$reference")"
+            cleanup_provider_pack() { docker rm "$container_id" >/dev/null; }
+            trap cleanup_provider_pack EXIT
+            docker cp "$container_id:/opt/proprio-runner/provider-pack/." "$pack_root/"
+            node scripts/ci/qualify-linux-image-provider-pack.mjs "$GITHUB_SHA" packages/proprio-runner/acpx-profiles.json packages/proprio-runner/src/drivers/acpx/pi-closure-pins.ts "$pack_root"
+            docker rm "$container_id" >/dev/null
+            trap - EXIT
+            docker run --rm --network none \
+              --mount "type=bind,src=$PWD/scripts/ci/probe-linux-image-provider-pack-startup.mjs,dst=/tmp/probe-linux-image-provider-pack-startup.mjs,readonly" \
               --mount "type=bind,src=$PWD/scripts/ci/provider-pack-qualification-utils.mjs,dst=/tmp/provider-pack-qualification-utils.mjs,readonly" \
-              --mount "type=bind,src=$PWD/packages/proprio-runner/acpx-profiles.json,dst=/tmp/acpx-profiles.json,readonly" \
-              --mount "type=bind,src=$PWD/packages/proprio-runner/src/drivers/acpx/pi-closure-pins.ts,dst=/tmp/pi-closure-pins.ts,readonly" \
-              --entrypoint node "$reference" /tmp/qualify-linux-image-provider-pack.mjs "$GITHUB_SHA" /tmp/acpx-profiles.json /tmp/pi-closure-pins.ts
+              --entrypoint node "$reference" /tmp/probe-linux-image-provider-pack-startup.mjs
           fi
           scripts/compose-state-smoke.sh "$reference"
           printf 'digest=%s\n' "$CANDIDATE_DIGEST" >> "$GITHUB_OUTPUT"
