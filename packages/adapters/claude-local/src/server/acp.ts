@@ -762,7 +762,12 @@ export async function probeClaudeAcpSandboxLogin(input: {
   const env = input.env ?? Object.fromEntries(
     Object.entries(parseObject(input.config.env)).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
   );
-  const inheritedModelEnv = !targetIsRemote && !input.config.managedAiConnection ? process.env : {};
+  // Model selection is host configuration, independent of whether provider
+  // credentials are managed. Only inherit this one model value; managed
+  // connections must never inherit unrelated host credentials or routing.
+  const inheritedModelEnv = !targetIsRemote && isNonEmpty(process.env.ANTHROPIC_MODEL)
+    ? { ANTHROPIC_MODEL: process.env.ANTHROPIC_MODEL.trim() }
+    : {};
   const model = resolveClaudeModel(input.config.model, { ...inheritedModelEnv, ...env });
   if (model) env.ANTHROPIC_MODEL = model;
   const cwd = resolveAdapterExecutionTargetCwd(input.target, asString(input.config.cwd, ""), process.cwd());
@@ -941,7 +946,7 @@ export async function testClaudeAcpEnvironment(
     for (const [key, value] of Object.entries(envConfig)) {
       if (typeof value === "string") probeEnv[key] = value;
     }
-    if (considerHostEnv && isNonEmpty(process.env.ANTHROPIC_MODEL) && !isNonEmpty(probeEnv.ANTHROPIC_MODEL)) {
+    if (!targetIsRemote && isNonEmpty(process.env.ANTHROPIC_MODEL) && !isNonEmpty(probeEnv.ANTHROPIC_MODEL)) {
       probeEnv.ANTHROPIC_MODEL = process.env.ANTHROPIC_MODEL.trim();
     }
     if (isNonEmpty(hostApiKey) && !isNonEmpty(probeEnv.ANTHROPIC_API_KEY)) {

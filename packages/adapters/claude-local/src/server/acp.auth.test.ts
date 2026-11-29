@@ -517,6 +517,43 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
     expect(probeContext.config.env.ANTHROPIC_MODEL).toBe("host-configured-model");
   });
 
+  it("honors only the host model for a local managed API-key ACP probe", async () => {
+    process.env.ANTHROPIC_MODEL = "host-managed-model";
+    process.env.ANTHROPIC_API_KEY = "host-api-key-must-not-inherit";
+    process.env.CLAUDE_CODE_OAUTH_TOKEN = "host-oauth-must-not-inherit";
+    process.env.ANTHROPIC_AUTH_TOKEN = "host-auth-token-must-not-inherit";
+    probeResult.value = { exitCode: 0, signal: null, timedOut: false, summary: "hello" };
+
+    const result = await testClaudeAcpEnvironment({
+      companyId: "company-1",
+      adapterType: "claude_local",
+      config: {
+        engine: "acp",
+        managedAiConnection: { provider: "anthropic", method: "api_key" },
+        env: { ANTHROPIC_API_KEY: "selected-managed-key" },
+      },
+      executionTarget: null,
+      environmentName: null,
+    });
+
+    const probeContext = executeProbe.mock.calls[0]?.[0];
+    expect(probeContext.config).toMatchObject({
+      model: "host-managed-model",
+      env: {
+        ANTHROPIC_MODEL: "host-managed-model",
+        ANTHROPIC_API_KEY: "selected-managed-key",
+      },
+    });
+    expect(probeContext.config.env.ANTHROPIC_API_KEY).not.toBe("host-api-key-must-not-inherit");
+    expect(probeContext.config.env.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+    expect(probeContext.config.env.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
+    expect(result.checks).toContainEqual(expect.objectContaining({ code: "claude_hello_probe_passed" }));
+    expect(JSON.stringify(result.checks)).not.toContain("selected-managed-key");
+    expect(JSON.stringify(result.checks)).not.toContain("host-api-key-must-not-inherit");
+    expect(JSON.stringify(result.checks)).not.toContain("host-oauth-must-not-inherit");
+    expect(JSON.stringify(result.checks)).not.toContain("host-auth-token-must-not-inherit");
+  });
+
   it("runs the host login probe with the host ANTHROPIC_API_KEY on a local target", async () => {
     // A local ACP run inherits the host environment, so a host ANTHROPIC_API_KEY
     // authenticates the real run. The Test lane runs the login probe with the
