@@ -4,6 +4,7 @@ import test from "node:test";
 
 const workflow = readFileSync(new URL("../../.github/workflows/linux-image-release.yml", import.meta.url), "utf8");
 const qualification = readFileSync(new URL("./qualify-linux-image-provider-pack.mjs", import.meta.url), "utf8");
+const qualificationUtils = readFileSync(new URL("./provider-pack-qualification-utils.mjs", import.meta.url), "utf8");
 
 test("Linux image provider-pack qualification is opt-in and pins only the checked-out revision", () => {
   assert.match(workflow, /build_provider_pack:\n\s+description:.*#412[\s\S]*?type: boolean\n\s+default: false/);
@@ -14,11 +15,17 @@ test("Linux image provider-pack qualification is opt-in and pins only the checke
   assert.match(workflow, /src=\$PWD\/packages\/proprio-runner\/acpx-profiles\.json/);
   assert.match(workflow, /src=\$PWD\/packages\/proprio-runner\/src\/drivers\/acpx\/pi-closure-pins\.ts/);
   assert.match(qualification, /runnerSourceRevision, expectedRevision/);
-  assert.match(qualification, /hashTree\(piRoot\), pi\.sha256/);
+  assert.match(qualification, /hashTree\(piRoot, providerPackRoot\), pi\.sha256/);
   assert.match(qualification, /nativeClosureEntries\(piRuntimeRoot\)/);
   assert.match(qualification, /Installed native Pi closure differs from the checked-out pin/);
   assert.match(qualification, /realpathSync/);
-  assert.match(qualification, /path escapes the Pi payload root/);
+  assert.match(qualification, /Resolved Pi runtime root escapes the Pi payload root/);
+  assert.match(qualificationUtils, /provider-pack root/);
+  assert.match(qualification, /resolveContainedPath\(providerPackRoot, providerPackRoot, pi\.path/);
+  assert.match(qualification, /resolveContainedFile\(piRoot, piRoot, "pi-distribution\.json"/);
+  assert.match(qualification, /runPiStartup/);
+  assert.match(qualificationUtils, /child\.kill\("SIGKILL"\)/);
+  assert.match(qualificationUtils, /dangling symlink/);
   assert.match(qualification, /method: "initialize"/);
   assert.match(qualification, /message\?\.id === initializeRequestId/);
   assert.match(qualification, /initialize response is invalid/);

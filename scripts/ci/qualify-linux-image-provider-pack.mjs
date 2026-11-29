@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { execFileSync, spawnSync } from "node:child_process";
-import { lstatSync, readFileSync, readdirSync, readlinkSync, realpathSync } from "node:fs";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { execFileSync } from "node:child_process";
+import { lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { hashTree, contained, resolveContainedFile, resolveContainedPath, runPiStartup } from "./provider-pack-qualification-utils.mjs";
 
 const [expectedRevision, profilesPath, closurePinsPath] = process.argv.slice(2);
 assert.match(expectedRevision ?? "", /^[0-9a-f]{40}$/, "Expected the checked-out full Git SHA");
@@ -13,7 +14,10 @@ const linuxClosurePin = /"linux-x64"\s*:\s*"([0-9a-f]{64})"/.exec(closurePinsSou
 assert.match(linuxClosurePin ?? "", /^[0-9a-f]{64}$/, "Checked-out Pi Linux x64 closure pin is missing");
 
 const packRoot = "/opt/proprio-runner/provider-pack";
-const manifest = JSON.parse(readFileSync(join(packRoot, "provider-pack.json"), "utf8"));
+assert.ok(lstatSync(packRoot).isDirectory(), "Provider-pack root must be a real directory");
+const providerPackRoot = realpathSync(packRoot);
+const packManifestPath = resolveContainedFile(providerPackRoot, providerPackRoot, "provider-pack.json", "Provider-pack manifest");
+const manifest = JSON.parse(readFileSync(packManifestPath, "utf8"));
 const canonicalJson = value => Array.isArray(value) ? `[${value.map(canonicalJson).join(",")}]`
   : value && typeof value === "object" ? `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(",")}}`
   : JSON.stringify(value);
@@ -36,42 +40,6 @@ assert.deepEqual(pi, {
 });
 assert.match(pi.sha256, /^sha256:[0-9a-f]{64}$/);
 assert.deepEqual(manifest.payload.candidateProviders?.pi, pi, "Pi candidate provenance differs from the qualified Pi identity");
-
-function hashTree(root) {
-  const digest = createHash("sha256");
-  const visit = (directory, prefix = "") => {
-    for (const entry of readdirSync(directory, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-      const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
-      const absolute = join(directory, entry.name);
-      if (entry.isDirectory()) {
-        digest.update(`directory\0${relative}\n`);
-        visit(absolute, relative);
-      } else if (entry.isFile()) {
-        digest.update(`file\0${relative}\0sha256:${hash(readFileSync(absolute))}\n`);
-      } else if (entry.isSymbolicLink()) {
-        digest.update(`symlink\0${relative}\0${readlinkSync(absolute)}\n`);
-      } else {
-        throw new Error(`Unsupported Pi payload entry: ${relative}`);
-      }
-    }
-  };
-  visit(root);
-  return `sha256:${digest.digest("hex")}`;
-}
-
-function contained(root, path) {
-  const suffix = relative(root, path);
-  return suffix !== ".." && !suffix.startsWith(`..${sep}`) && !isAbsolute(suffix);
-}
-
-function resolveContainedFile(payloadRoot, runtimeRoot, path, label) {
-  const lexical = resolve(runtimeRoot, path);
-  assert.ok(contained(runtimeRoot, lexical), `${label} path escapes the Pi runtime root`);
-  const physical = realpathSync(lexical);
-  assert.ok(contained(payloadRoot, physical), `${label} path escapes the Pi payload root`);
-  assert.ok(lstatSync(physical).isFile(), `${label} is not a regular file`);
-  return physical;
-}
 
 function nativeClosureEntries(root) {
   const entries = [];
@@ -98,9 +66,10 @@ function nativeClosureEntries(root) {
   return entries;
 }
 
-const piRoot = join(packRoot, pi.path);
-assert.equal(hashTree(piRoot), pi.sha256, "Pi payload differs from the full provider-pack manifest");
-const distribution = JSON.parse(readFileSync(join(piRoot, "pi-distribution.json"), "utf8"));
+const piRoot = resolveContainedPath(providerPackRoot, providerPackRoot, pi.path, "Pi payload");
+assert.equal(hashTree(piRoot, providerPackRoot), pi.sha256, "Pi payload differs from the full provider-pack manifest");
+const distributionPath = resolveContainedFile(piRoot, piRoot, "pi-distribution.json", "Pi distribution metadata");
+const distribution = JSON.parse(readFileSync(distributionPath, "utf8"));
 assert.equal(distribution.schema, "proprio.pi-distribution.v1");
 assert.equal(distribution.target.platform, "linux");
 assert.equal(distribution.target.architecture, "x64");
@@ -121,7 +90,7 @@ assert.equal(distribution.manifestDigest, piManifestDigest, "Pi runtime manifest
 const piPayloadRoot = realpathSync(piRoot);
 const runtimeRootPath = resolve(piPayloadRoot, distribution.runtimeRoot);
 assert.ok(contained(piPayloadRoot, runtimeRootPath), "Pi runtime root escapes the Pi payload root");
-const piRuntimeRoot = realpathSync(runtimeRootPath);
+const piRuntimeRoot = resolveContainedPath(piPayloadRoot, piPayloadRoot, distribution.runtimeRoot, "Pi runtime root");
 assert.ok(contained(piPayloadRoot, piRuntimeRoot), "Resolved Pi runtime root escapes the Pi payload root");
 assert.ok(lstatSync(piRuntimeRoot).isDirectory(), "Pi runtime root is not a directory");
 const piNode = resolveContainedFile(piPayloadRoot, piRuntimeRoot, distribution.manifest.node, "Pi Node");
@@ -139,8 +108,8 @@ const initializeRequest = JSON.stringify({
   method: "initialize",
   params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "proprio-provider-pack-qualification", version: "1" } },
 }) + "\n";
-const startup = spawnSync(piNode, [piEntrypoint], { encoding: "utf8", timeout: 20_000, input: initializeRequest, stdio: ["pipe", "pipe", "pipe"] });
-assert.equal(startup.status, 0, `Pi ACP entrypoint did not start cleanly: ${startup.stderr || startup.error || "no details"}`);
+const startup = await runPiStartup({ executable: piNode, entrypoint: piEntrypoint, input: initializeRequest });
+assert.equal(startup.status, 0, `Pi ACP entrypoint did not start cleanly: ${startup.stderr || "no details"}`);
 const startupMessages = startup.stdout.split(/\r?\n/u).filter(Boolean).map(line => {
   try { return JSON.parse(line); } catch (error) { throw new Error(`Pi ACP emitted invalid JSON: ${line}`, { cause: error }); }
 });
