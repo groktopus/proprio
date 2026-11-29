@@ -42,6 +42,7 @@ import { githubDefaultOwnerApplies, githubDefaultOwnerArguments } from "./tool-a
 import { toolSourceTemplateKeySql } from "./tool-access/source-template-key.js";
 import { usesClientCredentials } from "./tool-access/oauth/client-credentials.js";
 import { boundedMcpToolName, mayBeBoundedMcpToolName } from "./mcp-tool-names.js";
+import { mergeDelegatedPolicyEvidence } from "./tool-access/delegated-policy-evidence.js";
 import { browserUseService } from "./browser-use.js";
 import { isBrowserUseConnection } from "./browser-use-client.js";
 import { COGNEE_STDIO_TEMPLATE, cogneeCloudUrl, callCogneeCloud } from "./cognee-connection.js";
@@ -1538,19 +1539,11 @@ export function createToolGatewayService(
     const chosen = !issuer.allowed && issuer.decision !== "require_approval" ? issuer
       : !target.allowed ? target : issuer.decision === "require_approval" ? issuer : target;
     if (input.consumeRateLimit) await policy.writeAudit(issuerInput, issuer);
-    const withRole = (decision: ToolAccessDecision, principalRole: "caller" | "target") => {
-      const snapshots = decision.policyExplanation?.explicitMatchedPolicies;
-      return Array.isArray(snapshots) ? snapshots.filter(isRecord).map(snapshot => ({ ...snapshot, principalRole })) : null;
-    };
-    const callerSnapshots = withRole(issuer, "caller");
-    const targetSnapshots = withRole(target, "target");
-    return { ...chosen, matchedPolicyIds: [...new Set([...issuer.matchedPolicyIds, ...target.matchedPolicyIds])], policyExplanation: {
+    const delegatedEvidence = mergeDelegatedPolicyEvidence(issuer, target);
+    return { ...chosen, matchedPolicyIds: delegatedEvidence.matchedPolicyIds, policyExplanation: {
       ...chosen.policyExplanation,
-      explicitMatchedPolicies: [...(callerSnapshots ?? []), ...(targetSnapshots ?? [])],
-      policyProvenanceCapture: {
-        caller: callerSnapshots ? "recorded" : "missing",
-        target: targetSnapshots ? "recorded" : "missing",
-      },
+      explicitMatchedPolicies: delegatedEvidence.explicitMatchedPolicies,
+      policyProvenanceCapture: delegatedEvidence.policyProvenanceCapture,
       consumedRateAdmissions: target.policyExplanation?.consumedRateAdmissions,
       delegatedCallerConsumedRateAdmissions: issuer.policyExplanation?.consumedRateAdmissions,
       delegatedGatewayIssuer: issuerId,
@@ -12885,20 +12878,11 @@ export function createToolGatewayService(
       const chosenDecision = callerDecision && !callerDecision.allowed && callerDecision.decision !== "require_approval" ? callerDecision
         : !targetDecision.allowed ? targetDecision
           : callerDecision?.decision === "require_approval" ? callerDecision : targetDecision;
-      const callerSnapshots = callerDecision?.policyExplanation?.explicitMatchedPolicies;
-      const targetSnapshots = targetDecision.policyExplanation?.explicitMatchedPolicies;
-      const accessDecision = { ...chosenDecision, policyExplanation: {
+      const delegatedEvidence = mergeDelegatedPolicyEvidence(callerDecision, targetDecision, callerDecisionInput !== null);
+      const accessDecision = { ...chosenDecision, matchedPolicyIds: delegatedEvidence.matchedPolicyIds, policyExplanation: {
         ...chosenDecision.policyExplanation,
-        explicitMatchedPolicies: [
-          ...(Array.isArray(callerSnapshots)
-            ? callerSnapshots.filter(isRecord).map(snapshot => ({ ...snapshot, principalRole: "caller" })) : []),
-          ...(Array.isArray(targetSnapshots)
-            ? targetSnapshots.filter(isRecord).map(snapshot => ({ ...snapshot, principalRole: "target" })) : []),
-        ],
-        policyProvenanceCapture: {
-          caller: !callerDecisionInput ? "not_applicable" : Array.isArray(callerSnapshots) ? "recorded" : "missing",
-          target: Array.isArray(targetSnapshots) ? "recorded" : "missing",
-        },
+        explicitMatchedPolicies: delegatedEvidence.explicitMatchedPolicies,
+        policyProvenanceCapture: delegatedEvidence.policyProvenanceCapture,
         consumedRateAdmissions: targetDecision.policyExplanation?.consumedRateAdmissions,
         delegatedCallerConsumedRateAdmissions: callerDecision?.policyExplanation?.consumedRateAdmissions,
       } };

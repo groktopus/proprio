@@ -1293,6 +1293,34 @@ describeEmbeddedPostgres("tool access policy service", () => {
     });
   });
 
+  it("does not record a rate-limit policy as enforced when a shared admission is reused", async () => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { connection } = await createTool(db, company.id);
+    await db.insert(principalPermissionGrants).values(sendEmailGrantRow(company, agent));
+    const [ratePolicy] = await db.insert(toolPolicies).values({
+      companyId: company.id,
+      name: "Shared send slot",
+      policyType: "rate_limit",
+      selectors: { toolName: "send_email" },
+      config: { limit: 1, windowSeconds: 60, keyBy: ["tool"] },
+    }).returning();
+    const input = {
+      companyId: company.id,
+      actor: { actorType: "agent" as const, actorId: agent.id, agentId: agent.id },
+      request: { connectionId: connection.id, toolName: "send_email" },
+      consumeRateLimit: true,
+    };
+    const service = toolAccessPolicyService(db);
+    const enforced = await service.decide(input, { capturePolicyProvenance: true });
+    const reused = await service.decide(input, { capturePolicyProvenance: true, sharedRateDecision: enforced });
+
+    expect(enforced.policyExplanation?.explicitMatchedPolicies).toEqual(expect.arrayContaining([
+      expect.objectContaining({ policyId: ratePolicy!.id, decisionReason: "rate_limit_enforced" }),
+    ]));
+    expect(reused.policyExplanation?.explicitMatchedPolicies).toEqual([]);
+  });
+
   it("atomically consumes the final rate-limit slot", async () => {
     const company = await createCompany(db);
     const agent = await createAgent(db, company.id);

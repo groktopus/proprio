@@ -1716,7 +1716,6 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     const matchingPolicies = policyMatch.matching;
     const explicitBlock = matchingPolicies.find(({ policy }) => policy.policyType === "block");
     for (const { policy, conditionEvaluation } of matchingPolicies) {
-      if (policy.policyType === "rate_limit") ratePoliciesEvaluated.add(policy.id);
       const policyExplanation = {
         policyId: policy.id,
         policyType: policy.policyType,
@@ -1757,6 +1756,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           continue;
         }
         const state = await enforceRateLimit(policy, ctx, input.consumeRateLimit === true);
+        if (state) ratePoliciesEvaluated.add(policy.id);
         if (state?.limited) {
           return policyDecision("rate_limited", "rate_limited", "Tool access rate limit exceeded.", [policy.id], { rateLimitState: state, redactionPlan: redaction.redactionPlan, policyExplanation });
         }
