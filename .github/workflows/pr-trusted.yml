@@ -14,10 +14,10 @@ jobs:
     if: github.repository == 'groktopus/proprio'
     runs-on: ubuntu-24.04
     steps:
-      - name: Check out the pull request head
+      - name: Check out the trusted pull request base
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.base.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Block untrusted lockfile edits
@@ -30,10 +30,11 @@ jobs:
           PROPRIO_CI_PR_NUMBER: ${{ github.event.pull_request.number }}
           PROPRIO_CI_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           PROPRIO_CI_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           git fetch --no-tags origin "$BASE_SHA" "$HEAD_SHA"
-          [[ "$(git rev-parse HEAD)" == "$HEAD_SHA" ]]
+          [[ "$(git rev-parse HEAD)" == "$BASE_SHA" ]]
           [[ "$(git rev-parse "$BASE_SHA^{commit}")" == "$BASE_SHA" ]]
           [[ "$(git rev-parse "$HEAD_SHA^{commit}")" == "$HEAD_SHA" ]]
           policy="$RUNNER_TEMP/lockfile-trust.mjs"

@@ -14,7 +14,8 @@ test('trusted PR policy supplies every lockfile-trust input from the pull reques
 });
 
 test('refresh is main-scoped, authenticates its push, and pins the app action', () => {
-  assert.match(refresh, /^permissions:\n  actions: read$/m);
+  assert.match(refresh, /^permissions:\n  actions: read\n  contents: read\n  pull-requests: read$/m);
+  assert.doesNotMatch(refresh, /contents: write|pull-requests: write/);
   assert.match(refresh, /DEFAULT_BRANCH: main/);
   assert.match(refresh, /--branch main --status success/);
   assert.match(refresh, /GH_TOKEN: \$\{\{ github\.token \}\}/);
@@ -23,16 +24,23 @@ test('refresh is main-scoped, authenticates its push, and pins the app action', 
   assert.match(refresh, /git config user\.name "github-actions\[bot\]"/);
   assert.match(refresh, /actions\/create-github-app-token@[0-9a-f]{40}/);
   assert.match(refresh, /git push --force origin "HEAD:refs\/heads\/\$BRANCH"/);
+  assert.match(refresh, /gh pr list --repo "\$REPOSITORY" --head "\$BRANCH" --base "\$DEFAULT_BRANCH"/);
+  assert.match(refresh, /\.headRepository\.nameWithOwner == \$repository/);
+  assert.match(refresh, /\.headRepositoryOwner\.login == \$owner/);
   assert.doesNotMatch(refresh, /--branch master/);
 });
 
 test('trusted policy diffs the exact event head against the exact event base', () => {
-  assert.match(policy, /ref: \$\{\{ github\.event\.pull_request\.head\.sha \}\}/);
+  assert.match(policy, /ref: \$\{\{ github\.event\.pull_request\.base\.sha \}\}/);
+  assert.doesNotMatch(policy, /ref: \$\{\{ github\.event\.pull_request\.head\.sha \}\}/);
   assert.match(policy, /fetch-depth: 0/);
   assert.match(policy, /git fetch --no-tags origin "\$BASE_SHA" "\$HEAD_SHA"/);
-  assert.match(policy, /\[\[ "\$\(git rev-parse HEAD\)" == "\$HEAD_SHA" \]\]/);
+  assert.match(policy, /\[\[ "\$\(git rev-parse HEAD\)" == "\$BASE_SHA" \]\]/);
   assert.match(policy, /\[\[ "\$\(git rev-parse "\$BASE_SHA\^\{commit\}"\)" == "\$BASE_SHA" \]\]/);
   assert.match(policy, /git show "\$BASE_SHA:\.github\/scripts\/lockfile-trust\.mjs"/);
+  assert.match(policy, /GH_TOKEN: \$\{\{ github\.token \}\}/);
+  assert.match(policy, /git rev-parse "\$HEAD_SHA\^\{commit\}"/);
+  assert.doesNotMatch(policy, /git checkout .*HEAD_SHA/);
   assert.doesNotMatch(policy, /merge_commit_sha \|\| github\.sha/);
 });
 

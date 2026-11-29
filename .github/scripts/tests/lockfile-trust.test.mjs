@@ -271,6 +271,9 @@ test('workflows run the trust policy from trusted code and pass the verified has
   assert.match(pr, /git show "\$BASE_SHA:\.github\/scripts\/lockfile-trust\.mjs" > "\$policy"/);
   assert.match(pr, /BASE_SHA="\$BASE_SHA" node "\$policy" pr/);
   assert.match(pr, /git fetch --no-tags origin "\$BASE_SHA" "\$HEAD_SHA"/);
+  assert.match(pr, /GH_TOKEN: \$\{\{ github\.token \}\}/);
+  assert.match(pr, /ref: \$\{\{ github\.event\.pull_request\.base\.sha \}\}/);
+  assert.doesNotMatch(pr, /ref: \$\{\{ github\.event\.pull_request\.head\.sha \}\}/);
   assert.match(pr, /PROPRIO_CI_PR_AUTHOR: \$\{\{ github\.event\.pull_request\.user\.login \}\}/);
   assert.doesNotMatch(pr, /github\.head_ref != 'chore\/refresh-lockfile'/);
 
@@ -295,7 +298,7 @@ function runPolicyStep({ staleBase, githubSha, headSha, author, headRef, root })
   } else {
     git('remote', 'add', 'origin', root);
   }
-  git('checkout', '-q', headSha);
+  git('checkout', '-q', staleBase);
   const output = path.join(root, '.output');
   writeFileSync(output, '');
   const runnerTemp = path.join(mkdtempSync(path.join(tmpdir(), 'policy-runner-')), 'temp');
