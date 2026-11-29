@@ -474,6 +474,7 @@ describePostgres("agent action audit routes", () => {
       expect((await readCheckpoint()).cursor).toBe(cursorBeforeCrash);
       const firstArchive = await readArchive();
       const firstMembership = firstArchive.memberships[created.body.exportId]!;
+      const archivePayloadsBeforeReplay = structuredClone(firstArchive.events);
       expect(firstMembership).toHaveLength(400);
       expect(new Set(firstMembership).size).toBe(400);
       expect(Object.keys(firstArchive.events)).toHaveLength(400);
@@ -481,8 +482,12 @@ describePostgres("agent action audit routes", () => {
 
       // A restarted collector reads the saved page-one cursor and replays page two.
       const replay = await collectNextPage();
-      expect(replay.events.map(event => event.id).sort()).toEqual(archivedPageBeforeCrash!.map(event => event.id).sort());
+      const eventsByKey = (events: ArchivedEvent[]) => Object.fromEntries(
+        events.map(event => [`${event.source}:${event.id}`, event]),
+      );
+      expect(eventsByKey(replay.events)).toEqual(eventsByKey(archivedPageBeforeCrash!));
       const afterReplay = await readArchive();
+      expect(afterReplay.events).toEqual(archivePayloadsBeforeReplay);
       expect(afterReplay.memberships[created.body.exportId]).toHaveLength(400);
       expect(new Set(afterReplay.memberships[created.body.exportId]).size).toBe(400);
       expect(Object.keys(afterReplay.events)).toHaveLength(400);
