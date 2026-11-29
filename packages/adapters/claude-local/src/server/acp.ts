@@ -794,7 +794,7 @@ export async function probeClaudeAcpSandboxLogin(input: {
     return [buildAcpLoginProbeUnavailableCheck("The Claude ACP inference probe timed out.", targetIsSandbox)];
   }
   if (result.errorCode === CLAUDE_AUTH_REQUIRED_ERROR_CODE || result.errorCode === ACPX_AUTH_REQUIRED_ERROR_CODE) {
-    return buildAcpAuthMissingChecks({ targetIsSandbox });
+    return buildAcpAuthMissingChecks({ targetIsSandbox, loginUrl: null });
   }
   if (result.exitCode === 0 && /\bhello\b/i.test(result.summary ?? "")) {
     return [{ code: "claude_hello_probe_passed", level: "info", message: "Claude ACP inference probe succeeded." }];
