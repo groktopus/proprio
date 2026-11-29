@@ -15,6 +15,13 @@ test("Linux image provider-pack qualification is opt-in and pins only the checke
   assert.match(workflow, /src=\$PWD\/packages\/proprio-runner\/src\/drivers\/acpx\/pi-closure-pins\.ts/);
   assert.match(qualification, /runnerSourceRevision, expectedRevision/);
   assert.match(qualification, /hashTree\(piRoot\), pi\.sha256/);
+  assert.match(qualification, /nativeClosureEntries\(piRuntimeRoot\)/);
+  assert.match(qualification, /Installed native Pi closure differs from the checked-out pin/);
+  assert.match(qualification, /realpathSync/);
+  assert.match(qualification, /path escapes the Pi payload root/);
+  assert.match(qualification, /method: "initialize"/);
+  assert.match(qualification, /message\?\.id === initializeRequestId/);
+  assert.match(qualification, /initialize response is invalid/);
   assert.match(qualification, /candidateProviders\?\.pi, pi/);
   assert.match(qualification, /profiles\.profiles\.pi\.commandDigest/);
   assert.match(qualification, /linuxClosurePin/);
