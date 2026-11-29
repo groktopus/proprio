@@ -96,6 +96,7 @@ import {
   removeMaintainerOnlySkillSymlinks,
   removeUnselectedProprioSkillSymlinks,
   PROPRIO_FEEDBACK_SKILL_KEYS,
+  AGENT_IDENTITY_ENV_KEYS,
   rewriteWorkspaceCwdEnvVarsForExecution,
   shapeProprioWorkspaceEnvForExecution,
   type ProprioSkillEntry,
@@ -2599,7 +2600,7 @@ async function buildRuntime(input: {
           inheritHostEnvironment: !useRemoteProcessSession,
         }).env;
         return input.deps.skipProprioCallbackBridgeForRemoteProcessSession
-          ? removeProprioCallbackEnvironment(launchEnv)
+          ? removeProprioControlPlaneEnvironment(launchEnv)
           : launchEnv;
       },
       onProprioBridgeLog: () =>
@@ -2943,14 +2944,22 @@ function resolveRuntimeEnv(
   return finalEnv;
 }
 
-function removeProprioCallbackEnvironment(env: Record<string, string>): Record<string, string> {
+// A remote process-session launch without the callback bridge must not inherit
+// server control-plane credentials or callback routing. PROPRIO_RUNTIME_API_URL
+// is the server-side alias used only to derive PROPRIO_API_URL, so it is also
+// stale in this no-callback path; provider credentials and task/workspace env
+// remain available for inference.
+function removeProprioControlPlaneEnvironment(env: Record<string, string>): Record<string, string> {
   return Object.fromEntries(
-    Object.entries(env).filter(([key]) =>
-      key !== "PROPRIO_API_URL" &&
-      key !== "PROPRIO_API_KEY" &&
-      key !== "PROPRIO_API_BRIDGE_MODE" &&
-      !key.startsWith("PROPRIO_BRIDGE_"),
-    ),
+    Object.entries(env).filter(([key]) => {
+      const normalizedKey = key.toUpperCase();
+      return normalizedKey !== "PROPRIO_API_URL" &&
+        normalizedKey !== "PROPRIO_RUNTIME_API_URL" &&
+        normalizedKey !== "PROPRIO_API_KEY" &&
+        normalizedKey !== "PROPRIO_API_BRIDGE_MODE" &&
+        !normalizedKey.startsWith("PROPRIO_BRIDGE_") &&
+        !AGENT_IDENTITY_ENV_KEYS.includes(normalizedKey);
+    }),
   );
 }
 

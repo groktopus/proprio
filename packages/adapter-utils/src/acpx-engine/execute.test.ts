@@ -51,7 +51,11 @@ import {
   ACPX_STALLED_TOOL_TIMEOUT_MS,
 } from "./constants.js";
 import { sessionCodec } from "./session-codec.js";
-import { resolveProprioInstanceRootForAdapter, runChildProcess } from "../server-utils.js";
+import {
+  AGENT_IDENTITY_ENV_KEYS,
+  resolveProprioInstanceRootForAdapter,
+  runChildProcess,
+} from "../server-utils.js";
 import { createPromptContextFixture } from "../test-fixtures/prompt-context.js";
 import { setExpensiveWorkspaceGitExecutor } from "../git-workspace-sync.js";
 import { createWorkspaceRestoreTeardown } from "../workspace-restore-teardown.js";
@@ -4361,10 +4365,16 @@ describe("ACPX engine remote sandbox staging seam (PR 1: workspace + cwd)", () =
           OPENAI_API_KEY: "provider-inference-key",
           PROPRIO_API_BRIDGE_MODE: "stale-bridge-mode",
           PROPRIO_BRIDGE_TOKEN: "stale-bridge-token",
+          PROPRIO_RUNTIME_API_URL: "stale-runtime-url",
         },
       },
       {
         authToken: "real-run-jwt",
+        agentIdentity: {
+          keyId: "identity-key-id",
+          publicKeyPem: "identity-public-key",
+          privateKeyPem: "identity-private-key",
+        },
         executionTarget,
         skipProprioCallbackBridgeForRemoteProcessSession: true,
       },
@@ -4379,6 +4389,10 @@ describe("ACPX engine remote sandbox staging seam (PR 1: workspace + cwd)", () =
     expect(launchEnv?.PROPRIO_API_KEY).toBeUndefined();
     expect(launchEnv?.PROPRIO_API_BRIDGE_MODE).toBeUndefined();
     expect(launchEnv?.PROPRIO_BRIDGE_TOKEN).toBeUndefined();
+    expect(launchEnv?.PROPRIO_RUNTIME_API_URL).toBeUndefined();
+    for (const key of AGENT_IDENTITY_ENV_KEYS) {
+      expect(launchEnv?.[key]).toBeUndefined();
+    }
   });
 
   it("publishes referenced-project workspace hints repointed at their staged sandbox directories", async () => {
