@@ -45,6 +45,10 @@ test("Linux image provider-pack qualification is opt-in and pins only the checke
   assert.match(trustedExecution, /--read-only --cap-drop ALL --security-opt no-new-privileges/);
   assert.match(trustedExecution, /timeout --signal=TERM --kill-after=10s 90s docker start --attach "\$probe_container_id"/);
   assert.match(trustedExecution, /docker rm -f "\$probe_container_id"/);
+  assert.match(trustedExecution, /docker create --platform linux\/amd64 --network none[\s\S]*?--entrypoint npm "\$reference" ls --global --depth=0 --json/);
+  assert.match(trustedExecution, /timeout --signal=TERM --kill-after=10s 90s docker start --attach "\$npm_container_id" \| node scripts\/check-self-hosted-image-pins\.mjs --installed/);
+  assert.match(trustedExecution, /cleanup_npm_container\(\)[\s\S]*?docker rm -f "\$npm_container_id"/);
+  assert.doesNotMatch(trustedExecution, /docker run --rm --entrypoint npm/);
   assert.match(trustedExecution, /probe-linux-image-provider-pack-startup\.mjs/);
   assert.match(qualification, /from "\.\/provider-pack-qualification-utils\.mjs"/);
   assert.match(qualification, /runnerSourceRevision, expectedRevision/);

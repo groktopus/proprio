@@ -166,7 +166,23 @@ jobs:
           cd trusted-source
           [[ "$CANDIDATE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
           reference="$IMAGE@$CANDIDATE_DIGEST"
-          docker run --rm --entrypoint npm "$reference" ls --global --depth=0 --json | node scripts/check-self-hosted-image-pins.mjs --installed
+          npm_container_id=""
+          cleanup_npm_container() {
+            if [[ -n "$npm_container_id" ]]; then
+              docker rm -f "$npm_container_id" >/dev/null 2>&1 || true
+            fi
+          }
+          trap cleanup_npm_container EXIT
+          npm_container_id="$(docker create --platform linux/amd64 --network none \
+            --cpus 1 --memory 512m --pids-limit 128 \
+            --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+            --user 65532:65532 --env HOME=/tmp --env npm_config_cache=/tmp/npm-cache \
+            --entrypoint npm "$reference" ls --global --depth=0 --json)"
+          timeout --signal=TERM --kill-after=10s 90s docker start --attach "$npm_container_id" | node scripts/check-self-hosted-image-pins.mjs --installed
+          docker rm "$npm_container_id" >/dev/null
+          npm_container_id=""
+          trap - EXIT
           if [[ "$BUILD_PROVIDER_PACK" == "true" ]]; then
             pack_root="$RUNNER_TEMP/provider-pack"
             mkdir -p "$pack_root"
