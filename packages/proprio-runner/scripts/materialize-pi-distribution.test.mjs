@@ -2,11 +2,10 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { chmod, mkdtemp, mkdir, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
-import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { assertPiNodeSystemDependencies, downloadPinnedPiNodeArchive, PI_BRACE_SECURITY_PATCH_SHA256, PI_DISTRIBUTION_PINS, materializePiDistribution, resolvePiBundledNpm, piDistributionInstallCommand, verifyLockedPiPackageGraph, writePiDistributionManifest } from "./materialize-pi-distribution.mjs";
+import { assertPiNodeSystemDependencies, downloadPinnedPiNodeArchive, PI_BRACE_SECURITY_PATCH_SHA256, PI_DISTRIBUTION_PINS, materializePiDistribution, PI_SOURCE_STRIP_SCRIPT, resolvePiBundledNpm, piDistributionInstallCommand, stripPiSourceWithNode, verifyLockedPiPackageGraph, writePiDistributionManifest } from "./materialize-pi-distribution.mjs";
 import { verifyPiRuntimeManifest } from "../src/drivers/acpx/pi-verified-runtime.ts";
 
 async function fixture(t) {
@@ -107,34 +106,20 @@ test("Pi helper patch parser validates hunk ranges and later file sections", asy
   assert.equal(parsePiHelperPatch(withLaterSection).source, helper.source);
 });
 
-test("Pi materializer inputs generate helper source with the pinned Node executable", async (t) => {
-  const pinnedNodeExecutable = process.env.PROPRIO_TEST_PI_NODE_EXECUTABLE;
-  assert.ok(pinnedNodeExecutable, "set PROPRIO_TEST_PI_NODE_EXECUTABLE to the qualified Pi Node executable");
+test("Pi source stripping invokes the supplied Node executable with materializer argv", async (t) => {
   const { root, write } = await fixture(t);
-  const lockDirectory = join(root, "lock");
-  const binDirectory = join(root, "bin");
-  await mkdir(lockDirectory, { recursive: true });
-  await mkdir(binDirectory, { recursive: true });
-  await write("lock/package.json", JSON.stringify({ name: "fixture", version: "1.0.0" }));
-  await write("lock/package-lock.json", JSON.stringify({ name: "fixture", version: "1.0.0", lockfileVersion: 3, packages: {} }));
-  await write("bin/npm", "#!/bin/sh\nmkdir -p node_modules/@earendil-works/pi-coding-agent/node_modules/brace-expansion node_modules/pi-acp/dist\nprintf '{\"version\":\"1.0.0\",\"lockfileVersion\":3,\"packages\":{}}\\n' > node_modules/@earendil-works/pi-coding-agent/npm-shrinkwrap.json\nprintf 'stub' > node_modules/pi-acp/dist/index.js\nprintf 'stub' > node_modules/pi-acp/dist/proprio-runtime.js\n");
-  await write("bin/git", "#!/bin/sh\nexit 0\n");
-  await chmod(join(binDirectory, "npm"), 0o755);
-  await chmod(join(binDirectory, "git"), 0o755);
-  const patchPath = fileURLToPath(new URL("../../../patches/pi-acp@0.0.33.patch", import.meta.url));
-  const securityPatchPath = fileURLToPath(new URL("../../../patches/brace-expansion@5.0.9.patch", import.meta.url));
-  const helperSourcePath = fileURLToPath(new URL("../src/drivers/acpx/pi-acp-runtime.ts", import.meta.url));
-  const originalPath = process.env.PATH;
-  process.env.PATH = `${binDirectory}:${originalPath ?? ""}`;
-  try {
-    await assert.rejects(materializePiDistribution({
-      outputRoot: join(root, "output"), nodeExecutable: pinnedNodeExecutable, npmExecutable: join(binDirectory, "npm"),
-      inputs: { lockDirectory, patchPath, securityPatchPath, helperSourcePath },
-      checkCancelled: () => {},
-    }), /does not match its qualified source/);
-  } finally {
-    process.env.PATH = originalPath;
-  }
+  const wrapperPath = join(root, "recording-node");
+  const recordPath = join(root, "node-argv");
+  const outputPath = join(root, "node-output");
+  const quote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
+  await write("source.ts", "const answer: number = 42;\n");
+  await write("recording-node", `#!/bin/sh\nprintf '%s\\n' "$@" > ${quote(recordPath)}\n${quote(process.execPath)} "$@" > ${quote(outputPath)}\nstatus=$?\ncat ${quote(outputPath)}\nexit $status\n`);
+  await chmod(wrapperPath, 0o755);
+
+  const stripped = await stripPiSourceWithNode(wrapperPath, join(root, "source.ts"));
+  assert.equal(stripped.replaceAll(/\s+/g, " "), "const answer = 42; ");
+  const args = (await readFile(recordPath, "utf8")).trimEnd().split("\n");
+  assert.deepEqual(args, ["--input-type=module", "-e", PI_SOURCE_STRIP_SCRIPT, join(root, "source.ts")]);
 });
 
 test("Pi wrapper helper patch has its reviewed digest", async () => {

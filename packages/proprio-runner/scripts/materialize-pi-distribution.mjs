@@ -13,6 +13,7 @@ import acpxProfiles from "../acpx-profiles.json" with { type: "json" };
 import { inventoryPiRuntimeFiles, verifyPiRuntimeManifest } from "../src/drivers/acpx/pi-verified-runtime.ts";
 
 const run = promisify(execFile);
+export const PI_SOURCE_STRIP_SCRIPT = 'import {readFileSync} from "node:fs"; import {stripTypeScriptTypes} from "node:module"; process.stdout.write(stripTypeScriptTypes(readFileSync(process.argv[1],"utf8")));';
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const workspaceRoot = resolve(packageRoot, "../..");
 const lockDirectory = join(packageRoot, "scripts/pi-distribution");
@@ -28,6 +29,13 @@ export const PI_DISTRIBUTION_PINS = Object.freeze({
   patchSha256: "2e42a0f95352839633b706aea47cb250aa063a2e6723d71d229729896a8b930d",
 });
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
+
+/** Strip a TypeScript source file with the exact Node command used for Pi. */
+export async function stripPiSourceWithNode(nodeExecutable, sourcePath, runExecutable = run) {
+  return (await runExecutable(nodeExecutable, ["--input-type=module", "-e", PI_SOURCE_STRIP_SCRIPT, sourcePath], {
+    env: {}, timeout: buildNodeStartupTimeout(), maxBuffer: 4 * 1024 * 1024,
+  })).stdout;
+}
 
 /** Install the published Pi graph; then apply the one pinned security correction. */
 export function piDistributionInstallCommand() {
@@ -253,7 +261,7 @@ export async function materializePiDistribution({ outputRoot, nodeExecutable, np
     // Installed CLI users may run another supported Node patch. Generate the
     // exact pinned closure with its verified Node, not the host's TS stripper.
     const stripPinnedSource = async (path, source) => inputs
-      ? (await runOwned(node, ["--input-type=module", "-e", 'import {readFileSync} from "node:fs"; import {stripTypeScriptTypes} from "node:module"; process.stdout.write(stripTypeScriptTypes(readFileSync(process.argv[1],"utf8")));', path], { env: {}, timeout: buildNodeStartupTimeout(), maxBuffer: 4 * 1024 * 1024 })).stdout
+      ? await stripPiSourceWithNode(node, path, runOwned)
       : stripTypeScriptTypes(source);
     const stripped = (await stripPinnedSource(helperSourcePath, helperSource)).split("\n").map((line) => line.trimEnd()).join("\n");
     if (hash(wrapperBytes) !== PI_DISTRIBUTION_PINS.wrapperSha256 || hash(helperBytes) !== PI_DISTRIBUTION_PINS.helperSha256 || helperBytes.toString("utf8") !== stripped) throw new Error("Pi wrapper patch does not match its qualified source");
