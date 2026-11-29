@@ -319,7 +319,7 @@ Python, and Rust selected. Completed PR analyses confirmed that scanning ran.
 
 The `main` ruleset required the `smoke` check and zero approvals. It did not
 require Code Owner approval. `.github/CODEOWNERS` names `@magnus919` as the sole
-repository-wide owner. Ownership does not add an approval requirement by itself.
+owner for `.github/**`. Ownership does not add an approval requirement by itself.
 
 Repository settings can change independently of this checkout. Verify them
 before relying on this dated snapshot. Optional automated review follows
