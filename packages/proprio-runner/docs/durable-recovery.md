@@ -392,6 +392,12 @@ digest, and refuse the rest. A profile identity does not establish hosted
 harness qualification. [`rules/acpx-profile-identity.mdc`](../../../rules/acpx-profile-identity.mdc)
 summarizes these practices for contributors.
 
+The Pi closure refresh from `sha256:d22aeb0b…` to
+`sha256:e799aaf7…` keeps profile version 37. Recovery refuses a saved session
+with the earlier digest as `provider_state_incompatible` and preserves its
+saved provider state for inspection. Start a new run after this upgrade; do not
+retry the old session under the new Pi closure.
+
 Qualified ACPX native executables use Runner's persistent digest cache. The cache
 stores a computed SHA-256 digest under a key made from device, inode, size,
 nanosecond modification time, and nanosecond change time. Each check compares
