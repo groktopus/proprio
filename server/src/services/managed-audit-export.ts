@@ -93,21 +93,43 @@ async function runExportTransaction<T>(
   { companyId, signal }: ExportScope,
   work: (tx: DbTransaction) => Promise<T>,
   transactionOptions: typeof repeatableRead | typeof serializable = repeatableRead,
+  lockCompanyQuota = false,
 ): Promise<T> {
   await acquireExport(companyId, signal);
   try {
     signal?.throwIfAborted();
     // Keep full snapshot validation off the ordinary request pool and retain
     // admission until the dedicated connection has settled or closed.
-    return await withDedicatedDbConnection(db, dedicated => dedicated.transaction(async tx => {
-      await tx.execute(sql`select set_config('statement_timeout',
+    return await withDedicatedDbConnection(db, async dedicated => {
+      const applyStatementTimeout = (tx: DbTransaction) => tx.execute(sql`select set_config('statement_timeout',
         least(${EXPORT_STATEMENT_TIMEOUT_MS}, coalesce(nullif(setting::integer, 0), ${EXPORT_STATEMENT_TIMEOUT_MS}))::text,
         true) from pg_settings where name = 'statement_timeout'`);
-      return work(tx);
-    }, transactionOptions), { rejectWhenBudgetExhausted: true, deadlineMs: EXPORT_CONNECTION_DEADLINE_MS });
+      const run = () => dedicated.transaction(async tx => {
+        await applyStatementTimeout(tx);
+        return work(tx);
+      }, transactionOptions);
+      if (!lockCompanyQuota) return run();
+
+      // Acquire the company admission lock before beginning SERIALIZABLE.
+      // A session-level lock does not establish an MVCC snapshot while it
+      // waits, so the transaction sees the committed quota state after the
+      // previous writer releases the lock.
+      await dedicated.execute(sql`select pg_advisory_lock(hashtextextended(${companyId}, 0))`);
+      try {
+        return await run();
+      } finally {
+        // A deadline can end the dedicated session. In that case PostgreSQL
+        // releases the session lock as part of disconnect cleanup.
+        try {
+          await dedicated.execute(sql`select pg_advisory_unlock(hashtextextended(${companyId}, 0))`);
+        } catch {
+          // Preserve the transaction/deadline failure.
+        }
+      }
+    }, { rejectWhenBudgetExhausted: true, deadlineMs: EXPORT_CONNECTION_DEADLINE_MS });
   } catch (error) {
     if (error instanceof DbConnectionBudgetExhaustedError || error instanceof DbConnectionDeadlineExceededError
-      || ["57014", "53300"].includes(postgresErrorCode(error) ?? "") || isTransientLockContention(error)) {
+      || ["40001", "57014", "53300"].includes(postgresErrorCode(error) ?? "") || isTransientLockContention(error)) {
       throw new ManagedAuditExportUnavailableError();
     }
     throw error;
@@ -223,8 +245,8 @@ async function lockExportCompany(tx: DbTransaction, companyId: string) {
 }
 
 async function removeExpiredSnapshotMarkers(tx: DbTransaction, companyId: string, now: Date) {
-  const ordinals = [asc(managedAuditExports.expiresAt), asc(managedAuditExports.id)] as const;
   const markerCutoff = new Date(now.getTime() - EXPIRED_SNAPSHOT_MARKER_TTL_MS);
+  const ordinals = [asc(managedAuditExports.expiresAt), asc(managedAuditExports.id)] as const;
   const pastMarkerRetention = tx.select({ id: managedAuditExports.id }).from(managedAuditExports)
     .where(and(eq(managedAuditExports.companyId, companyId), lte(managedAuditExports.expiresAt, markerCutoff)))
     .orderBy(...ordinals)
@@ -302,8 +324,6 @@ export async function createManagedAuditExport(
       throw conflict("The requested window starts before configured capture coverage", { reasonCode: "unsupported_interval" });
     }
     const now = new Date();
-    // Serializable isolation makes this quota check and the insert one
-    // ordered operation even when separate API replicas create snapshots.
     const active = and(
       eq(managedAuditExports.companyId, scope.companyId),
       eq(managedAuditExports.sourceEpoch, scope.sourceEpoch),
@@ -326,7 +346,8 @@ export async function createManagedAuditExport(
     await retireSupersededSnapshots(tx, scope, now, userId);
     // Marker deletions and membership clears share one per-create budget.
     // Select only the scalar terminal marker, never the UUID array itself.
-    await releaseTerminalMemberships(tx, scope.companyId, now, MAX_SNAPSHOT_MEMBERSHIPS_RELEASED_PER_CREATE - removedMarkers);
+    await releaseTerminalMemberships(tx, scope.companyId, now,
+      MAX_SNAPSHOT_MEMBERSHIPS_RELEASED_PER_CREATE - removedMarkers);
     await assertSourceBindingsAvailable(tx, scope, window);
     const visible = await visibleEvents(tx, scope);
     const rows = await tx.select({ id: managedAuditEvents.id }).from(managedAuditEvents)
@@ -362,7 +383,7 @@ export async function createManagedAuditExport(
       details: { exportId: saved.id, source: "tool_gateway" },
     }, publications);
     return saved;
-  }, serializable);
+  }, serializable, true);
   for (const publication of publications) publishActivity(publication);
   return exportReceipt(snapshot);
 }
@@ -394,7 +415,12 @@ export async function readManagedAuditExportPage(
 ) {
   const page = await runExportTransaction(db, scope, async tx => {
     const userId = await assertCurrentAuditAuthority(tx, scope);
-    await lockExportCompany(tx, scope.companyId);
+    // Read the company before locking the snapshot. Split-role runtime users
+    // have SELECT on companies but intentionally do not have UPDATE, which is
+    // required by PostgreSQL for a row-locking clause on this table.
+    const [company] = await tx.select({ present: sql<number>`1` }).from(companies)
+      .where(eq(companies.id, scope.companyId));
+    if (!company) throw notFound("Managed audit export is unavailable", { reasonCode: "snapshot_missing" });
     const ownedSnapshot = and(
       eq(managedAuditExports.id, exportId),
       eq(managedAuditExports.companyId, scope.companyId),

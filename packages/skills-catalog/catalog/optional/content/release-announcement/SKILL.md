@@ -17,6 +17,10 @@ tags:
 
 Write the channel-appropriate announcement for a release without churn. Different surfaces need different shapes: a changelog entry is not a blog post is not a social card. The bar is: a reader of the chosen surface can decide in under 30 seconds whether this release affects them, and if so what to do.
 
+For a Proprio source prerelease, use the reviewed public Markdown for the
+announcement and the version's GitHub Release URL for the public link. The
+calendar-versioned Cases example below applies to historical stable content.
+
 ## When to use
 
 - A version, feature, or fix is shipping and needs writeup for at least one surface.

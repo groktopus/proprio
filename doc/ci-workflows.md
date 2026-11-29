@@ -66,6 +66,45 @@ see [PR #257](https://github.com/groktopus/proprio/pull/257) at
 and [required check](https://github.com/groktopus/proprio/actions/runs/45323253671/job/138220078291).
 Both examples ran on GitHub-hosted `ubuntu-24.04` runners.
 
+### Merge queue pilot
+
+On `merge_group` for `main`, Stability smoke checks out the exact candidate
+and reports the same required `smoke` check. It finds the common ancestor of
+the candidate and the protected target branch. The routing policy comes from
+that ancestor, and both qualification routes compare it with the candidate.
+A rebuilt candidate has its own SHA and check result. PR runs continue to test
+the exact PR head.
+
+After this workflow lands, the maintainer can test queue enforcement on a
+disposable target that includes the updated routers, the same `smoke`
+requirement, and workflow filters for that target. Use a passing change, two
+changes that pass individually but fail together, and a replacement candidate
+after removing a predecessor. Verify that `smoke` reports on the exact
+candidate and that the replacement gets its own result.
+
+Before enabling the `main` queue for this public repository, enforce review
+of workflow changes at admission. Confirm that credentials used by privileged
+workflows are in protected environments that exclude queue refs. Queued
+candidates run workflows in the base repository, where fork PR workflow
+restrictions do not provide the same boundary.
+
+Start `main` with one build at a time, minimum merge size one, and **Only merge
+non-failing pull requests** enabled. Use a 90-minute check timeout to cover the
+75-minute Linux lane, routing, the aggregate verdict, and runner wait. Keep the
+existing required check. To stop the pilot, remove the queue requirement and
+retain the required `smoke` check for pull requests.
+
+After the required `smoke` check and review pass, use **Add to merge queue**
+on the pull request. Changes under `.github/workflows/` require maintainer
+review, and pushing a new commit dismisses an earlier approval. If an entry
+fails, open its merge queue check and confirm the tested SHA before fixing or
+requeueing it. An ordinary main-branch update does not require a rebase.
+
+Track conflict repairs, freshness-only pushes, and the median and 95th
+percentile time from approval or maintainer sign-off to merge. Increase queue
+build concurrency only if ready changes are waiting and runners have spare
+capacity.
+
 ### Board performance
 
 The [Board performance workflow](../.github/workflows/board-performance.yml)
@@ -202,26 +241,39 @@ The runner derives lockfile ownership from `scripts/typecheck-test-programs.mjs`
 It does not resolve or rewrite stale locks during verification. These checks
 prove package compatibility and the executed tests, not live cloud acceptance.
 
-### Droid Auto Review
+### Automatic PR Review
 
-`.github/workflows/droid-review.yml` invokes Factory Droid's automatic review
-and security review for non-draft, same-repository pull requests when they are
-opened, reopened, or marked ready for review. The job gives its GitHub token
-read access to contents and write access to pull requests for review comments.
+`.github/workflows/droid-review.yml` reviews each opened, updated, reopened,
+or newly ready same-repository PR targeting `main`. The workflow runs from the trusted
+target commit. It retrieves the proposed diff from GitHub as text and sends it
+to the existing Nous Portal review model. The model has no tools. The job
+posts one advisory comment for the exact head and reports how many files were
+included. It skips a workflow event superseded by a newer head.
+
+The `droid-review` environment holds `NOUS_API_KEY` and allows only `main`.
+GitHub Actions may read the PR and write its review comment. The review model
+receives the patch text and has no GitHub credentials.
 
 ### Droid Tag
 
-`.github/workflows/droid.yml` invokes Factory Droid when a pull request, issue,
-review, or comment contains `@droid`. The job checks that both the original actor
-and rerun actor are the maintainer before checkout or credential setup. Update
-this check when repository ownership changes. Its token has contents read and
-write permissions for issues and pull requests. Both workflows pin the Factory
-action and checkout to commit SHAs and use the workflow token with OIDC disabled.
+`.github/workflows/droid.yml` runs from `main` when the maintainer uses a Droid
+tag. On issues it runs Factory Droid from the trusted checkout in the
+`droid-tag` environment. On pull requests it sends the requested diff as text
+to the same reviewer used for automatic reviews. A `fill` request drafts a
+PR description in an advisory comment. The maintainer can apply it after
+reviewing the text.
 
-Both workflows use `openai/gpt-6.2-sol` through Nous Portal for code and security
-reviews. The runner registers the model in Droid's user settings and reads
-`NOUS_API_KEY` from GitHub Actions secrets. Review runs also require
-`FACTORY_API_KEY` for the Factory action.
+Both jobs check the original actor and the actor who reran the workflow.
+Inline PR comments and submitted reviews use a signal with no secrets. The
+main workflow checks the author, PR, and timestamp against the GitHub review
+record before processing it. Conversation comments request the current PR
+head when the job starts and the reviewer records that exact SHA. It does not
+check out or execute the PR's code.
+Both credential environments allow only `main`. A Droid request does not need
+a second approval to use either environment. Queue refs match neither policy.
+Keep repository-wide Actions secrets empty and exclude Proprio from inherited
+organization secrets. The signal's token permissions do not restrict a
+repository-wide secret. Verify both secret lists before switching the workflow.
 
 ## Local verification
 

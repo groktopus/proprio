@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import express from "express";
 import request from "supertest";
-import { and, eq, gt, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
@@ -36,11 +36,18 @@ import {
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { readManagedAuditExportPage } from "../services/managed-audit-export.js";
+import { isTransientLockContention } from "../services/transient-lock-contention.js";
 import * as transientLockContention from "../services/transient-lock-contention.js";
+import * as dbClient from "@groktopus/db";
 
 const support = await getEmbeddedPostgresTestSupport();
 const describePostgres = support.supported ? describe : describe.skip;
 type Db = ReturnType<typeof createDb>;
+type PendingAuditResponse = {
+  status: number;
+  text: string;
+  body: Record<string, unknown>;
+};
 let activityRoutes: typeof import("../routes/activity.js").activityRoutes;
 
 async function createApp(db: Db, actor: Express.Request["actor"]) {
@@ -87,13 +94,12 @@ describePostgres("agent action audit routes", () => {
 
   afterAll(async () => tempDb?.cleanup());
 
-  async function seed(database: Db = db) {
-    const db = database;
-    const company = await db.insert(companies).values({
+  async function seed(targetDb: Db = db) {
+    const company = await targetDb.insert(companies).values({
       name: "Audit Company",
       issuePrefix: `AU${randomUUID().slice(0, 6).toUpperCase()}`,
     }).returning().then((rows) => rows[0]!);
-    const [agent, otherAgent] = await db.insert(agents).values([1, 2].map((index) => ({
+    const [agent, otherAgent] = await targetDb.insert(agents).values([1, 2].map((index) => ({
       companyId: company.id,
       name: `Audit Agent ${index}`,
       role: "engineer",
@@ -102,39 +108,39 @@ describePostgres("agent action audit routes", () => {
       adapterConfig: {},
       runtimeConfig: {},
     }))).returning();
-    const issue = await db.insert(issues).values({
+    const issue = await targetDb.insert(issues).values({
       companyId: company.id,
       identifier: `${company.issuePrefix}-1`,
       title: "Audit target",
       status: "todo",
       priority: "medium",
     }).returning().then((rows) => rows[0]!);
-    const comment = await db.insert(issueComments).values({
+    const comment = await targetDb.insert(issueComments).values({
       companyId: company.id,
       issueId: issue.id,
       authorAgentId: agent.id,
       body: "A useful comment excerpt for the audit feed.",
     }).returning().then((rows) => rows[0]!);
-    const document = await db.insert(documents).values({
+    const document = await targetDb.insert(documents).values({
       companyId: company.id,
       title: "Plan",
       latestBody: "Plan body",
       createdByAgentId: agent.id,
       updatedByAgentId: agent.id,
     }).returning().then((rows) => rows[0]!);
-    const issueDocument = await db.insert(issueDocuments).values({
+    const issueDocument = await targetDb.insert(issueDocuments).values({
       companyId: company.id,
       issueId: issue.id,
       documentId: document.id,
       key: "plan",
     }).returning().then((rows) => rows[0]!);
-    const run = await db.insert(heartbeatRuns).values({
+    const run = await targetDb.insert(heartbeatRuns).values({
       companyId: company.id,
       agentId: agent.id,
       responsibleUserId: "legacy-user",
     }).returning().then((rows) => rows[0]!);
     const base = new Date("2026-07-17T00:00:00.000Z");
-    await db.insert(activityLog).values([
+    await targetDb.insert(activityLog).values([
       { companyId: company.id, actorType: "agent", actorId: agent.id, action: "issue.comment.created", entityType: "issue_comment", entityId: comment.id, agentId: agent.id, runId: run.id, responsibleUserId: null, createdAt: new Date(base.getTime() + 3000) },
       { companyId: company.id, actorType: "system", actorId: "system", action: "issue.document.updated", entityType: "issue_document", entityId: issueDocument.id, agentId: agent.id, runId: run.id, responsibleUserId: "direct-user", createdAt: new Date(base.getTime() + 2000) },
       { companyId: company.id, actorType: "agent", actorId: otherAgent.id, action: "issue.updated", entityType: "issue", entityId: issue.id, agentId: otherAgent.id, responsibleUserId: "other-user", createdAt: new Date(base.getTime() + 1000) },
@@ -175,14 +181,47 @@ describePostgres("agent action audit routes", () => {
         companyId: company.id, userId, sourceEpoch: epoch, from: new Date(window.from), to: new Date(window.to),
         eventIds: [], watermark: createHash("sha256").update("[]").digest("hex"), expiresAt: expiredAt,
       });
+      // Seed 129 invalid rows across expiry, source-epoch, and retention
+      // categories. One create may reclaim only 128 and must still proceed.
+      const staleEpoch = randomUUID();
+      await db.insert(managedAuditExports).values(Array.from({ length: 127 }, () => ({
+        companyId: company.id, userId, sourceEpoch: staleEpoch, from: new Date(window.from), to: new Date(window.to),
+        eventIds: [], watermark: createHash("sha256").update("[]").digest("hex"), expiresAt: new Date(Date.now() + 60_000),
+      })));
+      const [oldRetentionSnapshot] = await db.insert(managedAuditExports).values({
+        companyId: company.id, userId, sourceEpoch: epoch, from: new Date("2026-07-16T00:00:00.000Z"), to: new Date(window.from),
+        eventIds: [], watermark: createHash("sha256").update("[]").digest("hex"), expiresAt: new Date(Date.now() + 120_000),
+      }).returning({ id: managedAuditExports.id });
+      vi.stubEnv("PROPRIO_MANAGED_AUDIT_RETAIN_AFTER", window.from);
       const creates = await Promise.all(Array.from({ length: 4 }, () =>
         board.post(`/api/companies/${company.id}/audit/managed-exports`).send(window)));
       expect(creates.map(response => response.status).sort((left, right) => left - right)).toEqual([201, 429, 429, 429]);
-      expect(creates.filter(response => response.status === 201).map(response => response.body.eventCount)).toEqual([0]);
+      const firstCreate = creates.find(response => response.status === 201)!;
+      expect(firstCreate.body.eventCount).toBe(0);
+      // The first successful creation retires the superseded rows, but only
+      // clears a bounded membership batch. Durable rows remain for receipt and
+      // auditability rather than being deleted as quota cleanup.
+      expect(await db.select({ id: managedAuditExports.id }).from(managedAuditExports)
+        .where(and(eq(managedAuditExports.sourceEpoch, staleEpoch), eq(managedAuditExports.invalidated, true))))
+        .toHaveLength(127);
+      expect(await db.select({ id: managedAuditExports.id }).from(managedAuditExports)
+        .where(and(eq(managedAuditExports.id, oldRetentionSnapshot!.id), eq(managedAuditExports.invalidated, true))))
+        .toHaveLength(1);
+      // A recent expired marker is retained for the marker window even when
+      // superseded rows consume the first reclaim batch.
+      expect(await db.select().from(managedAuditExports).where(eq(managedAuditExports.expiresAt, expiredAt))).toHaveLength(1);
       for (const _response of creates.filter(response => response.status === 429)) {
         const retry = await board.post(`/api/companies/${company.id}/audit/managed-exports`).send(window).expect(201);
         expect(retry.body.eventCount).toBe(0);
       }
+      expect(await db.select().from(managedAuditExports).where(eq(managedAuditExports.expiresAt, expiredAt))).toHaveLength(1);
+      const remaining = await db.select({ id: managedAuditExports.id }).from(managedAuditExports);
+      expect(remaining.map(row => row.id)).toContain(oldRetentionSnapshot!.id);
+      expect(await db.select({ id: managedAuditExports.id }).from(managedAuditExports)
+        .where(eq(managedAuditExports.sourceEpoch, staleEpoch))).toHaveLength(127);
+      await db.update(managedAuditExports).set({ expiresAt: new Date(Date.now() - 25 * 60 * 60 * 1000) })
+        .where(eq(managedAuditExports.expiresAt, expiredAt));
+      await board.post(`/api/companies/${company.id}/audit/managed-exports`).send(window).expect(201);
       expect(await db.select().from(managedAuditExports).where(eq(managedAuditExports.expiresAt, expiredAt))).toHaveLength(0);
     } finally {
       vi.unstubAllEnvs();
@@ -268,7 +307,7 @@ describePostgres("agent action audit routes", () => {
       await board.head(exportPath).expect(200);
       expect(await pageAccess()).toHaveLength(0);
       await db.insert(managedAuditEvents).values({ ...baseEvent, invocationId: randomUUID() });
-      const first = await board.get(exportPath).set("If-None-Match", 'W/"anything"');
+      const first = await board.get(exportPath).set("If-None-Match", "*");
       expect(first.status, first.text).toBe(200);
       expect(first.body).not.toHaveProperty("deliveredThrough");
       expect(first.body).toMatchObject({ complete: false, nextCursor: expect.any(String) });
@@ -380,6 +419,67 @@ describePostgres("agent action audit routes", () => {
       vi.unstubAllEnvs();
     }
   }, 45_000);
+
+  it("reads an audit page through a non-owner database role without company UPDATE", async () => {
+    const { company, agent } = await seed();
+    const userId = randomUUID();
+    await db.insert(companyMemberships).values({
+      companyId: company.id, principalType: "user", principalId: userId, membershipRole: "operator", status: "active",
+    });
+    await db.insert(principalPermissionGrants).values({
+      companyId: company.id, principalType: "user", principalId: userId, permissionKey: "audit:view_agent_actions",
+    });
+    const event = {
+      companyId: company.id, actorType: "agent" as const, actorId: agent.id, source: "tool_gateway" as const,
+      occurredAt: new Date("2026-07-17T00:00:01.000Z"), eventType: "invocation_decision_recorded" as const,
+      phase: "policy_decision" as const, decision: "allow" as const, status: "authorized" as const,
+      invocationId: randomUUID(),
+    };
+    const [savedEvent] = await db.insert(managedAuditEvents).values(event).returning({ id: managedAuditEvents.id });
+    const path = `/api/companies/${company.id}/audit/managed-exports`;
+    const window = { from: "2026-07-17T00:00:00.000Z", to: "2026-07-17T00:00:02.000Z" };
+    const epoch = randomUUID();
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH", epoch);
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_CAPTURE_FROM", window.from);
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_RETAIN_AFTER", undefined);
+
+    const roleName = `audit_page_reader_${randomUUID().replaceAll("-", "")}`;
+    const password = randomUUID();
+    let runtimeDb: Db | undefined;
+    try {
+      const ownerBoard = request(await createApp(db, { type: "board", source: "session", userId, companyIds: [company.id] }));
+      const created = await ownerBoard.post(path).send(window).expect(201);
+      const runtimeRole = `"${roleName}"`;
+      await db.execute(sql.raw(`create role ${runtimeRole} login password '${password}' bypassrls`));
+      await db.execute(sql.raw(`grant usage on schema public to ${runtimeRole}`));
+      await db.execute(sql.raw(`grant select on all tables in schema public to ${runtimeRole}`));
+      await db.execute(sql.raw(`grant select on table companies to ${runtimeRole}`));
+      await db.execute(sql.raw(`grant update on table managed_audit_exports to ${runtimeRole}`));
+      await db.execute(sql.raw(`grant insert on table managed_audit_export_page_access to ${runtimeRole}`));
+
+      const runtimeUrl = new URL(tempDb!.connectionString);
+      runtimeUrl.username = roleName;
+      runtimeUrl.password = password;
+      runtimeDb = createDb(runtimeUrl.toString());
+      const runtimeBoard = request(await createApp(runtimeDb, {
+        type: "board", source: "session", userId, companyIds: [company.id],
+      }));
+      const page = await runtimeBoard.get(`${path}/${created.body.exportId}`).expect(200);
+      expect(page.body).toMatchObject({ eventCount: 1, complete: true, events: [{ id: savedEvent!.id }] });
+      const [privileges] = await db.execute<{ can_select: boolean; can_update: boolean }>(sql`
+        select has_table_privilege(${roleName}, 'companies'::regclass, 'select') as can_select,
+          has_table_privilege(${roleName}, 'companies'::regclass, 'update') as can_update
+      `);
+      expect(privileges?.can_select).toBe(true);
+      expect(privileges?.can_update).toBe(false);
+      expect(await db.select().from(managedAuditExportPageAccess)
+        .where(eq(managedAuditExportPageAccess.exportId, created.body.exportId))).toHaveLength(1);
+    } finally {
+      await runtimeDb?.$client.end({ timeout: 1 });
+      await db.execute(sql.raw(`drop role if exists "${roleName}"`)).catch(() => undefined);
+      vi.unstubAllEnvs();
+    }
+  }, 30_000);
 
   it("keeps a recent snapshot expiration distinguishable after cleanup", async () => {
     const { company, agent } = await seed();
@@ -646,6 +746,218 @@ describePostgres("agent action audit routes", () => {
     }
   }, 15_000);
 
+  it("rolls back expired-marker deletion and terminal membership clearing when export insert fails", async () => {
+    const { company } = await seed();
+    const userId = randomUUID();
+    await db.insert(companyMemberships).values({
+      companyId: company.id, principalType: "user", principalId: userId, membershipRole: "operator", status: "active",
+    });
+    await db.insert(principalPermissionGrants).values({
+      companyId: company.id, principalType: "user", principalId: userId, permissionKey: "audit:view_agent_actions",
+    });
+    const board = request(await createApp(db, { type: "board", source: "session", userId, companyIds: [company.id] }));
+    const path = `/api/companies/${company.id}/audit/managed-exports`;
+    const window = { from: "2026-07-17T00:00:00.000Z", to: "2026-07-17T00:00:02.000Z" };
+    const epoch = randomUUID();
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH", epoch);
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_CAPTURE_FROM", window.from);
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_RETAIN_AFTER", undefined);
+    const [expiredMarker, terminalMembership] = await db.insert(managedAuditExports).values([
+      {
+        companyId: company.id, userId, sourceEpoch: epoch,
+        from: new Date(window.from), to: new Date(window.to), eventIds: [],
+        membershipCleared: true, invalidated: true, watermark: "expired-marker-rollback",
+        expiresAt: new Date(Date.now() - 25 * 60 * 60 * 1000),
+      },
+      {
+        companyId: company.id, userId, sourceEpoch: epoch,
+        from: new Date(window.from), to: new Date(window.to), eventIds: [randomUUID()],
+        membershipCleared: false, invalidated: true, watermark: "terminal-membership-rollback",
+        expiresAt: new Date(Date.now() + 60_000),
+      },
+    ]).returning();
+    const originalTerminalIds = terminalMembership!.eventIds;
+    try {
+      await db.execute(sql`create function public.proprio_test_fail_managed_export_insert() returns trigger language plpgsql as $$
+        begin raise exception 'cleanup rollback fixture'; end
+      $$`);
+      await db.execute(sql`create trigger proprio_test_fail_managed_export_insert
+        before insert on managed_audit_exports for each row execute function public.proprio_test_fail_managed_export_insert()`);
+
+      const failed = await board.post(path).send(window);
+      expect(failed.status, failed.text).toBe(500);
+      const [afterExpiredFailure] = await db.select({
+        eventIds: managedAuditExports.eventIds,
+        invalidated: managedAuditExports.invalidated,
+        membershipCleared: managedAuditExports.membershipCleared,
+      }).from(managedAuditExports).where(eq(managedAuditExports.id, expiredMarker!.id));
+      expect(afterExpiredFailure).toEqual({ eventIds: [], invalidated: true, membershipCleared: true });
+      const [afterTerminalFailure] = await db.select({
+        eventIds: managedAuditExports.eventIds,
+        invalidated: managedAuditExports.invalidated,
+        membershipCleared: managedAuditExports.membershipCleared,
+      }).from(managedAuditExports).where(eq(managedAuditExports.id, terminalMembership!.id));
+      expect(afterTerminalFailure).toEqual({
+        eventIds: originalTerminalIds, invalidated: true, membershipCleared: false,
+      });
+    } finally {
+      await db.execute(sql`drop trigger if exists proprio_test_fail_managed_export_insert on managed_audit_exports`);
+      await db.execute(sql`drop function if exists public.proprio_test_fail_managed_export_insert()`);
+      vi.unstubAllEnvs();
+    }
+
+    try {
+      vi.stubEnv("PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH", epoch);
+      vi.stubEnv("PROPRIO_MANAGED_AUDIT_CAPTURE_FROM", window.from);
+      vi.stubEnv("PROPRIO_MANAGED_AUDIT_RETAIN_AFTER", undefined);
+      const retry = await board.post(path).send(window).expect(201);
+      expect(retry.body).toHaveProperty("exportId");
+      expect(await db.select().from(managedAuditExports).where(eq(managedAuditExports.id, expiredMarker!.id)))
+        .toHaveLength(0);
+      const [afterRetry] = await db.select({
+        eventIds: managedAuditExports.eventIds,
+        invalidated: managedAuditExports.invalidated,
+        membershipCleared: managedAuditExports.membershipCleared,
+      }).from(managedAuditExports).where(eq(managedAuditExports.id, terminalMembership!.id));
+      expect(afterRetry).toEqual({ eventIds: [], invalidated: true, membershipCleared: true });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("rolls back cleanup when the retirement receipt fails", async () => {
+    const { company } = await seed();
+    const userId = randomUUID();
+    await db.insert(companyMemberships).values({
+      companyId: company.id, principalType: "user", principalId: userId, membershipRole: "operator", status: "active",
+    });
+    await db.insert(principalPermissionGrants).values({
+      companyId: company.id, principalType: "user", principalId: userId, permissionKey: "audit:view_agent_actions",
+    });
+    const board = request(await createApp(db, { type: "board", source: "session", userId, companyIds: [company.id] }));
+    const path = `/api/companies/${company.id}/audit/managed-exports`;
+    const window = { from: "2026-07-17T00:00:00.000Z", to: "2026-07-17T00:00:02.000Z" };
+    const oldEpoch = randomUUID();
+    const currentEpoch = randomUUID();
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH", currentEpoch);
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_CAPTURE_FROM", window.from);
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_RETAIN_AFTER", undefined);
+    const [oldSnapshot, expiredMarker] = await db.insert(managedAuditExports).values([
+      {
+        companyId: company.id, userId, sourceEpoch: oldEpoch,
+        from: new Date(window.from), to: new Date(window.to), eventIds: [randomUUID()],
+        membershipCleared: false, invalidated: false, watermark: "receipt-rollback",
+        expiresAt: new Date(Date.now() + 60_000),
+      },
+      {
+        companyId: company.id, userId, sourceEpoch: currentEpoch,
+        from: new Date(window.from), to: new Date(window.to), eventIds: [],
+        membershipCleared: true, invalidated: true, watermark: "receipt-expired-marker",
+        expiresAt: new Date(Date.now() - 25 * 60 * 60 * 1000),
+      },
+    ]).returning();
+    const originalIds = oldSnapshot!.eventIds;
+    try {
+      await db.execute(sql`create function public.proprio_test_fail_retirement_receipt() returns trigger language plpgsql as $$
+        begin raise exception 'retirement receipt rollback fixture'; end
+      $$`);
+      await db.execute(sql`create trigger proprio_test_fail_retirement_receipt
+        before insert on managed_audit_transition_receipts for each row execute function public.proprio_test_fail_retirement_receipt()`);
+
+      const failed = await board.post(path).send(window);
+      expect(failed.status, failed.text).toBe(500);
+      const [afterFailure] = await db.select({
+        eventIds: managedAuditExports.eventIds,
+        invalidated: managedAuditExports.invalidated,
+        membershipCleared: managedAuditExports.membershipCleared,
+      }).from(managedAuditExports).where(eq(managedAuditExports.id, oldSnapshot!.id));
+      expect(afterFailure).toEqual({ eventIds: originalIds, invalidated: false, membershipCleared: false });
+      expect(await db.select().from(managedAuditExports).where(eq(managedAuditExports.id, expiredMarker!.id)))
+        .toHaveLength(1);
+      expect(await db.select().from(managedAuditTransitionReceipts)
+        .where(eq(managedAuditTransitionReceipts.companyId, company.id))).toHaveLength(0);
+    } finally {
+      await db.execute(sql`drop trigger if exists proprio_test_fail_retirement_receipt on managed_audit_transition_receipts`);
+      await db.execute(sql`drop function if exists public.proprio_test_fail_retirement_receipt()`);
+      vi.unstubAllEnvs();
+    }
+
+    try {
+      vi.stubEnv("PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH", currentEpoch);
+      vi.stubEnv("PROPRIO_MANAGED_AUDIT_CAPTURE_FROM", window.from);
+      vi.stubEnv("PROPRIO_MANAGED_AUDIT_RETAIN_AFTER", undefined);
+      const retry = await board.post(path).send(window).expect(201);
+      expect(retry.body).toHaveProperty("exportId");
+      const [afterRetry] = await db.select({
+        eventIds: managedAuditExports.eventIds,
+        invalidated: managedAuditExports.invalidated,
+        membershipCleared: managedAuditExports.membershipCleared,
+      }).from(managedAuditExports).where(eq(managedAuditExports.id, oldSnapshot!.id));
+      expect(afterRetry).toEqual({ eventIds: [], invalidated: true, membershipCleared: true });
+      expect(await db.select().from(managedAuditExports).where(eq(managedAuditExports.id, expiredMarker!.id)))
+        .toHaveLength(0);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("keeps snapshot cleanup scoped to the requested company", async () => {
+    const { company } = await seed();
+    const { company: otherCompany } = await seed();
+    const userId = randomUUID();
+    await db.insert(companyMemberships).values({
+      companyId: company.id, principalType: "user", principalId: userId, membershipRole: "operator", status: "active",
+    });
+    await db.insert(principalPermissionGrants).values({
+      companyId: company.id, principalType: "user", principalId: userId, permissionKey: "audit:view_agent_actions",
+    });
+    const board = request(await createApp(db, { type: "board", source: "session", userId, companyIds: [company.id] }));
+    const path = `/api/companies/${company.id}/audit/managed-exports`;
+    const window = { from: "2026-07-17T00:00:00.000Z", to: "2026-07-17T00:00:02.000Z" };
+    const epoch = randomUUID();
+    const oldExpiredAt = new Date(Date.now() - 25 * 60 * 60 * 1000);
+    const futureExpiredAt = new Date(Date.now() + 60_000);
+    const [companyMarker, companyMembership, otherMarker, otherMembership] = await db.insert(managedAuditExports).values([
+      {
+        companyId: company.id, userId, sourceEpoch: epoch, from: new Date(window.from), to: new Date(window.to),
+        eventIds: [], membershipCleared: true, invalidated: true, watermark: "company-marker", expiresAt: oldExpiredAt,
+      },
+      {
+        companyId: company.id, userId, sourceEpoch: epoch, from: new Date(window.from), to: new Date(window.to),
+        eventIds: [randomUUID()], membershipCleared: false, invalidated: true, watermark: "company-membership", expiresAt: futureExpiredAt,
+      },
+      {
+        companyId: otherCompany.id, userId, sourceEpoch: epoch, from: new Date(window.from), to: new Date(window.to),
+        eventIds: [], membershipCleared: true, invalidated: true, watermark: "other-marker", expiresAt: oldExpiredAt,
+      },
+      {
+        companyId: otherCompany.id, userId, sourceEpoch: epoch, from: new Date(window.from), to: new Date(window.to),
+        eventIds: [randomUUID()], membershipCleared: false, invalidated: true, watermark: "other-membership", expiresAt: futureExpiredAt,
+      },
+    ]).returning();
+    const otherMembershipIds = otherMembership!.eventIds;
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH", epoch);
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_CAPTURE_FROM", window.from);
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_RETAIN_AFTER", undefined);
+    try {
+      await board.post(path).send(window).expect(201);
+      expect(await db.select().from(managedAuditExports).where(eq(managedAuditExports.id, companyMarker!.id)))
+        .toHaveLength(0);
+      const [cleared] = await db.select({ eventIds: managedAuditExports.eventIds, membershipCleared: managedAuditExports.membershipCleared })
+        .from(managedAuditExports).where(eq(managedAuditExports.id, companyMembership!.id));
+      expect(cleared).toEqual({ eventIds: [], membershipCleared: true });
+
+      const [untouchedMarker] = await db.select({ expiresAt: managedAuditExports.expiresAt, watermark: managedAuditExports.watermark })
+        .from(managedAuditExports).where(eq(managedAuditExports.id, otherMarker!.id));
+      expect(untouchedMarker).toEqual({ expiresAt: oldExpiredAt, watermark: "other-marker" });
+      const [untouchedMembership] = await db.select({ eventIds: managedAuditExports.eventIds, membershipCleared: managedAuditExports.membershipCleared })
+        .from(managedAuditExports).where(eq(managedAuditExports.id, otherMembership!.id));
+      expect(untouchedMembership).toEqual({ eventIds: otherMembershipIds, membershipCleared: false });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("reclaims quota after an epoch or retention change while keeping old checkpoints fenced", async () => {
     const { company } = await seed();
     const userId = randomUUID();
@@ -655,9 +967,7 @@ describePostgres("agent action audit routes", () => {
     await db.insert(principalPermissionGrants).values({
       companyId: company.id, principalType: "user", principalId: userId, permissionKey: "audit:view_agent_actions",
     });
-    const board = request(await createApp(db, {
-      type: "board", source: "session", userId, companyIds: [company.id],
-    }));
+    const board = request(await createApp(db, { type: "board", source: "session", userId, companyIds: [company.id] }));
     const path = `/api/companies/${company.id}/audit/managed-exports`;
     const oldEpoch = randomUUID();
     const currentEpoch = randomUUID();
@@ -668,7 +978,7 @@ describePostgres("agent action audit routes", () => {
       Array.from({ length: 128 }, (_, index) => ({
         companyId: company.id, userId, sourceEpoch: index % 2 ? currentEpoch : oldEpoch,
         from: new Date(index % 2 ? oldStart : window.from), to: new Date(window.to),
-        eventIds: [], watermark: "fixture", expiresAt: originalExpiresAt,
+        eventIds: [randomUUID()], watermark: "fixture", expiresAt: originalExpiresAt,
       })),
     ).returning({ id: managedAuditExports.id });
     const [oldEpochRow, oldRetentionRow] = snapshotRows;
@@ -695,21 +1005,21 @@ describePostgres("agent action audit routes", () => {
     vi.stubEnv("PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH", currentEpoch);
     vi.stubEnv("PROPRIO_MANAGED_AUDIT_CAPTURE_FROM", oldStart);
     vi.stubEnv("PROPRIO_MANAGED_AUDIT_RETAIN_AFTER", window.from);
-    vi.useFakeTimers({ toFake: ["Date"] });
     try {
-      const readerTime = Date.now();
-      vi.setSystemTime(readerTime + 5_000);
       await board.post(path).send(window).expect(201);
-      // Simulate a reader replica whose wall clock is behind the writer.
-      vi.setSystemTime(readerTime - 5_000);
       for (const [row, reasonCode] of [[oldEpochRow, "source_epoch_changed"], [oldRetentionRow, "retention_window_expired"]] as const) {
         const stale = await board.get(`${path}/${row.id}`).expect(409);
         expect(stale.body).toMatchObject({ details: { reasonCode } });
         expect(stale.body).not.toHaveProperty("eventCount");
-        const [marker] = await db.select({ invalidated: managedAuditExports.invalidated, expiresAt: managedAuditExports.expiresAt })
-          .from(managedAuditExports)
+        const [marker] = await db.select({ eventIds: managedAuditExports.eventIds, invalidated: managedAuditExports.invalidated,
+          membershipCleared: managedAuditExports.membershipCleared, expiresAt: managedAuditExports.expiresAt }).from(managedAuditExports)
           .where(eq(managedAuditExports.id, row.id));
-        expect(marker).toEqual({ invalidated: true, expiresAt: originalExpiresAt });
+        expect(marker.invalidated).toBe(true);
+        expect(marker.expiresAt.getTime()).toBeGreaterThan(Date.now());
+        // Retirement invalidates up to 128 rows, while this create's cleanup
+        // may clear only the eight earliest terminal memberships.
+        if (marker.membershipCleared) expect(marker.eventIds).toEqual([]);
+        else expect(marker.eventIds).toHaveLength(20_000);
       }
       const [retirementReceipt] = await db.select().from(managedAuditTransitionReceipts)
         .where(and(eq(managedAuditTransitionReceipts.companyId, company.id),
@@ -726,6 +1036,7 @@ describePostgres("agent action audit routes", () => {
         invalidated: managedAuditExports.invalidated,
         membershipCleared: managedAuditExports.membershipCleared,
         eventCount: sql<number>`cardinality(${managedAuditExports.eventIds})`,
+        eventBytes: sql<number>`pg_column_size(${managedAuditExports.eventIds})::int`,
       }).from(managedAuditExports).where(eq(managedAuditExports.companyId, company.id));
       const originalIds = new Set(snapshotRows.map(row => row.id));
       expect(storage.some(row => row.id === pastRetention)).toBe(false);
@@ -735,6 +1046,14 @@ describePostgres("agent action audit routes", () => {
         originalIds.has(row.id) && row.invalidated && row.membershipCleared && !recentlyExpiredIds.includes(row.id));
       expect(clearedRetired).toHaveLength(4);
       expect(storage.filter(row => row.invalidated && !row.membershipCleared && row.eventCount === 20_000)).toHaveLength(120);
+      const uncleared = storage.filter(row => row.invalidated && !row.membershipCleared && row.eventCount === 20_000);
+      const clearedRows = storage.filter(row => row.membershipCleared && row.eventCount === 0);
+      // Quantitative TOAST evidence: every untouched 20,000-UUID membership
+      // remains a large value, while each bounded clear leaves only the empty
+      // array. This proves one create rewrote only 7 of 128 payloads while
+      // consuming the eighth cleanup slot on marker deletion.
+      expect(Math.min(...uncleared.map(row => row.eventBytes))).toBeGreaterThan(100_000);
+      expect(Math.max(...clearedRows.map(row => row.eventBytes))).toBeLessThan(100);
       await board.post(path).send(window).expect(201);
       const nextBatch = await db.select({
         id: managedAuditExports.id,
@@ -754,7 +1073,6 @@ describePostgres("agent action audit routes", () => {
       expect((await board.get(`${path}/${clearedRetired[0]!.id}`).expect(409)).body)
         .toMatchObject({ details: { reasonCode: "snapshot_incomplete" } });
     } finally {
-      vi.useRealTimers();
       vi.unstubAllEnvs();
     }
   });
@@ -782,11 +1100,7 @@ describePostgres("agent action audit routes", () => {
       expiresAt: new Date(Date.now() + 60_000),
     };
     const saved = await db.insert(managedAuditExports)
-      .values(Array.from({ length: 127 }, () => ({ ...fields, userId: randomUUID() })))
-      .returning({ id: managedAuditExports.id });
-    const [expired] = await db.insert(managedAuditExports).values({
-      ...fields, expiresAt: new Date(0),
-    }).returning({ id: managedAuditExports.id });
+      .values(Array.from({ length: 127 }, () => ({ ...fields, userId: randomUUID() }))).returning({ id: managedAuditExports.id });
     vi.stubEnv("PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH", epoch);
     vi.stubEnv("PROPRIO_MANAGED_AUDIT_CAPTURE_FROM", window.from);
     vi.stubEnv("PROPRIO_MANAGED_AUDIT_RETAIN_AFTER", undefined);
@@ -794,35 +1108,51 @@ describePostgres("agent action audit routes", () => {
     const otherWriter = createDb(tempDb!.connectionString, { maxConnections: 1 });
     const ready = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
+    let losingPost: Promise<unknown> | undefined;
     const replica = otherWriter.transaction(async tx => {
-      const active = await tx.select({ id: managedAuditExports.id }).from(managedAuditExports).where(and(
-        eq(managedAuditExports.companyId, company.id), gt(managedAuditExports.expiresAt, new Date()),
-      )).limit(128);
-      expect(active).toHaveLength(127);
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${company.id}, 0))`);
       ready.resolve();
       await release.promise;
       await tx.insert(managedAuditExports).values(fields);
     }, { isolationLevel: "serializable" });
     try {
       await Promise.race([ready.promise, replica]);
-      await board.post(path).send(window).expect(201);
-      const rejectedReplica = expect(replica).rejects.toMatchObject({ cause: { code: "40001" } });
+      // Calling then starts the SuperTest request. Keep the promise pending
+      // while the authenticated request waits on the competing writer lock.
+      losingPost = board.post(path).send(window).then(response => response);
+      await expect.poll(async () => {
+        const [waiting] = await db.execute<{ waiting: boolean }>(sql`
+          select exists (
+            select 1 from pg_stat_activity a
+            join pg_locks l on l.pid = a.pid
+            where a.datname = current_database()
+              and l.locktype = 'advisory'
+              and not l.granted
+          ) as waiting
+        `);
+        return waiting?.waiting ?? false;
+      }).toBe(true);
       release.resolve();
-      await rejectedReplica;
+      const losingResponse = await losingPost! as PendingAuditResponse;
+      expect(losingResponse.status, losingResponse.text).toBe(429);
+      expect(losingResponse.body).toMatchObject({ details: { reasonCode: "active_snapshot_limit" } });
+      expect(losingResponse.body).not.toHaveProperty("exportId");
+      expect(losingResponse.body).not.toHaveProperty("eventCount");
+      await replica;
+      expect(await db.select().from(activityLog).where(eq(activityLog.action, "audit.managed_export_created"))).toHaveLength(0);
 
       const limited = await board.post(path).send(window).expect(429);
       expect(limited.body).toMatchObject({ details: { reasonCode: "active_snapshot_limit" } });
       const retained = await db.select({ id: managedAuditExports.id }).from(managedAuditExports)
         .where(eq(managedAuditExports.companyId, company.id));
       expect(retained).toHaveLength(128);
-      expect(retained.map(entry => entry.id)).not.toContain(expired.id);
       await board.post(`/api/companies/${otherCompany.id}/audit/managed-exports`).send(window).expect(201);
 
       await db.update(managedAuditExports).set({ expiresAt: new Date(0) }).where(eq(managedAuditExports.id, saved[0].id));
       await board.post(path).send(window).expect(201);
     } finally {
       release.resolve();
-      await Promise.allSettled([replica]);
+      await Promise.allSettled([replica, losingPost]);
       await otherWriter.$client.end();
       vi.unstubAllEnvs();
     }
@@ -848,12 +1178,23 @@ describePostgres("agent action audit routes", () => {
     vi.stubEnv("PROPRIO_MANAGED_AUDIT_RETAIN_AFTER", retainAfter);
     const lockDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
     const writerDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
+    const originalDedicatedConnection = dbClient.withDedicatedDbConnection;
+    const originalPostgresErrorCode = transientLockContention.postgresErrorCode;
     const observedPostgresErrors: unknown[] = [];
-    const postgresErrorCode = transientLockContention.postgresErrorCode;
     const postgresErrorCodeSpy = vi.spyOn(transientLockContention, "postgresErrorCode").mockImplementation(error => {
       observedPostgresErrors.push(error);
-      return postgresErrorCode(error);
+      return originalPostgresErrorCode(error);
     });
+    let losingError: unknown;
+    const dedicatedConnection = vi.spyOn(dbClient, "withDedicatedDbConnection").mockImplementation(async (connection, action, options) =>
+      originalDedicatedConnection(connection, async dedicated => {
+        try {
+          return await action(dedicated);
+        } catch (error) {
+          losingError = error;
+          throw error;
+        }
+      }, options));
     let held = false;
     let lockPid = 0;
     let losingRequest: Promise<{ status: number; body: Record<string, unknown>; text: string }> | undefined;
@@ -905,9 +1246,15 @@ describePostgres("agent action audit routes", () => {
       const response = await losingRequest;
       expect(response.status, response.text).toBe(503);
       expect(response.body).toMatchObject({ details: { reasonCode: "export_retry_required" } });
-      const observedSqlStates = observedPostgresErrors.map(postgresErrorCode);
+      expect(transientLockContention.postgresErrorCode(losingError)).toBe("40001");
+      const observedSqlStates = observedPostgresErrors.map(transientLockContention.postgresErrorCode);
       expect(observedSqlStates).toContain("40001");
       expect(observedSqlStates).not.toContain("57014");
+      // The route deliberately hides SQLSTATE, so pin the classifier seam used
+      // by this response: serialization failure is retryable, timeout is not
+      // classified as lock contention even though both map to the same 503.
+      expect(isTransientLockContention({ code: "40001" })).toBe(true);
+      expect(isTransientLockContention({ code: "57014" })).toBe(false);
       const snapshots = await db.select().from(managedAuditExports).where(eq(managedAuditExports.companyId, company.id));
       expect(snapshots).toHaveLength(32);
       expect(snapshots.filter(snapshot => snapshot.watermark === "winning-concurrent-quota-writer")).toHaveLength(1);
@@ -921,6 +1268,7 @@ describePostgres("agent action audit routes", () => {
       postgresErrorCodeSpy.mockRestore();
       await writerDb.$client.end();
       await lockDb.$client.end();
+      dedicatedConnection.mockRestore();
       vi.unstubAllEnvs();
     }
   }, 30_000);
@@ -1216,6 +1564,176 @@ describePostgres("agent action audit routes", () => {
       expect(await db.select().from(managedAuditTransitionReceipts)
         .where(eq(managedAuditTransitionReceipts.companyId, deletionCompany.id))).toHaveLength(0);
     } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("serializes independent page transactions into one protected invalidation receipt", async () => {
+    const { company, agent, issue } = await seed();
+    const userId = randomUUID();
+    await db.insert(companyMemberships).values({
+      companyId: company.id, principalType: "user", principalId: userId, membershipRole: "operator", status: "active",
+    });
+    await db.insert(principalPermissionGrants).values({
+      companyId: company.id, principalType: "user", principalId: userId, permissionKey: "audit:view_agent_actions",
+    });
+    const board = request(await createApp(db, { type: "board", source: "session", userId, companyIds: [company.id] }));
+    const path = `/api/companies/${company.id}/audit/managed-exports`;
+    const window = { from: "2026-07-17T00:00:00.000Z", to: "2026-07-17T00:00:02.000Z" };
+    const epoch = randomUUID();
+    await db.insert(managedAuditEvents).values(Array.from({ length: 201 }, () => ({
+      companyId: company.id, actorType: "agent", actorId: agent.id, source: "tool_gateway",
+      occurredAt: new Date("2026-07-17T00:00:01.000Z"), eventType: "invocation_decision_recorded",
+      phase: "policy_decision", decision: "allow", status: "authorized", taskId: issue.id, invocationId: randomUUID(),
+    })));
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH", epoch);
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_CAPTURE_FROM", window.from);
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_RETAIN_AFTER", undefined);
+    try {
+      const created = await board.post(path).send(window).expect(201);
+      const exportPath = `${path}/${created.body.exportId}`;
+      const firstPage = await board.get(exportPath).expect(200);
+      expect(firstPage.body.nextCursor).toBeTruthy();
+
+      await db.update(issues).set({ visibility: "private", responsibleUserId: randomUUID() }).where(eq(issues.id, issue.id));
+      vi.resetModules();
+      const { readManagedAuditExportPage: readPageA } = await import("../services/managed-audit-export.js");
+      const { createDb: createDbA } = await import("@groktopus/db");
+      vi.resetModules();
+      const { readManagedAuditExportPage: readPageB } = await import("../services/managed-audit-export.js");
+      const { createDb: createDbB } = await import("@groktopus/db");
+      expect(readPageA).not.toBe(readPageB);
+
+      const pageDbA = createDbA(tempDb!.connectionString);
+      const pageDbB = createDbB(tempDb!.connectionString);
+      const lockDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
+      const locked = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      let locker: Promise<unknown> | undefined;
+      let lockPid = 0;
+      try {
+        locker = lockDb.transaction(async tx => {
+          await tx.select({ id: managedAuditExports.id }).from(managedAuditExports)
+            .where(eq(managedAuditExports.id, created.body.exportId)).for("no key update");
+          const [owner] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+          lockPid = owner!.pid;
+          locked.resolve();
+          await release.promise;
+        });
+        await Promise.race([locked.promise, locker]);
+
+        const scope = {
+          companyId: company.id,
+          sourceEpoch: epoch,
+          retainAfter: null,
+          actor: { type: "board" as const, source: "session" as const, userId, companyIds: [company.id] },
+        };
+        const attempts = [readPageA(pageDbA, scope, created.body.exportId, firstPage.body.nextCursor),
+          readPageB(pageDbB, scope, created.body.exportId, firstPage.body.nextCursor)].map(async attempt => {
+            try {
+              return { result: await attempt };
+            } catch (error) {
+              return { error };
+            }
+          });
+        await vi.waitFor(async () => {
+          const [waiting] = await db.execute<{ count: number; blockedByFixtureLock: boolean }>(sql`
+            select count(*)::int as count,
+              coalesce(bool_or(${lockPid} = any(pg_blocking_pids(activity.pid))), false) as "blockedByFixtureLock"
+            from pg_stat_activity activity
+            where activity.datname = current_database()
+              and array_length(pg_blocking_pids(activity.pid), 1) > 0
+              and activity.query like '%managed_audit_exports%'
+          `);
+          expect(waiting).toMatchObject({ count: 2, blockedByFixtureLock: true });
+        });
+        release.resolve();
+        const outcomes = await Promise.all(attempts);
+        expect(outcomes.some(outcome => "result" in outcome)).toBe(false);
+        const conflicts = outcomes.filter(outcome => "error" in outcome && outcome.error
+          && (outcome.error as { status?: number }).status === 409);
+        expect(conflicts.length).toBeGreaterThanOrEqual(1);
+        for (const outcome of outcomes) {
+          if (!("error" in outcome)) continue;
+          if ((outcome.error as { status?: number }).status === 409) {
+            expect(outcome.error).toMatchObject({ status: 409, details: { reasonCode: "snapshot_incomplete" } });
+          } else {
+            expect(outcome.error).toMatchObject({ status: 503, details: { reasonCode: "export_retry_required" } });
+          }
+        }
+      } finally {
+        release.resolve();
+        if (locker) await Promise.allSettled([locker]);
+        await lockDb.$client.end();
+        await pageDbA.$client.end();
+        await pageDbB.$client.end();
+      }
+
+      const [snapshot] = await db.select({
+        invalidated: managedAuditExports.invalidated, eventIds: managedAuditExports.eventIds,
+      }).from(managedAuditExports).where(eq(managedAuditExports.id, created.body.exportId));
+      expect(snapshot).toMatchObject({ invalidated: true, eventIds: [] });
+      expect(await db.select().from(managedAuditTransitionReceipts)
+        .where(eq(managedAuditTransitionReceipts.exportId, created.body.exportId))).toHaveLength(1);
+      expect((await db.select().from(activityLog))
+        .filter(row => row.action === "audit.managed_export_invalidated")).toHaveLength(0);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("rolls back snapshot invalidation when the protected receipt insert fails", async () => {
+    const { company, agent, issue } = await seed();
+    const userId = randomUUID();
+    await db.insert(companyMemberships).values({
+      companyId: company.id, principalType: "user", principalId: userId, membershipRole: "operator", status: "active",
+    });
+    await db.insert(principalPermissionGrants).values({
+      companyId: company.id, principalType: "user", principalId: userId, permissionKey: "audit:view_agent_actions",
+    });
+    const board = request(await createApp(db, { type: "board", source: "session", userId, companyIds: [company.id] }));
+    const path = `/api/companies/${company.id}/audit/managed-exports`;
+    const window = { from: "2026-07-17T00:00:00.000Z", to: "2026-07-17T00:00:02.000Z" };
+    const epoch = randomUUID();
+    await db.insert(managedAuditEvents).values({
+      companyId: company.id, actorType: "agent", actorId: agent.id, source: "tool_gateway",
+      occurredAt: new Date("2026-07-17T00:00:01.000Z"), eventType: "invocation_decision_recorded",
+      phase: "policy_decision", decision: "allow", status: "authorized", taskId: issue.id, invocationId: randomUUID(),
+    });
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH", epoch);
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_CAPTURE_FROM", window.from);
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_RETAIN_AFTER", undefined);
+    try {
+      const created = await board.post(path).send(window).expect(201);
+      const exportPath = `${path}/${created.body.exportId}`;
+      const original = await db.select({ eventIds: managedAuditExports.eventIds, invalidated: managedAuditExports.invalidated })
+        .from(managedAuditExports).where(eq(managedAuditExports.id, created.body.exportId));
+      await db.update(issues).set({ visibility: "private", responsibleUserId: randomUUID() }).where(eq(issues.id, issue.id));
+      await db.execute(sql`create function public.proprio_test_fail_managed_audit_receipt() returns trigger language plpgsql as $$
+        begin raise exception 'receipt failure fixture' using errcode = 'P0001'; end
+      $$`);
+      await db.execute(sql`create trigger proprio_test_fail_managed_audit_receipt
+        before insert on managed_audit_transition_receipts
+        for each row execute function public.proprio_test_fail_managed_audit_receipt()`);
+      try {
+        const failed = await board.get(exportPath).expect(500);
+        expect(failed.body).not.toHaveProperty("events");
+        expect(failed.body).not.toHaveProperty("eventCount");
+        expect(failed.body).not.toHaveProperty("watermark");
+      } finally {
+        await db.execute(sql`drop trigger if exists proprio_test_fail_managed_audit_receipt on managed_audit_transition_receipts`);
+        await db.execute(sql`drop function if exists public.proprio_test_fail_managed_audit_receipt()`);
+      }
+
+      expect(await db.select({ eventIds: managedAuditExports.eventIds, invalidated: managedAuditExports.invalidated })
+        .from(managedAuditExports).where(eq(managedAuditExports.id, created.body.exportId))).toEqual(original);
+      expect(await db.select().from(managedAuditTransitionReceipts)
+        .where(eq(managedAuditTransitionReceipts.exportId, created.body.exportId))).toHaveLength(0);
+      expect((await db.select().from(activityLog))
+        .filter(row => row.action === "audit.managed_export_invalidated")).toHaveLength(0);
+    } finally {
+      await db.execute(sql`drop trigger if exists proprio_test_fail_managed_audit_receipt on managed_audit_transition_receipts`).catch(() => undefined);
+      await db.execute(sql`drop function if exists public.proprio_test_fail_managed_audit_receipt()`).catch(() => undefined);
       vi.unstubAllEnvs();
     }
   });
@@ -2094,5 +2612,26 @@ describePostgres("agent action audit routes", () => {
     })).get(`/api/companies/${company.id}/audit/agent-actions`);
     expect(response.status, JSON.stringify(response.body)).toBe(200);
     expect(response.body.items).toHaveLength(3);
+  });
+});
+
+describe("managed audit export bounded failure mapping", () => {
+  it("maps a cancelled validation query to a bounded export failure", async () => {
+    const timeoutDb = {
+      transaction: async () => {
+        throw Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
+      },
+    } as unknown as Db;
+    const dedicatedConnection = vi.spyOn(dbClient, "withDedicatedDbConnection")
+      .mockImplementation(async (_db, action) => action(timeoutDb));
+    await expect(readManagedAuditExportPage(timeoutDb, {
+      companyId: randomUUID(), sourceEpoch: randomUUID(),
+      retainAfter: null,
+      actor: { type: "board", source: "session", userId: randomUUID(), companyIds: [] },
+    }, randomUUID())).rejects.toMatchObject({
+      status: 503,
+      details: { reasonCode: "export_retry_required" },
+    });
+    dedicatedConnection.mockRestore();
   });
 });

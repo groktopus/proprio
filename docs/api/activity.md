@@ -63,16 +63,15 @@ events, event count, or watermark. The snapshot and its cursors remain invalid
 if the missing event returns or becomes visible again. Reconcile the checkpoint
 before opening a new snapshot.
 Marker-aware cleanup retains existing markers for at least 24 hours after
-expiry. With a retained marker in the current epoch and retention window, an
-expired snapshot returns `409 snapshot_expired`. Older replicas can remove a
-marker early during rollout or rollback. After removal, the response is
-`404 snapshot_missing` and the checkpoint needs reconciliation, even after all
-replicas complete the upgrade.
+expiry once every export-serving replica uses that cleanup. With a retained
+marker in the current epoch and retention window, an expired snapshot returns
+`409 snapshot_expired`. An older replica can remove a marker early during
+rollout or rollback. A deleted marker stays missing after the rollout and
+returns `404 snapshot_missing`; reconcile that checkpoint.
 
-While any reader runs the older code, a cleared snapshot may return `200`
-with no events and `complete: true`. Compare the response and archived
-membership with the count and watermark saved at creation before accepting
-completion.
+While any reader runs the older code, a cleared snapshot may return `200` with
+no events and `complete: true`. Compare the response and archived membership
+with the count and watermark saved at creation before accepting completion.
 
 Both endpoints require an authenticated board session with audit access. Either
 endpoint can return HTTP `409` with `details.reasonCode` set to
@@ -81,9 +80,18 @@ configured retention cutoff, open a new snapshot with a start time at or after
 the cutoff. A cursor for an expired window cannot be resumed. For
 `409 snapshot_membership_limit`, create a narrower snapshot. For
 `429 export_busy` or `503 export_retry_required`, retry the same request or
-cursor with backoff. For a creation request with `413 snapshot_membership_limit`,
+cursor with backoff. A creation request with `429 active_snapshot_limit` has a
+different recovery: resume a retained snapshot or retry after one expires.
+At the operator limit, creation returns `429 principal_snapshot_limit`; at the
+company limit it returns `429 active_snapshot_limit`.
+Retired checkpoints keep their expiry and return the applicable source-epoch or
+retention conflict before the invalidation fence; a matching current scope
+receives `snapshot_incomplete`.
+For ordinary expiry, marker-aware same-epoch deployments return
+`409 snapshot_expired` for 24 hours; older replicas may remove the marker
+earlier during rollout or rollback, after which the cursor returns
+`404 snapshot_missing`. Retirement activity/summary and peak-cost evidence
+remain deferred to #386.
+For a creation request with `413 snapshot_membership_limit`,
 narrow the time window and consult the [export guide](../../doc/managed-audit-export.md)
-for intervals that cannot be split. A create request returns
-`429 principal_snapshot_limit` at the operator's snapshot limit or
-`429 active_snapshot_limit` at the company's limit. Resume a retained snapshot
-you own or retry after one expires.
+for intervals that cannot be split.
