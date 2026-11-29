@@ -4375,6 +4375,15 @@ describe("ACPX engine remote sandbox staging seam (PR 1: workspace + cwd)", () =
           publicKeyPem: "identity-public-key",
           privateKeyPem: "identity-private-key",
         },
+        context: {
+          taskId: "task-1",
+          proprioWorkspace: {
+            cwd: localCwd,
+            source: "fixture",
+            strategy: "worktree",
+            workspaceId: "workspace-1",
+          },
+        },
         executionTarget,
         skipProprioCallbackBridgeForRemoteProcessSession: true,
       },
@@ -4393,6 +4402,13 @@ describe("ACPX engine remote sandbox staging seam (PR 1: workspace + cwd)", () =
     for (const key of AGENT_IDENTITY_ENV_KEYS) {
       expect(launchEnv?.[key]).toBeUndefined();
     }
+    expect(launchEnv).toMatchObject({
+      PROPRIO_TASK_ID: "task-1",
+      PROPRIO_WORKSPACE_CWD: executionTarget.remoteCwd,
+      PROPRIO_WORKSPACE_SOURCE: "fixture",
+      PROPRIO_WORKSPACE_STRATEGY: "worktree",
+      PROPRIO_WORKSPACE_ID: "workspace-1",
+    });
   });
 
   it("publishes referenced-project workspace hints repointed at their staged sandbox directories", async () => {
