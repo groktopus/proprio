@@ -160,6 +160,8 @@ test("runtime manifest qualification matches actual files and rejects drift", as
     assert.throws(() => assertRuntimeManifestMatches(root, expected), /does not match the installed files/);
     await unlink(join(root, "unexpected"));
     assert.throws(() => assertRuntimeManifestMatches(root, [{ ...expected[0], sha256: `sha256:${"0".repeat(64)}` }]), /does not match the installed files/);
+    const tooMany = Array.from({ length: 100_001 }, (_, index) => ({ path: `file-${index}`, kind: "file", sha256: `sha256:${"0".repeat(64)}` }));
+    assert.throws(() => assertRuntimeManifestMatches(root, tooMany), /100000-entry bound/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

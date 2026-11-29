@@ -41,6 +41,7 @@ test("Linux image provider-pack qualification is opt-in and pins only the checke
   assert.match(qualification, /args: \["--version"\]/);
   assert.match(startupQualification, /method: "initialize"/);
   assert.match(startupQualification, /parseInitializeResponse\(startup\.stdout, requestId\)/);
+  assert.match(startupQualification, /input: request, env: \{\}/);
   assert.match(qualificationUtils, /message\?\.id === requestId/);
   assert.match(qualificationUtils, /initialize response is invalid/);
   assert.match(qualification, /candidateProviders\?\.pi, pi/);

@@ -5,6 +5,7 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 function hash(value) { return createHash("sha256").update(value).digest("hex"); }
+const MAX_RUNTIME_MANIFEST_ENTRIES = 100_000;
 
 function safeRelative(path) {
   return path.length > 0 && !isAbsolute(path) && !/[\0\r\n\\]/u.test(path)
@@ -48,6 +49,7 @@ export function runtimeManifestEntries(root) {
       const relativePath = prefix ? `${prefix}/${entry.name}` : entry.name;
       if (entry.isDirectory()) visit(path, relativePath);
       else if (entry.isFile()) {
+        if (entries.length >= MAX_RUNTIME_MANIFEST_ENTRIES) throw new Error("Pi runtime manifest exceeds its 100000-entry bound");
         entries.push({ path: relativePath, kind: "file", sha256: `sha256:${readRegularSingleLinkFile(path, relativePath).sha256}` });
       } else if (entry.isSymbolicLink()) {
         let physical;
@@ -56,6 +58,7 @@ export function runtimeManifestEntries(root) {
         if (!contained(physicalRoot, physical)) throw new Error(`Pi runtime symlink escapes its payload: ${relativePath}`);
         const target = readlinkSync(path);
         if (isAbsolute(target)) throw new Error(`Pi runtime symlink has an absolute target: ${relativePath}`);
+        if (entries.length >= MAX_RUNTIME_MANIFEST_ENTRIES) throw new Error("Pi runtime manifest exceeds its 100000-entry bound");
         entries.push({ path: relativePath, kind: "symlink", target, sha256: `sha256:${hash(target)}` });
       } else throw new Error(`Pi runtime contains a non-file entry: ${relativePath}`);
     }
@@ -67,6 +70,7 @@ export function runtimeManifestEntries(root) {
 
 function canonicalManifestEntries(entries) {
   if (!Array.isArray(entries) || entries.length === 0) throw new Error("Pi runtime manifest entries are missing");
+  if (entries.length > MAX_RUNTIME_MANIFEST_ENTRIES) throw new Error("Pi runtime manifest exceeds its 100000-entry bound");
   const seen = new Set();
   return entries.map(entry => {
     if (!entry || typeof entry !== "object" || !safeRelative(entry.path) || seen.has(entry.path)) throw new Error("Pi runtime manifest entry path is invalid or duplicated");
