@@ -648,6 +648,19 @@ export function agentRoutes(
   // Rate-limit the start route: a small window per company and owner (SR-4).
   const setupTokenRateLimiter = createInviteRateLimiter({ windowMs: 60_000, maxRequests: 5 });
 
+  // Adapter environment tests can allocate a remote computer or make a
+  // provider request. Keep this limiter inside the route factory so separate
+  // server instances do not share mutable state, and so each app instance has
+  // one bounded budget for the expensive probe path.
+  const adapterTestRateLimiter = createInviteRateLimiter({ windowMs: 60_000, maxRequests: 10 });
+
+  function adapterTestRateLimitKey(req: Request, companyId: string, agentId?: string | null): string {
+    if (agentId) return `agent:${companyId}:${agentId}`;
+    if (req.actor.type === "board" && req.actor.userId) return `user:${companyId}:${req.actor.userId}`;
+    if (req.actor.type === "agent" && req.actor.agentId) return `agent:${companyId}:${req.actor.agentId}`;
+    return `ip:${companyId}:${req.socket.remoteAddress ?? "unknown"}`;
+  }
+
   // The deferred lease manager. It fails closed on acquire until a caller binds
   // the live transport. It still releases a lease by handle or by id, so a
   // reaper or a shutdown can free a lease that an injected transport acquired.
@@ -3466,6 +3479,17 @@ export function agentRoutes(
       if (type === "proprio_runner" && requestedEnvironment && (preconfiguredTestHome || !aiBinding)
         && await pluginEnvironmentRunnerTaskDriver(db, requestedEnvironment)) {
         res.json(pluginRunnerAiConnectionRequiredTestResult(type, preconfiguredTestHome));
+        return;
+      }
+      const adapterTestRate = adapterTestRateLimiter.consume(
+        adapterTestRateLimitKey(req, companyId, savedAgent?.id),
+      );
+      if (!adapterTestRate.allowed) {
+        res.setHeader("Retry-After", String(adapterTestRate.retryAfterSeconds));
+        res.status(429).json({
+          error: "Too many adapter environment tests",
+          retryAfterSeconds: adapterTestRate.retryAfterSeconds,
+        });
         return;
       }
       const { executionTarget, environmentName, fallbackChecks, sandboxIdentityCheck, release } =

@@ -1775,6 +1775,30 @@ describe("agent test-environment route", () => {
       expect(testEnvironmentSpy.mock.calls[0]?.[0]?.executionTarget ?? null).toBeNull();
     });
   });
+
+  it("rate limits repeated probes and isolates the budget by board user", async () => {
+    const actor = { userId: "user-1" };
+    const app = await createApp(actor);
+    const path = "/api/companies/company-1/adapters/external_test/test-environment";
+    const body = { adapterConfig: {} };
+
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      await request(app).post(path).send(body).expect(200);
+    }
+
+    const limited = await request(app).post(path).send(body);
+    expect(limited.status).toBe(429);
+    expect(limited.headers["retry-after"]).toBe("60");
+    expect(limited.body).toEqual({
+      error: "Too many adapter environment tests",
+      retryAfterSeconds: 60,
+    });
+    expect(testEnvironmentSpy).toHaveBeenCalledTimes(10);
+
+    actor.userId = "user-2";
+    await request(app).post(path).send(body).expect(200);
+    expect(testEnvironmentSpy).toHaveBeenCalledTimes(11);
+  }, 20_000);
 });
 
 vi.mock("../services/agent-lifecycle.js", async (importOriginal) => {
