@@ -2593,11 +2593,15 @@ async function buildRuntime(input: {
         }),
       measureBridgeStep: (step, run) =>
         measureStartupStep(input.ctx, nowMs, step, run, concurrentBridgeStepMetrics),
-      finalizeLaunchEnv: (contributions) =>
-        finalizeLaunchEnvironment(env, contributions, {
+      finalizeLaunchEnv: (contributions) => {
+        const launchEnv = finalizeLaunchEnvironment(env, contributions, {
           acpxAgent,
           inheritHostEnvironment: !useRemoteProcessSession,
-        }).env,
+        }).env;
+        return input.deps.skipProprioCallbackBridgeForRemoteProcessSession
+          ? removeProprioCallbackEnvironment(launchEnv)
+          : launchEnv;
+      },
       onProprioBridgeLog: () =>
         input.ctx.onLog("stdout", "[proprio] Sandbox ACP API callback bridge enabled for this run.\n"),
       stopBridges: async ({ controlBridge, agentBridge }) => {
@@ -2937,6 +2941,17 @@ function resolveRuntimeEnv(
     finalEnv.DEFAULT_AUTH_REQUEST = JSON.stringify({ methodId: "api-key" });
   }
   return finalEnv;
+}
+
+function removeProprioCallbackEnvironment(env: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(env).filter(([key]) =>
+      key !== "PROPRIO_API_URL" &&
+      key !== "PROPRIO_API_KEY" &&
+      key !== "PROPRIO_API_BRIDGE_MODE" &&
+      !key.startsWith("PROPRIO_BRIDGE_"),
+    ),
+  );
 }
 
 function mergeRuntimeEnvironment(

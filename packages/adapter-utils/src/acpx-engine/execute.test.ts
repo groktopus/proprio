@@ -4345,13 +4345,24 @@ describe("ACPX engine remote sandbox staging seam (PR 1: workspace + cwd)", () =
 
   it("can skip the unused Proprio bridge while keeping the remote process-session bridge", async () => {
     const { stateDir, localCwd, executionTarget } = await setupRemoteSandbox();
-    vi.mocked(startAdapterExecutionTargetProcessSessionBridge).mockResolvedValueOnce({
-      agentCommand: "/fixture/agent-proxy.cjs",
-      stop: async () => {},
+    let launchEnv: Record<string, string> | undefined;
+    vi.mocked(startAdapterExecutionTargetProcessSessionBridge).mockImplementationOnce(async (input) => {
+      launchEnv = await input.env();
+      return { agentCommand: "/fixture/agent-proxy.cjs", stop: async () => {} } as never;
     });
 
     const { result } = await runExecutor(
-      { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir, cwd: localCwd },
+      {
+        agent: "custom",
+        agentCommand: "node ./fake-acp.js",
+        stateDir,
+        cwd: localCwd,
+        env: {
+          OPENAI_API_KEY: "provider-inference-key",
+          PROPRIO_API_BRIDGE_MODE: "stale-bridge-mode",
+          PROPRIO_BRIDGE_TOKEN: "stale-bridge-token",
+        },
+      },
       {
         authToken: "real-run-jwt",
         executionTarget,
@@ -4363,6 +4374,11 @@ describe("ACPX engine remote sandbox staging seam (PR 1: workspace + cwd)", () =
     expect(startAdapterExecutionTargetProprioBridge).not.toHaveBeenCalled();
     expect(startAdapterExecutionTargetProcessSessionBridge).toHaveBeenCalledTimes(1);
     expect(vi.mocked(startAdapterExecutionTargetProcessSessionBridge).mock.calls[0]![0].env).toBeTypeOf("function");
+    expect(launchEnv).toMatchObject({ OPENAI_API_KEY: "provider-inference-key" });
+    expect(launchEnv?.PROPRIO_API_URL).toBeUndefined();
+    expect(launchEnv?.PROPRIO_API_KEY).toBeUndefined();
+    expect(launchEnv?.PROPRIO_API_BRIDGE_MODE).toBeUndefined();
+    expect(launchEnv?.PROPRIO_BRIDGE_TOKEN).toBeUndefined();
   });
 
   it("publishes referenced-project workspace hints repointed at their staged sandbox directories", async () => {
