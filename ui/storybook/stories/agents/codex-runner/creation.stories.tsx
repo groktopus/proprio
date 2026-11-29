@@ -35,7 +35,7 @@ function installCodexCreationFixture({ setupFailure = false, nativeRunnerEnabled
         || (request.runner !== "legacy" && !unqualifiedTarget);
       return Response.json({ adapterType: native ? "proprio_runner" : "codex_local", testedAt: new Date(0).toISOString(), status: setupFailure && native ? "fail" : "pass",
         checks: setupFailure && native ? [{ code: "runner_missing", level: "error", message: "Proprio Runner is missing from this environment.", hint: "Install the runner in the selected environment, then retry setup." }]
-          : [{ code: "codex_hello_probe_passed", level: "info", message: "The selected runtime responded." }],
+          : [{ code: native ? "proprio_runner_codex_hello_probe_passed" : "codex_hello_probe_passed", level: "info", message: "The selected runtime responded." }],
       });
     }
     if (url.pathname.endsWith("/agent-hires")) {

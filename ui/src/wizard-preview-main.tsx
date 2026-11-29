@@ -167,13 +167,19 @@ function respond(pathname: string, method: string): Response {
     });
   }
 
-  if (has("/test-environment"))
+  const testEnvironmentMatch = pathname.match(/\/adapters\/([^/]+)\/test-environment$/);
+  if (testEnvironmentMatch) {
+    const adapterType = testEnvironmentMatch[1] ?? "claude_local";
+    const probePrefix = adapterType.endsWith("_local")
+      ? adapterType.slice(0, -"_local".length)
+      : adapterType;
     return json({
-      adapterType: "claude_local",
+      adapterType,
       status: "pass",
-      checks: [{ code: "claude_hello_probe_passed", level: "info", message: "Claude login probe succeeded." }],
+      checks: [{ code: `${probePrefix}_hello_probe_passed`, level: "info", message: "The selected model completed its hello probe." }],
       testedAt: new Date().toISOString(),
     });
+  }
   if (has("/agent-hires")) return json({ agent: { id: "agent-preview" }, approval: null });
   if (has("/goals")) return json([]);
   if (has("/companies")) return json(method === "POST" ? COMPANY : [COMPANY]);
