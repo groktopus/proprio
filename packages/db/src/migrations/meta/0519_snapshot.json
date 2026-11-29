@@ -1,6 +1,6 @@
 {
-  "id": "f83f0574-be9a-4c97-b75c-b45a3d590799",
-  "prevId": "490088af-8efd-435d-afac-0dfa228b1c26",
+  "id": "849d7133-a563-40b9-b0b7-1d175d03d318",
+  "prevId": "a43d86a2-27e7-4f34-8046-b33ba6a0f6ac",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -45970,6 +45970,18 @@
           "primaryKey": false,
           "notNull": false
         },
+        "operation_fingerprint": {
+          "name": "operation_fingerprint",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "provider_request_id": {
+          "name": "provider_request_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "connection_id": {
           "name": "connection_id",
           "type": "uuid",
@@ -46002,18 +46014,6 @@
         },
         "reason_code": {
           "name": "reason_code",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "operation_fingerprint": {
-          "name": "operation_fingerprint",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "provider_request_id": {
-          "name": "provider_request_id",
           "type": "text",
           "primaryKey": false,
           "notNull": false
@@ -46124,6 +46124,105 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
+    "public.managed_audit_export_page_access": {
+      "name": "managed_audit_export_page_access",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "export_id": {
+          "name": "export_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "user_id": {
+          "name": "user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "page_offset": {
+          "name": "page_offset",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "item_count": {
+          "name": "item_count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "managed_audit_export_page_access_company_export_idx": {
+          "name": "managed_audit_export_page_access_company_export_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "export_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "managed_audit_export_page_access_company_id_companies_id_fk": {
+          "name": "managed_audit_export_page_access_company_id_companies_id_fk",
+          "tableFrom": "managed_audit_export_page_access",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": true
+    },
     "public.managed_audit_exports": {
       "name": "managed_audit_exports",
       "schema": "",
@@ -46171,6 +46270,20 @@
           "primaryKey": false,
           "notNull": true
         },
+        "membership_cleared": {
+          "name": "membership_cleared",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "invalidated": {
+          "name": "invalidated",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
         "watermark": {
           "name": "watermark",
           "type": "text",
@@ -46212,6 +46325,34 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "managed_audit_exports_company_uncleared_expiry_idx": {
+          "name": "managed_audit_exports_company_uncleared_expiry_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "expires_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "not \"managed_audit_exports\".\"membership_cleared\"",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -46234,6 +46375,128 @@
       "policies": {},
       "checkConstraints": {},
       "isRLSEnabled": false
+    },
+    "public.managed_audit_transition_receipts": {
+      "name": "managed_audit_transition_receipts",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "transition": {
+          "name": "transition",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "actor_id": {
+          "name": "actor_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "export_id": {
+          "name": "export_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "record_count": {
+          "name": "record_count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "source": {
+          "name": "source",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "managed_audit_transition_receipts_company_created_idx": {
+          "name": "managed_audit_transition_receipts_company_created_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "managed_audit_transition_receipts_company_id_companies_id_fk": {
+          "name": "managed_audit_transition_receipts_company_id_companies_id_fk",
+          "tableFrom": "managed_audit_transition_receipts",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {
+        "managed_audit_transition_receipts_insert_only": {
+          "name": "managed_audit_transition_receipts_insert_only",
+          "as": "PERMISSIVE",
+          "for": "INSERT",
+          "to": [
+            "public"
+          ],
+          "withCheck": "true"
+        }
+      },
+      "checkConstraints": {
+        "managed_audit_transition_receipts_transition_check": {
+          "name": "managed_audit_transition_receipts_transition_check",
+          "value": "\"managed_audit_transition_receipts\".\"transition\" in ('export_invalidated', 'company_exports_retired')"
+        },
+        "managed_audit_transition_receipts_count_check": {
+          "name": "managed_audit_transition_receipts_count_check",
+          "value": "(\"managed_audit_transition_receipts\".\"transition\" = 'export_invalidated' and \"managed_audit_transition_receipts\".\"record_count\" = 1) or (\"managed_audit_transition_receipts\".\"transition\" = 'company_exports_retired' and \"managed_audit_transition_receipts\".\"record_count\" > 0)"
+        },
+        "managed_audit_transition_receipts_export_id_check": {
+          "name": "managed_audit_transition_receipts_export_id_check",
+          "value": "(\"managed_audit_transition_receipts\".\"transition\" = 'export_invalidated' and \"managed_audit_transition_receipts\".\"export_id\" is not null) or (\"managed_audit_transition_receipts\".\"transition\" = 'company_exports_retired' and \"managed_audit_transition_receipts\".\"export_id\" is null)"
+        }
+      },
+      "isRLSEnabled": true
     },
     "public.native_harness_backups": {
       "name": "native_harness_backups",
