@@ -628,6 +628,11 @@ jobs:
           if-no-files-found: ignore
 
   smoke:
+    name: >-
+      ${{ github.event_name == 'pull_request' &&
+          github.event.action == 'edited' &&
+          github.event.changes.base == null &&
+          'stability-metadata-edit' || 'smoke' }}
     if: ${{ always() && github.repository == 'groktopus/proprio' }}
     needs: [stability-checks, route-durable-work, durable-work, board-accessibility]
     runs-on: ubuntu-24.04
