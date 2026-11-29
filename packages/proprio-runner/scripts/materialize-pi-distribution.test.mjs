@@ -52,24 +52,48 @@ test("distribution lock closes exact wrapper, SDK and upstream Pi graph with int
   assert.equal(piDistributionInstallCommand()[0], "ci");
 });
 
+function parsePiHelperPatch(patch) {
+  const lines = patch.split("\n");
+  const helperStart = lines.indexOf("--- a/dist/proprio-runtime.js");
+  assert.notEqual(helperStart, -1, "Pi patch must contain the new runtime helper");
+  const helperEnd = lines.findIndex((line, index) => index > helperStart && line.startsWith("--- a/"));
+  const helperLines = lines.slice(helperStart, helperEnd === -1 ? undefined : helperEnd);
+  assert.equal(helperLines[1], "+++ b/dist/proprio-runtime.js", "Pi helper patch header must be exact");
+  const hunkStarts = helperLines.flatMap((line, index) => line.startsWith("@@ ") ? [index] : []);
+  assert.equal(hunkStarts.length, 1, "Pi helper must remain one complete added-file hunk");
+  const hunk = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$/.exec(helperLines[hunkStarts[0]]);
+  assert.ok(hunk, "Pi helper hunk header must have valid unified-diff ranges");
+  const oldStart = Number(hunk[1]);
+  const oldCount = Number(hunk[2] ?? 1);
+  const newStart = Number(hunk[3]);
+  const newCount = Number(hunk[4] ?? 1);
+  const body = helperLines.slice(hunkStarts[0] + 1).filter((line, index, all) => !(index === all.length - 1 && line === ""));
+  assert.equal(oldStart, 0, "Pi helper must be an added-file hunk");
+  assert.equal(oldCount, 0, "Pi helper must not claim removed source lines");
+  assert.equal(newStart, 1, "Pi helper must start at line one");
+  assert.equal(body.filter((line) => line.startsWith(" ") || line.startsWith("-")).length, oldCount,
+    "Pi helper old hunk line count must match its body");
+  assert.equal(body.filter((line) => line.startsWith(" ") || line.startsWith("+")).length, newCount,
+    "Pi helper new hunk line count must match its body");
+  assert.ok(body.every((line) => line.startsWith("+")), "Pi helper hunk must contain no context or deletion lines");
+  return body.map((line) => line.slice(1)).join("\n") + "\n";
+}
+
+test("Pi helper patch parser validates hunk ranges and later file sections", async () => {
+  const patch = await readFile(new URL("../../../patches/pi-acp@0.0.33.patch", import.meta.url), "utf8");
+  const helper = parsePiHelperPatch(patch);
+  const malformed = patch.replace(/^@@ -0,0 \+1,577 @@$/m, "@@ -0,0 +1,576 @@");
+  assert.notEqual(malformed, patch);
+  assert.throws(() => parsePiHelperPatch(malformed), /new hunk line count/);
+  const withLaterSection = `${patch.trimEnd()}\n--- a/dist/later.js\n+++ b/dist/later.js\n@@ -1 +1 @@\n-old\n+new\n`;
+  assert.equal(parsePiHelperPatch(withLaterSection), helper);
+});
+
 test("Pi wrapper helper patch matches its generated source and reviewed digest", async () => {
   assert.equal(process.versions.node, PI_DISTRIBUTION_PINS.nodeVersion,
     "run this source/digest regression with the explicitly pinned Pi Node runtime");
   const patch = await readFile(new URL("../../../patches/pi-acp@0.0.33.patch", import.meta.url), "utf8");
-  const helperStart = patch.indexOf("--- a/dist/proprio-runtime.js\n");
-  assert.notEqual(helperStart, -1, "Pi patch must contain the new runtime helper");
-  const helperEnd = patch.indexOf("\n--- a/", helperStart + 1);
-  const helperSection = patch.slice(helperStart, helperEnd === -1 ? undefined : helperEnd);
-  const helperLines = helperSection.split("\n");
-  assert.equal(helperLines[1], "+++ b/dist/proprio-runtime.js", "Pi helper patch header must be exact");
-  const hunkLines = helperLines.slice(2);
-  const hunks = hunkLines.filter(line => line.startsWith("@@ "));
-  assert.equal(hunks.length, 1, "Pi helper must remain one complete added-file hunk");
-  const rawBody = hunkLines.slice(hunkLines.findIndex(line => line.startsWith("@@ ")) + 1);
-  assert.equal(rawBody.at(-1), "", "Pi helper patch must end at a complete line");
-  const body = rawBody.slice(0, -1);
-  assert.ok(body.every(line => line.startsWith("+")), "Pi helper hunk must contain no context or deletion lines");
-  const patchedHelper = body.map(line => line.slice(1)).join("\n") + "\n";
+  const patchedHelper = parsePiHelperPatch(patch);
   const helperSource = await readFile(new URL("../src/drivers/acpx/pi-acp-runtime.ts", import.meta.url), "utf8");
   const generatedHelper = stripTypeScriptTypes(helperSource).split("\n").map(line => line.trimEnd()).join("\n");
   const digest = bytes => createHash("sha256").update(bytes).digest("hex");
