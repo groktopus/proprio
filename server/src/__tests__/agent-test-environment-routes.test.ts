@@ -1031,7 +1031,7 @@ describe("agent test-environment route", () => {
     const { registerServerAdapter, getServerAdapter, unregisterServerAdapter } = await import("../adapters/index.js");
     const previous = getServerAdapter("codex_local");
     unregisterServerAdapter("codex_local");
-    const codexProbe = vi.fn(async () => ({
+    const codexProbe = vi.fn(async (_context: AdapterEnvironmentTestContext) => ({
       adapterType: "codex_local" as const,
       status: "fail" as const,
       checks: [{ code: "codex_acp_credentials_missing", level: "warn" as const, message: "missing" }],
