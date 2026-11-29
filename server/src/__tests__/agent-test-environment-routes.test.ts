@@ -1800,6 +1800,19 @@ describe("agent test-environment route", () => {
     expect(testEnvironmentSpy).toHaveBeenCalledTimes(11);
   }, 20_000);
 
+  it("isolates adapter probe budgets by company", async () => {
+    const app = await createApp({ companyIds: ["company-1", "company-2"], userId: "user-1" });
+    const body = { adapterConfig: {} };
+
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      await request(app).post("/api/companies/company-1/adapters/external_test/test-environment").send(body).expect(200);
+    }
+    await request(app).post("/api/companies/company-1/adapters/external_test/test-environment").send(body).expect(429);
+    await request(app).post("/api/companies/company-2/adapters/external_test/test-environment").send(body).expect(200);
+
+    expect(testEnvironmentSpy).toHaveBeenCalledTimes(11);
+  }, 20_000);
+
   it("does not let one board user bypass the limit by cycling saved agent IDs", async () => {
     mockAgentService.getById.mockImplementation(async (id: string) => ({
       id,

@@ -4358,7 +4358,15 @@ registry.registerPath({
     400: r.badRequest,
     401: r.unauthorized,
     429: {
-      ...r.tooManyRequests,
+      description: "Adapter environment test rate limit exceeded",
+      content: {
+        "application/json": {
+          schema: z.object({
+            error: z.string(),
+            retryAfterSeconds: z.number().int().min(1),
+          }),
+        },
+      },
       headers: {
         "Retry-After": {
           description: "Seconds before retrying the adapter environment test",
