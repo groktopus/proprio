@@ -22,21 +22,20 @@ test("the bot key is only reachable from the master-only lockfile-refresh enviro
   assert.match(step("Create lockfile bot token"), /private-key: \$\{\{ secrets\.LOCKFILE_BOT_PRIVATE_KEY \}\}/);
 });
 
-test("the bot token is minted only after resolution and the release-age gate", () => {
+test("the bot token is minted before publication and reused only after the release-age gate", () => {
   const order = (name) => {
     const index = stepNames.indexOf(name);
     assert.notEqual(index, -1, `missing step "${name}"`);
     return index;
   };
   assert.ok(order("Refresh pnpm lockfile") < order("Check release age of added package versions"));
-  assert.ok(order("Check release age of added package versions") < order("Create lockfile bot token"));
+  assert.ok(order("Create lockfile bot token") < order("Create or update pull request"));
   assert.ok(order("Create lockfile bot token") < order("Merge lockfile PR"));
 });
 
 test("the gate runs only for an open PR, and the bot acts only when the gate passes", () => {
   assert.equal(condition("Check release age of added package versions"), "steps.upsert-pr.outputs.pr_url != ''");
   assert.equal(condition("Hold lockfile PR for review"), "steps.release-age.outputs.eligible == 'false'");
-  assert.equal(condition("Create lockfile bot token"), "steps.release-age.outputs.eligible == 'true'");
   assert.equal(condition("Merge lockfile PR"), "steps.release-age.outputs.eligible == 'true'");
 });
 
@@ -179,7 +178,7 @@ test("the refresh commit resyncs and checks the SDK public source pins before pu
     "git add tests/runner-e2e/source-sdk-public-inputs.json",
     "git commit --amend --no-edit",
     'node tests/runner-e2e/source-sdk-public-inputs.mjs "$(git rev-parse HEAD)" --check',
-    'git push --force origin "$BRANCH"',
+    'git push --force origin "HEAD:refs/heads/$BRANCH"',
     'echo "head_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"',
   ].map((line) => upsert.indexOf(line));
   assert.ok(order.every((index) => index !== -1), `missing resync command: ${order}`);

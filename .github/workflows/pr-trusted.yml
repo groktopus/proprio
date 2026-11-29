@@ -14,11 +14,11 @@ jobs:
     if: github.repository == 'groktopus/proprio'
     runs-on: ubuntu-24.04
     steps:
-      - name: Check out the merge commit
+      - name: Check out the pull request head
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
-          fetch-depth: 2
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
           persist-credentials: false
       - name: Block untrusted lockfile edits
         env:
@@ -32,25 +32,23 @@ jobs:
           PROPRIO_CI_HEAD_REF: ${{ github.event.pull_request.head.ref }}
         run: |
           set -euo pipefail
-          base_for_diff="$BASE_SHA"
-          trusted_base="$BASE_SHA"
-          if git cat-file -e "$GITHUB_SHA:.github/scripts/lockfile-trust.mjs" 2>/dev/null; then
-            trusted_base="$GITHUB_SHA"
-          fi
-          if ! git cat-file -e "$trusted_base:.github/scripts/lockfile-trust.mjs" 2>/dev/null; then
-            echo 'No trusted lockfile policy is available for this pull request.' >&2
+          git fetch --no-tags origin "$BASE_SHA" "$HEAD_SHA"
+          [[ "$(git rev-parse HEAD)" == "$HEAD_SHA" ]]
+          [[ "$(git rev-parse "$BASE_SHA^{commit}")" == "$BASE_SHA" ]]
+          [[ "$(git rev-parse "$HEAD_SHA^{commit}")" == "$HEAD_SHA" ]]
+          policy="$RUNNER_TEMP/lockfile-trust.mjs"
+          if ! git cat-file -e "$BASE_SHA:.github/scripts/lockfile-trust.mjs" 2>/dev/null; then
+            echo 'No trusted lockfile policy is available at the pull request base.' >&2
             exit 1
           fi
-          policy="$RUNNER_TEMP/lockfile-trust.mjs"
-          git show "$trusted_base:.github/scripts/lockfile-trust.mjs" > "$policy"
-          trusted_base="$base_for_diff"
+          git show "$BASE_SHA:.github/scripts/lockfile-trust.mjs" > "$policy"
           export HEAD_SHA="${PROPRIO_CI_HEAD_SHA:-${HEAD_SHA:-}}"
           export PR_NUMBER="${PROPRIO_CI_PR_NUMBER:-${PR_NUMBER:-}}"
           export PR_AUTHOR="${PROPRIO_CI_PR_AUTHOR:-${PR_AUTHOR:-}}"
           export HEAD_REPO="${PROPRIO_CI_HEAD_REPO:-${HEAD_REPO:-}}"
           export HEAD_REF="${PROPRIO_CI_HEAD_REF:-${HEAD_REF:-}}"
           export DEFAULT_BRANCH=main
-          BASE_SHA="$trusted_base" node "$policy" pr
+          BASE_SHA="$BASE_SHA" node "$policy" pr
           if ! grep -q '^writer=' "$GITHUB_OUTPUT"; then
             echo 'Trusted lockfile policy did not report a lockfile writer.' >&2
             exit 1

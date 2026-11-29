@@ -14,12 +14,34 @@ test('trusted PR policy supplies every lockfile-trust input from the pull reques
 });
 
 test('refresh is main-scoped, authenticates its push, and pins the app action', () => {
+  assert.match(refresh, /^permissions:\n  actions: read$/m);
   assert.match(refresh, /DEFAULT_BRANCH: main/);
   assert.match(refresh, /--branch main --status success/);
+  assert.match(refresh, /GH_TOKEN: \$\{\{ github\.token \}\}/);
+  assert.match(refresh, /GH_TOKEN: \$\{\{ steps\.bot-token\.outputs\.token \}\}/);
   assert.match(refresh, /git config --local credential\.helper/);
   assert.match(refresh, /git config user\.name "github-actions\[bot\]"/);
   assert.match(refresh, /actions\/create-github-app-token@[0-9a-f]{40}/);
+  assert.match(refresh, /git push --force origin "HEAD:refs\/heads\/\$BRANCH"/);
   assert.doesNotMatch(refresh, /--branch master/);
+});
+
+test('trusted policy diffs the exact event head against the exact event base', () => {
+  assert.match(policy, /ref: \$\{\{ github\.event\.pull_request\.head\.sha \}\}/);
+  assert.match(policy, /fetch-depth: 0/);
+  assert.match(policy, /git fetch --no-tags origin "\$BASE_SHA" "\$HEAD_SHA"/);
+  assert.match(policy, /\[\[ "\$\(git rev-parse HEAD\)" == "\$HEAD_SHA" \]\]/);
+  assert.match(policy, /\[\[ "\$\(git rev-parse "\$BASE_SHA\^\{commit\}"\)" == "\$BASE_SHA" \]\]/);
+  assert.match(policy, /git show "\$BASE_SHA:\.github\/scripts\/lockfile-trust\.mjs"/);
+  assert.doesNotMatch(policy, /merge_commit_sha \|\| github\.sha/);
+});
+
+test('refresh clears existing auto-merge before publishing a new head', () => {
+  const upsert = refresh.split('      - name: Create or update pull request\n')[1].split('      - name: Check release age')[0];
+  const disable = upsert.indexOf('gh pr merge "$PR_URL" --disable-auto');
+  const push = upsert.indexOf('git push --force origin "HEAD:refs/heads/$BRANCH"');
+  assert.ok(disable >= 0 && disable < push, 'existing auto-merge must be disabled before pushing a new head');
+  assert.match(upsert, /autoMergeRequest/);
 });
 
 test('refresh configures Git identity before generated commits', () => {
