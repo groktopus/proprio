@@ -529,6 +529,36 @@ fn seed_pi_previous_profile_state(directory: &Path) -> PathBuf {
     directory.join("acpx-provider-state.json")
 }
 
+fn pi_current_upgrade_config(state_dir: &Path, mode: &str) -> DurableRunnerConfig {
+    let mut current = pi_acpx_config(state_dir, mode);
+    current
+        .acpx_launch_profile
+        .as_mut()
+        .unwrap()
+        .args
+        .push("provider-turn-hold".to_owned());
+    current
+}
+
+fn assert_pi_previous_profile_baseline_migrates(
+    directory: &Path,
+    state_path: &Path,
+) {
+    let saved = fs::read(state_path).unwrap();
+    let current = pi_current_upgrade_config(directory, "bootstrap");
+    let mut payload = pi_prepare_payload(directory, "bootstrap");
+    payload["provider"]["sidecarArgs"] =
+        json!(current.acpx_launch_profile.as_ref().unwrap().args.clone());
+    let mut executor = NativeProviderCommandExecutor::with_runner_config(directory, &current);
+    executor
+        .execute(&command(3, "run.prepare", payload))
+        .expect("the untampered legacy fixture must migrate before a refusal mutation");
+    let migrated: Value = serde_json::from_slice(&fs::read(state_path).unwrap()).unwrap();
+    assert_eq!(migrated["descriptor"]["commandDigest"], json!(PI_ACPX_DIGEST));
+    drop(executor);
+    fs::write(state_path, &saved).unwrap();
+}
+
 fn pending_acpx_runtime_request(
     directory: &Path,
     mode: &str,
@@ -3223,14 +3253,18 @@ fn pi_current_profile_rebinds_across_sidecar_path_relocation() {
 fn pi_unknown_saved_profile_digest_is_refused_and_preserved() {
     let directory = temporary_directory("pi-unknown-profile-digest");
     let state_path = seed_pi_previous_profile_state(&directory);
+    assert_pi_previous_profile_baseline_migrates(&directory, &state_path);
     let mut tampered: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
     tampered["descriptor"]["commandDigest"] = json!(format!("sha256:{}", "0".repeat(64)));
     let tampered_bytes = serde_json::to_vec_pretty(&tampered).unwrap();
     fs::write(&state_path, &tampered_bytes).unwrap();
-    let current = pi_acpx_config(&directory, "bootstrap");
+    let current = pi_current_upgrade_config(&directory, "bootstrap");
+    let mut payload = pi_prepare_payload(&directory, "bootstrap");
+    payload["provider"]["sidecarArgs"] =
+        json!(current.acpx_launch_profile.as_ref().unwrap().args.clone());
     let mut executor = NativeProviderCommandExecutor::with_runner_config(&directory, &current);
     let error = executor
-        .execute(&command(3, "run.prepare", pi_prepare_payload(&directory, "bootstrap")))
+        .execute(&command(3, "run.prepare", payload))
         .expect_err("unknown saved Pi identities must not use the legacy migration");
     assert_eq!(error.classification(), Some(PROVIDER_STATE_INCOMPATIBLE));
     assert_eq!(fs::read(&state_path).unwrap(), tampered_bytes);
@@ -3258,14 +3292,18 @@ fn pi_previous_profile_digest_is_not_admitted_for_a_new_run() {
 fn pi_legacy_saved_sidecar_mismatch_is_refused_and_preserved() {
     let directory = temporary_directory("pi-legacy-sidecar-mismatch");
     let state_path = seed_pi_previous_profile_state(&directory);
+    assert_pi_previous_profile_baseline_migrates(&directory, &state_path);
     let mut tampered: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
     tampered["descriptor"]["sidecarArgs"] = json!(["--mode", "bootstrap", "--profile-digest", PI_ACPX_PREVIOUS_DIGEST, "unexpected"]);
     let tampered_bytes = serde_json::to_vec_pretty(&tampered).unwrap();
     fs::write(&state_path, &tampered_bytes).unwrap();
-    let current = pi_acpx_config(&directory, "bootstrap");
+    let current = pi_current_upgrade_config(&directory, "bootstrap");
+    let mut payload = pi_prepare_payload(&directory, "bootstrap");
+    payload["provider"]["sidecarArgs"] =
+        json!(current.acpx_launch_profile.as_ref().unwrap().args.clone());
     let mut executor = NativeProviderCommandExecutor::with_runner_config(&directory, &current);
     let error = executor
-        .execute(&command(3, "run.prepare", pi_prepare_payload(&directory, "bootstrap")))
+        .execute(&command(3, "run.prepare", payload))
         .expect_err("a legacy state with a different sidecar tuple must not migrate");
     assert_eq!(error.classification(), Some(PROVIDER_STATE_INCOMPATIBLE));
     assert_eq!(fs::read(&state_path).unwrap(), tampered_bytes);
@@ -3277,14 +3315,18 @@ fn pi_legacy_saved_sidecar_mismatch_is_refused_and_preserved() {
 fn pi_legacy_saved_identity_mismatch_is_refused_and_preserved() {
     let directory = temporary_directory("pi-legacy-identity-mismatch");
     let state_path = seed_pi_previous_profile_state(&directory);
+    assert_pi_previous_profile_baseline_migrates(&directory, &state_path);
     let mut tampered: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
     tampered["identity"]["profileDigest"] = json!(format!("sha256:{}", "1".repeat(64)));
     let tampered_bytes = serde_json::to_vec_pretty(&tampered).unwrap();
     fs::write(&state_path, &tampered_bytes).unwrap();
-    let current = pi_acpx_config(&directory, "bootstrap");
+    let current = pi_current_upgrade_config(&directory, "bootstrap");
+    let mut payload = pi_prepare_payload(&directory, "bootstrap");
+    payload["provider"]["sidecarArgs"] =
+        json!(current.acpx_launch_profile.as_ref().unwrap().args.clone());
     let mut executor = NativeProviderCommandExecutor::with_runner_config(&directory, &current);
     let error = executor
-        .execute(&command(3, "run.prepare", pi_prepare_payload(&directory, "bootstrap")))
+        .execute(&command(3, "run.prepare", payload))
         .expect_err("a legacy state with a mismatched provider identity must not migrate");
     assert_eq!(error.classification(), Some(PROVIDER_STATE_INCOMPATIBLE));
     assert_eq!(fs::read(&state_path).unwrap(), tampered_bytes);
@@ -3296,14 +3338,18 @@ fn pi_legacy_saved_identity_mismatch_is_refused_and_preserved() {
 fn pi_malformed_legacy_state_is_not_rewritten_before_validation() {
     let directory = temporary_directory("pi-malformed-legacy-state");
     let state_path = seed_pi_previous_profile_state(&directory);
+    assert_pi_previous_profile_baseline_migrates(&directory, &state_path);
     let mut tampered: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
     tampered["nextEventSequence"] = json!(0);
     let tampered_bytes = serde_json::to_vec_pretty(&tampered).unwrap();
     fs::write(&state_path, &tampered_bytes).unwrap();
-    let current = pi_acpx_config(&directory, "bootstrap");
+    let current = pi_current_upgrade_config(&directory, "bootstrap");
+    let mut payload = pi_prepare_payload(&directory, "bootstrap");
+    payload["provider"]["sidecarArgs"] =
+        json!(current.acpx_launch_profile.as_ref().unwrap().args.clone());
     let mut executor = NativeProviderCommandExecutor::with_runner_config(&directory, &current);
     let error = executor
-        .execute(&command(3, "run.prepare", pi_prepare_payload(&directory, "bootstrap")))
+        .execute(&command(3, "run.prepare", payload))
         .expect_err("malformed legacy state must fail before migration persistence");
     assert_eq!(error.classification(), Some(PROVIDER_STATE_INCOMPATIBLE));
     assert_eq!(fs::read(&state_path).unwrap(), tampered_bytes);

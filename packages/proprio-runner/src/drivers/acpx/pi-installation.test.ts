@@ -46,6 +46,7 @@ describe("Pi installation factory", () => {
     const materializer = await readFile(new URL("../../../scripts/materialize-pi-distribution.mjs", import.meta.url), "utf8");
     expect(materializer).toContain(`helperSha256: "${hash(helper)}"`);
     const patch = await readFile(new URL("../../../../../patches/pi-acp@0.0.33.patch", import.meta.url), "utf8");
+    expect(hash(patch)).toBe("2e42a0f95352839633b706aea47cb250aa063a2e6723d71d229729896a8b930d");
     expect(materializer).toContain(`patchSha256: "${hash(patch)}"`);
     const marker = "+++ b/dist/proprio-runtime.js\n";
     const start = patch.indexOf(marker);
