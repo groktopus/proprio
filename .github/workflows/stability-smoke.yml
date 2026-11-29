@@ -21,7 +21,11 @@ env:
 
 jobs:
   route-durable-work:
-    if: github.repository == 'groktopus/proprio'
+    if: >-
+      github.repository == 'groktopus/proprio' &&
+      (github.event_name != 'pull_request' ||
+       github.event.action != 'edited' ||
+       github.event.changes.base != null)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -96,7 +100,11 @@ jobs:
 
   stability-checks:
     # Fork heads run with a read-only token on a GitHub-hosted runner.
-    if: github.repository == 'groktopus/proprio'
+    if: >-
+      github.repository == 'groktopus/proprio' &&
+      (github.event_name != 'pull_request' ||
+       github.event.action != 'edited' ||
+       github.event.changes.base != null)
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -627,6 +635,7 @@ jobs:
     steps:
       - name: Require smoke tests and applicable qualification
         env:
+          METADATA_ONLY: ${{ github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base == null }}
           STABILITY_RESULT: ${{ needs.stability-checks.result }}
           ROUTING_RESULT: ${{ needs.route-durable-work.result }}
           APPLICABLE: ${{ needs.route-durable-work.outputs.applicable }}
@@ -634,6 +643,10 @@ jobs:
           BOARD_ACCESSIBILITY_APPLICABLE: ${{ needs.route-durable-work.outputs.board-accessibility }}
           BOARD_ACCESSIBILITY_RESULT: ${{ needs.board-accessibility.result }}
         run: |
+          if [[ "$METADATA_ONLY" == true ]]; then
+            echo "Pull-request title/body edit only; the existing smoke result for $TESTED_SHA remains valid."
+            exit 0
+          fi
           test "$STABILITY_RESULT" = success
           test "$ROUTING_RESULT" = success
           case "$APPLICABLE:$DURABLE_WORK_RESULT" in
