@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { link, mkdtemp, mkdir, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { link, mkdtemp, mkdir, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -46,19 +46,41 @@ test("provider-pack qualification rejects payload and metadata symlinks outside 
 });
 
 test("Pi startup escalates a SIGTERM-ignoring child to SIGKILL", async () => {
+  const root = await mkdtemp(join(tmpdir(), "proprio-pack-startup-"));
+  const marker = join(root, "descendant.pid");
+  let descendantPid;
+  const isAlive = pid => {
+    try { process.kill(pid, 0); return true; }
+    catch (error) { return error?.code !== "ESRCH"; }
+  };
   const started = Date.now();
-  await assert.rejects(
-    () => runPiStartup({
-      executable: process.execPath,
-      entrypoint: "-e",
-      args: ["-e", "const { spawn } = require('node:child_process'); spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: ['ignore', 'inherit', 'inherit'] }); process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"],
-      input: "",
-      timeoutMs: 100,
-      killGraceMs: 50,
-    }),
-    /startup exceeded its 100ms deadline/,
-  );
-  assert.ok(Date.now() - started < 2_000, "startup timeout did not enforce a hard deadline");
+  try {
+    await assert.rejects(
+      () => runPiStartup({
+        executable: process.execPath,
+        entrypoint: "-e",
+        args: ["-e", "const { spawn } = require('node:child_process'); const marker = process.env.PROPRIO_TEST_MARKER; spawn(process.execPath, ['-e', \"require('node:fs').writeFileSync(process.env.PROPRIO_TEST_MARKER, String(process.pid)); process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);\"], { env: process.env, stdio: ['ignore', 'inherit', 'inherit'] }); process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"],
+        env: { ...process.env, PROPRIO_TEST_MARKER: marker },
+        input: "",
+        timeoutMs: 150,
+        killGraceMs: 50,
+      }),
+      /startup exceeded its 150ms deadline/,
+    );
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      try { descendantPid = Number(await readFile(marker, "utf8")); break; }
+      catch { await new Promise(resolve => setTimeout(resolve, 10)); }
+    }
+    assert.ok(Number.isInteger(descendantPid) && descendantPid > 0, "descendant PID marker was not written");
+    for (let attempt = 0; attempt < 30 && isAlive(descendantPid); attempt += 1) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(isAlive(descendantPid), false, "the descendant holding the stdio pipes survived timeout cleanup");
+    assert.ok(Date.now() - started < 2_000, "startup timeout did not enforce a hard deadline");
+  } finally {
+    if (descendantPid && isAlive(descendantPid)) {
+      try { process.kill(descendantPid, "SIGKILL"); } catch {}
+    }
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("qualification rejects a symlinked runtime root", async () => {

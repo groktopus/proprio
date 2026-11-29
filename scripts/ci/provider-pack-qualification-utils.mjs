@@ -135,8 +135,8 @@ export function parseInitializeResponse(stdout, requestId) {
   return response.result;
 }
 
-export async function runPiStartup({ executable, entrypoint, args = [entrypoint], input, timeoutMs = 20_000, killGraceMs = 250 }) {
-  const child = spawn(executable, args, { detached: process.platform === "linux", stdio: ["pipe", "pipe", "pipe"] });
+export async function runPiStartup({ executable, entrypoint, args = [entrypoint], input, env, timeoutMs = 20_000, killGraceMs = 250 }) {
+  const child = spawn(executable, args, { detached: process.platform === "linux", env, stdio: ["pipe", "pipe", "pipe"] });
   let stdout = "";
   let stderr = "";
   child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
