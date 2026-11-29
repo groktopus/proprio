@@ -35,8 +35,23 @@ export function toToolPolicyRunProvenance(row: typeof toolInvocations.$inferSele
   const matchedPolicyIds = Array.isArray(row.matchedPolicyIds)
     ? row.matchedPolicyIds.filter((id): id is string => typeof id === "string") : [];
   const snapshotIds = new Set(parsedPolicies.map(policy => policy.policyId));
+  const explanation = row.policyExplanation;
+  const hasPrincipalCapture = isRecord(explanation) && Object.prototype.hasOwnProperty.call(explanation, "policyProvenanceCapture");
+  const principalCapture = hasPrincipalCapture && isRecord(explanation.policyProvenanceCapture)
+    ? explanation.policyProvenanceCapture : null;
+  const principalCaptureComplete = !hasPrincipalCapture || (
+    principalCapture !== null &&
+    (principalCapture.caller === "recorded" || principalCapture.caller === "missing" || principalCapture.caller === "not_applicable") &&
+    (principalCapture.target === "recorded" || principalCapture.target === "missing" || principalCapture.target === "not_applicable") &&
+    [principalCapture.caller, principalCapture.target].some(status => status === "recorded") &&
+    principalCapture.caller !== "missing" &&
+    principalCapture.target !== "missing" &&
+    (principalCapture.caller !== "not_applicable" || parsedPolicies.every(policy => policy.principalRole !== "caller")) &&
+    (principalCapture.target !== "not_applicable" || parsedPolicies.every(policy => policy.principalRole !== "target"))
+  );
   const recorded = snapshots !== null && snapshots.every(snapshot => snapshot !== null)
-    && matchedPolicyIds.every(id => snapshotIds.has(id));
+    && matchedPolicyIds.every(id => snapshotIds.has(id))
+    && principalCaptureComplete;
   const policies = recorded ? parsedPolicies : [];
   return {
     captureStatus: recorded ? "recorded" : "unknown",

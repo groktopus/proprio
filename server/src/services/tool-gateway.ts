@@ -1540,11 +1540,17 @@ export function createToolGatewayService(
     if (input.consumeRateLimit) await policy.writeAudit(issuerInput, issuer);
     const withRole = (decision: ToolAccessDecision, principalRole: "caller" | "target") => {
       const snapshots = decision.policyExplanation?.explicitMatchedPolicies;
-      return Array.isArray(snapshots) ? snapshots.filter(isRecord).map(snapshot => ({ ...snapshot, principalRole })) : [];
+      return Array.isArray(snapshots) ? snapshots.filter(isRecord).map(snapshot => ({ ...snapshot, principalRole })) : null;
     };
+    const callerSnapshots = withRole(issuer, "caller");
+    const targetSnapshots = withRole(target, "target");
     return { ...chosen, matchedPolicyIds: [...new Set([...issuer.matchedPolicyIds, ...target.matchedPolicyIds])], policyExplanation: {
       ...chosen.policyExplanation,
-      explicitMatchedPolicies: [...withRole(issuer, "caller"), ...withRole(target, "target")],
+      explicitMatchedPolicies: [...(callerSnapshots ?? []), ...(targetSnapshots ?? [])],
+      policyProvenanceCapture: {
+        caller: callerSnapshots ? "recorded" : "missing",
+        target: targetSnapshots ? "recorded" : "missing",
+      },
       consumedRateAdmissions: target.policyExplanation?.consumedRateAdmissions,
       delegatedCallerConsumedRateAdmissions: issuer.policyExplanation?.consumedRateAdmissions,
       delegatedGatewayIssuer: issuerId,
@@ -12879,14 +12885,20 @@ export function createToolGatewayService(
       const chosenDecision = callerDecision && !callerDecision.allowed && callerDecision.decision !== "require_approval" ? callerDecision
         : !targetDecision.allowed ? targetDecision
           : callerDecision?.decision === "require_approval" ? callerDecision : targetDecision;
+      const callerSnapshots = callerDecision?.policyExplanation?.explicitMatchedPolicies;
+      const targetSnapshots = targetDecision.policyExplanation?.explicitMatchedPolicies;
       const accessDecision = { ...chosenDecision, policyExplanation: {
         ...chosenDecision.policyExplanation,
         explicitMatchedPolicies: [
-          ...(Array.isArray(callerDecision?.policyExplanation?.explicitMatchedPolicies)
-            ? callerDecision!.policyExplanation!.explicitMatchedPolicies!.filter(isRecord).map(snapshot => ({ ...snapshot, principalRole: "caller" })) : []),
-          ...(Array.isArray(targetDecision.policyExplanation?.explicitMatchedPolicies)
-            ? targetDecision.policyExplanation.explicitMatchedPolicies.filter(isRecord).map(snapshot => ({ ...snapshot, principalRole: "target" })) : []),
+          ...(Array.isArray(callerSnapshots)
+            ? callerSnapshots.filter(isRecord).map(snapshot => ({ ...snapshot, principalRole: "caller" })) : []),
+          ...(Array.isArray(targetSnapshots)
+            ? targetSnapshots.filter(isRecord).map(snapshot => ({ ...snapshot, principalRole: "target" })) : []),
         ],
+        policyProvenanceCapture: {
+          caller: !callerDecisionInput ? "not_applicable" : Array.isArray(callerSnapshots) ? "recorded" : "missing",
+          target: Array.isArray(targetSnapshots) ? "recorded" : "missing",
+        },
         consumedRateAdmissions: targetDecision.policyExplanation?.consumedRateAdmissions,
         delegatedCallerConsumedRateAdmissions: callerDecision?.policyExplanation?.consumedRateAdmissions,
       } };

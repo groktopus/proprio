@@ -212,7 +212,11 @@ function sha256(value: unknown): string {
 
 function policyExplanationForAudit(value: unknown): Record<string, unknown> | null {
   if (!isRecord(value)) return null;
-  const { explicitMatchedPolicies: _privateSnapshots, ...publicExplanation } = value;
+  const {
+    explicitMatchedPolicies: _privateSnapshots,
+    policyProvenanceCapture: _privateCaptureStatus,
+    ...publicExplanation
+  } = value;
   return publicExplanation;
 }
 
