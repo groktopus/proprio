@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { hashTree, contained, resolveContainedFile, resolveContainedPath, runPiStartup } from "./provider-pack-qualification-utils.mjs";
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { resolve } from "node:path";
+import { assertNativeClosureDigest, hashTree, contained, parseInitializeResponse, resolveContainedDirectory, resolveContainedFile, resolveContainedPath, runPiStartup } from "./provider-pack-qualification-utils.mjs";
 
 const [expectedRevision, profilesPath, closurePinsPath] = process.argv.slice(2);
 assert.match(expectedRevision ?? "", /^[0-9a-f]{40}$/, "Expected the checked-out full Git SHA");
@@ -41,31 +41,6 @@ assert.deepEqual(pi, {
 assert.match(pi.sha256, /^sha256:[0-9a-f]{64}$/);
 assert.deepEqual(manifest.payload.candidateProviders?.pi, pi, "Pi candidate provenance differs from the qualified Pi identity");
 
-function nativeClosureEntries(root) {
-  const entries = [];
-  const visit = (directory, prefix = "") => {
-    for (const entry of readdirSync(directory, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-      const path = join(directory, entry.name);
-      const relativePath = prefix ? `${prefix}/${entry.name}` : entry.name;
-      if (entry.isDirectory()) visit(path, relativePath);
-      else if (entry.isFile()) {
-        const stat = lstatSync(path);
-        entries.push({
-          path: relativePath,
-          sha256: hash(readFileSync(path)),
-          size: stat.size,
-          executable: Boolean(stat.mode & 0o111),
-        });
-      } else {
-        throw new Error(`Pi native closure contains a non-file entry: ${relativePath}`);
-      }
-    }
-  };
-  visit(root);
-  entries.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
-  return entries;
-}
-
 const piRoot = resolveContainedPath(providerPackRoot, providerPackRoot, pi.path, "Pi payload");
 assert.equal(hashTree(piRoot, providerPackRoot), pi.sha256, "Pi payload differs from the full provider-pack manifest");
 const distributionPath = resolveContainedFile(piRoot, piRoot, "pi-distribution.json", "Pi distribution metadata");
@@ -90,15 +65,15 @@ assert.equal(distribution.manifestDigest, piManifestDigest, "Pi runtime manifest
 const piPayloadRoot = realpathSync(piRoot);
 const runtimeRootPath = resolve(piPayloadRoot, distribution.runtimeRoot);
 assert.ok(contained(piPayloadRoot, runtimeRootPath), "Pi runtime root escapes the Pi payload root");
-const piRuntimeRoot = resolveContainedPath(piPayloadRoot, piPayloadRoot, distribution.runtimeRoot, "Pi runtime root");
+const piRuntimeRoot = resolveContainedDirectory(piPayloadRoot, piPayloadRoot, distribution.runtimeRoot, "Pi runtime root");
 assert.ok(contained(piPayloadRoot, piRuntimeRoot), "Resolved Pi runtime root escapes the Pi payload root");
 assert.ok(lstatSync(piRuntimeRoot).isDirectory(), "Pi runtime root is not a directory");
 const piNode = resolveContainedFile(piPayloadRoot, piRuntimeRoot, distribution.manifest.node, "Pi Node");
 const piEntrypoint = resolveContainedFile(piPayloadRoot, piRuntimeRoot, "pi-entry.cjs", "Pi ACP entrypoint");
 resolveContainedFile(piPayloadRoot, piRuntimeRoot, distribution.manifest.piEntrypoint, "Pi runtime entrypoint");
 resolveContainedFile(piPayloadRoot, piRuntimeRoot, distribution.manifest.wrapperEntrypoint, "Pi wrapper entrypoint");
-const installedNativeClosure = `sha256:${hash(JSON.stringify(nativeClosureEntries(piRuntimeRoot)))}`;
-assert.equal(installedNativeClosure, `sha256:${linuxClosurePin}`, "Installed native Pi closure differs from the checked-out pin");
+const installedNativeClosure = assertNativeClosureDigest(piRuntimeRoot, `sha256:${linuxClosurePin}`);
+assert.equal(installedNativeClosure, `sha256:${linuxClosurePin}`);
 const nodeVersion = execFileSync(piNode, ["--version"], { encoding: "utf8", timeout: 15_000, stdio: ["ignore", "pipe", "pipe"] }).trim();
 assert.equal(nodeVersion, `v${distribution.pins.nodeVersion}`);
 const initializeRequestId = 1;
@@ -110,12 +85,5 @@ const initializeRequest = JSON.stringify({
 }) + "\n";
 const startup = await runPiStartup({ executable: piNode, entrypoint: piEntrypoint, input: initializeRequest });
 assert.equal(startup.status, 0, `Pi ACP entrypoint did not start cleanly: ${startup.stderr || "no details"}`);
-const startupMessages = startup.stdout.split(/\r?\n/u).filter(Boolean).map(line => {
-  try { return JSON.parse(line); } catch (error) { throw new Error(`Pi ACP emitted invalid JSON: ${line}`, { cause: error }); }
-});
-const initializeResponse = startupMessages.find(message => message?.id === initializeRequestId);
-assert.ok(initializeResponse, "Pi ACP did not return the initialize response for the request ID");
-assert.equal(initializeResponse.jsonrpc, "2.0");
-assert.equal(initializeResponse.error, undefined, "Pi ACP initialize returned an error");
-assert.equal(initializeResponse.result?.protocolVersion, 1, "Pi ACP initialize response is invalid");
+parseInitializeResponse(startup.stdout, initializeRequestId);
 console.log(`Verified provider pack ${expectedRevision}; Pi ${pi.version} payload and ACP entrypoint passed.`);

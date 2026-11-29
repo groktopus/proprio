@@ -16,8 +16,7 @@ test("Linux image provider-pack qualification is opt-in and pins only the checke
   assert.match(workflow, /src=\$PWD\/packages\/proprio-runner\/src\/drivers\/acpx\/pi-closure-pins\.ts/);
   assert.match(qualification, /runnerSourceRevision, expectedRevision/);
   assert.match(qualification, /hashTree\(piRoot, providerPackRoot\), pi\.sha256/);
-  assert.match(qualification, /nativeClosureEntries\(piRuntimeRoot\)/);
-  assert.match(qualification, /Installed native Pi closure differs from the checked-out pin/);
+  assert.match(qualification, /assertNativeClosureDigest\(piRuntimeRoot/);
   assert.match(qualification, /realpathSync/);
   assert.match(qualification, /Resolved Pi runtime root escapes the Pi payload root/);
   assert.match(qualificationUtils, /provider-pack root/);
@@ -26,9 +25,13 @@ test("Linux image provider-pack qualification is opt-in and pins only the checke
   assert.match(qualification, /runPiStartup/);
   assert.match(qualificationUtils, /child\.kill\("SIGKILL"\)/);
   assert.match(qualificationUtils, /dangling symlink/);
+  assert.match(qualificationUtils, /must not be a symlink/);
+  assert.match(qualificationUtils, /nlink !== 1/);
+  assert.match(qualificationUtils, /parseInitializeResponse/);
   assert.match(qualification, /method: "initialize"/);
-  assert.match(qualification, /message\?\.id === initializeRequestId/);
-  assert.match(qualification, /initialize response is invalid/);
+  assert.match(qualification, /parseInitializeResponse\(startup\.stdout, initializeRequestId\)/);
+  assert.match(qualificationUtils, /message\?\.id === requestId/);
+  assert.match(qualificationUtils, /initialize response is invalid/);
   assert.match(qualification, /candidateProviders\?\.pi, pi/);
   assert.match(qualification, /profiles\.profiles\.pi\.commandDigest/);
   assert.match(qualification, /linuxClosurePin/);

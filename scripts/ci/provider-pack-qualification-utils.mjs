@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
-import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+
+function hash(value) { return createHash("sha256").update(value).digest("hex"); }
 
 export function contained(root, path) {
   const suffix = relative(root, path);
@@ -28,10 +30,25 @@ export function resolveContainedFile(root, base, path, label) {
   return physical;
 }
 
+export function resolveContainedDirectory(root, base, path, label) {
+  const lexical = resolve(base, path);
+  if (!contained(root, lexical)) throw new Error(`${label} path escapes the provider-pack root`);
+  const lexicalStat = lstatSync(lexical);
+  if (lexicalStat.isSymbolicLink()) throw new Error(`${label} must not be a symlink`);
+  let physical;
+  try {
+    physical = realpathSync(lexical);
+  } catch (error) {
+    throw new Error(`${label} path is missing or contains a dangling symlink`, { cause: error });
+  }
+  if (!contained(root, physical)) throw new Error(`${label} path escapes the provider-pack root`);
+  if (!lstatSync(physical).isDirectory()) throw new Error(`${label} is not a directory`);
+  return physical;
+}
+
 export function hashTree(root, containmentRoot = root) {
   const physicalRoot = resolveContainedPath(containmentRoot, containmentRoot, root, "Pi payload");
   const digest = createHash("sha256");
-  const hash = value => createHash("sha256").update(value).digest("hex");
   const visit = (directory, prefix = "") => {
     for (const entry of readdirSync(directory, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
       const relativePath = prefix ? `${prefix}/${entry.name}` : entry.name;
@@ -59,6 +76,61 @@ export function hashTree(root, containmentRoot = root) {
   return `sha256:${digest.digest("hex")}`;
 }
 
+function readRegularSingleLinkFile(path, relativePath) {
+  const descriptor = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const before = fstatSync(descriptor);
+    if (!before.isFile() || before.nlink !== 1) throw new Error(`Pi native closure entry is not a regular single-link file: ${relativePath}`);
+    const bytes = readFileSync(descriptor);
+    const after = fstatSync(descriptor);
+    if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size || before.mode !== after.mode
+      || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs) {
+      throw new Error(`Pi native closure entry changed during verification: ${relativePath}`);
+    }
+    return { sha256: hash(bytes), size: before.size, executable: Boolean(before.mode & 0o111) };
+  } finally {
+    closeSync(descriptor);
+  }
+}
+
+export function nativeClosureEntries(root) {
+  const entries = [];
+  const visit = (directory, prefix = "") => {
+    for (const entry of readdirSync(directory, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const path = join(directory, entry.name);
+      const relativePath = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) visit(path, relativePath);
+      else if (entry.isFile()) entries.push({ path: relativePath, ...readRegularSingleLinkFile(path, relativePath) });
+      else throw new Error(`Pi native closure contains a non-file entry: ${relativePath}`);
+    }
+  };
+  visit(root);
+  entries.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+  return entries;
+}
+
+export function nativeClosureDigest(root) {
+  return `sha256:${hash(JSON.stringify(nativeClosureEntries(root)))}`;
+}
+
+export function assertNativeClosureDigest(root, expected) {
+  const actual = nativeClosureDigest(root);
+  if (actual !== expected) throw new Error(`Installed native Pi closure differs from the checked-out pin: expected ${expected}, got ${actual}`);
+  return actual;
+}
+
+export function parseInitializeResponse(stdout, requestId) {
+  const messages = stdout.split(/\r?\n/u).filter(Boolean).map(line => {
+    try { return JSON.parse(line); } catch (error) { throw new Error(`Pi ACP emitted invalid JSON: ${line}`, { cause: error }); }
+  });
+  const response = messages.find(message => message?.id === requestId);
+  if (!response) throw new Error("Pi ACP did not return the initialize response for the request ID");
+  if (response.jsonrpc !== "2.0") throw new Error("Pi ACP initialize response is not JSON-RPC 2.0");
+  if (response.error !== undefined) throw new Error("Pi ACP initialize returned an error");
+  if (response.result?.protocolVersion !== 1) throw new Error("Pi ACP initialize response is invalid");
+  return response.result;
+}
+
 export async function runPiStartup({ executable, entrypoint, args = [entrypoint], input, timeoutMs = 20_000, killGraceMs = 250 }) {
   const child = spawn(executable, args, { stdio: ["pipe", "pipe", "pipe"] });
   let stdout = "";
@@ -81,7 +153,10 @@ export async function runPiStartup({ executable, entrypoint, args = [entrypoint]
     const grace = await Promise.race([closed, delay(killGraceMs).then(() => ({ graceExpired: true }))]);
     if (grace.graceExpired) {
       child.kill("SIGKILL");
-      await closed;
+      child.stdin.destroy();
+      child.stdout.destroy();
+      child.stderr.destroy();
+      await Promise.race([closed, delay(killGraceMs)]);
     }
     const error = new Error(`Pi ACP startup exceeded its ${timeoutMs}ms deadline`);
     error.stdout = stdout;

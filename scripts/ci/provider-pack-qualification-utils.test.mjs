@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { link, mkdtemp, mkdir, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { contained, hashTree, resolveContainedPath, runPiStartup } from "./provider-pack-qualification-utils.mjs";
+import { assertNativeClosureDigest, contained, hashTree, nativeClosureDigest, parseInitializeResponse, resolveContainedDirectory, resolveContainedPath, runPiStartup } from "./provider-pack-qualification-utils.mjs";
 
 test("provider-pack qualification rejects payload and metadata symlinks outside the pack", async () => {
   const root = await mkdtemp(join(tmpdir(), "proprio-pack-links-"));
@@ -52,4 +52,47 @@ test("Pi startup escalates a SIGTERM-ignoring child to SIGKILL", async () => {
     /startup exceeded its 100ms deadline/,
   );
   assert.ok(Date.now() - started < 2_000, "startup timeout did not enforce a hard deadline");
+});
+
+test("qualification rejects a symlinked runtime root", async () => {
+  const root = await mkdtemp(join(tmpdir(), "proprio-pack-runtime-link-"));
+  try {
+    const target = join(root, "target");
+    await mkdir(target);
+    await symlink(target, join(root, "runtime"));
+    assert.throws(
+      () => resolveContainedDirectory(root, root, "runtime", "Pi runtime root"),
+      /must not be a symlink/,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("native closure digest matches exact files and rejects mismatches, links, and hardlinks", async () => {
+  const root = await mkdtemp(join(tmpdir(), "proprio-pack-closure-"));
+  try {
+    const binary = join(root, "node");
+    await writeFile(binary, "native bytes\n");
+    const expected = nativeClosureDigest(root);
+    assert.equal(assertNativeClosureDigest(root, expected), expected);
+    await writeFile(binary, "tampered bytes\n");
+    assert.throws(() => assertNativeClosureDigest(root, expected), /differs from the checked-out pin/);
+    await writeFile(binary, "native bytes\n");
+    await symlink(binary, join(root, "link"));
+    assert.throws(() => nativeClosureDigest(root), /contains a non-file entry/);
+    await unlink(join(root, "link"));
+    await link(binary, join(root, "hardlink"));
+    assert.throws(() => nativeClosureDigest(root), /regular single-link file/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("ACP initialize qualification requires a matching valid response", () => {
+  const valid = JSON.stringify({ jsonrpc: "2.0", id: 7, result: { protocolVersion: 1 } });
+  assert.deepEqual(parseInitializeResponse(valid, 7), { protocolVersion: 1 });
+  assert.throws(() => parseInitializeResponse(valid, 8), /request ID/);
+  assert.throws(() => parseInitializeResponse(JSON.stringify({ jsonrpc: "2.0", id: 7, result: { protocolVersion: 2 } }), 7), /response is invalid/);
+  assert.throws(() => parseInitializeResponse(JSON.stringify({ jsonrpc: "2.0", id: 7, error: { code: -1 } }), 7), /returned an error/);
 });
