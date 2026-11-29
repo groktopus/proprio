@@ -429,13 +429,28 @@ describePostgres("agent action audit routes", () => {
         eventCount: created.body.eventCount, watermark: created.body.watermark,
       }));
       const exportPath = `${path}/${created.body.exportId}`;
+      const expectedPageCount = Math.ceil(eventRows.length / 200);
+      const seenCursors = new Set<string>();
+      let archivedPageBeforeCrash: ArchivedEvent[] | null = null;
 
       const collectNextPage = async (crashAfterArchiveCommit = false) => {
         const checkpoint = await readCheckpoint();
+        expect(checkpoint.pageCount).toBeLessThan(expectedPageCount);
         const response = await board.get(exportPath).query(checkpoint.cursor ? { cursor: checkpoint.cursor } : {}).expect(200);
         const page = response.body as { events: ArchivedEvent[]; nextCursor: string | null; complete: boolean };
+        if (page.complete) {
+          expect(page.nextCursor).toBeNull();
+          expect(checkpoint.pageCount + 1).toBe(expectedPageCount);
+        } else {
+          expect(page.nextCursor).not.toBeNull();
+          expect(page.nextCursor).not.toBe(checkpoint.cursor);
+          expect(seenCursors.has(page.nextCursor!)).toBe(false);
+        }
         const committedArchive = await persistPage(checkpoint.exportId, page.events);
-        if (crashAfterArchiveCommit) throw new Error("simulated crash after archive commit");
+        if (crashAfterArchiveCommit) {
+          archivedPageBeforeCrash = page.events;
+          throw new Error("simulated crash after archive commit");
+        }
 
         const archiveMembership = new Set(committedArchive.memberships[checkpoint.exportId]);
         expect(page.events.every(event => archiveMembership.has(event.id))).toBe(true);
@@ -444,33 +459,47 @@ describePostgres("agent action audit routes", () => {
           archivedRevision: committedArchive.revision, pageCount: checkpoint.pageCount + 1,
         };
         await writeFile(checkpointFile, JSON.stringify(nextCheckpoint));
+        if (page.nextCursor) seenCursors.add(page.nextCursor);
         return page;
       };
 
+      const firstPage = await collectNextPage();
+      expect(firstPage.complete).toBe(false);
+      expect(firstPage.nextCursor).not.toBeNull();
+      const cursorBeforeCrash = firstPage.nextCursor;
       const checkpointBeforeCrash = await readFile(checkpointFile);
+      expect((await readCheckpoint()).cursor).toBe(cursorBeforeCrash);
       await expect(collectNextPage(true)).rejects.toThrow("simulated crash after archive commit");
       expect(await readFile(checkpointFile)).toEqual(checkpointBeforeCrash);
+      expect((await readCheckpoint()).cursor).toBe(cursorBeforeCrash);
       const firstArchive = await readArchive();
       const firstMembership = firstArchive.memberships[created.body.exportId]!;
-      expect(firstMembership).toHaveLength(200);
-      expect(new Set(firstMembership).size).toBe(200);
-      expect(Object.keys(firstArchive.events)).toHaveLength(200);
-      expect(firstArchive.revision).toBe(1);
+      expect(firstMembership).toHaveLength(400);
+      expect(new Set(firstMembership).size).toBe(400);
+      expect(Object.keys(firstArchive.events)).toHaveLength(400);
+      expect(firstArchive.revision).toBe(2);
 
-      // A restarted collector reads the unchanged cursor and replays the same page.
+      // A restarted collector reads the saved page-one cursor and replays page two.
       const replay = await collectNextPage();
-      expect(replay.events.map(event => event.id).sort()).toEqual([...firstMembership].sort());
+      expect(replay.events.map(event => event.id).sort()).toEqual(archivedPageBeforeCrash!.map(event => event.id).sort());
       const afterReplay = await readArchive();
-      expect(afterReplay.memberships[created.body.exportId]).toHaveLength(200);
-      expect(new Set(afterReplay.memberships[created.body.exportId]).size).toBe(200);
-      expect(Object.keys(afterReplay.events)).toHaveLength(200);
-      expect((await readCheckpoint()).pageCount).toBe(1);
+      expect(afterReplay.memberships[created.body.exportId]).toHaveLength(400);
+      expect(new Set(afterReplay.memberships[created.body.exportId]).size).toBe(400);
+      expect(Object.keys(afterReplay.events)).toHaveLength(400);
+      expect((await readCheckpoint()).pageCount).toBe(2);
 
-      while (!(await readCheckpoint()).complete) await collectNextPage();
+      for (let pageIndex = 2; pageIndex < expectedPageCount; pageIndex += 1) {
+        const checkpoint = await readCheckpoint();
+        expect(checkpoint.pageCount).toBe(pageIndex);
+        expect(checkpoint.complete).toBe(false);
+        expect(checkpoint.cursor).not.toBeNull();
+        await collectNextPage();
+      }
 
       const finalArchive = await readArchive();
       const finalCheckpoint = await readCheckpoint();
       const archivedIds = finalArchive.memberships[created.body.exportId]!.sort();
+      expect(finalCheckpoint.complete).toBe(true);
       expect(finalCheckpoint).toMatchObject({
         cursor: null, complete: true, eventCount: eventRows.length,
         watermark: created.body.watermark, pageCount: Math.ceil(eventRows.length / 200),
