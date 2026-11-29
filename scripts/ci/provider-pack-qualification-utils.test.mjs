@@ -87,6 +87,45 @@ test("Pi startup escalates a SIGTERM-ignoring child to SIGKILL", { skip: process
   }
 });
 
+test("Pi startup terminates descendants after the leader exits on SIGTERM", { skip: process.platform !== "linux" }, async () => {
+  const root = await mkdtemp(join(tmpdir(), "proprio-pack-startup-leader-exit-"));
+  const marker = join(root, "descendant.pid");
+  let descendantPid;
+  const isAlive = pid => {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const stateStart = stat.lastIndexOf(") ");
+      return stateStart < 0 || stat[stateStart + 2] !== "Z";
+    } catch (error) { return error?.code !== "ENOENT"; }
+  };
+  try {
+    await assert.rejects(
+      () => runPiStartup({
+        executable: process.execPath,
+        entrypoint: "-e",
+        args: ["-e", "const { spawn } = require('node:child_process'); const fs = require('node:fs'); const marker = process.env.PROPRIO_TEST_MARKER; const descendant = spawn(process.execPath, ['-e', \"process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);\"], { env: process.env, stdio: 'ignore' }); fs.writeFileSync(marker, String(descendant.pid)); process.on('SIGTERM', () => process.exit(0)); setInterval(() => {}, 1000);"],
+        env: { ...process.env, PROPRIO_TEST_MARKER: marker },
+        input: "",
+        timeoutMs: 1_000,
+        killGraceMs: 50,
+      }),
+      /startup exceeded its 1000ms deadline/,
+    );
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      try { descendantPid = Number(await readFile(marker, "utf8")); break; }
+      catch { await new Promise(resolve => setTimeout(resolve, 10)); }
+    }
+    assert.ok(Number.isInteger(descendantPid) && descendantPid > 0, "descendant PID marker was not written");
+    for (let attempt = 0; attempt < 30 && isAlive(descendantPid); attempt += 1) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(isAlive(descendantPid), false, "the descendant survived after its leader exited on SIGTERM");
+  } finally {
+    if (descendantPid && isAlive(descendantPid)) {
+      try { process.kill(descendantPid, "SIGKILL"); } catch {}
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("bundled Node version probe has the same hard deadline", { skip: process.platform !== "linux" }, async () => {
   await assert.rejects(
     () => runPiStartup({
@@ -183,8 +222,26 @@ test("runtime inventory rejects a symlink whose lexical target escapes then norm
     await symlink(root, alias);
     await symlink(`../${basename(alias)}/node`, join(root, "normalized-link"));
     assert.throws(() => runtimeManifestEntries(root), /lexically/);
+    assert.throws(() => hashTree(root), /lexically/);
   } finally {
     await unlink(alias).catch(() => {});
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("Pi startup bounds captured output", { skip: process.platform !== "linux" }, async () => {
+  await assert.rejects(
+    () => runPiStartup({
+      executable: process.execPath,
+      args: ["-e", "process.stdout.write('x'.repeat(2 * 1024 * 1024)); setInterval(() => {}, 1000);", "--", "--version"],
+      input: "",
+      timeoutMs: 100,
+      killGraceMs: 50,
+    }),
+    error => {
+      assert.ok(Buffer.byteLength(error.stdout, "utf8") <= 1024 * 1024);
+      assert.ok(Buffer.byteLength(error.stderr, "utf8") <= 1024 * 1024);
+      return true;
+    },
+  );
 });

@@ -7,6 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 function hash(value) { return createHash("sha256").update(value).digest("hex"); }
 const MAX_RUNTIME_MANIFEST_ENTRIES = 100_000;
 const MAX_VERIFIED_FILE_BYTES = 512 * 1024 * 1024;
+const MAX_STARTUP_OUTPUT_BYTES = 1024 * 1024;
 
 function safeRelative(path) {
   return path.length > 0 && !isAbsolute(path) && !/[\0\r\n\\]/u.test(path)
@@ -112,6 +113,7 @@ export function resolveContainedDirectory(root, base, path, label) {
 }
 
 export function hashTree(root, containmentRoot = root) {
+  const physicalContainmentRoot = realpathSync(containmentRoot);
   const physicalRoot = resolveContainedPath(containmentRoot, containmentRoot, root, "Pi payload");
   const digest = createHash("sha256");
   const visit = (directory, prefix = "") => {
@@ -131,8 +133,12 @@ export function hashTree(root, containmentRoot = root) {
         } catch (error) {
           throw new Error(`Pi payload symlink is missing or dangling: ${relativePath}`, { cause: error });
         }
-        if (!contained(containmentRoot, physical)) throw new Error(`Pi payload symlink escapes the provider-pack root: ${relativePath}`);
-        digest.update(`symlink\0${relativePath}\0${readlinkSync(absolute)}\n`);
+        if (!contained(physicalContainmentRoot, physical)) throw new Error(`Pi payload symlink escapes the provider-pack root: ${relativePath}`);
+        const target = readlinkSync(absolute);
+        if (isAbsolute(target) || !contained(containmentRoot, resolve(directory, target))) {
+          throw new Error(`Pi payload symlink escapes the provider-pack root lexically: ${relativePath}`);
+        }
+        digest.update(`symlink\0${relativePath}\0${target}\n`);
       } else {
         throw new Error(`Unsupported Pi payload entry: ${relativePath}`);
       }
@@ -200,10 +206,16 @@ export function parseInitializeResponse(stdout, requestId) {
 
 export async function runPiStartup({ executable, entrypoint, args = [entrypoint], input, env, timeoutMs = 20_000, killGraceMs = 250 }) {
   const child = spawn(executable, args, { detached: process.platform === "linux", env, stdio: ["pipe", "pipe", "pipe"] });
-  let stdout = "";
-  let stderr = "";
-  child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
-  child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+  const stdout = { value: "", bytes: 0 };
+  const stderr = { value: "", bytes: 0 };
+  const capture = (output, chunk) => {
+    if (output.bytes >= MAX_STARTUP_OUTPUT_BYTES) return;
+    const bytes = Buffer.from(chunk, "utf8").subarray(0, MAX_STARTUP_OUTPUT_BYTES - output.bytes);
+    output.value += bytes.toString("utf8");
+    output.bytes += bytes.length;
+  };
+  child.stdout.setEncoding("utf8").on("data", chunk => capture(stdout, chunk));
+  child.stderr.setEncoding("utf8").on("data", chunk => capture(stderr, chunk));
   child.stdin.on("error", () => {});
   const signalProbe = signal => {
     if (process.platform === "linux" && child.pid) {
@@ -211,6 +223,17 @@ export async function runPiStartup({ executable, entrypoint, args = [entrypoint]
       catch (error) { if (error?.code !== "ESRCH") throw error; }
     }
     child.kill(signal);
+  };
+  const processGroupAlive = () => {
+    if (process.platform === "linux" && child.pid) {
+      try { process.kill(-child.pid, 0); return true; }
+      catch (error) {
+        if (error?.code === "ESRCH") return false;
+        if (error?.code === "EPERM") return true;
+        throw error;
+      }
+    }
+    return child.exitCode === null && child.signalCode === null;
   };
   const closed = new Promise(resolveClosed => {
     child.once("error", error => resolveClosed({ error }));
@@ -224,8 +247,8 @@ export async function runPiStartup({ executable, entrypoint, args = [entrypoint]
   ]);
   if (outcome.timedOut) {
     signalProbe("SIGTERM");
-    const grace = await Promise.race([closed, delay(killGraceMs).then(() => ({ graceExpired: true }))]);
-    if (grace.graceExpired) {
+    await delay(killGraceMs);
+    if (processGroupAlive()) {
       signalProbe("SIGKILL");
       child.stdin.destroy();
       child.stdout.destroy();
@@ -233,11 +256,11 @@ export async function runPiStartup({ executable, entrypoint, args = [entrypoint]
       await Promise.race([closed, delay(killGraceMs)]);
     }
     const error = new Error(`Pi ACP startup exceeded its ${timeoutMs}ms deadline`);
-    error.stdout = stdout;
-    error.stderr = stderr;
+    error.stdout = stdout.value;
+    error.stderr = stderr.value;
     throw error;
   }
   clearTimeout(timeout);
   if (outcome.error) throw outcome.error;
-  return { ...outcome, stdout, stderr };
+  return { ...outcome, stdout: stdout.value, stderr: stderr.value };
 }
