@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { appendFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import express from "express";
@@ -364,6 +364,162 @@ describePostgres("agent action audit routes", () => {
       vi.unstubAllEnvs();
     }
   }, 45_000);
+
+  it("replays an archived managed audit page after a crash before checkpoint advancement", async () => {
+    const { company, agent } = await seed();
+    const userId = randomUUID();
+    await db.insert(companyMemberships).values({
+      companyId: company.id, principalType: "user", principalId: userId, membershipRole: "operator", status: "active",
+    });
+    await db.insert(principalPermissionGrants).values({
+      companyId: company.id, principalType: "user", principalId: userId, permissionKey: "audit:view_agent_actions",
+    });
+    const board = request(await createApp(db, { type: "board", source: "session", userId, companyIds: [company.id] }));
+    const epoch = randomUUID();
+    const from = "2026-07-17T00:00:00.000Z";
+    const to = "2026-07-17T00:00:02.000Z";
+    const eventRows = Array.from({ length: 10_037 }, () => ({
+      companyId: company.id, actorType: "agent", actorId: agent.id, source: "tool_gateway",
+      occurredAt: new Date("2026-07-17T00:00:01.000Z"), eventType: "invocation_decision_recorded",
+      phase: "policy_decision", decision: "allow", status: "authorized", invocationId: randomUUID(),
+    }));
+    for (let index = 0; index < eventRows.length; index += 1_000) {
+      await db.insert(managedAuditEvents).values(eventRows.slice(index, index + 1_000));
+    }
+
+    const tempDir = await mkdtemp(join(tmpdir(), "managed-audit-collector-replay-"));
+    const archiveFile = join(tempDir, "archive.json");
+    const checkpointFile = join(tempDir, "checkpoint.json");
+    const initialCheckpoint = {
+      exportId: "", sourceEpoch: epoch, cursor: null as string | null,
+      eventCount: 0, watermark: "", complete: false, archivedRevision: 0, pageCount: 0,
+    };
+    type ArchivedEvent = { id: string; source: string; [key: string]: unknown };
+    type Archive = { events: Record<string, ArchivedEvent>; memberships: Record<string, string[]>; revision: number };
+    type Checkpoint = typeof initialCheckpoint;
+    const readArchive = async (): Promise<Archive> => JSON.parse(await readFile(archiveFile, "utf8")) as Archive;
+    const readCheckpoint = async (): Promise<Checkpoint> => JSON.parse(await readFile(checkpointFile, "utf8")) as Checkpoint;
+    const persistPage = async (exportId: string, events: ArchivedEvent[]) => {
+      const archive = await readArchive();
+      const membership = new Set(archive.memberships[exportId] ?? []);
+      for (const event of events) {
+        archive.events[`${event.source}:${event.id}`] = event;
+        membership.add(event.id);
+      }
+      archive.memberships[exportId] = [...membership];
+      archive.revision += 1;
+      const temporaryFile = `${archiveFile}.next`;
+      await writeFile(temporaryFile, JSON.stringify(archive));
+      await rename(temporaryFile, archiveFile);
+      return archive;
+    };
+
+    try {
+      await writeFile(archiveFile, JSON.stringify({ events: {}, memberships: {}, revision: 0 }));
+      await writeFile(checkpointFile, JSON.stringify(initialCheckpoint));
+      vi.stubEnv("PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH", epoch);
+      vi.stubEnv("PROPRIO_MANAGED_AUDIT_CAPTURE_FROM", from);
+      vi.stubEnv("PROPRIO_MANAGED_AUDIT_RETAIN_AFTER", undefined);
+      const path = `/api/companies/${company.id}/audit/managed-exports`;
+      const created = await board.post(path).send({ from, to }).expect(201);
+      expect(created.body.eventCount).toBeGreaterThan(10_000);
+      expect(created.body.eventCount).toBe(eventRows.length);
+      await writeFile(checkpointFile, JSON.stringify({
+        ...initialCheckpoint, exportId: created.body.exportId,
+        eventCount: created.body.eventCount, watermark: created.body.watermark,
+      }));
+      const exportPath = `${path}/${created.body.exportId}`;
+      const expectedPageCount = Math.ceil(eventRows.length / 200);
+      const seenCursors = new Set<string>();
+      let archivedPageBeforeCrash: ArchivedEvent[] | null = null;
+
+      const collectNextPage = async (crashAfterArchiveCommit = false) => {
+        const checkpoint = await readCheckpoint();
+        expect(checkpoint.pageCount).toBeLessThan(expectedPageCount);
+        const response = await board.get(exportPath).query(checkpoint.cursor ? { cursor: checkpoint.cursor } : {}).expect(200);
+        const page = response.body as { events: ArchivedEvent[]; nextCursor: string | null; complete: boolean };
+        if (page.complete) {
+          expect(page.nextCursor).toBeNull();
+          expect(checkpoint.pageCount + 1).toBe(expectedPageCount);
+        } else {
+          expect(page.nextCursor).not.toBeNull();
+          expect(page.nextCursor).not.toBe(checkpoint.cursor);
+          expect(seenCursors.has(page.nextCursor!)).toBe(false);
+        }
+        const committedArchive = await persistPage(checkpoint.exportId, page.events);
+        if (crashAfterArchiveCommit) {
+          archivedPageBeforeCrash = page.events;
+          throw new Error("simulated crash after archive commit");
+        }
+
+        const archiveMembership = new Set(committedArchive.memberships[checkpoint.exportId]);
+        expect(page.events.every(event => archiveMembership.has(event.id))).toBe(true);
+        const nextCheckpoint: Checkpoint = {
+          ...checkpoint, cursor: page.nextCursor, complete: page.complete,
+          archivedRevision: committedArchive.revision, pageCount: checkpoint.pageCount + 1,
+        };
+        await writeFile(checkpointFile, JSON.stringify(nextCheckpoint));
+        if (page.nextCursor) seenCursors.add(page.nextCursor);
+        return page;
+      };
+
+      const firstPage = await collectNextPage();
+      expect(firstPage.complete).toBe(false);
+      expect(firstPage.nextCursor).not.toBeNull();
+      const cursorBeforeCrash = firstPage.nextCursor;
+      const checkpointBeforeCrash = await readFile(checkpointFile);
+      expect((await readCheckpoint()).cursor).toBe(cursorBeforeCrash);
+      await expect(collectNextPage(true)).rejects.toThrow("simulated crash after archive commit");
+      expect(await readFile(checkpointFile)).toEqual(checkpointBeforeCrash);
+      expect((await readCheckpoint()).cursor).toBe(cursorBeforeCrash);
+      const firstArchive = await readArchive();
+      const firstMembership = firstArchive.memberships[created.body.exportId]!;
+      const archivePayloadsBeforeReplay = structuredClone(firstArchive.events);
+      expect(firstMembership).toHaveLength(400);
+      expect(new Set(firstMembership).size).toBe(400);
+      expect(Object.keys(firstArchive.events)).toHaveLength(400);
+      expect(firstArchive.revision).toBe(2);
+
+      // A restarted collector reads the saved page-one cursor and replays page two.
+      const replay = await collectNextPage();
+      const eventsByKey = (events: ArchivedEvent[]) => Object.fromEntries(
+        events.map(event => [`${event.source}:${event.id}`, event]),
+      );
+      expect(eventsByKey(replay.events)).toEqual(eventsByKey(archivedPageBeforeCrash!));
+      const afterReplay = await readArchive();
+      expect(afterReplay.events).toEqual(archivePayloadsBeforeReplay);
+      expect(afterReplay.memberships[created.body.exportId]).toHaveLength(400);
+      expect(new Set(afterReplay.memberships[created.body.exportId]).size).toBe(400);
+      expect(Object.keys(afterReplay.events)).toHaveLength(400);
+      expect((await readCheckpoint()).pageCount).toBe(2);
+
+      for (let pageIndex = 2; pageIndex < expectedPageCount; pageIndex += 1) {
+        const checkpoint = await readCheckpoint();
+        expect(checkpoint.pageCount).toBe(pageIndex);
+        expect(checkpoint.complete).toBe(false);
+        expect(checkpoint.cursor).not.toBeNull();
+        await collectNextPage();
+      }
+
+      const finalArchive = await readArchive();
+      const finalCheckpoint = await readCheckpoint();
+      const archivedIds = finalArchive.memberships[created.body.exportId]!.sort();
+      expect(finalCheckpoint.complete).toBe(true);
+      expect(finalCheckpoint).toMatchObject({
+        cursor: null, complete: true, eventCount: eventRows.length,
+        watermark: created.body.watermark, pageCount: Math.ceil(eventRows.length / 200),
+        archivedRevision: finalArchive.revision,
+      });
+      expect(archivedIds).toHaveLength(created.body.eventCount);
+      expect(new Set(archivedIds).size).toBe(created.body.eventCount);
+      expect(Object.keys(finalArchive.events)).toHaveLength(created.body.eventCount);
+      expect(Object.keys(finalArchive.events).every(key => key.startsWith("tool_gateway:"))).toBe(true);
+      expect(createHash("sha256").update(JSON.stringify(archivedIds)).digest("hex")).toBe(created.body.watermark);
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  }, 60_000);
 
   it("rejects managed audit windows above the bounded snapshot membership", async () => {
     const { company, agent } = await seed();
