@@ -4,6 +4,10 @@ run-name: Linux image ${{ github.sha }} (${{ inputs.release_tag || 'candidate' }
 on:
   workflow_dispatch:
     inputs:
+      build_provider_pack:
+        description: Build and qualify the commit-stamped Runner provider pack (required for #412)
+        type: boolean
+        default: false
       release_tag:
         description: Published tag of the form linux-0.0.x (omit to qualify a candidate only)
         type: string
@@ -55,17 +59,24 @@ jobs:
         run: printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
       - name: Build the production target and record its digest
         id: build
+        env:
+          BUILD_PROVIDER_PACK: ${{ inputs.build_provider_pack }}
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           node --test scripts/ci/promote-linux-image.test.mjs
           node scripts/check-self-hosted-image-pins.mjs
+          build_args=()
+          if [[ "$BUILD_PROVIDER_PACK" == "true" ]]; then
+            build_args+=(--build-arg "PROPRIO_BUILD_COMMIT=$GITHUB_SHA")
+          fi
           candidate="$IMAGE:candidate-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           mkdir -p "$RUNNER_TEMP/image-evidence"
           docker buildx build --platform linux/amd64 --target production --push \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --provenance=mode=max --tag "$candidate" \
-            --metadata-file "$RUNNER_TEMP/image-evidence/build.json" .
+            --metadata-file "$RUNNER_TEMP/image-evidence/build.json" \
+            "${build_args[@]}" .
           digest="$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$RUNNER_TEMP/image-evidence/build.json")"
           printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
       - name: Generate the SBOM from the candidate digest
@@ -119,6 +130,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CANDIDATE_DIGEST: ${{ needs.build.outputs.digest }}
+          BUILD_PROVIDER_PACK: ${{ inputs.build_provider_pack }}
         run: |
           [[ "$CANDIDATE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
           reference="$IMAGE@$CANDIDATE_DIGEST"
@@ -130,6 +142,12 @@ jobs:
           docker pull --platform linux/amd64 "$reference"
           test "$(docker image inspect "$reference" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" = "$GITHUB_SHA"
           docker run --rm --entrypoint npm "$reference" ls --global --depth=0 --json | node scripts/check-self-hosted-image-pins.mjs --installed
+          if [[ "$BUILD_PROVIDER_PACK" == "true" ]]; then
+            docker run --rm --mount "type=bind,src=$PWD/scripts/ci/qualify-linux-image-provider-pack.mjs,dst=/tmp/qualify-linux-image-provider-pack.mjs,readonly" \
+              --mount "type=bind,src=$PWD/packages/proprio-runner/acpx-profiles.json,dst=/tmp/acpx-profiles.json,readonly" \
+              --mount "type=bind,src=$PWD/packages/proprio-runner/src/drivers/acpx/pi-closure-pins.ts,dst=/tmp/pi-closure-pins.ts,readonly" \
+              --entrypoint node "$reference" /tmp/qualify-linux-image-provider-pack.mjs "$GITHUB_SHA" /tmp/acpx-profiles.json /tmp/pi-closure-pins.ts
+          fi
           scripts/compose-state-smoke.sh "$reference"
           printf 'digest=%s\n' "$CANDIDATE_DIGEST" >> "$GITHUB_OUTPUT"
           printf 'Compose state smoke passed on Linux amd64 for `%s` from `%s`.\n' "$reference" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
