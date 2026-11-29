@@ -393,7 +393,7 @@ harness qualification. [`rules/acpx-profile-identity.mdc`](../../../rules/acpx-p
 summarizes these practices for contributors.
 
 The Pi upstream identity refresh from `sha256:d22aeb0b…` to
-`sha256:dfe6231f…` keeps profile version 37. The complete closure remains
+`sha256:e799aaf7…` keeps profile version 37. The complete closure remains
 materializer and image provenance, while `commandDigest` is derived only from
 the locked upstream npm graph, official Node pins, and the deliberate profile
 reset token. A narrowly verified saved Pi state from the earlier main identity
