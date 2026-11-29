@@ -661,7 +661,9 @@ function installCodexPlatformFixture(outcome: CodexPlatformFixtureOutcome) {
       receipt.testRequests.push(await payload());
       const response = await previous(input, init);
       const result = await response.json();
-      return Response.json({ ...result, adapterType: outcome === "native" && qualified ? "proprio_runner" : "codex_local" });
+      const native = outcome === "native" && qualified;
+      return Response.json({ ...result, adapterType: native ? "proprio_runner" : "codex_local",
+        checks: native ? [{ code: "proprio_runner_codex_hello_probe_passed", level: "info", message: "The selected native runtime responded." }] : result.checks });
     }
     if (url.pathname === `/api/companies/${STORYBOOK_COMPANY_ID}/agent-hires` && method === "POST") {
       receipt.calls.push("hire");

@@ -185,12 +185,17 @@ function expectedAdapterEnvironmentTestType(
 function hasSuccessfulInference(
   result: AdapterEnvironmentTestResult,
   selectedHarness: string,
+  runner: AgentRunnerChoice,
+  resolvedRunner?: AgentRunner,
 ): boolean {
   const harnessProbePrefix = selectedHarness.endsWith("_local")
     ? selectedHarness.slice(0, -"_local".length)
     : selectedHarness;
-  const acceptedPrefixes = result.adapterType === "proprio_runner"
-    ? [selectedHarness, harnessProbePrefix]
+  const nativeSelected = runner === "proprio" || (runner === "auto" && resolvedRunner === "proprio");
+  const acceptedPrefixes = result.adapterType === "proprio_runner" && nativeSelected
+    ? [`proprio_runner_${selectedHarness}`, `proprio_runner_${harnessProbePrefix}`]
+    : result.adapterType === "proprio_runner"
+      ? [selectedHarness, harnessProbePrefix]
     : [result.adapterType, result.adapterType.endsWith("_local") ? result.adapterType.slice(0, -"_local".length) : result.adapterType];
   return result.status !== "fail" && result.checks.some((check) =>
     check.level === "info" && acceptedPrefixes.some((prefix) =>
@@ -204,12 +209,11 @@ function adapterEnvironmentResultMatchesSelection(
   resolvedRunner?: AgentRunner,
 ): boolean {
   const expected = expectedAdapterEnvironmentTestType(adapterType, runner, resolvedRunner);
-  // Automatic discovery is intentionally resolved again by the server at test
-  // time. Either physical adapter is valid for `auto`, but a different local
-  // harness is not; the selected-harness hello check below still binds the
-  // evidence to the customer's choice.
-  return result.adapterType === expected
-    || (runner === "auto" && (result.adapterType === adapterType || result.adapterType === "proprio_runner"));
+  // Automatic discovery is concrete by the time the test runs. Do not accept
+  // a generic native Runner result as a fallback for a provider result (or the
+  // reverse), because the response has no selection envelope to identify the
+  // actual harness/model that produced it.
+  return result.adapterType === expected;
 }
 
 /** True when an adapter-test result is not sufficient to hire the first agent. */
@@ -220,7 +224,7 @@ function blocksAgentCreate(
   resolvedRunner?: AgentRunner,
 ): boolean {
   return !adapterEnvironmentResultMatchesSelection(result, adapterType, runner, resolvedRunner)
-    || !hasSuccessfulInference(result, adapterType)
+    || !hasSuccessfulInference(result, adapterType, runner, resolvedRunner)
     || result.checks.some((check) => check.code === ADAPTER_AUTH_MISSING_CHECK_CODE);
 }
 
@@ -1122,9 +1126,10 @@ function OnboardingWizardInner({
     savedKeys.storedLogin.data,
   ]);
   const environmentConfigSelectionKey = JSON.stringify(resolvedLoginEnvironment?.config ?? null);
+  const environmentDriverSelectionKey = resolvedLoginEnvironment?.driver ?? null;
   const claudeSetupSelectionKey = JSON.stringify([createdCompanyId, adapterType, runner, resolvedRunner, model, command,
     args, url, credentialMode, apiKey, selectedSavedKey, credentialBindingSelectionKey,
-    resolvedLoginEnvironmentId, environmentConfigSelectionKey]);
+    resolvedLoginEnvironmentId, environmentDriverSelectionKey, environmentConfigSelectionKey]);
   const adapterEnvEvidenceSelectionKey = JSON.stringify([
     claudeSetupSelectionKey,
     managedBindingForStep(),
@@ -1859,7 +1864,7 @@ function OnboardingWizardInner({
     hasAnthropicApiKeyOverrideCheck;
   const adapterEnvResultVerified = adapterEnvResult !== null
     && adapterEnvironmentResultMatchesSelection(adapterEnvResult, adapterType, runner, resolvedRunner)
-    && hasSuccessfulInference(adapterEnvResult, adapterType);
+    && hasSuccessfulInference(adapterEnvResult, adapterType, runner, resolvedRunner);
   const filteredModels = useMemo(() => {
     const query = modelSearch.trim().toLowerCase();
     return (adapterModels ?? []).filter((entry) => {
@@ -2313,6 +2318,7 @@ function OnboardingWizardInner({
             || !codex.supportedRunners?.includes(codex.defaultRunner)) {
             throw new Error("Could not confirm Codex runner availability for this environment. Retry setup.");
           }
+          testedResolvedRunner = codex.defaultRunner;
           if (codex.defaultRunner !== "proprio" && !codex?.disabled && !codex?.overriddenBuiltin
             && !native?.disabled && !native?.overriddenBuiltin) {
             const probe = await environmentsApi.probe(environmentId!, createdCompanyId, { signal });
@@ -2332,6 +2338,7 @@ function OnboardingWizardInner({
               || !refreshedCodex?.supportedRunners?.includes(defaultRunner)) {
               throw new Error("Could not confirm the environment's default runner. Retry setup.");
             }
+            testedResolvedRunner = defaultRunner;
           }
         }
         if (!testIsCurrent()) return null;
@@ -2452,6 +2459,7 @@ function OnboardingWizardInner({
     setLoading(true);
     setError(null);
     let qualifiedDiscovery: { adapters: AdapterInfo[]; environmentId: string | null } | undefined;
+    let testedResolvedRunner = resolvedRunner;
     try {
       if (adapterType === "opencode_local") {
         const selectedModelId = model.trim();
@@ -2569,22 +2577,28 @@ function OnboardingWizardInner({
           !needsClaudeSetupQualification({ adapterType, runner, savedAgentId: createdAgentId, environment: resolvedLoginEnvironment }) && adapterEnvResult &&
           adapterEnvResultAppliedStoredLoginRef.current === shouldApplyStoredClaudeLogin &&
           adapterEnvResultSelectionKeyRef.current === adapterEnvEvidenceSelectionKey &&
-          !blocksAgentCreate(adapterEnvResult, adapterType, testRunner, resolvedRunner)
+          !blocksAgentCreate(adapterEnvResult, adapterType, testRunner, testedResolvedRunner)
             ? adapterEnvResult
             : null;
         const result =
           cachedUsable ??
           (await runAdapterEnvironmentTest(hireAdapterConfig, shouldApplyStoredClaudeLogin, isCurrent,
-            (config, adapters, environmentId) => { hireAdapterConfig = config; qualifiedDiscovery = { adapters, environmentId }; }, existingAgent));
+            (config, adapters, environmentId) => {
+              hireAdapterConfig = config;
+              qualifiedDiscovery = { adapters, environmentId };
+              if (runner === "auto") {
+                testedResolvedRunner = adapters.find(adapter => adapter.type === adapterType)?.defaultRunner ?? testedResolvedRunner;
+              }
+            }, existingAgent));
         if (!result || !isCurrent()) return;
         // A successful status alone can mean the CLI or credentials were
         // detected without ever making an inference request. Require the
         // adapter's positive hello-probe check for this exact tested config.
-        if (blocksAgentCreate(result, adapterType, testRunner, resolvedRunner)) {
+        if (blocksAgentCreate(result, adapterType, testRunner, testedResolvedRunner)) {
           const nativeCodexError = adapterType === "codex_local" && result.adapterType === "proprio_runner"
             ? result.checks.find(check => check.level === "error")?.message : undefined;
           setError(
-            nativeCodexError || adapterEnvironmentRecoveryMessage(result, adapterType, testRunner, resolvedRunner, Boolean(cloudInstance)),
+            nativeCodexError || adapterEnvironmentRecoveryMessage(result, adapterType, testRunner, testedResolvedRunner, Boolean(cloudInstance)),
           );
           return;
         }
