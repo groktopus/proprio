@@ -1401,7 +1401,10 @@ describePostgres("agent action audit routes", () => {
     const locked = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     let locker: Promise<unknown> | undefined;
-    let pendingRead: Promise<request.Response> | undefined;
+    let pendingRead: Promise<
+      | { ok: true; response: request.Response }
+      | { ok: false; error: unknown }
+    > | undefined;
     try {
       const receipt = await board.post(path).send(window).expect(201);
       const exportPath = `${path}/${receipt.body.exportId}`;
@@ -1414,7 +1417,10 @@ describePostgres("agent action audit routes", () => {
         await release.promise;
       });
       await Promise.race([locked.promise, locker]);
-      pendingRead = board.get(exportPath).then(response => response);
+      pendingRead = board.get(exportPath).timeout({ deadline: 10_000 }).then(
+        response => ({ ok: true as const, response }),
+        error => ({ ok: false as const, error }),
+      );
       // Confirm this is the actual export validation query waiting on the
       // fixture lock before checking ordinary-pool responsiveness.
       await vi.waitFor(async () => {
@@ -1431,7 +1437,9 @@ describePostgres("agent action audit routes", () => {
 
       release.resolve();
       await locker;
-      const response = await pendingRead;
+      const readOutcome = await pendingRead;
+      if (!readOutcome.ok) throw readOutcome.error;
+      const response = readOutcome.response;
       expect(response.status, response.text).toBe(200);
       expect(response.body).toMatchObject({
         eventCount: membershipCount,
