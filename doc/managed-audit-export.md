@@ -45,10 +45,10 @@ access are checked for eligible events. Personal conversations also require
 owner access, including when the only surviving reference is a run bound to the
 conversation. For a missing task or run, snapshot creation reports an incomplete
 source unless the surviving binding proves the event is outside the operator's
-access. Before releasing a page, the API checks
-every event in the snapshot because the count and watermark describe all pages.
-If any event is unavailable, the API returns `snapshot_incomplete` without
-returning the page, count or watermark. The server persists the invalidation
+access. Before releasing a page, an upgraded reader checks every event in the
+snapshot because the count and watermark describe all pages. If any event is
+unavailable, it returns `snapshot_incomplete` without returning the page, count
+or watermark. The server persists the invalidation
 until the snapshot expires and discards its membership. Old cursors remain
 invalid after the evidence becomes visible again. The server serializes page
 validation and invalidation for each snapshot. It records the company, operator,
@@ -147,12 +147,21 @@ remaining arrays stay untouched until later creates. Cleanup is transactional;
 an export insert or retirement-receipt failure rolls back both marker deletion
 and membership clearing, so retrying observes the same bounded work.
 
-The API keeps an owner-scoped marker for 24 hours after expiry. A reader in the
-current epoch and retention window returns `409 snapshot_expired` after the
-original expiry. A slower reader that still considers a cleared snapshot live
-returns `409 snapshot_incomplete`. Once cleanup removes the marker, the cursor
-returns `404 snapshot_missing`. Page access records follow separate retention
-rules.
+Marker-aware cleanup retains existing markers for at least 24 hours after
+expiry once every export-serving replica uses that cleanup. An older replica
+can remove a marker sooner during a rolling upgrade or rollback. A marker
+deleted during rollout stays missing after the last old replica drains. The
+checkpoint then returns `404 snapshot_missing` and needs reconciliation.
+
+For a retained marker in the current epoch and retention window, expiry returns
+`409 snapshot_expired`. After source-epoch, retention-window and expiry checks,
+a retired checkpoint matching the current scope returns `409 snapshot_incomplete`.
+An upgraded reader that still considers a cleared snapshot live returns the same
+response. While any replica still runs the older reader, during rollout or
+rollback and after rollback, it can report `200` with zero events and
+`complete: true` after membership is cleared. Before advancing the checkpoint,
+compare the archived export's response metadata and membership with the saved
+creation receipt. Page access records follow separate retention rules.
 
 The route qualification test exercises 128 snapshots with 20,000 UUIDs each.
 It verifies that the first create leaves 120 large memberships untouched while
