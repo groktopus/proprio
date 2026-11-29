@@ -472,24 +472,43 @@ describe("claude_local ACP lane", () => {
   });
 
   it.each([undefined, "/sandbox/configured-workspace"])("checks sandbox directories on the sandbox (configured cwd=%s)", async (configuredCwd) => {
+    setNodeVersion("v24.11.0");
     const remoteCwd = "/sandbox/workspace";
     const mkdir = vi.spyOn(fs, "mkdir").mockRejectedValue(new Error("Host filesystem must not be used"));
     const execute = vi.fn(async () => ({
       exitCode: 0, signal: null, timedOut: false, stdout: "", stderr: "",
       pid: null, startedAt: new Date().toISOString(),
     }));
+    const executeAcpProbe = vi.fn(async (_context: AdapterExecutionContext) => ({
+      exitCode: 0, signal: null, timedOut: false, summary: "hello",
+    }));
     try {
       const result = await testClaudeAcpEnvironment({
         companyId: "company-1", adapterType: "claude_local",
         config: { cwd: configuredCwd, agentCommand: "claude-agent-acp", env: { ANTHROPIC_API_KEY: "fixture" } },
         executionTarget: { kind: "remote", transport: "sandbox", remoteCwd, runner: { execute } },
-      });
+      }, { executeAcpProbe });
       expect(result.status, JSON.stringify(result.checks)).toBe("pass");
       expect(result.checks).toContainEqual(expect.objectContaining({
         code: "claude_acp_cwd_valid", message: `Working directory is valid: ${configuredCwd ?? remoteCwd}`,
       }));
       expect(mkdir).not.toHaveBeenCalled();
       expect(JSON.stringify(execute.mock.calls)).toContain(`mkdir -p '${configuredCwd ?? remoteCwd}'`);
+      expect(JSON.stringify(execute.mock.calls)).not.toContain("fixture");
+      expect(executeAcpProbe).toHaveBeenCalledTimes(1);
+      expect(executeAcpProbe.mock.calls[0]?.[0]).toMatchObject({
+        config: {
+          engine: "acp",
+          agentCommand: "claude-agent-acp",
+          model: "claude-opus-5-5",
+          mode: "oneshot",
+          permissionMode: "deny-all",
+          nonInteractivePermissions: "deny",
+          dangerouslySkipPermissions: false,
+          timeoutSec: 90,
+          env: { ANTHROPIC_API_KEY: "fixture" },
+        },
+      });
     } finally { mkdir.mockRestore(); }
   });
 

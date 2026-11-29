@@ -628,6 +628,19 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
         const rejected = error instanceof HttpError && asRecord(error.details)?.code === "ai_connection_api_key_rejected";
         result.checks.push({ code: rejected ? "ai_connection_api_key_rejected" : "ai_connection_verification_failed", level: "error", message: error instanceof HttpError ? error.message : "Could not verify the account. Try again." });
       }
+      // The Anthropic /v1/models check proves that a saved key is still
+      // accepted, but it does not prove the selected Claude ACP bridge can
+      // complete inference with the configured model. Legacy Claude ACP
+      // adoption therefore requires its own positive hello result.
+      if (adapterType === "claude_local" && context.config.engine === "acp"
+        && !result.checks.some(check => /hello_probe_(passed|succeeded)$/.test(check.code))) {
+        result.status = "fail";
+        result.checks.push({
+          code: "ai_connection_validation_incomplete",
+          level: "error",
+          message: "The selected Claude ACP runtime has not completed an inference hello test. Retry before adopting it.",
+        });
+      }
       return finishManagedConnectionTest(adapterType, context, result);
     }
     let providerTestPassed = false;

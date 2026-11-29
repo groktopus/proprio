@@ -1375,6 +1375,42 @@ describe("agent test-environment route", () => {
     }
   });
 
+  it("rejects Legacy Claude ACP adoption when key revalidation has no inference hello", async () => {
+    mockManagedRuntime("api_key");
+    const { registerServerAdapter, getServerAdapter, unregisterServerAdapter } = await import("../adapters/index.js");
+    const previous = getServerAdapter("claude_local");
+    unregisterServerAdapter("claude_local");
+    const selectedEngineProbe = vi.fn(async (_context: AdapterEnvironmentTestContext) => ({
+      adapterType: "claude_local",
+      status: "pass" as const,
+      checks: [{ code: "claude_acp_login_probe_unavailable", level: "warn" as const, message: "Probe did not complete." }],
+      testedAt: new Date(0).toISOString(),
+    }));
+    registerServerAdapter({ ...externalAdapter, type: "claude_local", testEnvironment: selectedEngineProbe });
+    try {
+      const app = await createApp();
+      const res = await request(app)
+        .post("/api/companies/company-1/adapters/claude_local/test-environment")
+        .send({
+          adapterConfig: { cwd: "/", engine: "acp", model: "claude-sonnet-4-5" },
+          aiConnection: { provider: "anthropic", method: "api_key", mode: "responsible_user" },
+        });
+      expect(res.status).toBe(200);
+      expect(res.body.status).toBe("fail");
+      expect(res.body.checks.map((check: { code: string }) => check.code)).toContain("ai_connection_api_key_reverified");
+      expect(res.body.checks).toContainEqual(expect.objectContaining({
+        code: "ai_connection_validation_incomplete",
+        level: "error",
+        message: "The selected Claude ACP runtime has not completed an inference hello test. Retry before adopting it.",
+      }));
+      expect(selectedEngineProbe).toHaveBeenCalledTimes(1);
+      expect(mockValidateAiApiKey).toHaveBeenCalledWith("anthropic", "sk-ant-test-key");
+    } finally {
+      unregisterServerAdapter("claude_local");
+      if (previous) registerServerAdapter(previous);
+    }
+  });
+
   it("fails adoption of an api_key connection the provider no longer accepts", async () => {
     mockManagedRuntime("api_key");
     const { unprocessable } = await import("../errors.js");
