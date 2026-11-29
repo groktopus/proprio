@@ -17,6 +17,8 @@ const piRoot = resolveContainedPath(providerPackRoot, providerPackRoot, pi.path,
 const distributionPath = resolveContainedFile(piRoot, piRoot, "pi-distribution.json", "Pi distribution metadata");
 const distribution = JSON.parse(readFileSync(distributionPath, "utf8"));
 assert.equal(distribution.schema, "proprio.pi-distribution.v1");
+assert.equal(distribution.runtimeRoot, "runtime");
+assert.equal(distribution.manifest.node, "node/bin/node");
 const runtimeRoot = resolveContainedDirectory(piRoot, piRoot, distribution.runtimeRoot, "Pi runtime root");
 assertRuntimeManifestMatches(runtimeRoot, distribution.manifest.files);
 const nodeManifestEntry = distribution.manifest.files.find(entry => entry.path === distribution.manifest.node);

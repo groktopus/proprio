@@ -204,22 +204,30 @@ export function parseInitializeResponse(stdout, requestId) {
   return response.result;
 }
 
-function linuxDescendantPids(rootPid) {
-  if (process.platform !== "linux" || !rootPid) return [];
+function linuxDescendantPids(rootPids) {
+  if (process.platform !== "linux") return [];
   const descendants = [];
-  const pending = [rootPid];
+  const pending = rootPids.filter(Boolean);
   const seen = new Set(pending);
   while (pending.length > 0) {
     const pid = pending.pop();
-    let children;
-    try { children = readFileSync(`/proc/${pid}/task/${pid}/children`, "utf8").trim(); }
-    catch { continue; }
-    for (const value of children ? children.split(/\s+/u) : []) {
-      const childPid = Number(value);
-      if (!Number.isSafeInteger(childPid) || childPid <= 0 || seen.has(childPid)) continue;
-      seen.add(childPid);
-      descendants.push(childPid);
-      pending.push(childPid);
+    let tasks;
+    try {
+      tasks = readdirSync(`/proc/${pid}/task`, { withFileTypes: true })
+        .filter(entry => entry.isDirectory() && /^\d+$/u.test(entry.name))
+        .map(entry => entry.name);
+    } catch { continue; }
+    for (const task of tasks) {
+      let children;
+      try { children = readFileSync(`/proc/${pid}/task/${task}/children`, "utf8").trim(); }
+      catch { continue; }
+      for (const value of children ? children.split(/\s+/u) : []) {
+        const childPid = Number(value);
+        if (!Number.isSafeInteger(childPid) || childPid <= 0 || seen.has(childPid)) continue;
+        seen.add(childPid);
+        descendants.push(childPid);
+        pending.push(childPid);
+      }
     }
   }
   return descendants;
@@ -227,13 +235,18 @@ function linuxDescendantPids(rootPid) {
 
 export async function runPiStartup({ executable, entrypoint, args = [entrypoint], input, env, timeoutMs = 20_000, killGraceMs = 250 }) {
   const child = spawn(executable, args, { detached: process.platform === "linux", env, stdio: ["pipe", "pipe", "pipe"] });
-  const stdout = { value: "", bytes: 0 };
-  const stderr = { value: "", bytes: 0 };
+  const stdout = { value: "", bytes: 0, overflowed: false };
+  const stderr = { value: "", bytes: 0, overflowed: false };
   const capture = (output, chunk) => {
-    if (output.bytes >= MAX_STARTUP_OUTPUT_BYTES) return;
-    const bytes = Buffer.from(chunk, "utf8").subarray(0, MAX_STARTUP_OUTPUT_BYTES - output.bytes);
+    const chunkBytes = Buffer.from(chunk, "utf8");
+    if (output.bytes >= MAX_STARTUP_OUTPUT_BYTES) {
+      if (chunkBytes.length > 0) output.overflowed = true;
+      return;
+    }
+    const bytes = chunkBytes.subarray(0, MAX_STARTUP_OUTPUT_BYTES - output.bytes);
     output.value += bytes.toString("utf8");
     output.bytes += bytes.length;
+    if (bytes.length < chunkBytes.length) output.overflowed = true;
   };
   child.stdout.setEncoding("utf8").on("data", chunk => capture(stdout, chunk));
   child.stderr.setEncoding("utf8").on("data", chunk => capture(stderr, chunk));
@@ -281,11 +294,18 @@ export async function runPiStartup({ executable, entrypoint, args = [entrypoint]
     new Promise(resolveDeadline => { timeout = setTimeout(() => resolveDeadline({ timedOut: true }), timeoutMs); }),
   ]);
   if (outcome.timedOut) {
-    const descendantPids = linuxDescendantPids(child.pid);
+    const descendantPids = new Set(linuxDescendantPids([child.pid]));
+    const discoverDescendants = () => {
+      for (const pid of linuxDescendantPids([child.pid, ...descendantPids])) descendantPids.add(pid);
+    };
     signalProbe("SIGTERM");
+    discoverDescendants();
     signalDescendants(descendantPids, "SIGTERM");
+    const discoveryTimer = setInterval(discoverDescendants, Math.max(1, Math.min(10, killGraceMs)));
     await delay(killGraceMs);
-    const needsForceKill = processGroupAlive() || descendantPids.some(processAlive);
+    clearInterval(discoveryTimer);
+    discoverDescendants();
+    const needsForceKill = processGroupAlive() || [...descendantPids].some(processAlive);
     if (needsForceKill) {
       signalProbe("SIGKILL");
       signalDescendants(descendantPids, "SIGKILL");
@@ -301,5 +321,11 @@ export async function runPiStartup({ executable, entrypoint, args = [entrypoint]
   }
   clearTimeout(timeout);
   if (outcome.error) throw outcome.error;
+  if (stdout.overflowed || stderr.overflowed) {
+    const error = new Error(`Pi ACP startup output exceeded its ${MAX_STARTUP_OUTPUT_BYTES}-byte capture limit`);
+    error.stdout = stdout.value;
+    error.stderr = stderr.value;
+    throw error;
+  }
   return { ...outcome, stdout: stdout.value, stderr: stderr.value };
 }

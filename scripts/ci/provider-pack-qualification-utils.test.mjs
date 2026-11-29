@@ -284,3 +284,94 @@ test("Pi startup bounds captured output", { skip: process.platform !== "linux" }
     },
   );
 });
+
+test("Pi startup rejects output overflow even after a valid response", { skip: process.platform !== "linux" }, async () => {
+  await assert.rejects(
+    () => runPiStartup({
+      executable: "/bin/sh",
+      args: ["-c", "printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}'; head -c 2097152 /dev/zero"],
+      input: "",
+      timeoutMs: 1_000,
+      killGraceMs: 50,
+    }),
+    /startup output exceeded its 1048576-byte capture limit/,
+  );
+});
+
+test("Pi startup terminates a late separate-group descendant", { skip: process.platform !== "linux" }, async () => {
+  const root = await mkdtemp(join(tmpdir(), "proprio-pack-startup-late-descendant-"));
+  const marker = join(root, "descendant.pid");
+  let descendantPid;
+  const isAlive = pid => {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const stateStart = stat.lastIndexOf(") ");
+      return stateStart < 0 || stat[stateStart + 2] !== "Z";
+    } catch (error) { return error?.code !== "ENOENT"; }
+  };
+  try {
+    await assert.rejects(
+      () => runPiStartup({
+        executable: process.execPath,
+        entrypoint: "-e",
+        args: ["-e", "const { spawn } = require('node:child_process'); const fs = require('node:fs'); const marker = process.env.PROPRIO_TEST_MARKER; setTimeout(() => { const descendant = spawn(process.execPath, ['-e', \"process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);\"], { detached: true, env: process.env, stdio: 'ignore' }); fs.writeFileSync(marker, String(descendant.pid)); }, 100); process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"],
+        env: { ...process.env, PROPRIO_TEST_MARKER: marker },
+        input: "",
+        timeoutMs: 50,
+        killGraceMs: 250,
+      }),
+      /startup exceeded its 50ms deadline/,
+    );
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      try { descendantPid = Number(await readFile(marker, "utf8")); break; }
+      catch { await new Promise(resolve => setTimeout(resolve, 10)); }
+    }
+    assert.ok(Number.isInteger(descendantPid) && descendantPid > 0, "late descendant PID marker was not written");
+    for (let attempt = 0; attempt < 30 && isAlive(descendantPid); attempt += 1) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(isAlive(descendantPid), false, "the late separate-group descendant survived timeout cleanup");
+  } finally {
+    if (descendantPid && isAlive(descendantPid)) {
+      try { process.kill(descendantPid, "SIGKILL"); } catch {}
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Pi startup terminates a separate-group descendant created by a worker thread", { skip: process.platform !== "linux" }, async () => {
+  const root = await mkdtemp(join(tmpdir(), "proprio-pack-startup-thread-descendant-"));
+  const marker = join(root, "descendant.pid");
+  let descendantPid;
+  const isAlive = pid => {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const stateStart = stat.lastIndexOf(") ");
+      return stateStart < 0 || stat[stateStart + 2] !== "Z";
+    } catch (error) { return error?.code !== "ENOENT"; }
+  };
+  try {
+    await assert.rejects(
+      () => runPiStartup({
+        executable: process.execPath,
+        entrypoint: "-e",
+        args: ["-e", "const { Worker } = require('node:worker_threads'); const worker = new Worker(`const { parentPort, workerData } = require('node:worker_threads'); const { spawn } = require('node:child_process'); const fs = require('node:fs'); setTimeout(() => { const descendant = spawn(process.execPath, ['-e', \"process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);\"], { detached: true, env: process.env, stdio: 'ignore' }); fs.writeFileSync(workerData.marker, String(descendant.pid)); }, 100);`, { eval: true, workerData: { marker: process.env.PROPRIO_TEST_MARKER } }); process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"],
+        env: { ...process.env, PROPRIO_TEST_MARKER: marker },
+        input: "",
+        timeoutMs: 50,
+        killGraceMs: 250,
+      }),
+      /startup exceeded its 50ms deadline/,
+    );
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      try { descendantPid = Number(await readFile(marker, "utf8")); break; }
+      catch { await new Promise(resolve => setTimeout(resolve, 10)); }
+    }
+    assert.ok(Number.isInteger(descendantPid) && descendantPid > 0, "worker descendant PID marker was not written");
+    for (let attempt = 0; attempt < 30 && isAlive(descendantPid); attempt += 1) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(isAlive(descendantPid), false, "the worker-created descendant survived timeout cleanup");
+  } finally {
+    if (descendantPid && isAlive(descendantPid)) {
+      try { process.kill(descendantPid, "SIGKILL"); } catch {}
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});

@@ -41,7 +41,11 @@ test("Linux image provider-pack qualification is opt-in and pins only the checke
   assert.match(workflow, /docker create --platform linux\/amd64 "\$reference"/);
   assert.match(workflow, /docker cp "\$container_id:\/opt\/proprio-runner\/provider-pack\/\." "\$pack_root\//);
   assert.doesNotMatch(trustedExecution, /--entrypoint node "\$reference" \/tmp\/qualify-linux-image-provider-pack\.mjs/);
-  assert.match(trustedExecution, /docker run --rm --network none[\s\S]*?probe-linux-image-provider-pack-startup\.mjs/);
+  assert.match(trustedExecution, /docker create --platform linux\/amd64 --network none[\s\S]*?--cpus 1 --memory 512m --pids-limit 128/);
+  assert.match(trustedExecution, /--read-only --cap-drop ALL --security-opt no-new-privileges/);
+  assert.match(trustedExecution, /timeout --signal=TERM --kill-after=10s 90s docker start --attach "\$probe_container_id"/);
+  assert.match(trustedExecution, /docker rm -f "\$probe_container_id"/);
+  assert.match(trustedExecution, /probe-linux-image-provider-pack-startup\.mjs/);
   assert.match(qualification, /from "\.\/provider-pack-qualification-utils\.mjs"/);
   assert.match(qualification, /runnerSourceRevision, expectedRevision/);
   assert.match(qualification, /hashTree\(piRoot, providerPackRoot\), pi\.sha256/);
@@ -64,6 +68,8 @@ test("Linux image provider-pack qualification is opt-in and pins only the checke
   assert.match(qualification, /process\.arch, "x64"/);
   assert.match(startupQualification, /process\.platform, "linux"/);
   assert.match(startupQualification, /process\.arch, "x64"/);
+  assert.match(startupQualification, /distribution\.runtimeRoot, "runtime"/);
+  assert.match(startupQualification, /distribution\.manifest\.node, "node\/bin\/node"/);
   assert.match(startupQualification, /assertRuntimeManifestMatches\(runtimeRoot, distribution\.manifest\.files\)/);
   assert.match(startupQualification, /resolveContainedFile\(runtimeRoot, runtimeRoot, nodeManifestEntry\.path/);
   assert.match(startupQualification, /method: "initialize"/);

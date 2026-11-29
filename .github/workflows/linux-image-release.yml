@@ -177,10 +177,24 @@ jobs:
             node scripts/ci/qualify-linux-image-provider-pack.mjs "$CANDIDATE_SHA" packages/proprio-runner/acpx-profiles.json packages/proprio-runner/src/drivers/acpx/pi-closure-pins.ts "$pack_root"
             docker rm "$container_id" >/dev/null
             trap - EXIT
-            docker run --rm --network none \
+            probe_container_id=""
+            cleanup_probe_container() {
+              if [[ -n "$probe_container_id" ]]; then
+                docker rm -f "$probe_container_id" >/dev/null 2>&1 || true
+              fi
+            }
+            trap cleanup_probe_container EXIT
+            probe_container_id="$(docker create --platform linux/amd64 --network none \
+              --cpus 1 --memory 512m --pids-limit 128 \
+              --read-only --cap-drop ALL --security-opt no-new-privileges \
+              --tmpfs /tmp:rw,noexec,nosuid,size=64m \
               --mount "type=bind,src=$PWD/scripts/ci/probe-linux-image-provider-pack-startup.mjs,dst=/tmp/probe-linux-image-provider-pack-startup.mjs,readonly" \
               --mount "type=bind,src=$PWD/scripts/ci/provider-pack-qualification-utils.mjs,dst=/tmp/provider-pack-qualification-utils.mjs,readonly" \
-              --entrypoint node "$reference" /tmp/probe-linux-image-provider-pack-startup.mjs
+              --entrypoint node "$reference" /tmp/probe-linux-image-provider-pack-startup.mjs)"
+            timeout --signal=TERM --kill-after=10s 90s docker start --attach "$probe_container_id"
+            docker rm "$probe_container_id" >/dev/null
+            probe_container_id=""
+            trap - EXIT
           fi
           scripts/compose-state-smoke.sh "$reference"
           printf 'digest=%s\n' "$CANDIDATE_DIGEST" >> "$GITHUB_OUTPUT"
