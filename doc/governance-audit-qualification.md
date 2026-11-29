@@ -16,7 +16,7 @@ audit grant. Before approval, the reviewer sees the invocation and its policy
 snapshot. After application restart, the reviewer starts from each issue, lists
 its runs, locates the invocation, and matches the action request, decision
 principal, unchanged policy fingerprint and priority, and call receipts. The
-operator changes policy priority after the first run. The successful case must
+owner changes policy priority after the first run. The successful case must
 have a `call_completed` success event linked to its invocation and request.
 The reviewer also reads a managed audit export after server recreation and
 matches its events to the task, invocation, run and human decision. The
@@ -25,10 +25,12 @@ interrupted action retains its dispatch intent and stays unresolved.
 - The approved request calls the target once.
 - The declined request has zero target effects.
 - The interrupted request writes to the independent ledger and drops its HTTP
-  response. A per-case fixture guard prevents the process adapter's continuation
-  from resubmitting the call; the test also asserts that no pending second
-  action request exists. The reviewer reconciles the target ledger before any
-  retry.
+  response. A per-case attempt-file guard only prevents a fresh invocation of
+  the fixture script from making another gateway call; the interrupted dispatch
+  itself is executed by the server's approval path. This fixture submits no
+  post-loss retry and does not prove retry fencing; the test also asserts that
+  no pending second action request exists. The reviewer reconciles the target
+  ledger before any retry.
 
 When the environment variable is set, the test writes a mode-0600 JSON evidence
 file outside the disposable test home. It includes the tested revision, Node
