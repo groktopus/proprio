@@ -508,25 +508,48 @@ fn pi_prepare_payload(directory: &Path, mode: &str) -> Value {
 }
 
 fn seed_pi_previous_profile_state(directory: &Path) -> PathBuf {
-    let mut previous = pi_acpx_config_with_digest(directory, "bootstrap", PI_ACPX_PREVIOUS_DIGEST);
-    previous
-        .acpx_launch_profile
-        .as_mut()
-        .unwrap()
-        .args
-        .push("provider-turn-hold".to_owned());
+    let current = pi_current_upgrade_config(directory, "bootstrap");
     let mut payload = pi_prepare_payload(directory, "bootstrap");
-    payload["provider"]["commandDigest"] = json!(PI_ACPX_PREVIOUS_DIGEST);
     payload["provider"]["sidecarArgs"] =
-        json!(previous.acpx_launch_profile.as_ref().unwrap().args.clone());
-    let mut old_runner = NativeProviderCommandExecutor::with_runner_config(directory, &previous);
-    old_runner
+        json!(current.acpx_launch_profile.as_ref().unwrap().args.clone());
+    let mut runner = NativeProviderCommandExecutor::with_runner_config(directory, &current);
+    runner
         .execute(&command(1, "run.prepare", payload))
         .unwrap();
-    old_runner
+    runner
         .execute(&command(2, "session.open", json!({})))
         .unwrap();
-    directory.join("acpx-provider-state.json")
+    drop(runner);
+    let state_path = directory.join("acpx-provider-state.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    // Start from a valid current persisted state, then change only the
+    // immutable fields that the reviewed profile-37 bridge admits.
+    state["descriptor"]["commandDigest"] = json!(PI_ACPX_PREVIOUS_DIGEST);
+    state["descriptor"]["sidecarArgs"][3] = json!(PI_ACPX_PREVIOUS_DIGEST);
+    state["identity"]["profileDigest"] = json!(PI_ACPX_PREVIOUS_DIGEST);
+    state["launchProfileDigest"] = json!(format!("sha256:{}", "0".repeat(64)));
+    fs::write(&state_path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+    state_path
+}
+
+fn seed_pi_previous_pre_session_state(directory: &Path) -> PathBuf {
+    let current = pi_current_upgrade_config(directory, "bootstrap");
+    let mut payload = pi_prepare_payload(directory, "bootstrap");
+    payload["provider"]["sidecarArgs"] =
+        json!(current.acpx_launch_profile.as_ref().unwrap().args.clone());
+    let mut runner = NativeProviderCommandExecutor::with_runner_config(directory, &current);
+    runner
+        .execute(&command(1, "run.prepare", payload))
+        .unwrap();
+    drop(runner);
+    let state_path = directory.join("acpx-provider-state.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert!(state["identity"].is_null());
+    state["descriptor"]["commandDigest"] = json!(PI_ACPX_PREVIOUS_DIGEST);
+    state["descriptor"]["sidecarArgs"][3] = json!(PI_ACPX_PREVIOUS_DIGEST);
+    state["launchProfileDigest"] = json!(format!("sha256:{}", "0".repeat(64)));
+    fs::write(&state_path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+    state_path
 }
 
 fn pi_current_upgrade_config(state_dir: &Path, mode: &str) -> DurableRunnerConfig {
@@ -2977,30 +3000,12 @@ fn pi_session_from_previous_profile_digest_is_migrated_and_resumed_after_upgrade
     fs::create_dir_all(&workspace).unwrap();
     let workspace_file = workspace.join("retained.txt");
     fs::write(&workspace_file, b"workspace bytes survive profile cutover\n").unwrap();
-    let mut previous = pi_acpx_config_with_digest(
-        &directory,
-        "bootstrap",
-        PI_ACPX_PREVIOUS_DIGEST,
-    );
-    let mut current = pi_acpx_config_with_digest(&directory, "bootstrap", PI_ACPX_DIGEST);
-    previous
-        .acpx_launch_profile
-        .as_mut()
-        .unwrap()
-        .args
-        .push("provider-turn-hold".to_owned());
-    current
-        .acpx_launch_profile
-        .as_mut()
-        .unwrap()
-        .args
-        .push("provider-turn-hold".to_owned());
+    let current = pi_current_upgrade_config(&directory, "bootstrap");
     let mut payload = pi_prepare_payload(&directory, "bootstrap");
-    payload["provider"]["commandDigest"] = json!(PI_ACPX_PREVIOUS_DIGEST);
     payload["provider"]["sidecarArgs"] =
-        json!(previous.acpx_launch_profile.as_ref().unwrap().args.clone());
+        json!(current.acpx_launch_profile.as_ref().unwrap().args.clone());
     payload["provider"]["cwd"] = json!(workspace);
-    let mut old_runner = NativeProviderCommandExecutor::with_runner_config(&directory, &previous);
+    let mut old_runner = NativeProviderCommandExecutor::with_runner_config(&directory, &current);
     old_runner
         .execute(&command(1, "run.prepare", payload))
         .unwrap();
@@ -3015,7 +3020,13 @@ fn pi_session_from_previous_profile_digest_is_migrated_and_resumed_after_upgrade
         ))
         .unwrap();
     let state_path = directory.join("acpx-provider-state.json");
-    let saved_state = fs::read(&state_path).unwrap();
+    let mut legacy: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    legacy["descriptor"]["commandDigest"] = json!(PI_ACPX_PREVIOUS_DIGEST);
+    legacy["descriptor"]["sidecarArgs"][3] = json!(PI_ACPX_PREVIOUS_DIGEST);
+    legacy["identity"]["profileDigest"] = json!(PI_ACPX_PREVIOUS_DIGEST);
+    legacy["launchProfileDigest"] = json!(format!("sha256:{}", "0".repeat(64)));
+    let saved_state = serde_json::to_vec_pretty(&legacy).unwrap();
+    fs::write(&state_path, &saved_state).unwrap();
     let state: Value = serde_json::from_slice(&saved_state).unwrap();
     assert_eq!(state["activeTurnId"], json!("turn-1"));
     let saved_workspace = fs::read(&workspace_file).unwrap();
@@ -3067,34 +3078,11 @@ fn pi_session_from_previous_profile_digest_is_migrated_and_resumed_after_upgrade
 #[cfg_attr(windows, ignore = "verified launch is not supported on Windows yet")]
 fn pi_pre_session_profile_state_migrates_before_session_open() {
     let directory = temporary_directory("pi-pre-session-profile-cutover");
-    let mut previous =
-        pi_acpx_config_with_digest(&directory, "bootstrap", PI_ACPX_PREVIOUS_DIGEST);
-    let mut current = pi_acpx_config_with_digest(&directory, "bootstrap", PI_ACPX_DIGEST);
-    previous
-        .acpx_launch_profile
-        .as_mut()
-        .unwrap()
-        .args
-        .push("provider-turn-hold".to_owned());
-    current
-        .acpx_launch_profile
-        .as_mut()
-        .unwrap()
-        .args
-        .push("provider-turn-hold".to_owned());
-    let mut payload = pi_prepare_payload(&directory, "bootstrap");
-    payload["provider"]["commandDigest"] = json!(PI_ACPX_PREVIOUS_DIGEST);
-    payload["provider"]["sidecarArgs"] =
-        json!(previous.acpx_launch_profile.as_ref().unwrap().args.clone());
-    let mut old_runner = NativeProviderCommandExecutor::with_runner_config(&directory, &previous);
-    old_runner
-        .execute(&command(1, "run.prepare", payload))
-        .unwrap();
-    drop(old_runner);
-    let state_path = directory.join("acpx-provider-state.json");
+    let state_path = seed_pi_previous_pre_session_state(&directory);
     let saved: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
     assert!(saved["identity"].is_null());
 
+    let current = pi_current_upgrade_config(&directory, "bootstrap");
     let mut upgraded = NativeProviderCommandExecutor::with_runner_config(&directory, &current);
     let mut upgraded_payload = pi_prepare_payload(&directory, "bootstrap");
     upgraded_payload["provider"]["sidecarArgs"] =
@@ -3131,47 +3119,41 @@ fn pi_legacy_profile_migrates_across_sidecar_path_relocation() {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::copy(env!("CARGO_BIN_EXE_fake-acpx-sidecar"), path).unwrap();
     }
-    let mut previous =
-        pi_acpx_config_with_digest(&directory, "bootstrap", PI_ACPX_PREVIOUS_DIGEST);
-    let mut current = pi_acpx_config_with_digest(&directory, "bootstrap", PI_ACPX_DIGEST);
-    for (config, path) in [(&mut previous, &old_command), (&mut current, &current_command)] {
-        let launch = config.acpx_launch_profile.as_mut().unwrap();
-        launch.command = path.clone();
-        launch.artifacts[0].path = path.clone();
+    let mut current = pi_current_upgrade_config(&directory, "bootstrap");
+    {
+        let launch = current.acpx_launch_profile.as_mut().unwrap();
+        launch.command = current_command.clone();
+        launch.artifacts[0].path = current_command.clone();
     }
-    previous
-        .acpx_launch_profile
-        .as_mut()
-        .unwrap()
-        .args
-        .push("provider-turn-hold".to_owned());
-    current
-        .acpx_launch_profile
-        .as_mut()
-        .unwrap()
-        .args
-        .push("provider-turn-hold".to_owned());
-    let mut old_payload = pi_prepare_payload(&directory, "bootstrap");
-    old_payload["provider"]["commandDigest"] = json!(PI_ACPX_PREVIOUS_DIGEST);
-    old_payload["provider"]["sidecarCommand"] = json!(old_command);
-    old_payload["provider"]["sidecarArgs"] =
-        json!(previous.acpx_launch_profile.as_ref().unwrap().args.clone());
-    let mut old_runner = NativeProviderCommandExecutor::with_runner_config(&directory, &previous);
-    old_runner
-        .execute(&command(1, "run.prepare", old_payload))
-        .unwrap();
-    old_runner
-        .execute(&command(2, "session.open", json!({})))
-        .expect("the legacy relocated Pi session has a persisted provider identity");
-    drop(old_runner);
-
-    let mut upgraded = NativeProviderCommandExecutor::with_runner_config(&directory, &current);
     let mut current_payload = pi_prepare_payload(&directory, "bootstrap");
     current_payload["provider"]["sidecarCommand"] = json!(current_command);
     current_payload["provider"]["sidecarArgs"] =
         json!(current.acpx_launch_profile.as_ref().unwrap().args.clone());
+    let mut old_runner = NativeProviderCommandExecutor::with_runner_config(&directory, &current);
+    old_runner
+        .execute(&command(1, "run.prepare", current_payload))
+        .unwrap();
+    old_runner
+        .execute(&command(2, "session.open", json!({})))
+        .expect("the valid current fixture has a persisted provider identity");
+    drop(old_runner);
+
+    let state_path = directory.join("acpx-provider-state.json");
+    let mut legacy: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    legacy["descriptor"]["commandDigest"] = json!(PI_ACPX_PREVIOUS_DIGEST);
+    legacy["descriptor"]["sidecarCommand"] = json!(old_command);
+    legacy["descriptor"]["sidecarArgs"][3] = json!(PI_ACPX_PREVIOUS_DIGEST);
+    legacy["identity"]["profileDigest"] = json!(PI_ACPX_PREVIOUS_DIGEST);
+    legacy["launchProfileDigest"] = json!(format!("sha256:{}", "0".repeat(64)));
+    fs::write(&state_path, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+
+    let mut upgraded = NativeProviderCommandExecutor::with_runner_config(&directory, &current);
+    let mut upgraded_payload = pi_prepare_payload(&directory, "bootstrap");
+    upgraded_payload["provider"]["sidecarCommand"] = json!(current_command);
+    upgraded_payload["provider"]["sidecarArgs"] =
+        json!(current.acpx_launch_profile.as_ref().unwrap().args.clone());
     upgraded
-        .execute(&command(3, "run.prepare", current_payload))
+        .execute(&command(3, "run.prepare", upgraded_payload))
         .expect("legacy Pi state migrates across an absolute sidecar relocation");
     upgraded
         .execute(&command(4, "session.open", json!({})))
@@ -3328,6 +3310,112 @@ fn pi_legacy_saved_identity_mismatch_is_refused_and_preserved() {
     let error = executor
         .execute(&command(3, "run.prepare", payload))
         .expect_err("a legacy state with a mismatched provider identity must not migrate");
+    assert_eq!(error.classification(), Some(PROVIDER_STATE_INCOMPATIBLE));
+    assert_eq!(fs::read(&state_path).unwrap(), tampered_bytes);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+#[cfg_attr(windows, ignore = "verified launch is not supported on Windows yet")]
+fn pi_legacy_saved_versions_must_match_the_original_profile_tuple() {
+    for field in ["providerVersion", "acpxVersion"] {
+        let directory = temporary_directory("pi-legacy-version-mismatch");
+        let state_path = seed_pi_previous_profile_state(&directory);
+        assert_pi_previous_profile_baseline_migrates(&directory, &state_path);
+        let mut tampered: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        tampered["descriptor"][field] = json!("0.21.0");
+        let tampered_bytes = serde_json::to_vec_pretty(&tampered).unwrap();
+        fs::write(&state_path, &tampered_bytes).unwrap();
+        let current = pi_current_upgrade_config(&directory, "bootstrap");
+        let mut payload = pi_prepare_payload(&directory, "bootstrap");
+        payload["provider"]["sidecarArgs"] =
+            json!(current.acpx_launch_profile.as_ref().unwrap().args.clone());
+        let mut executor = NativeProviderCommandExecutor::with_runner_config(&directory, &current);
+        let error = executor
+            .execute(&command(3, "run.prepare", payload))
+            .expect_err("legacy version changes must not use the Pi migration");
+        assert_eq!(error.classification(), Some(PROVIDER_STATE_INCOMPATIBLE));
+        assert_eq!(fs::read(&state_path).unwrap(), tampered_bytes);
+        fs::remove_dir_all(directory).unwrap();
+    }
+}
+
+#[test]
+#[cfg_attr(windows, ignore = "verified launch is not supported on Windows yet")]
+fn pi_legacy_saved_previous_acpx_release_is_refused_and_preserved() {
+    let directory = temporary_directory("pi-legacy-carried-release");
+    let state_path = seed_pi_previous_profile_state(&directory);
+    assert_pi_previous_profile_baseline_migrates(&directory, &state_path);
+    let mut tampered: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    tampered["descriptor"]["providerVersion"] = json!("0.13.1");
+    tampered["descriptor"]["acpxVersion"] = json!("0.13.1");
+    let tampered_bytes = serde_json::to_vec_pretty(&tampered).unwrap();
+    fs::write(&state_path, &tampered_bytes).unwrap();
+    let current = pi_current_upgrade_config(&directory, "bootstrap");
+    let mut payload = pi_prepare_payload(&directory, "bootstrap");
+    payload["provider"]["sidecarArgs"] =
+        json!(current.acpx_launch_profile.as_ref().unwrap().args.clone());
+    let mut executor = NativeProviderCommandExecutor::with_runner_config(&directory, &current);
+    let error = executor
+        .execute(&command(3, "run.prepare", payload))
+        .expect_err("a carried ACPX release must not enter the Pi migration");
+    assert_eq!(error.classification(), Some(PROVIDER_STATE_INCOMPATIBLE));
+    assert_eq!(fs::read(&state_path).unwrap(), tampered_bytes);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+#[cfg_attr(windows, ignore = "verified launch is not supported on Windows yet")]
+fn pi_legacy_saved_sidecar_without_the_expected_digest_is_refused_and_preserved() {
+    let directory = temporary_directory("pi-legacy-missing-digest-argument");
+    let state_path = seed_pi_previous_profile_state(&directory);
+    assert_pi_previous_profile_baseline_migrates(&directory, &state_path);
+    let mut tampered: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    tampered["descriptor"]["sidecarArgs"] = json!([
+        "--mode",
+        "bootstrap",
+        "--profile-digest",
+        "provider-turn-hold"
+    ]);
+    let tampered_bytes = serde_json::to_vec_pretty(&tampered).unwrap();
+    fs::write(&state_path, &tampered_bytes).unwrap();
+    let current = pi_current_upgrade_config(&directory, "bootstrap");
+    let mut payload = pi_prepare_payload(&directory, "bootstrap");
+    payload["provider"]["sidecarArgs"] =
+        json!(current.acpx_launch_profile.as_ref().unwrap().args.clone());
+    let mut executor = NativeProviderCommandExecutor::with_runner_config(&directory, &current);
+    let error = executor
+        .execute(&command(3, "run.prepare", payload))
+        .expect_err("a legacy state without the expected digest argument must not migrate");
+    assert_eq!(error.classification(), Some(PROVIDER_STATE_INCOMPATIBLE));
+    assert_eq!(fs::read(&state_path).unwrap(), tampered_bytes);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+#[cfg_attr(windows, ignore = "verified launch is not supported on Windows yet")]
+fn pi_legacy_saved_descriptor_without_a_digest_substitution_is_refused_and_preserved() {
+    let directory = temporary_directory("pi-legacy-zero-substitution");
+    let state_path = seed_pi_previous_profile_state(&directory);
+    assert_pi_previous_profile_baseline_migrates(&directory, &state_path);
+    let mut tampered: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    // Keep the current qualified sidecar arguments while retaining the old
+    // descriptor and provider identity: migration must not invent a legacy
+    // substitution from those independent fields.
+    tampered["descriptor"]["sidecarArgs"][3] = json!(PI_ACPX_DIGEST);
+    assert_eq!(tampered["descriptor"]["commandDigest"], json!(PI_ACPX_PREVIOUS_DIGEST));
+    assert_eq!(tampered["identity"]["profileDigest"], json!(PI_ACPX_PREVIOUS_DIGEST));
+    assert_eq!(tampered["descriptor"]["sidecarArgs"][3], json!(PI_ACPX_DIGEST));
+    let tampered_bytes = serde_json::to_vec_pretty(&tampered).unwrap();
+    fs::write(&state_path, &tampered_bytes).unwrap();
+    let current = pi_current_upgrade_config(&directory, "bootstrap");
+    let mut payload = pi_prepare_payload(&directory, "bootstrap");
+    payload["provider"]["sidecarArgs"] =
+        json!(current.acpx_launch_profile.as_ref().unwrap().args.clone());
+    let mut executor = NativeProviderCommandExecutor::with_runner_config(&directory, &current);
+    let error = executor
+        .execute(&command(3, "run.prepare", payload))
+        .expect_err("a descriptor without the legacy sidecar substitution must not migrate");
     assert_eq!(error.classification(), Some(PROVIDER_STATE_INCOMPATIBLE));
     assert_eq!(fs::read(&state_path).unwrap(), tampered_bytes);
     fs::remove_dir_all(directory).unwrap();

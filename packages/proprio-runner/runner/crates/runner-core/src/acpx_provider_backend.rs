@@ -306,6 +306,8 @@ const CARRIED_ACPX_RELEASES: &[&str] = &["0.13.1"];
 // below; it is never accepted as a current descriptor identity.
 const PI_PROFILE_37_PREVIOUS_COMMAND_DIGEST: &str =
     "sha256:d22aeb0b796f6af2a72d8856bad15f26752e77162a015012b498050686ae15ec";
+const PI_PROFILE_37_PREVIOUS_PROVIDER_VERSION: &str = "0.22.0";
+const PI_PROFILE_37_PREVIOUS_ACPX_VERSION: &str = "0.22.0";
 const PI_PROFILE_37_MIGRATION_DESTINATION_COMMAND_DIGEST: &str =
     "sha256:dfe6231f72bc7cc32e7015f13429d26b36d32d2496d6e2db816ad7c0a96f1c74";
 
@@ -1226,8 +1228,8 @@ impl AcpxCommandExecutor {
             None if matches!(state.lifecycle.as_str(), "prepared" | "closed") => {}
             None => return Ok(None),
         }
-        if state.descriptor.provider_version != QUALIFIED_ACPX_VERSION
-            || state.descriptor.acpx_version != QUALIFIED_ACPX_VERSION
+        if state.descriptor.provider_version != PI_PROFILE_37_PREVIOUS_PROVIDER_VERSION
+            || state.descriptor.acpx_version != PI_PROFILE_37_PREVIOUS_ACPX_VERSION
             || state.descriptor.agent_server_package != expected.agent_server_package
             || state.descriptor.agent_server_version != expected.agent_server_version
             || state.descriptor.agent_runtime_package.as_deref() != expected.agent_runtime_package
@@ -1246,7 +1248,8 @@ impl AcpxCommandExecutor {
                 digest_argument = true;
             }
         }
-        if !same_launch_shape(&state.descriptor, &previous)
+        if !digest_argument
+            || !same_launch_shape(&state.descriptor, &previous)
             || state.launch_profile_digest.len() != 71
             || !state.launch_profile_digest.starts_with("sha256:")
             || !state.launch_profile_digest[7..]
@@ -1426,8 +1429,10 @@ impl AcpxCommandExecutor {
         let mut state: AcpxDurableState = serde_json::from_slice(&bytes).map_err(|error| {
             DurableRunnerError::invalid(format!("ACPX provider state is malformed: {error}"))
         })?;
-        state.descriptor.carry_forward_acpx_release();
         let migrated_pi_profile = self.migrate_known_pi_profile_37(&state)?;
+        // The Pi bridge must inspect the original persisted tuple. General
+        // carried-release normalization is deliberately after that decision.
+        state.descriptor.carry_forward_acpx_release();
         let launch_profile_digest = self.restore_launch_profile_digest(&state)?;
         let digest_changed = state.launch_profile_digest != launch_profile_digest;
         let rebind_blockers = if digest_changed {
