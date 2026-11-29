@@ -1470,9 +1470,9 @@ export function agentRoutes(
   function assertAgentHostProbeAuthorized(
     req: Request,
     providerApiPlacement: unknown,
-    selectedEnvironment: { driver?: string } | null,
+    executionTarget: AdapterExecutionTarget | null,
   ) {
-    if (req.actor.type !== "agent" || providerApiPlacement || selectedEnvironment?.driver !== undefined && selectedEnvironment.driver !== "local") return;
+    if (req.actor.type !== "agent" || providerApiPlacement || executionTarget?.kind === "remote") return;
     throw boardAccessRequired(req);
   }
 
@@ -3383,7 +3383,6 @@ export function agentRoutes(
       const requestedEnvironment = requestedEnvironmentId
         ? await assertAdapterTestEnvironmentBinding(companyId, requestedEnvironmentId)
         : null;
-      assertAgentHostProbeAuthorized(req, providerApiTest, requestedEnvironment);
       if (requestedEnvironment?.driver === "ssh" && requestedEnvironment.config.useHostAuth !== false) {
         aiBinding = undefined;
         poolBinding = undefined;
@@ -3469,27 +3468,6 @@ export function agentRoutes(
         res.json(pluginRunnerAiConnectionRequiredTestResult(type, preconfiguredTestHome));
         return;
       }
-      const normalizedAdapterConfig = await secretsSvc.normalizeAdapterConfigForPersistence(
-        companyId,
-        adapterConfigForTest,
-        { strictMode: strictSecretsMode, adapterType: type },
-      );
-      // Prospective, non-persisted config: resolve the acting user's own user
-      // secrets in owner_scoped mode (no declaration rows exist for this config).
-      // Record an honest audit consumer — environment:<id> when the caller selected
-      // one, otherwise system:adapter_test — never a fake agent consumer.
-      const { config: runtimeAdapterConfig } = await secretsSvc.resolveAdapterConfigForRuntime(
-        companyId,
-        normalizedAdapterConfig,
-        buildActorSecretContext(
-          req,
-          requestedEnvironmentId
-            ? { consumerType: "environment", consumerId: requestedEnvironmentId }
-            : { consumerType: "system", consumerId: "adapter_test" },
-        ),
-        { adapterType: type, userSecretMediation: "owner_scoped" },
-      );
-
       const { executionTarget, environmentName, fallbackChecks, sandboxIdentityCheck, release } =
         await resolveAdapterTestExecutionContext({
           companyId,
@@ -3500,6 +3478,28 @@ export function agentRoutes(
 
       let releaseStatus: "released" | "failed" = "released";
       try {
+        assertAgentHostProbeAuthorized(req, providerApiTest, executionTarget);
+        const normalizedAdapterConfig = await secretsSvc.normalizeAdapterConfigForPersistence(
+          companyId,
+          adapterConfigForTest,
+          { strictMode: strictSecretsMode, adapterType: type },
+        );
+        // Prospective, non-persisted config: resolve the acting user's own user
+        // secrets in owner_scoped mode (no declaration rows exist for this config).
+        // Record an honest audit consumer — environment:<id> when the caller selected
+        // one, otherwise system:adapter_test — never a fake agent consumer.
+        const { config: runtimeAdapterConfig } = await secretsSvc.resolveAdapterConfigForRuntime(
+          companyId,
+          normalizedAdapterConfig,
+          buildActorSecretContext(
+            req,
+            requestedEnvironmentId
+              ? { consumerType: "environment", consumerId: requestedEnvironmentId }
+              : { consumerType: "system", consumerId: "adapter_test" },
+          ),
+          { adapterType: type, userSecretMediation: "owner_scoped" },
+        );
+
         // Mirror the run path (resolveExecutionRunAdapterConfig): the selected
         // environment's envVars are the base env layer and the agent's
         // adapterConfig.env wins on key conflicts. Without this merge the probe

@@ -890,6 +890,110 @@ describe("agent test-environment route", () => {
     }
   });
 
+  it("allows an agent local selection only after managed-only redirects it to a sandbox probe", async () => {
+    const localEnvironmentId = "22222222-2222-4222-8222-222222222222";
+    const managedSandbox = {
+      id: "33333333-3333-4333-8333-333333333333",
+      companyId: "company-1",
+      name: "Managed Sandbox",
+      driver: "sandbox",
+      config: { provider: "fake-plugin" },
+    };
+    const localEnvironment = { id: localEnvironmentId, companyId: "company-1", name: "Control Plane", driver: "local", config: {} };
+    const sandboxExecutionTarget = { kind: "remote", transport: "sandbox", remoteCwd: "/home/user/proprio-workspace" };
+    const { registerServerAdapter, getServerAdapter, unregisterServerAdapter } = await import("../adapters/index.js");
+    const previous = getServerAdapter("codex_local");
+    unregisterServerAdapter("codex_local");
+    const codexProbe = vi.fn(async (_context: AdapterEnvironmentTestContext) => ({
+      adapterType: "codex_local" as const,
+      status: "pass" as const,
+      checks: [{ code: "codex_acp_hello_probe_passed", level: "info" as const, message: "hello" }],
+      testedAt: new Date(0).toISOString(),
+    }));
+    registerServerAdapter({ ...externalAdapter, type: "codex_local", testEnvironment: codexProbe });
+
+    try {
+      mockAgentService.getById.mockResolvedValue({
+        id: "agent-actor",
+        companyId: "company-1",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+      });
+      mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableManagedSandboxOnly: true });
+      mockEnvironmentService.getById.mockImplementation(async (id: string) => id === localEnvironmentId ? localEnvironment : managedSandbox);
+      mockEnvironmentService.findManagedSandboxEnvironment.mockResolvedValue(managedSandbox);
+      mockResolveEnvironmentExecutionTarget.mockResolvedValue(sandboxExecutionTarget);
+      const app = await createApp({
+        type: "agent",
+        agentId: "agent-actor",
+        companyId: "company-1",
+        source: "agent_jwt",
+        onBehalfOfUserId: "local-board",
+        onBehalfOfMemberships: [{ companyId: "company-1", membershipRole: "owner", status: "active" }],
+      });
+      const response = await request(app)
+        .post("/api/companies/company-1/adapters/codex_local/test-environment")
+        .send({ runner: "legacy", environmentId: localEnvironmentId, adapterConfig: { engine: "acp", model: "gpt-5.6" } });
+
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(codexProbe).toHaveBeenCalledOnce();
+      expect(codexProbe.mock.calls[0]?.[0].executionTarget).toBe(sandboxExecutionTarget);
+      expect(mockEnvironmentRuntime.acquireRunLease).toHaveBeenCalledOnce();
+      expect(mockSecretService.resolveAdapterConfigForRuntime).toHaveBeenCalledOnce();
+    } finally {
+      unregisterServerAdapter("codex_local");
+      if (previous) registerServerAdapter(previous);
+    }
+  });
+
+  it("denies an agent local selection when managed-only has no sandbox", async () => {
+    const localEnvironmentId = "22222222-2222-4222-8222-222222222222";
+    const localEnvironment = { id: localEnvironmentId, companyId: "company-1", name: "Control Plane", driver: "local", config: {} };
+    const { registerServerAdapter, getServerAdapter, unregisterServerAdapter } = await import("../adapters/index.js");
+    const previous = getServerAdapter("codex_local");
+    unregisterServerAdapter("codex_local");
+    const codexProbe = vi.fn(async () => ({
+      adapterType: "codex_local" as const,
+      status: "pass" as const,
+      checks: [],
+      testedAt: new Date(0).toISOString(),
+    }));
+    registerServerAdapter({ ...externalAdapter, type: "codex_local", testEnvironment: codexProbe });
+
+    try {
+      mockAgentService.getById.mockResolvedValue({
+        id: "agent-actor",
+        companyId: "company-1",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+      });
+      mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableManagedSandboxOnly: true });
+      mockEnvironmentService.getById.mockResolvedValue(localEnvironment);
+      mockEnvironmentService.findManagedSandboxEnvironment.mockResolvedValue(null);
+      const app = await createApp({
+        type: "agent",
+        agentId: "agent-actor",
+        companyId: "company-1",
+        source: "agent_jwt",
+        onBehalfOfUserId: "local-board",
+        onBehalfOfMemberships: [{ companyId: "company-1", membershipRole: "owner", status: "active" }],
+      });
+      const response = await request(app)
+        .post("/api/companies/company-1/adapters/codex_local/test-environment")
+        .send({ runner: "legacy", environmentId: localEnvironmentId, adapterConfig: { engine: "acp", model: "gpt-5.6" } });
+
+      expect(response.status).toBe(403);
+      expect(response.body.error).toContain("Board access required");
+      expect(codexProbe).not.toHaveBeenCalled();
+      expect(mockSecretService.resolveAdapterConfigForRuntime).not.toHaveBeenCalled();
+    } finally {
+      unregisterServerAdapter("codex_local");
+      if (previous) registerServerAdapter(previous);
+    }
+  });
+
   it("does not treat request-supplied managed runtime markers as selected auth", async () => {
     const { registerServerAdapter, getServerAdapter, unregisterServerAdapter } = await import("../adapters/index.js");
     const previous = getServerAdapter("codex_local");
