@@ -2,8 +2,15 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { parse } from "yaml";
 
 const workflow = readFileSync(new URL("../../.github/workflows/stability-smoke.yml", import.meta.url), "utf8");
+const workflowConfig = parse(workflow);
+const normalized = value => value.replace(/\s+/g, " ").trim();
+const smokeNameExpression = normalized(workflowConfig.jobs.smoke.name);
+const testedShaExpression = normalized(workflowConfig.env.TESTED_SHA);
+const expensiveJobIf = normalized(workflowConfig.jobs["route-durable-work"].if);
+const smokeStep = workflowConfig.jobs.smoke.steps[0];
 
 const runsExpensiveJobs = ({ eventName, action, baseChange }) =>
   eventName !== "pull_request" || action !== "edited" || baseChange !== null;
@@ -12,13 +19,14 @@ const smokeCheckName = ({ eventName, action, baseChange }) =>
   !runsExpensiveJobs({ eventName, action, baseChange }) ? "stability-metadata-edit" : "smoke";
 
 const satisfiesRequiredSmoke = ({ name, sha }, testedSha) => name === "smoke" && sha === testedSha;
+const testedShaForEvent = ({ pullRequestHeadSha, githubSha }) => pullRequestHeadSha || githubSha;
 
 test("skips expensive lanes for title and body edits", () => {
   for (const changes of [{ title: { from: "old" } }, { body: { from: "old" } }]) {
     assert.equal(runsExpensiveJobs({ eventName: "pull_request", action: "edited", baseChange: changes.base ?? null }), false, JSON.stringify(changes));
   }
-  assert.match(workflow, /METADATA_ONLY: \$\{\{ github\.event_name == 'pull_request' && github\.event\.action == 'edited' && github\.event\.changes\.base == null \}\}/);
-  assert.match(workflow, /Pull-request title\/body edit only; the existing smoke result/);
+  assert.equal(normalized(workflowConfig.jobs.smoke.steps[0].env.METADATA_ONLY), "${{ github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base == null }}");
+  assert.match(smokeStep.run, /Pull-request title\/body edit only; the existing smoke result/);
 });
 
 test("keeps base retargeting and normal triggers on the full lanes", () => {
@@ -34,15 +42,14 @@ test("keeps base retargeting and normal triggers on the full lanes", () => {
     assert.equal(smokeCheckName(event), "smoke", JSON.stringify(event));
   }
 
-  const gate = "github.repository == 'groktopus/proprio' &&\n      (github.event_name != 'pull_request' ||\n       github.event.action != 'edited' ||\n       github.event.changes.base != null)";
-  assert.equal(workflow.match(new RegExp(gate.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "g"))?.length, 2);
+  assert.equal(expensiveJobIf, "github.repository == 'groktopus/proprio' && (github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base != null)");
+  assert.equal(normalized(workflowConfig.jobs["stability-checks"].if), expensiveJobIf);
 });
 
 test("keeps the required smoke aggregate runnable for metadata edits", () => {
-  assert.match(workflow, /smoke:\n    name: >-/);
-  assert.match(workflow, /if: \$\{\{ always\(\) && github\.repository == 'groktopus\/proprio' \}\}/);
-  assert.match(workflow, /name: >-\n      \$\{\{ github\.event_name == 'pull_request' &&[\s\S]*?'stability-metadata-edit' \|\| 'smoke' \}\}/);
-  assert.match(workflow, /if \[\[ \"\$METADATA_ONLY\" == true \]\]; then[\s\S]*?exit 0/);
+  assert.equal(normalized(workflowConfig.jobs.smoke.if), "${{ always() && github.repository == 'groktopus/proprio' }}");
+  assert.equal(smokeNameExpression, "${{ github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base == null && 'stability-metadata-edit' || 'smoke' }}");
+  assert.match(smokeStep.run, /if \[\[ \"\$METADATA_ONLY\" == true \]\]; then[\s\S]*?exit 0/);
 
   const metadataEvent = { eventName: "pull_request", action: "edited", baseChange: null };
   const normalEvent = { eventName: "pull_request", action: "synchronize", baseChange: null };
@@ -52,9 +59,13 @@ test("keeps the required smoke aggregate runnable for metadata edits", () => {
   assert.equal(satisfiesRequiredSmoke({ name: "smoke", sha: "same-head" }, "same-head"), true);
   assert.equal(satisfiesRequiredSmoke({ name: "smoke", sha: "different-head" }, "same-head"), false);
 
-  const gate = workflow.split("      - name: Require smoke tests and applicable qualification\n")[1]
-    .split("        run: |\n")[1];
-  const result = spawnSync("bash", ["-e", "-c", gate], {
+  assert.equal(testedShaExpression, "${{ github.event.pull_request.head.sha || github.sha }}");
+  assert.equal(testedShaExpression.includes("github.event.pull_request.head.sha"), true);
+  assert.equal(testedShaExpression.includes("github.sha"), true);
+  assert.equal(testedShaForEvent({ pullRequestHeadSha: "pr-head", githubSha: "event-sha" }), "pr-head");
+  assert.equal(testedShaForEvent({ pullRequestHeadSha: "", githubSha: "merge-group-sha" }), "merge-group-sha");
+
+  const result = spawnSync("bash", ["-e", "-c", smokeStep.run], {
     env: { ...process.env, METADATA_ONLY: "true", TESTED_SHA: "unchanged-head" },
     encoding: "utf8",
   });
