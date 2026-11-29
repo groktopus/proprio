@@ -2921,10 +2921,26 @@ fn rejects_pi_without_an_explicit_model_before_starting_a_sidecar() {
 #[cfg_attr(windows, ignore = "verified launch is not supported on Windows yet")]
 fn pi_session_from_previous_profile_digest_is_preserved_and_refused_after_upgrade() {
     let directory = temporary_directory("pi-profile-digest-cutover");
-    let previous = pi_acpx_config_with_digest(&directory, "bootstrap", PI_ACPX_PREVIOUS_DIGEST);
+    let workspace = directory.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let workspace_file = workspace.join("retained.txt");
+    fs::write(&workspace_file, b"workspace bytes survive profile cutover\n").unwrap();
+    let mut previous = pi_acpx_config_with_digest(
+        &directory,
+        "bootstrap",
+        PI_ACPX_PREVIOUS_DIGEST,
+    );
+    previous
+        .acpx_launch_profile
+        .as_mut()
+        .unwrap()
+        .args
+        .push("provider-turn-hold".to_owned());
     let mut payload = pi_prepare_payload(&directory, "bootstrap");
     payload["provider"]["commandDigest"] = json!(PI_ACPX_PREVIOUS_DIGEST);
-    payload["provider"]["sidecarArgs"][3] = json!(PI_ACPX_PREVIOUS_DIGEST);
+    payload["provider"]["sidecarArgs"] =
+        json!(previous.acpx_launch_profile.as_ref().unwrap().args.clone());
+    payload["provider"]["cwd"] = json!(workspace);
     let mut old_runner = NativeProviderCommandExecutor::with_runner_config(&directory, &previous);
     old_runner
         .execute(&command(1, "run.prepare", payload))
@@ -2932,29 +2948,44 @@ fn pi_session_from_previous_profile_digest_is_preserved_and_refused_after_upgrad
     old_runner
         .execute(&command(2, "session.open", json!({})))
         .unwrap();
-    old_runner.shutdown().unwrap();
+    old_runner
+        .execute(&command(
+            3,
+            "turn.start",
+            json!({"turnId":"turn-1", "text":"Continue the saved work."}),
+        ))
+        .unwrap();
+    let state_path = directory.join("acpx-provider-state.json");
+    let saved_state = fs::read(&state_path).unwrap();
+    let state: Value = serde_json::from_slice(&saved_state).unwrap();
+    assert_eq!(state["activeTurnId"], json!("turn-1"));
+    let dispatch_journal = directory
+        .join("acpx-runtime")
+        .join("proprio-turn-dispatch.jsonl");
+    let saved_checkpoint = fs::read(&dispatch_journal).unwrap();
+    let saved_workspace = fs::read(&workspace_file).unwrap();
     drop(old_runner);
 
-    let state_path = directory.join("acpx-provider-state.json");
-    let saved = fs::read(&state_path).unwrap();
     let current = pi_acpx_config(&directory, "bootstrap");
     let mut upgraded = NativeProviderCommandExecutor::with_runner_config(&directory, &current);
     let error = upgraded
         .execute(&command(
-            3,
+            4,
             "run.prepare",
             pi_prepare_payload(&directory, "bootstrap"),
         ))
-        .expect_err("new Pi closure must not attach to an old exact profile digest");
+        .expect_err("new Pi closure must not recover an interrupted old-profile turn");
     assert_eq!(error.classification(), Some(PROVIDER_STATE_INCOMPATIBLE));
     assert!(error
         .to_string()
         .contains("ACPX durable launch profile digest does not match runner startup"));
     assert_eq!(
         fs::read(&state_path).unwrap(),
-        saved,
+        saved_state,
         "cutover refusal preserves saved session state"
     );
+    assert_eq!(fs::read(&dispatch_journal).unwrap(), saved_checkpoint);
+    assert_eq!(fs::read(&workspace_file).unwrap(), saved_workspace);
     fs::remove_dir_all(directory).unwrap();
 }
 
