@@ -1,0 +1,160 @@
+name: Refresh trusted lockfiles
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: lockfile-refresh-main
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    if: github.repository == 'groktopus/proprio' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: lockfile-refresh
+    env:
+      LOCKFILES: pnpm-lock.yaml scripts/typecheck-sandbox-providers/pnpm-lock.yaml packages/plugins/sandbox-providers/daytona/pnpm-lock.yaml
+      BRANCH: chore/refresh-lockfile
+      DEFAULT_BRANCH: main
+    steps:
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Install pnpm
+        run: npm install --global --ignore-scripts pnpm@9.15.4
+      - name: Save base lockfiles
+        run: |
+          mkdir -p "$RUNNER_TEMP/base-locks"
+          for lock in $LOCKFILES; do
+            mkdir -p "$RUNNER_TEMP/base-locks/$(dirname "$lock")"
+            cp "$lock" "$RUNNER_TEMP/base-locks/$lock"
+          done
+      - name: Reuse versions from a held refresh
+        run: |
+          set -euo pipefail
+          run_id="$(gh run list --workflow refresh-lockfile.yml --branch main --status success --limit 20 --json databaseId,conclusion --jq 'map(select(.conclusion == "success"))[0].databaseId // empty')"
+          if [[ -z "$run_id" ]]; then exit 0; fi
+          held="$RUNNER_TEMP/held"
+          mkdir -p "$held"
+          if ! gh run download "$run_id" --name held-pnpm-lock --dir "$held"; then exit 0; fi
+          if [ ! -f "$held/source-locks.sha256" ]; then
+            exit 0
+          fi
+          if ! sha256sum --check --status "$held/source-locks.sha256"; then
+            exit 0
+          fi
+          for lock in $LOCKFILES; do
+            cp "$held/$lock" "$lock"
+          done
+      - name: Refresh pnpm lockfile
+        run: pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile
+      - name: Refresh sandbox provider lockfiles
+        run: |
+          pnpm --dir scripts/typecheck-sandbox-providers install --resolution-only --ignore-scripts --no-frozen-lockfile
+          pnpm --dir packages/plugins/sandbox-providers/daytona install --ignore-workspace --resolution-only --ignore-scripts --no-frozen-lockfile
+      - name: Fail on unexpected file changes
+        run: |
+          set -euo pipefail
+          allowed=" $LOCKFILES tests/runner-e2e/report-lock.json tests/runner-e2e/report-lock.patch tests/runner-e2e/source-sdk-public-inputs.json "
+          changed_paths="$(git status --short | awk '{print $2}')"
+          for path in $changed_paths; do
+            echo "$path"
+            if [[ "$allowed" != *" $path "* ]]; then
+              echo "Unexpected changed file: $path" >&2
+              exit 1
+            fi
+          done
+      - name: Derive trusted input hash
+        id: trusted-lock
+        run: |
+          node .github/scripts/lockfile-trust.mjs merged
+          TRUSTED_LOCK_SHA256="$(sed -n 's/^trusted_lock_sha256=//p' "$GITHUB_OUTPUT" | tail -1)"
+          [[ "$TRUSTED_LOCK_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          echo "TRUSTED_LOCK_SHA256=$TRUSTED_LOCK_SHA256" >> "$GITHUB_ENV"
+      - name: Refresh reporting lock proof
+        run: node tests/runner-e2e/prepare-report-lock.mjs --refresh --trusted-lock-sha256 "$TRUSTED_LOCK_SHA256"
+      - name: Create or update pull request
+        id: upsert-pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if git diff --quiet -- pnpm-lock.yaml scripts/typecheck-sandbox-providers/pnpm-lock.yaml packages/plugins/sandbox-providers/daytona/pnpm-lock.yaml tests/runner-e2e/report-lock.json tests/runner-e2e/report-lock.patch tests/runner-e2e/source-sdk-public-inputs.json; then
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config --local credential.helper '!f() { echo username=x-access-token; echo password=$GH_TOKEN; }; f'
+          git add pnpm-lock.yaml scripts/typecheck-sandbox-providers/pnpm-lock.yaml packages/plugins/sandbox-providers/daytona/pnpm-lock.yaml tests/runner-e2e/report-lock.json tests/runner-e2e/report-lock.patch tests/runner-e2e/source-sdk-public-inputs.json
+          git commit -m "chore(lockfile): refresh pnpm lockfiles"
+          node tests/runner-e2e/source-sdk-public-inputs.mjs "$(git rev-parse HEAD)" --write
+          git add tests/runner-e2e/source-sdk-public-inputs.json
+          git commit --amend --no-edit
+          node tests/runner-e2e/source-sdk-public-inputs.mjs "$(git rev-parse HEAD)" --check
+          git add tests/runner-e2e/source-sdk-public-inputs.json
+          git push --force origin "$BRANCH"
+          PR_URL="$(gh pr list --head "$BRANCH" --base main --json url --jq '.[0].url // empty')"
+          if [[ -z "$PR_URL" ]]; then
+            PR_URL="$(gh pr create --head "$BRANCH" --base main --title 'chore(lockfile): refresh trusted lockfiles' --body 'Generated by the protected lockfile refresh workflow.')"
+          fi
+          echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Check release age of added package versions
+        id: release-age
+        if: steps.upsert-pr.outputs.pr_url != ''
+        run: |
+          for lock in $LOCKFILES; do
+            base="$RUNNER_TEMP/base-locks"
+            mkdir -p "$base/$(dirname "$lock")"
+            git show "HEAD^:$lock" > "$base/$lock"
+            pairs+=(--base "$base/$lock" --head "$lock")
+          done
+          node .github/scripts/check-lockfile-release-age.mjs "${pairs[@]}" --min-age-days 3 --report "$RUNNER_TEMP/release-age.md"
+      - name: Hold lockfile PR for review
+        if: steps.release-age.outputs.eligible == 'false'
+        run: gh pr comment "${{ steps.upsert-pr.outputs.pr_url }}" --body-file "$RUNNER_TEMP/release-age.md"
+      - name: Create lockfile bot token
+        id: bot-token
+        if: steps.release-age.outputs.eligible == 'true'
+        uses: actions/create-github-app-token@a8d616148505b5069dccd32f177bb87d7f39123b # v2.1.1
+        with:
+          app-id: ${{ vars.LOCKFILE_BOT_APP_ID }}
+          private-key: ${{ secrets.LOCKFILE_BOT_PRIVATE_KEY }}
+          owner: groktopus
+          repositories: proprio
+      - name: Merge lockfile PR
+        if: steps.release-age.outputs.eligible == 'true'
+        env:
+          GH_TOKEN: ${{ steps.bot-token.outputs.token }}
+          PR_URL: ${{ steps.upsert-pr.outputs.pr_url }}
+          HEAD_SHA: ${{ steps.upsert-pr.outputs.head_sha }}
+        run: gh pr merge "$PR_URL" --squash --auto --match-head-commit "$HEAD_SHA"
+      - name: Stage held lockfile
+        if: steps.release-age.outputs.eligible == 'false'
+        run: |
+          mkdir -p "$RUNNER_TEMP/held-upload"
+          held="$RUNNER_TEMP/held-upload"
+          for lock in $LOCKFILES; do
+            mkdir -p "$held/$(dirname "$lock")"
+            cp "$lock" "$held/$lock"
+          done
+          (cd "$RUNNER_TEMP/base-locks" && sha256sum $LOCKFILES) > "$held/source-locks.sha256"
+      - name: Save held lockfile for the next refresh
+        if: steps.release-age.outputs.eligible == 'false'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: held-pnpm-lock
+          path: ${{ runner.temp }}/held-upload/

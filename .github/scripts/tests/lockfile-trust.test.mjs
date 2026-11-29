@@ -339,10 +339,10 @@ test('the policy step loads the policy from the merge commit when the recorded b
     assert.match(allowed.stdout, /does not change lock content/);
     assert.match(allowed.output, /^writer=none$/m);
 
-    // Without GitHub's merge commit, the step keeps the recorded base, which predates the policy.
+    // Without GitHub's merge commit, the step fails closed instead of executing PR-head policy.
     const fallback = runPolicyStep({ root, staleBase, githubSha: head, headSha: head, author: 'someuser', headRef: 'chore/refresh-lockfile' });
-    assert.equal(fallback.status, 0, fallback.stdout);
-    assert.match(fallback.output, /^writer=none$/m);
+    assert.equal(fallback.status, 1, fallback.stdout);
+    assert.match(fallback.stdout, /No trusted lockfile policy/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

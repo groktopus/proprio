@@ -43,7 +43,7 @@ test("the gate runs only for an open PR, and the bot acts only when the gate pas
 test("a held refresh keeps its versions through the next master run's artifact", () => {
   assert.ok(stepNames.indexOf("Reuse versions from a held refresh") < stepNames.indexOf("Refresh pnpm lockfile"));
   const reuse = step("Reuse versions from a held refresh");
-  assert.match(reuse, /gh run list --workflow refresh-lockfile\.yml --branch master --status success/);
+  assert.match(reuse, /gh run list --workflow refresh-lockfile\.yml --branch main --status success/);
   assert.match(reuse, /gh run download "\$run_id" --name held-pnpm-lock/);
   assert.match(
     reuse,
