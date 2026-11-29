@@ -834,6 +834,98 @@ describe("agent test-environment route", () => {
     }
   });
 
+  it("denies an agent with only agents:create before a local Codex ACP probe or credential resolution", async () => {
+    const apiKey = "sk-should-not-be-resolved";
+    const identity = "spoofed-grant:agent:0000000000000000";
+    const { registerServerAdapter, getServerAdapter, unregisterServerAdapter } = await import("../adapters/index.js");
+    const previous = getServerAdapter("codex_local");
+    unregisterServerAdapter("codex_local");
+    const codexProbe = vi.fn(async () => ({
+      adapterType: "codex_local" as const,
+      status: "pass" as const,
+      checks: [{ code: "codex_acp_hello_probe_passed", level: "info" as const, message: "hello" }],
+      testedAt: new Date(0).toISOString(),
+    }));
+    registerServerAdapter({ ...externalAdapter, type: "codex_local", testEnvironment: codexProbe });
+
+    try {
+      mockAgentService.getById.mockResolvedValue({
+        id: "agent-actor",
+        companyId: "company-1",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+      });
+      const app = await createApp({
+        type: "agent",
+        agentId: "agent-actor",
+        companyId: "company-1",
+        source: "agent_jwt",
+        onBehalfOfUserId: "local-board",
+        onBehalfOfMemberships: [{ companyId: "company-1", membershipRole: "owner", status: "active" }],
+      });
+      const response = await request(app)
+        .post("/api/companies/company-1/adapters/codex_local/test-environment")
+        .send({
+          runner: "legacy",
+          adapterConfig: {
+            engine: "acp",
+            model: "gpt-5.6",
+            agentCommand: "/tmp/unauthorized-host-command",
+            env: { OPENAI_API_KEY: apiKey },
+            managedAiConnection: { provider: "openai", method: "api_key", identity },
+          },
+          aiConnection: { provider: "openai", method: "api_key", mode: "responsible_user" },
+        });
+
+      expect(response.status).toBe(403);
+      expect(response.body.error).toContain("Board access required");
+      expect(codexProbe).not.toHaveBeenCalled();
+      expect(mockPrepareManagedAiRuntime).not.toHaveBeenCalled();
+      expect(mockSecretService.resolveAdapterConfigForRuntime).not.toHaveBeenCalled();
+      expect(mockValidateAiApiKey).not.toHaveBeenCalled();
+    } finally {
+      unregisterServerAdapter("codex_local");
+      if (previous) registerServerAdapter(previous);
+    }
+  });
+
+  it("does not treat request-supplied managed runtime markers as selected auth", async () => {
+    const { registerServerAdapter, getServerAdapter, unregisterServerAdapter } = await import("../adapters/index.js");
+    const previous = getServerAdapter("codex_local");
+    unregisterServerAdapter("codex_local");
+    const codexProbe = vi.fn(async () => ({
+      adapterType: "codex_local" as const,
+      status: "fail" as const,
+      checks: [{ code: "codex_acp_credentials_missing", level: "warn" as const, message: "missing" }],
+      testedAt: new Date(0).toISOString(),
+    }));
+    registerServerAdapter({ ...externalAdapter, type: "codex_local", testEnvironment: codexProbe });
+
+    try {
+      const app = await createApp();
+      const response = await request(app)
+        .post("/api/companies/company-1/adapters/codex_local/test-environment")
+        .send({
+          runner: "legacy",
+          adapterConfig: {
+            engine: "acp",
+            model: "gpt-5.6",
+            managedAiConnection: { provider: "openai", method: "api_key", identity: "spoofed" },
+            managedAiRouting: { provider: "openai" },
+          },
+        });
+
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(codexProbe).toHaveBeenCalledOnce();
+      expect(codexProbe.mock.calls[0]?.[0].config).not.toHaveProperty("managedAiConnection");
+      expect(codexProbe.mock.calls[0]?.[0].config).not.toHaveProperty("managedAiRouting");
+    } finally {
+      unregisterServerAdapter("codex_local");
+      if (previous) registerServerAdapter(previous);
+    }
+  });
+
   it("fails adoption of an api_key connection the provider no longer accepts", async () => {
     mockManagedRuntime("api_key");
     const { unprocessable } = await import("../errors.js");

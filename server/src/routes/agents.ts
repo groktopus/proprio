@@ -147,7 +147,7 @@ import {
 import { badRequest, conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { ONBOARDING_FIRST_TASK_SKILL_KEY, PROPRIO_CORE_SKILL_KEYS } from "../services/company-skills.js";
 import { createRunSecretRedactionRegistry, omitHeartbeatRunAccountingFields } from "../services/run-secret-redaction.js";
-import { agentBudgetPage, assertAuthenticated, assertBoard, assertCompanyAccess, COMPANY_BUDGETS_PAGE, assertInstanceAdmin, buildActorSecretContext, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
+import { agentBudgetPage, assertAuthenticated, assertBoard, assertCompanyAccess, boardAccessRequired, COMPANY_BUDGETS_PAGE, assertInstanceAdmin, buildActorSecretContext, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { runAdapterLoginStartSpine } from "./adapter-login-route-spine.js";
 import { isLoginCommandSupportedAdapterType } from "../services/login-command.js";
 import {
@@ -1456,6 +1456,29 @@ export function agentRoutes(
       throw forbidden("Agent key cannot access another company");
     }
     return actorAgent;
+  }
+
+  /**
+   * A test without a selected remote environment runs on this control-plane
+   * host. Agent keys may create agents, but that grant is not host-process
+   * authority: otherwise an agent could turn a prospective ACP config (and its
+   * caller-selected command/env) into a process on the Proprio server before
+   * any managed-connection authorization had happened. Provider API
+   * placements do not launch a host process, and a selected non-local
+   * environment owns its own execution boundary, so those paths stay usable.
+   */
+  function assertAgentHostProbeAuthorized(
+    req: Request,
+    providerApiPlacement: unknown,
+    selectedEnvironment: { driver?: string } | null,
+  ) {
+    if (req.actor.type !== "agent" || providerApiPlacement || selectedEnvironment?.driver !== undefined && selectedEnvironment.driver !== "local") return;
+    throw boardAccessRequired(req);
+  }
+
+  function stripUntrustedManagedProbeMarkers(config: Record<string, unknown>): Record<string, unknown> {
+    const { managedAiConnection: _managedAiConnection, managedAiRouting: _managedAiRouting, ...withoutManagedMarkers } = config;
+    return withoutManagedMarkers;
   }
 
   async function assertBoardCanManageAgentsForCompany(req: Request, companyId: string) {
@@ -3313,7 +3336,8 @@ export function agentRoutes(
       const requestedBinding = req.body.aiConnection ? aiRuntimeConnectionBindingSchema.parse(req.body.aiConnection) : undefined;
       let aiBinding = requestedBinding?.mode === "router" ? undefined : requestedBinding;
       if (aiBinding && req.body.testCredentials && Object.keys(req.body.testCredentials).length) throw unprocessable("A managed connection test cannot override its credentials");
-      const inputAdapterConfig = aiBinding ? { ...req.body.adapterConfig, env: stripAiAuthBindings(req.body.adapterConfig?.env) } : (req.body?.adapterConfig ?? {}) as Record<string, unknown>;
+      const requestedAdapterConfig = stripUntrustedManagedProbeMarkers((req.body?.adapterConfig ?? {}) as Record<string, unknown>);
+      const inputAdapterConfig = aiBinding ? { ...requestedAdapterConfig, env: stripAiAuthBindings(requestedAdapterConfig.env) } : requestedAdapterConfig;
       const savedAgentId = typeof req.body.agentId === "string" ? req.body.agentId : null;
       const savedAgent = savedAgentId
         ? await getAccessibleResource(req, res, svc.getById(savedAgentId), "Agent not found")
@@ -3359,6 +3383,7 @@ export function agentRoutes(
       const requestedEnvironment = requestedEnvironmentId
         ? await assertAdapterTestEnvironmentBinding(companyId, requestedEnvironmentId)
         : null;
+      assertAgentHostProbeAuthorized(req, providerApiTest, requestedEnvironment);
       if (requestedEnvironment?.driver === "ssh" && requestedEnvironment.config.useHostAuth !== false) {
         aiBinding = undefined;
         poolBinding = undefined;
