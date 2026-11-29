@@ -1357,7 +1357,7 @@ describePostgres("agent action audit routes", () => {
     30_000,
   );
 
-  it("keeps sibling-company work responsive while validating 20,000 task and run bound snapshot members", async () => {
+  it("keeps sibling-company requests responsive while a large dedicated export query is blocked", async () => {
     const { company, agent, issue } = await seed();
     const { company: siblingCompany } = await seed();
     const userId = randomUUID();
