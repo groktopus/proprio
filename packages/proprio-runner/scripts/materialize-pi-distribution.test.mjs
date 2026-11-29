@@ -53,10 +53,23 @@ test("distribution lock closes exact wrapper, SDK and upstream Pi graph with int
 });
 
 test("Pi wrapper helper patch matches its generated source and reviewed digest", async () => {
+  assert.equal(process.versions.node, PI_DISTRIBUTION_PINS.nodeVersion,
+    "run this source/digest regression with the explicitly pinned Pi Node runtime");
   const patch = await readFile(new URL("../../../patches/pi-acp@0.0.33.patch", import.meta.url), "utf8");
-  const helperPatch = patch.match(/^--- a\/dist\/proprio-runtime\.js\n\+\+\+ b\/dist\/proprio-runtime\.js\n@@ -0,0 \+1,\d+ @@\n((?:\+.*\n)*)/m);
-  assert.ok(helperPatch, "Pi patch must contain the new runtime helper");
-  const patchedHelper = helperPatch[1].split("\n").slice(0, -1).map(line => line.slice(1)).join("\n") + "\n";
+  const helperStart = patch.indexOf("--- a/dist/proprio-runtime.js\n");
+  assert.notEqual(helperStart, -1, "Pi patch must contain the new runtime helper");
+  const helperEnd = patch.indexOf("\n--- a/", helperStart + 1);
+  const helperSection = patch.slice(helperStart, helperEnd === -1 ? undefined : helperEnd);
+  const helperLines = helperSection.split("\n");
+  assert.equal(helperLines[1], "+++ b/dist/proprio-runtime.js", "Pi helper patch header must be exact");
+  const hunkLines = helperLines.slice(2);
+  const hunks = hunkLines.filter(line => line.startsWith("@@ "));
+  assert.equal(hunks.length, 1, "Pi helper must remain one complete added-file hunk");
+  const rawBody = hunkLines.slice(hunkLines.findIndex(line => line.startsWith("@@ ")) + 1);
+  assert.equal(rawBody.at(-1), "", "Pi helper patch must end at a complete line");
+  const body = rawBody.slice(0, -1);
+  assert.ok(body.every(line => line.startsWith("+")), "Pi helper hunk must contain no context or deletion lines");
+  const patchedHelper = body.map(line => line.slice(1)).join("\n") + "\n";
   const helperSource = await readFile(new URL("../src/drivers/acpx/pi-acp-runtime.ts", import.meta.url), "utf8");
   const generatedHelper = stripTypeScriptTypes(helperSource).split("\n").map(line => line.trimEnd()).join("\n");
   const digest = bytes => createHash("sha256").update(bytes).digest("hex");

@@ -143,13 +143,17 @@ The runner writes that configuration to the private Pi agent directory and binds
 its digest to recovery. API-key and header environment references are forwarded
 only from the explicit run environment; command-based credential resolution is
 unsupported. Select the provider/model ID explicitly in the agent configuration.
-Pi sessions are bound to the exact qualified profile digest. When an upgrade
-changes that digest, a saved session from the recorded previous Pi identity is
-migrated in place and may resume, including an interrupted turn. An unknown or
-mismatched identity is refused with the permanent `provider_state_incompatible`
-classification; the runner preserves its session state for operator inspection.
-Start a new run when migration is not possible rather than retrying the
-incompatible saved session.
+Pi sessions are bound to the exact qualified profile digest. The only admitted
+cutover is the reviewed profile-37 legacy identity
+`sha256:d22aeb0b796f6af2a72d8856bad15f26752e77162a015012b498050686ae15ec`
+to the current `sha256:dfe6231f72bc7cc32e7015f13429d26b36d32d2496d6e2db816ad7c0a96f1c74`.
+Migration requires that saved state to retain the legacy non-path tuple (Pi
+0.0.33, runtime 1.0.0, profile version 37, and its expected sidecar arguments)
+and a well-formed prior launch-profile digest; it is then normalized in place
+and may resume, including an interrupted turn. Every other digest or tuple
+mismatch is refused with the permanent `provider_state_incompatible`
+classification, with the saved state preserved for operator inspection. Start
+a new run when this exact migration cannot be proven safe.
 The bundled ACPX package tests exercise unlisted model selection, rejection,
 exact acknowledgement, and replay on a loaded connection. Catalog membership
 and Cursor model-alias expansion do not determine the selected model.
