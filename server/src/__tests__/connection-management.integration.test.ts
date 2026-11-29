@@ -1671,7 +1671,7 @@ describe("connection management with production default agents", () => {
     const visible = await decisions(companyRun.id);
     expect(visible).toMatchObject({ status: 200, body: {
       decisions: [expect.objectContaining({ invocation: expect.objectContaining({ id: companyCall.id }) })],
-      runtimeProvenance: { source: "native_admission", provider: "codex", model: null,
+      runtimeProvenance: { source: "native_admission", provider: "codex", providerAgent: null, model: null,
         driverKind: "codex_app_server", driverVersion: "fixture-driver", runtimeContextDigest: context.aggregateDigest,
         skills: [{ key: visibleSkill.key, versionId: visibleVersion.id, bundleDigest: skillBundle.digest }] },
     } });
@@ -1682,6 +1682,28 @@ describe("connection management with production default agents", () => {
       nativeExecutionInput: { ...admittedInput, binding: { ...admittedInput.binding, agentId: randomUUID() } } } })
       .where(eq(heartbeatRuns.id, companyRun.id));
     expect((await decisions(companyRun.id)).body.runtimeProvenance).toEqual({ source: "unknown" });
+
+    const [acpxRun] = await server.db.insert(heartbeatRuns).values({
+      companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, nativeIssueId: f.issueId,
+      runtimeMode: "native", driverKind: "acpx_runtime", driverVersion: "fixture-acpx-driver", status: "succeeded",
+    }).returning();
+    await server.db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: buildNativeExecutionInput({
+      companyId: f.companyId, agentId: f.agentId, runId: acpxRun.id,
+      issue: { id: companyIssue.id, identifier: companyIssue.identifier, title: companyIssue.title,
+        description: companyIssue.description, workMode: companyIssue.workMode },
+      taskPrompt: "Fixture ACPX prompt that must not be returned", provider: "acpx", acpxAgent: "claude",
+      model: "claude-opus-5-5", runtimeContext: context,
+      workspace: { id: acpxRun.id, cwd: "/fixture/acpx-private", repoUrl: null, repoRef: null, branchName: null }, normalizedSessionId: null,
+      completionContract: { id: "acpx-contract", sha256: "saved", schemaVersion: "proprio.run-result.v1",
+        contract: { revision: "1", objective: "fixture ACPX", criteria: [{ id: "objective", requirement: "fixture ACPX" }] } },
+    }) } }).where(eq(heartbeatRuns.id, acpxRun.id));
+    await server.db.insert(toolInvocations).values({ companyId: f.companyId, runId: acpxRun.id,
+      agentId: f.agentId, toolName: "acpx_read", policyDecision: "allow" });
+    const acpxVisible = await decisions(acpxRun.id);
+    expect(acpxVisible).toMatchObject({ status: 200, body: {
+      runtimeProvenance: { source: "native_admission", provider: "acpx", providerAgent: "claude", model: "claude-opus-5-5" },
+    } });
+    expect(JSON.stringify(acpxVisible.body.runtimeProvenance)).not.toMatch(/profile|permissionMode|agentServer|agentRuntime|commandDigest|acpx-private|ACPX prompt/);
 
     const [noVisibleDecisionRun] = await server.db.insert(heartbeatRuns).values({
       companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, status: "succeeded",

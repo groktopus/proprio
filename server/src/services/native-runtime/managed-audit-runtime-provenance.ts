@@ -50,6 +50,7 @@ export async function managedAuditRuntimeProvenance(db: Db, actor: Authorization
     return {
       source: "native_admission",
       provider: input.provider.kind,
+      providerAgent: input.provider.kind === "acpx" ? input.provider.agent : null,
       model: input.provider.model ?? null,
       driverKind: run.driverKind ?? "unknown",
       driverVersion: run.driverVersion ?? "unknown",

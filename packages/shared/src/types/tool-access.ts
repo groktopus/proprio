@@ -1560,6 +1560,8 @@ export type ToolRunRuntimeProvenance =
   | {
       source: "native_admission";
       provider: string;
+      /** Selected ACPX harness (for example `claude`); null for other providers. */
+      providerAgent: string | null;
       model: string | null;
       driverKind: string | null;
       driverVersion: string | null;
