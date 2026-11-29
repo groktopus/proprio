@@ -2237,6 +2237,7 @@ function OnboardingWizardInner({
     isCurrent = () => true,
     onQualifiedConfig?: (config: Record<string, unknown>, adapters: AdapterInfo[], environmentId: string | null) => void,
     existingAgent?: Agent,
+    onResolvedRunner?: (runner: AgentRunner | undefined) => void,
   ): Promise<AdapterEnvironmentTestResult | null> {
     if (!runnerDiscoveryReady) return null;
     if (!createdCompanyId) {
@@ -2247,6 +2248,7 @@ function OnboardingWizardInner({
     }
     const selection = adapterSetupSelectionRef.current;
     const savedAgent = existingAgent ?? restoredSetup;
+    let testedResolvedRunner = resolvedRunner;
     const testRunner = existingAgent && runner === "auto" && agentHarnessType(existingAgent.adapterType, existingAgent.adapterConfig) === adapterType
       ? agentRunner(existingAgent.adapterType) : runner;
     const selectionIsCurrent = () => isCurrent() && adapterSetupSelectionRef.current === selection;
@@ -2341,6 +2343,7 @@ function OnboardingWizardInner({
             testedResolvedRunner = defaultRunner;
           }
         }
+        onResolvedRunner?.(testedResolvedRunner);
         if (!testIsCurrent()) return null;
         const selection = { adapterType, runner, savedAgentId: createdAgentId,
           environment: environmentList.find(environment => environment.id === environmentId) };
@@ -2589,7 +2592,9 @@ function OnboardingWizardInner({
               if (runner === "auto") {
                 testedResolvedRunner = adapters.find(adapter => adapter.type === adapterType)?.defaultRunner ?? testedResolvedRunner;
               }
-            }, existingAgent));
+            }, existingAgent, resolvedRunner => {
+              if (runner === "auto") testedResolvedRunner = resolvedRunner ?? testedResolvedRunner;
+            }));
         if (!result || !isCurrent()) return;
         // A successful status alone can mean the CLI or credentials were
         // detected without ever making an inference request. Require the
