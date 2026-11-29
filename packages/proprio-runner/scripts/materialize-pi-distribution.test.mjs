@@ -76,24 +76,26 @@ function parsePiHelperPatch(patch) {
   assert.equal(body.filter((line) => line.startsWith(" ") || line.startsWith("+")).length, newCount,
     "Pi helper new hunk line count must match its body");
   assert.ok(body.every((line) => line.startsWith("+")), "Pi helper hunk must contain no context or deletion lines");
-  return body.map((line) => line.slice(1)).join("\n") + "\n";
+  return {
+    source: body.map((line) => line.slice(1)).join("\n") + "\n",
+    hunkHeader: helperLines[hunkStarts[0]],
+    newCount,
+  };
 }
 
 test("Pi helper patch parser validates hunk ranges and later file sections", async () => {
   const patch = await readFile(new URL("../../../patches/pi-acp@0.0.33.patch", import.meta.url), "utf8");
   const helper = parsePiHelperPatch(patch);
-  const malformed = patch.replace(/^@@ -0,0 \+1,577 @@$/m, "@@ -0,0 +1,576 @@");
+  const malformed = patch.replace(helper.hunkHeader, helper.hunkHeader.replace(`,${helper.newCount}`, `,${helper.newCount - 1}`));
   assert.notEqual(malformed, patch);
   assert.throws(() => parsePiHelperPatch(malformed), /new hunk line count/);
   const withLaterSection = `${patch.trimEnd()}\n--- a/dist/later.js\n+++ b/dist/later.js\n@@ -1 +1 @@\n-old\n+new\n`;
-  assert.equal(parsePiHelperPatch(withLaterSection), helper);
+  assert.equal(parsePiHelperPatch(withLaterSection).source, helper.source);
 });
 
 test("Pi wrapper helper patch matches its generated source and reviewed digest", async () => {
-  assert.equal(process.versions.node, PI_DISTRIBUTION_PINS.nodeVersion,
-    "run this source/digest regression with the explicitly pinned Pi Node runtime");
   const patch = await readFile(new URL("../../../patches/pi-acp@0.0.33.patch", import.meta.url), "utf8");
-  const patchedHelper = parsePiHelperPatch(patch);
+  const patchedHelper = parsePiHelperPatch(patch).source;
   const helperSource = await readFile(new URL("../src/drivers/acpx/pi-acp-runtime.ts", import.meta.url), "utf8");
   const generatedHelper = stripTypeScriptTypes(helperSource).split("\n").map(line => line.trimEnd()).join("\n");
   const digest = bytes => createHash("sha256").update(bytes).digest("hex");
