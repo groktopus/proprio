@@ -3,6 +3,8 @@ import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { parseInitializeResponse, resolveContainedDirectory, resolveContainedFile, resolveContainedPath, runPiStartup } from "./provider-pack-qualification-utils.mjs";
 
+assert.equal(process.platform, "linux", "Provider-pack startup probe requires Linux");
+assert.equal(process.arch, "x64", "Provider-pack startup probe requires Linux amd64");
 const packRoot = "/opt/proprio-runner/provider-pack";
 assert.ok(lstatSync(packRoot).isDirectory(), "Provider-pack root must be a real directory");
 const providerPackRoot = realpathSync(packRoot);

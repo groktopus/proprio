@@ -120,21 +120,26 @@ jobs:
     outputs:
       digest: ${{ steps.smoke.outputs.digest }}
     steps:
-      - name: Check out the tested source
+      - name: Check out the reviewed main qualification source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          path: trusted-source
+          persist-credentials: false
+      - name: Check out the candidate source as data
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+          path: candidate-source
           persist-credentials: false
       - name: Set up pinned Node for host qualification
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version-file: .nvmrc
-      - name: Install and smoke test the candidate by digest
-        id: smoke
+          node-version-file: trusted-source/.nvmrc
+      - name: Verify and pull the signed candidate image
         env:
           GH_TOKEN: ${{ github.token }}
           CANDIDATE_DIGEST: ${{ needs.build.outputs.digest }}
-          BUILD_PROVIDER_PACK: ${{ inputs.build_provider_pack }}
         run: |
           [[ "$CANDIDATE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
           reference="$IMAGE@$CANDIDATE_DIGEST"
@@ -145,6 +150,22 @@ jobs:
           gh attestation verify "oci://$reference" "${verify_args[@]}" --predicate-type https://spdx.dev/Document
           docker pull --platform linux/amd64 "$reference"
           test "$(docker image inspect "$reference" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" = "$GITHUB_SHA"
+      - name: Qualify the candidate digest
+        id: smoke
+        env:
+          CANDIDATE_DIGEST: ${{ needs.build.outputs.digest }}
+          BUILD_PROVIDER_PACK: ${{ inputs.build_provider_pack }}
+          CANDIDATE_SHA: ${{ github.sha }}
+        run: |
+          test "$GITHUB_REPOSITORY" = groktopus/proprio
+          test "$GITHUB_REF" = refs/heads/main
+          test "$(uname -s)" = Linux
+          test "$(uname -m)" = x86_64
+          test "$(git -C trusted-source rev-parse HEAD)" = "$(git -C candidate-source rev-parse HEAD)"
+          test "$(git -C trusted-source rev-parse HEAD)" = "$CANDIDATE_SHA"
+          cd trusted-source
+          [[ "$CANDIDATE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          reference="$IMAGE@$CANDIDATE_DIGEST"
           docker run --rm --entrypoint npm "$reference" ls --global --depth=0 --json | node scripts/check-self-hosted-image-pins.mjs --installed
           if [[ "$BUILD_PROVIDER_PACK" == "true" ]]; then
             pack_root="$RUNNER_TEMP/provider-pack"
@@ -153,7 +174,7 @@ jobs:
             cleanup_provider_pack() { docker rm "$container_id" >/dev/null; }
             trap cleanup_provider_pack EXIT
             docker cp "$container_id:/opt/proprio-runner/provider-pack/." "$pack_root/"
-            node scripts/ci/qualify-linux-image-provider-pack.mjs "$GITHUB_SHA" packages/proprio-runner/acpx-profiles.json packages/proprio-runner/src/drivers/acpx/pi-closure-pins.ts "$pack_root"
+            node scripts/ci/qualify-linux-image-provider-pack.mjs "$CANDIDATE_SHA" packages/proprio-runner/acpx-profiles.json packages/proprio-runner/src/drivers/acpx/pi-closure-pins.ts "$pack_root"
             docker rm "$container_id" >/dev/null
             trap - EXIT
             docker run --rm --network none \

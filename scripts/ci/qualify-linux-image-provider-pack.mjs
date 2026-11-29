@@ -5,6 +5,8 @@ import { resolve } from "node:path";
 import { assertNativeClosureDigest, assertRuntimeManifestMatches, hashTree, contained, resolveContainedDirectory, resolveContainedFile, resolveContainedPath, runPiStartup } from "./provider-pack-qualification-utils.mjs";
 
 const [expectedRevision, profilesPath, closurePinsPath, packRootArg] = process.argv.slice(2);
+assert.equal(process.platform, "linux", "Provider-pack qualification requires Linux");
+assert.equal(process.arch, "x64", "Provider-pack qualification requires Linux amd64");
 assert.match(expectedRevision ?? "", /^[0-9a-f]{40}$/, "Expected the checked-out full Git SHA");
 assert.ok(profilesPath && closurePinsPath, "Expected checked-out Pi profile and closure pins");
 const profiles = JSON.parse(readFileSync(profilesPath, "utf8"));
