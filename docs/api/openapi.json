@@ -63831,7 +63831,7 @@
             }
           },
           "409": {
-            "description": "Export requires reconciliation. An upgraded reader that still considers a cleared snapshot live returns snapshot_incomplete. That response permanently invalidates the snapshot. With a retained marker in the current source epoch and retention window, an expired snapshot returns snapshot_expired. Marker-aware cleanup retains existing markers for at least 24 hours after expiry once every export-serving replica uses that cleanup. For retention_window_expired, open a new export beginning at or after the configured cutoff. For snapshot_membership_limit, open a narrower export and reconcile any interval that cannot be split.",
+            "description": "Export requires reconciliation. For retired checkpoints, source_epoch_changed and retention_window_expired take precedence over expiry and invalidation responses. An upgraded reader that still considers a cleared snapshot live returns snapshot_incomplete. That response permanently invalidates the snapshot. With a retained marker in the current source epoch and retention window, an expired snapshot returns snapshot_expired. Marker-aware cleanup retains existing markers for at least 24 hours after expiry once every export-serving replica uses that cleanup. For retention_window_expired, open a new export beginning at or after the configured cutoff. For snapshot_membership_limit, open a narrower export and reconcile any interval that cannot be split.",
             "content": {
               "application/json": {
                 "schema": {
