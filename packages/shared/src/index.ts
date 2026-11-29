@@ -1730,6 +1730,7 @@ export type {
   ToolRunDecisionLookup,
   ToolPolicyEvaluationSnapshot,
   ToolPolicyRunProvenance,
+  ToolRunRuntimeProvenance,
   ToolRuntimeKind,
   ToolRuntimeHealthSummary,
   ToolRuntimeMetricSnapshot,
