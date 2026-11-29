@@ -29,6 +29,7 @@ test("plain Node loads the source materializer without a TypeScript import resol
 test("distribution lock closes exact wrapper, SDK and upstream Pi graph with integrity", async () => {
   const pkg = JSON.parse(await readFile(new URL("./pi-distribution/package.json", import.meta.url), "utf8"));
   const lock = JSON.parse(await readFile(new URL("./pi-distribution/package-lock.json", import.meta.url), "utf8"));
+  assert.equal(createHash("sha256").update(await readFile(new URL("./pi-distribution/package-lock.json", import.meta.url))).digest("hex"), PI_DISTRIBUTION_PINS.lockSha256);
   assert.deepEqual(lock.packages[""].dependencies, pkg.dependencies);
   assert.equal(pkg.overrides, undefined);
   assert.equal(lock.packages["node_modules/@earendil-works/pi-coding-agent/node_modules/brace-expansion"].version, "5.0.12");

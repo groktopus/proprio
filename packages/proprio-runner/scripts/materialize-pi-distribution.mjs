@@ -6,7 +6,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { PI_DISTRIBUTION_CLOSURE_SHA256 } from "../src/drivers/acpx/pi-closure-pins.ts";
+import { PI_DISTRIBUTION_CLOSURE_SHA256, PI_DISTRIBUTION_LOCK_SHA256 } from "../src/drivers/acpx/pi-closure-pins.ts";
 import { PI_NODE_DISTRIBUTIONS, PI_NODE_VERSION } from "../src/drivers/acpx/pi-node-pins.ts";
 import { buildNodeStartupTimeout } from "./build-node-startup-timeout.mjs";
 import acpxProfiles from "../acpx-profiles.json" with { type: "json" };
@@ -22,8 +22,10 @@ export const PI_BRACE_SECURITY_PATCH_SHA256 = "5273a195b952f233336122842faaf6501
 const supportedTargets = new Set(["darwin-arm64", "darwin-x64", "linux-x64"]);
 export const PI_DISTRIBUTION_PINS = Object.freeze({
   wrapper: "0.0.33", runtime: "1.0.0", sdk: "0.26.0", zod: "3.25.76", nodeVersion: PI_NODE_VERSION, undici: "8.10.2", nodeBundledUndici: "7.29.1",
-  wrapperSha256: "9d129b3d38772e93e97080aa6c4e574ac5df4e47ce5bc331a484a9fbf8188b36",
-  helperSha256: "41e0490b617da0d60e0c8ec58ef311236f945129d99f816cff6897f78da7f91d",
+  lockSha256: PI_DISTRIBUTION_LOCK_SHA256,
+  wrapperSha256: "70b4f88ffc8bfecac7a14af846e295a8210bf3f65dd7f68e7011bb804d942620",
+  helperSha256: "bce821bfd436f1c3ab60b72d3c7a0a07544b2a0e681e0f688f1bf2535aeddaf9",
+  patchSha256: "2e42a0f95352839633b706aea47cb250aa063a2e6723d71d229729896a8b930d",
 });
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
@@ -196,6 +198,7 @@ export async function materializePiDistribution({ outputRoot, nodeExecutable, np
   const output = resolve(outputRoot);
   if (["/", workspaceRoot, packageRoot].includes(output)) throw new Error("Refusing unsafe Pi distribution output");
   if (!supportedTargets.has(`${process.platform}-${process.arch}`)) throw new Error("Pi distribution target is unsupported");
+  if (hash(await readFile(inputPatchPath)) !== PI_DISTRIBUTION_PINS.patchSha256) throw new Error("Pi wrapper patch differs from its reviewed pin");
   try { await lstat(output); throw new Error("Pi distribution output already exists"); } catch (error) { if (error.code !== "ENOENT") throw error; }
   await mkdir(dirname(output), { recursive: true });
   const staging = await mkdtemp(join(await realpath(dirname(output)), ".proprio-pi-distribution-"));
