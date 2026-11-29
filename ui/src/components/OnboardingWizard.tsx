@@ -165,16 +165,91 @@ function restoreOnboardingAdapterType(savedAdapterType: unknown, provider?: unkn
     : "claude_local";
 }
 
-/** True only when the selected setup produced a real, successful hello inference. */
-function hasSuccessfulInference(result: AdapterEnvironmentTestResult): boolean {
+/**
+ * The test route may resolve a selected local harness to Proprio Runner. The
+ * result is authoritative about that physical adapter, so the UI must compare
+ * it with the same runner choice it sent rather than accepting any successful
+ * hello check from the response.
+ */
+function expectedAdapterEnvironmentTestType(
+  adapterType: string,
+  runner: AgentRunnerChoice,
+  resolvedRunner?: AgentRunner,
+): string {
+  return runner === "proprio" || (runner === "auto" && resolvedRunner === "proprio")
+    ? "proprio_runner"
+    : adapterType;
+}
+
+/** True only when the selected harness produced a real, successful inference. */
+function hasSuccessfulInference(
+  result: AdapterEnvironmentTestResult,
+  selectedHarness: string,
+): boolean {
+  const harnessProbePrefix = selectedHarness.endsWith("_local")
+    ? selectedHarness.slice(0, -"_local".length)
+    : selectedHarness;
+  const acceptedPrefixes = result.adapterType === "proprio_runner"
+    ? [selectedHarness, harnessProbePrefix, "runner"]
+    : [result.adapterType, result.adapterType.endsWith("_local") ? result.adapterType.slice(0, -"_local".length) : result.adapterType];
   return result.status !== "fail" && result.checks.some((check) =>
-    check.level === "info" && /^[a-z0-9_]+_hello_probe_passed$/.test(check.code));
+    check.level === "info" && acceptedPrefixes.some((prefix) =>
+      check.code === `${prefix}_hello_probe_passed`));
+}
+
+function adapterEnvironmentResultMatchesSelection(
+  result: AdapterEnvironmentTestResult,
+  adapterType: string,
+  runner: AgentRunnerChoice,
+  resolvedRunner?: AgentRunner,
+): boolean {
+  const expected = expectedAdapterEnvironmentTestType(adapterType, runner, resolvedRunner);
+  // Automatic discovery is intentionally resolved again by the server at test
+  // time. Either physical adapter is valid for `auto`, but a different local
+  // harness is not; the selected-harness hello check below still binds the
+  // evidence to the customer's choice.
+  return result.adapterType === expected
+    || (runner === "auto" && (result.adapterType === adapterType || result.adapterType === "proprio_runner"));
 }
 
 /** True when an adapter-test result is not sufficient to hire the first agent. */
-function blocksAgentCreate(result: AdapterEnvironmentTestResult): boolean {
-  return !hasSuccessfulInference(result)
+function blocksAgentCreate(
+  result: AdapterEnvironmentTestResult,
+  adapterType: string,
+  runner: AgentRunnerChoice,
+  resolvedRunner?: AgentRunner,
+): boolean {
+  return !adapterEnvironmentResultMatchesSelection(result, adapterType, runner, resolvedRunner)
+    || !hasSuccessfulInference(result, adapterType)
     || result.checks.some((check) => check.code === ADAPTER_AUTH_MISSING_CHECK_CODE);
+}
+
+function adapterEnvironmentRecoveryMessage(
+  result: AdapterEnvironmentTestResult,
+  adapterType: string,
+  runner: AgentRunnerChoice,
+  resolvedRunner: AgentRunner | undefined,
+  cloudInstance: boolean,
+): string {
+  if (!adapterEnvironmentResultMatchesSelection(result, adapterType, runner, resolvedRunner)) {
+    return "Proprio couldn't verify that this setup can run the selected model because the environment returned evidence for a different adapter. Select the intended model source and retry the connection test.";
+  }
+  const codes = result.checks.map((check) => check.code);
+  if (codes.some((code) => code.includes("timed_out") || code.includes("timeout"))) {
+    return "Proprio couldn't verify that this setup can run the selected model because its inference timed out in the selected environment. Check the environment and retry the connection test.";
+  }
+  if (codes.some((code) => code.includes("skipped"))) {
+    return "Proprio couldn't verify that this setup can run the selected model because the inference probe was skipped. Use a supported command and model, then retry the connection test.";
+  }
+  if (codes.some((code) => code.includes("version"))) {
+    return "Proprio couldn't verify that this setup can run the selected model because the installed CLI version cannot verify it. Update the adapter in the selected environment, then retry the connection test.";
+  }
+  if (result.status === "fail") {
+    return cloudInstance
+      ? "Proprio couldn't finish connecting this agent. Fix the reported checks and retry the connection test."
+      : "Proprio couldn't verify that this setup can run the selected model. Fix the reported checks and retry the connection test.";
+  }
+  return "Proprio couldn't verify that this setup can run the selected model because no successful inference was recorded. Select a supported model and retry the connection test.";
 }
 
 /** True when `value` is a plain object, so callers can spread it as env config. */
@@ -1767,6 +1842,9 @@ function OnboardingWizardInner({
     adapterType === "claude_local" &&
     adapterEnvResult?.status === "fail" &&
     hasAnthropicApiKeyOverrideCheck;
+  const adapterEnvResultVerified = adapterEnvResult !== null
+    && adapterEnvironmentResultMatchesSelection(adapterEnvResult, adapterType, runner, resolvedRunner)
+    && hasSuccessfulInference(adapterEnvResult, adapterType);
   const filteredModels = useMemo(() => {
     const query = modelSearch.trim().toLowerCase();
     return (adapterModels ?? []).filter((entry) => {
@@ -2469,10 +2547,11 @@ function OnboardingWizardInner({
         // blocking result, or a result from a config that did not carry the
         // stored login, would lock out a customer who has since fixed the
         // problem or signed in.
+        const testRunner = existingRunner ?? runner;
         const cachedUsable =
           !needsClaudeSetupQualification({ adapterType, runner, savedAgentId: createdAgentId, environment: resolvedLoginEnvironment }) && adapterEnvResult &&
           adapterEnvResultAppliedStoredLoginRef.current === shouldApplyStoredClaudeLogin &&
-          !blocksAgentCreate(adapterEnvResult)
+          !blocksAgentCreate(adapterEnvResult, adapterType, testRunner, resolvedRunner)
             ? adapterEnvResult
             : null;
         const result =
@@ -2483,15 +2562,11 @@ function OnboardingWizardInner({
         // A successful status alone can mean the CLI or credentials were
         // detected without ever making an inference request. Require the
         // adapter's positive hello-probe check for this exact tested config.
-        if (blocksAgentCreate(result)) {
+        if (blocksAgentCreate(result, adapterType, testRunner, resolvedRunner)) {
           const nativeCodexError = adapterType === "codex_local" && result.adapterType === "proprio_runner"
             ? result.checks.find(check => check.level === "error")?.message : undefined;
           setError(
-            nativeCodexError || (result.status === "fail"
-              ? cloudInstance
-                ? "Proprio couldn't finish connecting this agent. Try connecting again."
-                : "The environment test failed. Fix the reported checks before you hire this agent."
-              : "Proprio couldn't verify that this setup can run the selected model. Sign in or add an API key, then retry the connection test."),
+            nativeCodexError || adapterEnvironmentRecoveryMessage(result, adapterType, testRunner, resolvedRunner, cloudInstance),
           );
           return;
         }
@@ -3322,7 +3397,7 @@ function OnboardingWizardInner({
                       the hire, because `handleGiveHeartbeat` clears it in its
                       `finally` after the early return — so a genuine block still
                       shows its checks, which is the whole reason this is here. */}
-                  {isLocalAdapter && !loading && (visibleAdapterEnvError || (adapterEnvResult && adapterEnvResult.status !== "pass")) && (
+                  {isLocalAdapter && !loading && (visibleAdapterEnvError || (adapterEnvResult && (adapterEnvResult.status !== "pass" || !adapterEnvResultVerified))) && (
                     <div className="space-y-2 rounded-md border border-border p-3">
                       {visibleAdapterEnvError && (
                         <div className="rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-2 text-(length:--text-micro) text-destructive">
@@ -3337,7 +3412,7 @@ function OnboardingWizardInner({
                       )}
 
                       {adapterEnvResult &&
-                      adapterEnvResult.status === "pass" ? (
+                      adapterEnvResultVerified && adapterEnvResult.status === "pass" ? (
                         <div className="space-y-2 animate-in fade-in slide-in-from-bottom-1 duration-300">
                           {/* Use the shared status-chip helper with the done
                               status hue, so the pass banner derives its fill,
