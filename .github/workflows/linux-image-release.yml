@@ -120,10 +120,10 @@ jobs:
     outputs:
       digest: ${{ steps.smoke.outputs.digest }}
     steps:
-      - name: Check out the reviewed main qualification source
+      - name: Check out the exact workflow qualification source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/heads/main
+          ref: ${{ github.sha }}
           path: trusted-source
           persist-credentials: false
       - name: Check out the candidate source as data

@@ -204,6 +204,27 @@ export function parseInitializeResponse(stdout, requestId) {
   return response.result;
 }
 
+function linuxDescendantPids(rootPid) {
+  if (process.platform !== "linux" || !rootPid) return [];
+  const descendants = [];
+  const pending = [rootPid];
+  const seen = new Set(pending);
+  while (pending.length > 0) {
+    const pid = pending.pop();
+    let children;
+    try { children = readFileSync(`/proc/${pid}/task/${pid}/children`, "utf8").trim(); }
+    catch { continue; }
+    for (const value of children ? children.split(/\s+/u) : []) {
+      const childPid = Number(value);
+      if (!Number.isSafeInteger(childPid) || childPid <= 0 || seen.has(childPid)) continue;
+      seen.add(childPid);
+      descendants.push(childPid);
+      pending.push(childPid);
+    }
+  }
+  return descendants;
+}
+
 export async function runPiStartup({ executable, entrypoint, args = [entrypoint], input, env, timeoutMs = 20_000, killGraceMs = 250 }) {
   const child = spawn(executable, args, { detached: process.platform === "linux", env, stdio: ["pipe", "pipe", "pipe"] });
   const stdout = { value: "", bytes: 0 };
@@ -235,6 +256,20 @@ export async function runPiStartup({ executable, entrypoint, args = [entrypoint]
     }
     return child.exitCode === null && child.signalCode === null;
   };
+  const processAlive = pid => {
+    try { process.kill(pid, 0); return true; }
+    catch (error) {
+      if (error?.code === "ESRCH") return false;
+      if (error?.code === "EPERM") return true;
+      throw error;
+    }
+  };
+  const signalDescendants = (pids, signal) => {
+    for (const pid of pids) {
+      try { process.kill(pid, signal); }
+      catch (error) { if (error?.code !== "ESRCH") throw error; }
+    }
+  };
   const closed = new Promise(resolveClosed => {
     child.once("error", error => resolveClosed({ error }));
     child.once("close", (status, signal) => resolveClosed({ status, signal }));
@@ -246,15 +281,19 @@ export async function runPiStartup({ executable, entrypoint, args = [entrypoint]
     new Promise(resolveDeadline => { timeout = setTimeout(() => resolveDeadline({ timedOut: true }), timeoutMs); }),
   ]);
   if (outcome.timedOut) {
+    const descendantPids = linuxDescendantPids(child.pid);
     signalProbe("SIGTERM");
+    signalDescendants(descendantPids, "SIGTERM");
     await delay(killGraceMs);
-    if (processGroupAlive()) {
+    const needsForceKill = processGroupAlive() || descendantPids.some(processAlive);
+    if (needsForceKill) {
       signalProbe("SIGKILL");
-      child.stdin.destroy();
-      child.stdout.destroy();
-      child.stderr.destroy();
+      signalDescendants(descendantPids, "SIGKILL");
       await Promise.race([closed, delay(killGraceMs)]);
     }
+    child.stdin.destroy();
+    child.stdout.destroy();
+    child.stderr.destroy();
     const error = new Error(`Pi ACP startup exceeded its ${timeoutMs}ms deadline`);
     error.stdout = stdout.value;
     error.stderr = stderr.value;

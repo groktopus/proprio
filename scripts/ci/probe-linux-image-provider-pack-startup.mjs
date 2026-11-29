@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
-import { parseInitializeResponse, resolveContainedDirectory, resolveContainedFile, resolveContainedPath, runPiStartup } from "./provider-pack-qualification-utils.mjs";
+import { assertRuntimeManifestMatches, parseInitializeResponse, resolveContainedDirectory, resolveContainedFile, resolveContainedPath, runPiStartup } from "./provider-pack-qualification-utils.mjs";
 
 assert.equal(process.platform, "linux", "Provider-pack startup probe requires Linux");
 assert.equal(process.arch, "x64", "Provider-pack startup probe requires Linux amd64");
@@ -18,7 +18,11 @@ const distributionPath = resolveContainedFile(piRoot, piRoot, "pi-distribution.j
 const distribution = JSON.parse(readFileSync(distributionPath, "utf8"));
 assert.equal(distribution.schema, "proprio.pi-distribution.v1");
 const runtimeRoot = resolveContainedDirectory(piRoot, piRoot, distribution.runtimeRoot, "Pi runtime root");
-const piNode = resolveContainedFile(piRoot, runtimeRoot, distribution.manifest.node, "Pi Node");
+assertRuntimeManifestMatches(runtimeRoot, distribution.manifest.files);
+const nodeManifestEntry = distribution.manifest.files.find(entry => entry.path === distribution.manifest.node);
+assert.ok(nodeManifestEntry, "Pi runtime manifest has no Node entry");
+assert.equal(nodeManifestEntry.kind, "file", "Pi runtime manifest Node entry is not a file");
+const piNode = resolveContainedFile(runtimeRoot, runtimeRoot, nodeManifestEntry.path, "Pi Node");
 const piEntrypoint = resolveContainedFile(piRoot, runtimeRoot, "pi-entry.cjs", "Pi ACP entrypoint");
 const requestId = 1;
 const request = JSON.stringify({

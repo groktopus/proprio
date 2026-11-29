@@ -12,7 +12,7 @@ test("Linux image provider-pack qualification is opt-in and pins only the checke
   assert.match(workflow, /build_args=\(\)\n\s+if \[\[ "\$BUILD_PROVIDER_PACK" == "true" \]\]; then\n\s+build_args\+=\(--build-arg "PROPRIO_BUILD_COMMIT=\$GITHUB_SHA"\)\n\s+fi/);
   assert.ok(workflow.includes('            "${build_args[@]}" .'));
   assert.doesNotMatch(workflow, /inputs\.[A-Za-z0-9_]*sha|inputs\.[A-Za-z0-9_]*commit/i);
-  assert.match(workflow, /name: Check out the reviewed main qualification source[\s\S]*?ref: refs\/heads\/main\n\s+path: trusted-source/);
+  assert.match(workflow, /name: Check out the exact workflow qualification source[\s\S]*?ref: \$\{\{ github\.sha \}\}\n\s+path: trusted-source/);
   assert.match(workflow, /name: Check out the candidate source as data[\s\S]*?ref: \$\{\{ github\.sha \}\}\n\s+path: candidate-source/);
   assert.match(workflow, /uses: actions\/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1[\s\S]*?node-version-file: trusted-source\/\.nvmrc/);
   assert.match(workflow, /name: Verify and pull the signed candidate image[\s\S]*?GH_TOKEN: \$\{\{ github\.token \}\}/);
@@ -64,6 +64,8 @@ test("Linux image provider-pack qualification is opt-in and pins only the checke
   assert.match(qualification, /process\.arch, "x64"/);
   assert.match(startupQualification, /process\.platform, "linux"/);
   assert.match(startupQualification, /process\.arch, "x64"/);
+  assert.match(startupQualification, /assertRuntimeManifestMatches\(runtimeRoot, distribution\.manifest\.files\)/);
+  assert.match(startupQualification, /resolveContainedFile\(runtimeRoot, runtimeRoot, nodeManifestEntry\.path/);
   assert.match(startupQualification, /method: "initialize"/);
   assert.match(startupQualification, /parseInitializeResponse\(startup\.stdout, requestId\)/);
   assert.match(startupQualification, /input: request, env: \{\}/);
