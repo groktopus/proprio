@@ -6,6 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 
 function hash(value) { return createHash("sha256").update(value).digest("hex"); }
 const MAX_RUNTIME_MANIFEST_ENTRIES = 100_000;
+const MAX_VERIFIED_FILE_BYTES = 512 * 1024 * 1024;
 
 function safeRelative(path) {
   return path.length > 0 && !isAbsolute(path) && !/[\0\r\n\\]/u.test(path)
@@ -58,6 +59,7 @@ export function runtimeManifestEntries(root) {
         if (!contained(physicalRoot, physical)) throw new Error(`Pi runtime symlink escapes its payload: ${relativePath}`);
         const target = readlinkSync(path);
         if (isAbsolute(target)) throw new Error(`Pi runtime symlink has an absolute target: ${relativePath}`);
+        if (!contained(physicalRoot, resolve(directory, target))) throw new Error(`Pi runtime symlink target escapes its payload lexically: ${relativePath}`);
         if (entries.length >= MAX_RUNTIME_MANIFEST_ENTRIES) throw new Error("Pi runtime manifest exceeds its 100000-entry bound");
         entries.push({ path: relativePath, kind: "symlink", target, sha256: `sha256:${hash(target)}` });
       } else throw new Error(`Pi runtime contains a non-file entry: ${relativePath}`);
@@ -120,6 +122,7 @@ export function hashTree(root, containmentRoot = root) {
         digest.update(`directory\0${relativePath}\n`);
         visit(absolute, relativePath);
       } else if (entry.isFile()) {
+        if (lstatSync(absolute).size > MAX_VERIFIED_FILE_BYTES) throw new Error(`Pi payload file exceeds the 512 MiB verification limit: ${relativePath}`);
         digest.update(`file\0${relativePath}\0sha256:${hash(readFileSync(absolute))}\n`);
       } else if (entry.isSymbolicLink()) {
         let physical;
@@ -144,6 +147,7 @@ function readRegularSingleLinkFile(path, relativePath) {
   try {
     const before = fstatSync(descriptor);
     if (!before.isFile() || before.nlink !== 1) throw new Error(`Pi native closure entry is not a regular single-link file: ${relativePath}`);
+    if (before.size > MAX_VERIFIED_FILE_BYTES) throw new Error(`Pi runtime file exceeds the 512 MiB verification limit: ${relativePath}`);
     const bytes = readFileSync(descriptor);
     const after = fstatSync(descriptor);
     if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size || before.mode !== after.mode

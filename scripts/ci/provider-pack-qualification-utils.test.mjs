@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { link, mkdtemp, mkdir, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { link, mkdtemp, mkdir, readFile, rm, symlink, truncate, unlink, writeFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { assertNativeClosureDigest, assertRuntimeManifestMatches, contained, hashTree, nativeClosureDigest, parseInitializeResponse, resolveContainedDirectory, resolveContainedFile, resolveContainedPath, runPiStartup, runtimeManifestEntries } from "./provider-pack-qualification-utils.mjs";
 
@@ -162,7 +162,26 @@ test("runtime manifest qualification matches actual files and rejects drift", as
     assert.throws(() => assertRuntimeManifestMatches(root, [{ ...expected[0], sha256: `sha256:${"0".repeat(64)}` }]), /does not match the installed files/);
     const tooMany = Array.from({ length: 100_001 }, (_, index) => ({ path: `file-${index}`, kind: "file", sha256: `sha256:${"0".repeat(64)}` }));
     assert.throws(() => assertRuntimeManifestMatches(root, tooMany), /100000-entry bound/);
+    const oversized = join(root, "oversized");
+    await writeFile(oversized, "");
+    await truncate(oversized, 512 * 1024 * 1024 + 1);
+    assert.throws(() => runtimeManifestEntries(root), /512 MiB verification limit/);
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("runtime inventory rejects a symlink whose lexical target escapes then normalizes back inside", async () => {
+  const root = await mkdtemp(join(tmpdir(), "proprio-pack-symlink-normalization-"));
+  const alias = join(dirname(root), "proprio-pack-alias");
+  try {
+    const file = join(root, "node");
+    await writeFile(file, "native\n");
+    await symlink(root, alias);
+    await symlink("../proprio-pack-alias/node", join(root, "normalized-link"));
+    assert.throws(() => runtimeManifestEntries(root), /lexically/);
+  } finally {
+    await unlink(alias).catch(() => {});
     await rm(root, { recursive: true, force: true });
   }
 });
