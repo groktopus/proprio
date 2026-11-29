@@ -238,8 +238,9 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects from
       }
     }
 
-    // Stop queued or running fixture continuations before closing the controller.
-    // The independently observed call receipts above are already durable.
+    // Stop queued or running fixture runs before closing the controller. The
+    // interrupted dispatch is executed by the server's approval path after the
+    // fixture script exits; the observed call receipts above are already durable.
     for (const { issueId } of cases.values()) {
       const runs = await api("GET", `/issues/${issueId}/runs`);
       expect(runs.status).toBe(200);
