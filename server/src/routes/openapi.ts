@@ -4353,7 +4353,29 @@ registry.registerPath({
     params: z.object({ companyId: z.string(), type: z.string() }),
     body: jsonBody(testAdapterEnvironmentSchema),
   },
-  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+  responses: {
+    200: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    429: {
+      description: "Adapter environment test rate limit exceeded",
+      content: {
+        "application/json": {
+          schema: z.object({
+            error: z.string(),
+            retryAfterSeconds: z.number().int().min(1),
+          }),
+        },
+      },
+      headers: {
+        "Retry-After": {
+          description: "Seconds before retrying the adapter environment test",
+          schema: { type: "integer", minimum: 1 },
+        },
+      },
+    },
+  },
 });
 
 registry.registerPath({

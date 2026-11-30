@@ -286,6 +286,7 @@ const grokLoginCapability: AdapterLoginCapability = {
 
 const claudeLocalAdapter: ServerAdapterModule = {
   type: "claude_local",
+  environmentTestCapabilities: { localHostProcess: true, remote: true },
   runtimeToolDelivery: "native_mcp",
   execute: stampClaudeAgentIdHeader(claudeExecute),
   testEnvironment: claudeTestEnvironment,
@@ -319,6 +320,7 @@ const claudeLocalAdapter: ServerAdapterModule = {
 
 const acpxLocalAdapter: ServerAdapterModule = {
   type: "acpx_local",
+  environmentTestCapabilities: { providerApi: true },
   runtimeToolDelivery: "environment",
   async execute(ctx) {
     await ctx.onLog("stderr", `${retiredAcpxMessage}\n`);
@@ -362,6 +364,7 @@ const acpxLocalAdapter: ServerAdapterModule = {
 
 const codexLocalAdapter: ServerAdapterModule = {
   type: "codex_local",
+  environmentTestCapabilities: { localHostProcess: true, remote: true },
   runtimeToolDelivery: "native_mcp",
   execute: codexExecute,
   testEnvironment: codexTestEnvironment,
@@ -394,6 +397,7 @@ const codexLocalAdapter: ServerAdapterModule = {
 
 const proprioRunnerAdapter: ServerAdapterModule = {
   type: "proprio_runner",
+  environmentTestCapabilities: { localHostProcess: true, remote: true, providerApi: true },
   runtimeToolDelivery: "environment",
   async execute(ctx) {
     const message = "proprio_runner requires the native runner coordinator";
@@ -831,6 +835,7 @@ const proprioRunnerAdapter: ServerAdapterModule = {
 
 const cursorLocalAdapter: ServerAdapterModule = {
   type: "cursor",
+  environmentTestCapabilities: { localHostProcess: true, remote: true },
   runtimeToolDelivery: "environment",
   execute: cursorExecute,
   testEnvironment: cursorTestEnvironment,
@@ -851,6 +856,7 @@ const cursorLocalAdapter: ServerAdapterModule = {
 
 const cursorCloudAdapter: ServerAdapterModule = {
   type: "cursor_cloud",
+  environmentTestCapabilities: { providerApi: true },
   runtimeToolDelivery: "invocation_context",
   execute: cursorCloudExecute,
   testEnvironment: cursorCloudTestEnvironment,
@@ -867,6 +873,7 @@ const cursorCloudAdapter: ServerAdapterModule = {
 
 const geminiLocalAdapter: ServerAdapterModule = {
   type: "gemini_local",
+  environmentTestCapabilities: { localHostProcess: true, remote: true },
   runtimeToolDelivery: "environment",
   execute: geminiExecute,
   testEnvironment: geminiTestEnvironment,
@@ -896,6 +903,7 @@ const geminiLocalAdapter: ServerAdapterModule = {
 
 const grokLocalAdapter: ServerAdapterModule = {
   type: "grok_local",
+  environmentTestCapabilities: { localHostProcess: true, remote: true },
   runtimeToolDelivery: "environment",
   execute: grokExecute,
   testEnvironment: grokTestEnvironment,
@@ -920,6 +928,7 @@ const grokLocalAdapter: ServerAdapterModule = {
 
 const kimiLocalAdapter: ServerAdapterModule = {
   type: "kimi_local",
+  environmentTestCapabilities: { localHostProcess: true, remote: true },
   runtimeToolDelivery: "environment",
   execute: kimiExecute,
   testEnvironment: kimiTestEnvironment,
@@ -948,16 +957,19 @@ const kimiLocalAdapter: ServerAdapterModule = {
 
 const hermesGatewayAdapter: ServerAdapterModule = {
   ...createHermesGatewayServerAdapter(),
+  environmentTestCapabilities: { providerApi: true },
   runtimeToolDelivery: "invocation_context",
 };
 
 const hermesLocalAdapter: ServerAdapterModule = {
   ...createHermesLocalServerAdapter(),
+  environmentTestCapabilities: { localHostProcess: true },
   runtimeToolDelivery: "environment",
 };
 
 const openclawGatewayAdapter: ServerAdapterModule = {
   type: "openclaw_gateway",
+  environmentTestCapabilities: { providerApi: true },
   runtimeToolDelivery: "invocation_context",
   execute: openclawGatewayExecute,
   testEnvironment: openclawGatewayTestEnvironment,
@@ -970,6 +982,7 @@ const openclawGatewayAdapter: ServerAdapterModule = {
 
 const openCodeLocalAdapter: ServerAdapterModule = {
   type: "opencode_local",
+  environmentTestCapabilities: { localHostProcess: true, remote: true },
   runtimeToolDelivery: "environment",
   execute: openCodeExecute,
   testEnvironment: openCodeTestEnvironment,
@@ -990,6 +1003,7 @@ const openCodeLocalAdapter: ServerAdapterModule = {
 
 const piLocalAdapter: ServerAdapterModule = {
   type: "pi_local",
+  environmentTestCapabilities: { localHostProcess: true, remote: true },
   runtimeToolDelivery: "environment",
   execute: piExecute,
   testEnvironment: piTestEnvironment,

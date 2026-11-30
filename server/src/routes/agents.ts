@@ -147,7 +147,7 @@ import {
 import { badRequest, conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { ONBOARDING_FIRST_TASK_SKILL_KEY, PROPRIO_CORE_SKILL_KEYS } from "../services/company-skills.js";
 import { createRunSecretRedactionRegistry, omitHeartbeatRunAccountingFields } from "../services/run-secret-redaction.js";
-import { agentBudgetPage, assertAuthenticated, assertBoard, assertCompanyAccess, COMPANY_BUDGETS_PAGE, assertInstanceAdmin, buildActorSecretContext, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
+import { agentBudgetPage, assertAuthenticated, assertBoard, assertCompanyAccess, boardAccessRequired, COMPANY_BUDGETS_PAGE, assertInstanceAdmin, buildActorSecretContext, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { runAdapterLoginStartSpine } from "./adapter-login-route-spine.js";
 import { isLoginCommandSupportedAdapterType } from "../services/login-command.js";
 import {
@@ -163,6 +163,7 @@ import type { AdapterExecutionTarget } from "@groktopus/adapter-utils/execution-
 import type {
   AdapterEnvironmentCheck,
   AdapterEnvironmentTestResult,
+  ServerAdapterModule,
 } from "@groktopus/adapter-utils";
 import { evaluateCodexCredentialReadiness } from "@groktopus/adapter-codex-local/server";
 import type { AdapterAuthSignal, AdapterAuthSignalResponse, CodexAccountBindingClaim } from "@groktopus/shared";
@@ -220,6 +221,7 @@ import {
 } from "../services/instance-settings.js";
 import { runClaudeLogin } from "@groktopus/adapter-claude-local/server";
 import { createInviteRateLimiter } from "../services/invite-rate-limit.js";
+import { ipKeyGenerator, rateLimit } from "express-rate-limit";
 import {
   SetupTokenSessionService,
   SetupTokenSessionError,
@@ -647,6 +649,61 @@ export function agentRoutes(
 
   // Rate-limit the start route: a small window per company and owner (SR-4).
   const setupTokenRateLimiter = createInviteRateLimiter({ windowMs: 60_000, maxRequests: 5 });
+
+  function adapterTestRateLimitKey(req: Request): string {
+    // This middleware runs before company authorization, so never key on the
+    // caller-supplied path companyId. A caller gets one bounded budget across
+    // company paths, including nonexistent and unauthorized IDs.
+    if (req.actor.type === "board" && req.actor.userId) return `user:${req.actor.userId}`;
+    if (req.actor.type === "agent" && req.actor.agentId) return `agent:${req.actor.agentId}`;
+    return `ip:${ipKeyGenerator(req.socket.remoteAddress ?? "0.0.0.0")}`;
+  }
+
+  // This route can allocate a remote computer or make a provider request. Use
+  // the standard Express limiter at the route boundary so every request is
+  // covered before authentication/configuration branches (and so CodeQL can
+  // verify the abuse guard). Its budget is per authenticated caller (or socket
+  // peer when no caller identity exists), across all company paths. The
+  // limiter is intentionally per worker: the deployment model does not
+  // migrate local probe slots between workers.
+  const adapterTestRateLimiter = rateLimit({
+    windowMs: 60_000,
+    limit: 10,
+    keyGenerator: req => adapterTestRateLimitKey(req),
+    standardHeaders: "draft-7",
+    legacyHeaders: false,
+    handler: (req, res, _next, options) => {
+      const resetTime = (req as Request & { rateLimit?: { resetTime?: Date } }).rateLimit?.resetTime;
+      const retryAfterSeconds = Math.max(
+        1,
+        resetTime ? Math.ceil((resetTime.getTime() - Date.now()) / 1000) : Math.ceil(options.windowMs / 1000),
+      );
+      res.setHeader("Retry-After", String(retryAfterSeconds));
+      res.status(options.statusCode).json({
+        error: "Too many adapter environment tests",
+        retryAfterSeconds,
+      });
+    },
+  });
+
+  // Rate limiting does not bound simultaneous slow probes. Keep a small
+  // per-caller in-flight cap in the same worker so a burst cannot allocate a
+  // remote computer ten times before the sliding window is exhausted.
+  const adapterTestInFlight = new Map<string, number>();
+  const ADAPTER_TEST_MAX_IN_FLIGHT = 2;
+  function acquireAdapterTestInFlight(key: string): (() => void) | null {
+    const current = adapterTestInFlight.get(key) ?? 0;
+    if (current >= ADAPTER_TEST_MAX_IN_FLIGHT) return null;
+    adapterTestInFlight.set(key, current + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const remaining = (adapterTestInFlight.get(key) ?? 1) - 1;
+      if (remaining > 0) adapterTestInFlight.set(key, remaining);
+      else adapterTestInFlight.delete(key);
+    };
+  }
 
   // The deferred lease manager. It fails closed on acquire until a caller binds
   // the live transport. It still releases a lease by handle or by id, so a
@@ -1456,6 +1513,74 @@ export function agentRoutes(
       throw forbidden("Agent key cannot access another company");
     }
     return actorAgent;
+  }
+
+  /**
+   * A test without a selected remote environment runs on this control-plane
+   * host. Agent keys may create agents, but that grant is not host-process
+   * authority: otherwise an agent could turn a prospective ACP config (and its
+   * caller-selected command/env) into a process on the Proprio server before
+   * any managed-connection authorization had happened. Provider API
+   * placements do not launch a host process, and a selected non-local
+   * environment owns its own execution boundary, so those paths stay usable.
+   */
+  type AdapterProbeExecutionPath = "local_host_process" | "remote" | "provider_api";
+
+  function adapterProbeExecutionPath(
+    adapterType: string,
+    adapterConfig: Record<string, unknown>,
+    companyId: string,
+    executionTarget: AdapterExecutionTarget | null,
+    capabilities: ServerAdapterModule["environmentTestCapabilities"],
+  ): AdapterProbeExecutionPath {
+    if (executionTarget?.kind === "remote") return "remote";
+    if (adapterType === "proprio_runner") {
+      try {
+        const profile = resolveProprioRunnerProviderProfile(adapterConfig, { companyId });
+        if (["cursor_cloud", "muse", "openai_dot", "claude_managed", "aws_agentcore"].includes(profile.provider)) {
+          return "provider_api";
+        }
+      } catch {
+        // Invalid provider configuration fails closed as a local process path.
+        return "local_host_process";
+      }
+      return "local_host_process";
+    }
+    return capabilities?.providerApi === true ? "provider_api" : "local_host_process";
+  }
+
+  function assertAdapterProbeExecutionAuthorized(
+    req: Request,
+    adapterType: string,
+    adapterConfig: Record<string, unknown>,
+    companyId: string,
+    executionTarget: AdapterExecutionTarget | null,
+    adapter: Pick<ServerAdapterModule, "environmentTestCapabilities">,
+  ) {
+    const capabilities = adapter.environmentTestCapabilities;
+    const path = adapterProbeExecutionPath(adapterType, adapterConfig, companyId, executionTarget, capabilities);
+    if (path === "remote") {
+      // A remote-shaped target is not proof that this adapter's test honors
+      // it. Only the adapter's explicit capability can authorize this path.
+      if (capabilities?.remote === true) return;
+      throw boardAccessRequired(req);
+    }
+    if (path === "provider_api") {
+      if (capabilities?.providerApi === true) return;
+      throw boardAccessRequired(req);
+    }
+    // Any remaining path would launch on the Proprio control-plane host. Keep
+    // that path Linux-only and require the adapter to declare it explicitly;
+    // agent keys still are not host-process authority even when both checks
+    // pass. Board callers retain the normal local adapter path.
+    const hostProcessPath = adapter.environmentTestCapabilities?.localHostProcess === true;
+    if (!hostProcessPath || process.platform !== "linux") throw boardAccessRequired(req);
+    if (req.actor.type === "agent") throw boardAccessRequired(req);
+  }
+
+  function stripUntrustedManagedProbeMarkers(config: Record<string, unknown>): Record<string, unknown> {
+    const { managedAiConnection: _managedAiConnection, managedAiRouting: _managedAiRouting, ...withoutManagedMarkers } = config;
+    return withoutManagedMarkers;
   }
 
   async function assertBoardCanManageAgentsForCompany(req: Request, companyId: string) {
@@ -3304,6 +3429,7 @@ export function agentRoutes(
 
   router.post(
     "/companies/:companyId/adapters/:type/test-environment",
+    adapterTestRateLimiter,
     validate(testAdapterEnvironmentSchema),
     async (req, res) => {
       const companyId = req.params.companyId as string;
@@ -3313,7 +3439,8 @@ export function agentRoutes(
       const requestedBinding = req.body.aiConnection ? aiRuntimeConnectionBindingSchema.parse(req.body.aiConnection) : undefined;
       let aiBinding = requestedBinding?.mode === "router" ? undefined : requestedBinding;
       if (aiBinding && req.body.testCredentials && Object.keys(req.body.testCredentials).length) throw unprocessable("A managed connection test cannot override its credentials");
-      const inputAdapterConfig = aiBinding ? { ...req.body.adapterConfig, env: stripAiAuthBindings(req.body.adapterConfig?.env) } : (req.body?.adapterConfig ?? {}) as Record<string, unknown>;
+      const requestedAdapterConfig = stripUntrustedManagedProbeMarkers((req.body?.adapterConfig ?? {}) as Record<string, unknown>);
+      const inputAdapterConfig = aiBinding ? { ...requestedAdapterConfig, env: stripAiAuthBindings(requestedAdapterConfig.env) } : requestedAdapterConfig;
       const savedAgentId = typeof req.body.agentId === "string" ? req.body.agentId : null;
       const savedAgent = savedAgentId
         ? await getAccessibleResource(req, res, svc.getById(savedAgentId), "Agent not found")
@@ -3444,37 +3571,63 @@ export function agentRoutes(
         res.json(pluginRunnerAiConnectionRequiredTestResult(type, preconfiguredTestHome));
         return;
       }
-      const normalizedAdapterConfig = await secretsSvc.normalizeAdapterConfigForPersistence(
-        companyId,
-        adapterConfigForTest,
-        { strictMode: strictSecretsMode, adapterType: type },
-      );
-      // Prospective, non-persisted config: resolve the acting user's own user
-      // secrets in owner_scoped mode (no declaration rows exist for this config).
-      // Record an honest audit consumer — environment:<id> when the caller selected
-      // one, otherwise system:adapter_test — never a fake agent consumer.
-      const { config: runtimeAdapterConfig } = await secretsSvc.resolveAdapterConfigForRuntime(
-        companyId,
-        normalizedAdapterConfig,
-        buildActorSecretContext(
-          req,
-          requestedEnvironmentId
-            ? { consumerType: "environment", consumerId: requestedEnvironmentId }
-            : { consumerType: "system", consumerId: "adapter_test" },
-        ),
-        { adapterType: type, userSecretMediation: "owner_scoped" },
-      );
-
-      const { executionTarget, environmentName, fallbackChecks, sandboxIdentityCheck, release } =
-        await resolveAdapterTestExecutionContext({
-          companyId,
-          agentId: savedAgentId ?? undefined,
-          adapterType: type,
-          environmentId: requestedEnvironmentId,
+      const releaseInFlight = acquireAdapterTestInFlight(adapterTestRateLimitKey(req));
+      if (!releaseInFlight) {
+        res.setHeader("Retry-After", "1");
+        res.status(429).json({
+          error: "Too many adapter environment tests are already running",
+          retryAfterSeconds: 1,
         });
-
+        return;
+      }
       let releaseStatus: "released" | "failed" = "released";
+      let releaseExecution: (status?: "released" | "failed") => Promise<void> = async () => {};
       try {
+        const { executionTarget, environmentName, fallbackChecks, sandboxIdentityCheck, release } =
+          await resolveAdapterTestExecutionContext({
+            companyId,
+            agentId: savedAgentId ?? undefined,
+            adapterType: type,
+            environmentId: requestedEnvironmentId,
+          });
+        releaseExecution = release;
+        if (req.actor.type === "agent" && requestedEnvironmentId && requestedEnvironment?.driver !== "local" && !executionTarget) {
+          const checks = fallbackChecks.length > 0 ? fallbackChecks : [{
+            code: "environment_target_unavailable",
+            level: "error" as const,
+            message: "The selected environment did not provide an execution target. The test did not run.",
+          }];
+          const status: AdapterEnvironmentTestResult["status"] = checks.some(check => check.level === "error")
+            ? "fail"
+            : checks.some(check => check.level === "warn") ? "warn" : "fail";
+          // No probe ran: never report a successfully released lease, even if
+          // the diagnostic itself is only a warning.
+          releaseStatus = "failed";
+          res.json({ adapterType: type, status, testedAt: new Date().toISOString(), checks });
+          return;
+        }
+        assertAdapterProbeExecutionAuthorized(req, type, adapterConfigForTest, companyId, executionTarget, adapter);
+        const normalizedAdapterConfig = await secretsSvc.normalizeAdapterConfigForPersistence(
+          companyId,
+          adapterConfigForTest,
+          { strictMode: strictSecretsMode, adapterType: type },
+        );
+        // Prospective, non-persisted config: resolve the acting user's own user
+        // secrets in owner_scoped mode (no declaration rows exist for this config).
+        // Record an honest audit consumer — environment:<id> when the caller selected
+        // one, otherwise system:adapter_test — never a fake agent consumer.
+        const { config: runtimeAdapterConfig } = await secretsSvc.resolveAdapterConfigForRuntime(
+          companyId,
+          normalizedAdapterConfig,
+          buildActorSecretContext(
+            req,
+            requestedEnvironmentId
+              ? { consumerType: "environment", consumerId: requestedEnvironmentId }
+              : { consumerType: "system", consumerId: "adapter_test" },
+          ),
+          { adapterType: type, userSecretMediation: "owner_scoped" },
+        );
+
         // Mirror the run path (resolveExecutionRunAdapterConfig): the selected
         // environment's envVars are the base env layer and the agent's
         // adapterConfig.env wins on key conflicts. Without this merge the probe
@@ -3592,7 +3745,11 @@ export function agentRoutes(
         releaseStatus = "failed";
         throw err;
       } finally {
-        await release(releaseStatus);
+        try {
+          await releaseExecution(releaseStatus);
+        } finally {
+          releaseInFlight();
+        }
       }
     },
   );
