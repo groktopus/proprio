@@ -3697,8 +3697,11 @@ export function agentRoutes(
         releaseStatus = "failed";
         throw err;
       } finally {
-        await releaseExecution(releaseStatus);
-        releaseInFlight();
+        try {
+          await releaseExecution(releaseStatus);
+        } finally {
+          releaseInFlight();
+        }
       }
     },
   );

@@ -1900,6 +1900,25 @@ describe("agent test-environment route", () => {
     expect(testEnvironmentSpy).toHaveBeenCalledTimes(3);
   }, 20_000);
 
+  it("releases the caller slot when remote target cleanup fails", async () => {
+    mockResolveEnvironmentExecutionTarget.mockResolvedValue({
+      kind: "remote",
+      transport: "sandbox",
+      remoteCwd: "/workspace",
+      providerKey: "daytona",
+      runner: { execute: vi.fn() },
+    });
+    mockReleaseRunLease.mockRejectedValueOnce(new Error("target cleanup failed"));
+    const app = await createApp({ userId: "cleanup-user" });
+    const path = "/api/companies/company-1/adapters/external_test/test-environment";
+    const body = { adapterConfig: {}, environmentId: "11111111-1111-4111-8111-111111111111" };
+
+    await request(app).post(path).send(body).expect(200);
+    expect(mockReleaseRunLease).toHaveBeenCalledOnce();
+    await request(app).post(path).send(body).expect(200);
+    expect(testEnvironmentSpy).toHaveBeenCalledTimes(2);
+  });
+
   it("isolates adapter probe budgets by company", async () => {
     const app = await createApp({ companyIds: ["company-1", "company-2"], userId: "user-1" });
     const body = { adapterConfig: {} };
