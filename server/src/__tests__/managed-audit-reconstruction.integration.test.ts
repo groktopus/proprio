@@ -670,8 +670,9 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
       target.close(error => error ? reject(error) : resolve())));
     await attemptCleanup(() => isolatedHome.cleanup());
     vi.unstubAllEnvs();
-    if (!hasPrimaryError && cleanupErrors.length > 0) {
-      throw new AggregateError(cleanupErrors, "Audit reconstruction fixture cleanup failed", { cause: primaryError });
+    if (cleanupErrors.length > 0) {
+      const cause = hasPrimaryError ? primaryError : undefined;
+      throw new AggregateError(cleanupErrors, "Audit reconstruction fixture cleanup failed", { cause });
     }
   }
 }, 150_000);
