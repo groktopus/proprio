@@ -4,6 +4,7 @@ import {
   adapterExecutionControls,
   captureAdapterStopOwnership,
   createAdapterExecutionControl,
+  createAdapterExecutionStopAuthority,
   registerAdapterExecutionControl,
   reportAdapterStopIfUnsettled,
   waitForAdapterStop,
@@ -120,6 +121,23 @@ it("does not acknowledge abort until execution and cleanup settle", async () => 
   control.finish();
   await waiting;
   expect(finished).toHaveBeenCalledOnce();
+});
+
+it("aborts the server controller before one shared remote-startup release", async () => {
+  const control = createAdapterExecutionControl();
+  const release = vi.fn(async () => {
+    expect(control.controller.signal.aborted).toBe(true);
+  });
+  const stop = createAdapterExecutionStopAuthority(control, release);
+  // The startup cancellation listener can re-enter the authority while abort
+  // is being dispatched. It must join the same release rather than duplicate it.
+  control.controller.signal.addEventListener("abort", () => { void stop(); });
+
+  const first = stop();
+  const second = stop();
+  expect(second).toBe(first);
+  await first;
+  expect(release).toHaveBeenCalledOnce();
 });
 
 it("bounds Stop when an adapter does not settle", async () => {

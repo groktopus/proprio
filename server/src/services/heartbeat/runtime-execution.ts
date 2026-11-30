@@ -104,7 +104,7 @@ import type { createHeartbeatRunControl } from "./run-control.js";
 import type { createHeartbeatQueue } from "./queue.js";
 import { secretOutputForms, type createAgentIdentityRedactor } from "../agent-identity-redaction.js";
 import { createRunOutputSecretStore } from "../run-secret-redaction.js";
-import type { createAdapterExecutionControl } from "../adapter-execution-control.js";
+import { createAdapterExecutionStopAuthority, type createAdapterExecutionControl } from "../adapter-execution-control.js";
 import type { executionWorkspaceService } from "../execution-workspaces.js";
 import type { workspaceOperationService } from "../workspace-operations.js";
 import type { environmentRunOrchestrator } from "../environment-run-orchestrator.js";
@@ -945,12 +945,9 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               onDispatch: markDispatchStarted,
               signal: executionControl.controller.signal,
               ...(executionTarget?.kind === "remote" && executionTarget.transport === "sandbox" ? {
-                stopRemoteStartup: async () => {
+                stopRemoteStartup: createAdapterExecutionStopAuthority(executionControl, async () => {
                   // Scope comes from the running host invocation, never agent
                   // config. Keep adapter ownership until setup has unwound.
-                  if (!executionControl.controller.signal.aborted) {
-                    throw new Error("Remote startup stop requires a cancelled run");
-                  }
                   const release = await envOrchestrator.releaseForRun({
                     heartbeatRunId: run.id,
                     companyId: agent.companyId,
@@ -962,7 +959,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                   if (release.errors.length || !await remoteExecutionHasStopped(db, agent.companyId, run.id)) {
                     throw new Error("Could not verify remote startup stopped");
                   }
-                },
+                }),
               } : {}),
               onCancellationReady: async () => {
                 await registerAdapterExecutionControl(run.id, executionControl);

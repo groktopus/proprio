@@ -5362,9 +5362,9 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
             }
           }, Math.max(1, asNumber(ctx.config.graceSec, 15)) * 1000);
         };
-        ctx.signal?.addEventListener("abort", armStopDeadline, { once: true });
-        removeStopListener = () => ctx.signal?.removeEventListener("abort", armStopDeadline);
-        if (ctx.signal?.aborted) armStopDeadline();
+        signal.addEventListener("abort", armStopDeadline, { once: true });
+        removeStopListener = () => signal.removeEventListener("abort", armStopDeadline);
+        if (signal.aborted) armStopDeadline();
         return {
           cancel: async (reason: string) => {
             await withAdapterExecutionPhase(ctx, "cancel_turn", () => turn.cancel({ reason }));
