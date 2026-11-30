@@ -43,6 +43,52 @@ setInterval(() => {}, 1_000);
 await new Promise(() => {});
 `;
 
+type ProcessIdentity = { pid: number; ps: string };
+
+function readProcessIdentity(pid: number): ProcessIdentity | undefined {
+  try {
+    const ps = execFileSync("ps", ["-ww", "-p", String(pid), "-o", "lstart=", "-o", "command="], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return ps ? { pid, ps } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function signalProcessIfIdentityMatches(identity: ProcessIdentity, signal: NodeJS.Signals) {
+  if (readProcessIdentity(identity.pid)?.ps !== identity.ps) return false;
+  try {
+    process.kill(identity.pid, signal);
+    return true;
+  } catch (error) {
+    if (typeof error === "object" && error !== null && "code" in error && error.code === "ESRCH") return false;
+    throw error;
+  }
+}
+
+async function stopProcessIfIdentityMatches(identity: ProcessIdentity) {
+  const current = readProcessIdentity(identity.pid);
+  if (!current || current.ps !== identity.ps) return;
+
+  if (!signalProcessIfIdentityMatches(identity, "SIGTERM")) return;
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    if (readProcessIdentity(identity.pid)?.ps !== identity.ps) return;
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  if (readProcessIdentity(identity.pid)?.ps !== identity.ps) return;
+  if (!signalProcessIfIdentityMatches(identity, "SIGKILL")) return;
+  const killDeadline = Date.now() + 5_000;
+  while (Date.now() < killDeadline && readProcessIdentity(identity.pid)?.ps === identity.ps) {
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  if (readProcessIdentity(identity.pid)?.ps === identity.ps) {
+    throw new Error(`Timed out waiting for adapter process ${identity.pid} to exit after SIGKILL`);
+  }
+}
+
 async function reserveLoopbackPort() {
   const listener = createServer();
   await new Promise<void>((resolve, reject) =>
@@ -123,6 +169,9 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
   let db: ReturnType<typeof createDb> | undefined;
   let database: Awaited<ReturnType<typeof startRecoveryPostgres>> | undefined;
   let cleanupRuns: (() => Promise<void>) | undefined;
+  let activeAdapterIdentity: ProcessIdentity | undefined;
+  let hasPrimaryError = false;
+  let primaryError: unknown;
   const target = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const part of req) chunks.push(Buffer.from(part));
@@ -375,6 +424,10 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
     const activeRunId = activeRunCandidate.runId;
     const activeProcessPid = await persistedProcessPid(activeRunId);
     if (!activeProcessPid) throw new Error("The active fixture run did not persist a child PID");
+    activeAdapterIdentity = readProcessIdentity(activeProcessPid);
+    if (!activeAdapterIdentity?.ps.includes(activeMarker)) {
+      throw new Error("The active adapter process identity could not be verified");
+    }
     const activeBeforeDecision = await api("GET", `${companyPath}/tools/runs/${activeRunId}/decisions`, undefined, reviewerCookie);
     expect(activeBeforeDecision.status).toBe(200);
     const activeBeforeRecord = (activeBeforeDecision.body.decisions as ToolRunDecision[]).find(item => item.invocation.id === activeInvocationId);
@@ -403,6 +456,7 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
     }
     const firstControllerPid = controller.pid;
     await controller.crash();
+    controller = undefined;
     controller = await startController(home, config, database.connectionString, port);
     expect(controller.pid).not.toBe(firstControllerPid);
     cookie = reviewerCookie;
@@ -420,7 +474,7 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
       actionRequest: { id: activeRequestId },
       policyProvenance: { captureStatus: "recorded" },
     });
-    process.kill(activeProcessPid, "SIGKILL");
+    expect(signalProcessIfIdentityMatches(activeAdapterIdentity, "SIGKILL")).toBe(true);
     await vi.waitFor(async () => {
       const runs = await api("GET", `/issues/${activeIssue.body.id}/runs`);
       const recovered = (runs.body as Array<{ runId: string; status: string; errorCode?: string | null }>).find(run => run.runId === activeRunId);
@@ -598,16 +652,26 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
         scope: "authenticated controller process restart against the same disposable PostgreSQL database",
       }, null, 2) + "\n", { mode: 0o600 });
     }
+  } catch (error) {
+    hasPrimaryError = true;
+    primaryError = error;
+    throw error;
   } finally {
-    try { await cleanupRuns?.(); } catch { /* Preserve the original fixture failure while attempting shutdown. */ }
-    try {
-      await controller?.close();
-    } finally {
-      await db?.$client.end();
-      await database?.cleanup();
-      if (target.listening) await new Promise<void>(resolve => target.close(() => resolve()));
-      isolatedHome.cleanup();
-      vi.unstubAllEnvs();
+    const cleanupErrors: unknown[] = [];
+    const attemptCleanup = async (cleanup: () => void | Promise<void>) => {
+      try { await cleanup(); } catch (error) { cleanupErrors.push(error); }
+    };
+    if (activeAdapterIdentity) await attemptCleanup(() => stopProcessIfIdentityMatches(activeAdapterIdentity!));
+    await attemptCleanup(async () => cleanupRuns?.());
+    await attemptCleanup(async () => controller?.close());
+    await attemptCleanup(async () => db?.$client.end());
+    await attemptCleanup(async () => database?.cleanup());
+    if (target.listening) await attemptCleanup(() => new Promise<void>((resolve, reject) =>
+      target.close(error => error ? reject(error) : resolve())));
+    await attemptCleanup(() => isolatedHome.cleanup());
+    vi.unstubAllEnvs();
+    if (!hasPrimaryError && cleanupErrors.length > 0) {
+      throw new AggregateError(cleanupErrors, "Audit reconstruction fixture cleanup failed", { cause: primaryError });
     }
   }
 }, 150_000);

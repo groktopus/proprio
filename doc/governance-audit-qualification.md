@@ -28,7 +28,8 @@ interrupted action retains its dispatch intent and stays unresolved.
 - The interrupted request writes to the independent ledger and drops its HTTP
   response. The fixture counts target HTTP attempts separately from successful
   ledger effects and does not use a one-shot guard to suppress a repeat call.
-  The reviewer reconciles the target ledger before any retry.
+  The fixture submits no post-loss retry, so it does not prove that a retry would
+  be fenced. The reviewer reconciles the target ledger before any retry.
 
 When the environment variable is set, the test writes a mode-0600 JSON evidence
 file outside the disposable test home. It includes the tested revision, Node
