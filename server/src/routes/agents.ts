@@ -1542,7 +1542,9 @@ export function agentRoutes(
         }
       } catch {
         // Invalid provider configuration fails closed as a local process path.
+        return "local_host_process";
       }
+      return "local_host_process";
     }
     return capabilities?.providerApi === true ? "provider_api" : "local_host_process";
   }
