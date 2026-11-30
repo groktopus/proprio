@@ -7,6 +7,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 const command = fileURLToPath(new URL("./promote-linux-image.sh", import.meta.url));
+const workflow = fileURLToPath(new URL("../../.github/workflows/linux-image-release.yml", import.meta.url));
 const digest = `sha256:${"a".repeat(64)}`;
 const otherDigest = `sha256:${"b".repeat(64)}`;
 const source = "c".repeat(40);
@@ -72,6 +73,15 @@ test("missing qualification or a different digest blocks all external calls", t 
   assert.notEqual(f.run("").status, 0);
   assert.notEqual(f.run(otherDigest).status, 0);
   assert.equal(f.calls(), "");
+});
+
+test("the workflow propagates promotion failures through its summary tee", () => {
+  const source = readFileSync(workflow, "utf8");
+  const promotionStep = source.match(/- name: Promote only the matching signed digest[\s\S]*?(?=\n      - name:|\n  [a-z_]+:|$)/)?.[0];
+  assert.ok(promotionStep, "promotion workflow step exists");
+  assert.match(promotionStep, /shell: bash/);
+  assert.match(promotionStep, /set -euo pipefail/);
+  assert.match(promotionStep, /promote-linux-image\.sh[\s\S]*\| tee -a \"\$GITHUB_STEP_SUMMARY\"/);
 });
 
 test("promotion verifies both signatures and reuses the tested digest", t => {
