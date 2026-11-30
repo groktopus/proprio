@@ -10,6 +10,7 @@ import { runChildProcess } from "@groktopus/adapter-utils/server-utils";
 // to the actual factory by default. Only the wiring test further down reads
 // the call arguments; it does not change this behavior.
 const mockCreateWorkspaceRestoreTeardown = vi.hoisted(() => vi.fn());
+const mockCreateAcpxEngineExecutor = vi.hoisted(() => vi.fn());
 
 vi.mock("@groktopus/adapter-utils/workspace-restore-teardown", async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();
@@ -20,6 +21,12 @@ vi.mock("@groktopus/adapter-utils/workspace-restore-teardown", async (importOrig
     ...actual,
     createWorkspaceRestoreTeardown: mockCreateWorkspaceRestoreTeardown,
   };
+});
+
+vi.mock("@groktopus/adapter-utils/acpx-engine/execute", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@groktopus/adapter-utils/acpx-engine/execute")>();
+  mockCreateAcpxEngineExecutor.mockImplementation(actual.createAcpxEngineExecutor);
+  return { ...actual, createAcpxEngineExecutor: mockCreateAcpxEngineExecutor };
 });
 
 import {
@@ -49,10 +56,19 @@ function createLocalSandboxRunner() {
       onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
     }) => {
       counter += 1;
+      if (input.command === "sh" && input.args?.[0] === "-c" && input.args[1]?.startsWith("command -v ")) {
+        return {
+          exitCode: 0,
+          signal: null,
+          timedOut: false,
+          stdout: "/usr/local/bin/codex-acp\n",
+          stderr: "",
+        };
+      }
       const command = input.command === "bash" ? "/bin/bash" : input.command;
       return await runChildProcess(`codex-acp-sandbox-run-${counter}`, command, input.args ?? [], {
         cwd: input.cwd ?? process.cwd(),
-        env: input.env ?? {},
+        env: { ...process.env, ...(input.env ?? {}) },
         stdin: input.stdin,
         timeoutSec: Math.max(1, Math.ceil((input.timeoutMs ?? 30_000) / 1000)),
         graceSec: 5,
@@ -299,7 +315,6 @@ describe("codex_local ACP lane", () => {
     await fs.mkdir(path.dirname(commandPath), { recursive: true });
     await fs.writeFile(commandPath, "#!/usr/bin/env sh\n", "utf8");
     setNodeVersion("v24.11.0");
-
     expect(resolveCodexExecutionEngine({})).toEqual({ engine: "acp", explicit: false });
     await expect(
       resolveCodexExecutionEngineForRun({
@@ -544,7 +559,6 @@ describe("codex_local ACP lane", () => {
     await fs.mkdir(path.dirname(commandPath), { recursive: true });
     await fs.writeFile(commandPath, "#!/usr/bin/env sh\n", "utf8");
     setNodeVersion("v24.11.0");
-
     const result = await testCodexAcpEnvironment({
       adapterType: "codex_local",
       companyId: "company-1",
@@ -583,12 +597,26 @@ describe("codex_local ACP lane", () => {
     await fs.mkdir(path.dirname(commandPath), { recursive: true });
     await fs.writeFile(commandPath, "#!/usr/bin/env sh\n", "utf8");
     setNodeVersion("v24.11.0");
+    const executionTarget = {
+      kind: "remote" as const,
+      transport: "sandbox" as const,
+      remoteCwd: "/probe/workspace",
+      runner: createLocalSandboxRunner(),
+    };
     const runInference = vi.fn(async (_context: AdapterExecutionContext) => ({
       exitCode: 0,
       signal: null,
       timedOut: false,
       summary: "hello",
     }));
+    const executorContext = { current: null as AdapterExecutionContext | null };
+    mockCreateAcpxEngineExecutor.mockImplementationOnce((options: Record<string, unknown>) => {
+      expect(options.skipProprioCallbackBridgeForRemoteProcessSession).toBe(true);
+      return async (context: AdapterExecutionContext) => {
+        executorContext.current = context;
+        return await runInference(context);
+      };
+    });
 
     const result = await testEnvironment({
       adapterType: "codex_local",
@@ -597,28 +625,78 @@ describe("codex_local ACP lane", () => {
         engine: "acp",
         model: "gpt-5.6",
         cwd: root,
-        agentCommand: commandPath,
+        agentCommand: "codex-acp",
         instructionsFilePath: "/private/user-instructions.md",
         bootstrapPromptTemplate: "Private setup instructions",
         managedAiConnection: { provider: "openai", method: "api_key" },
         env: { OPENAI_API_KEY: "selected-test-key" },
       },
-    }, { runAcpInference: runInference });
+      executionTarget,
+    });
 
     expect(result.status).toBe("pass");
     expect(result.checks).toContainEqual(expect.objectContaining({ code: "codex_acp_hello_probe_passed", level: "info" }));
     expect(runInference).toHaveBeenCalledTimes(1);
-    const probe = runInference.mock.calls[0]?.[0];
+    const probe = executorContext.current;
     expect(probe?.config).toMatchObject({
       engine: "acp",
-      model: "gpt-5.6",
+      model: "gpt-5.6-sol",
       mode: "oneshot",
       promptTemplate: "Respond with exactly hello.",
       instructionsFilePath: "",
       bootstrapPromptTemplate: "",
+      permissionMode: "deny-all",
+      nonInteractivePermissions: "deny",
+      probeDisableSkills: true,
       env: { OPENAI_API_KEY: "selected-test-key" },
     });
+    expect(probe?.executionTarget).toBe(executionTarget);
+    expect(probe?.authToken).toBeUndefined();
     expect(JSON.stringify(result.checks)).not.toContain("selected-test-key");
+  });
+
+  it("fails closed for a managed probe targeting an SSH in-place workspace", async () => {
+    const root = await makeTempRoot("proprio-codex-acp-ssh-in-place-");
+    setNodeVersion("v24.11.0");
+    const result = await testCodexAcpEnvironment({
+      adapterType: "codex_local",
+      companyId: "company-1",
+      config: {
+        engine: "acp",
+        model: "gpt-5.6",
+        cwd: root,
+        managedAiConnection: { provider: "openai", method: "api_key" },
+        env: { OPENAI_API_KEY: "selected-test-key" },
+      },
+      executionTarget: {
+        kind: "remote",
+        transport: "ssh",
+        remoteCwd: "/remote/workspace",
+        workspaceRealization: {
+          mode: "in_place",
+          authoritativeRoot: "/remote/workspace",
+          pathAliases: [],
+          outboundRestorePaths: [],
+        },
+        spec: {
+          host: "127.0.0.1",
+          port: 22,
+          username: "fixture",
+          remoteCwd: "/remote/workspace",
+          remoteWorkspacePath: "/remote/workspace",
+          privateKey: null,
+          knownHosts: null,
+          strictHostKeyChecking: true,
+        },
+      } as never,
+    });
+
+    expect(result.status).toBe("fail");
+    expect(result.checks).toContainEqual(expect.objectContaining({
+      code: "codex_acp_probe_workspace_unsupported",
+      level: "error",
+    }));
+    expect(result.checks.some(check => check.code === "codex_acp_hello_probe_passed")).toBe(false);
   });
 
   it.each([
@@ -631,6 +709,12 @@ describe("codex_local ACP lane", () => {
     await fs.mkdir(path.dirname(commandPath), { recursive: true });
     await fs.writeFile(commandPath, "#!/usr/bin/env sh\n", "utf8");
     setNodeVersion("v24.11.0");
+    mockCreateAcpxEngineExecutor.mockImplementationOnce(() => async () => ({
+      exitCode: inference.exitCode,
+      signal: null,
+      timedOut: inference.timedOut,
+      summary: inference.summary,
+    }));
     const result = await testEnvironment({
       adapterType: "codex_local",
       companyId: "company-1",
@@ -642,7 +726,7 @@ describe("codex_local ACP lane", () => {
         managedAiConnection: { provider: "openai", method: "api_key" },
         env: { OPENAI_API_KEY: "selected-test-key" },
       },
-    }, { runAcpInference: async () => ({ exitCode: inference.exitCode, signal: null, timedOut: inference.timedOut, summary: inference.summary }) });
+    });
 
     expect(result.status).toBe("fail");
     expect(result.checks).toContainEqual(expect.objectContaining({ code: expectedCode, level: "error" }));
@@ -869,6 +953,39 @@ describe("codex_local ACP lane", () => {
         include_only: expect.arrayContaining(["PATH", "CODEX_HOME"]),
       },
     });
+  });
+
+  it("does not inherit caller skills for the deny-all managed probe", async () => {
+    const root = await makeTempRoot("proprio-codex-acp-probe-skills-");
+    const skill = await createRuntimeSkill(root);
+    const runtimes: FakeRuntime[] = [];
+    const execute = createCodexAcpExecutor({
+      createRuntime: (options: FakeRuntimeOptions) => {
+        const runtime = new FakeRuntime(options);
+        runtimes.push(runtime);
+        return runtime as never;
+      },
+    });
+
+    const result = await execute(buildContext(root, {
+      config: {
+        engine: "acp",
+        cwd: root,
+        stateDir: path.join(root, "state"),
+        env: { CODEX_HOME: path.join(root, "codex-home") },
+        mode: "oneshot",
+        permissionMode: "deny-all",
+        nonInteractivePermissions: "deny",
+        probeDisableSkills: true,
+        promptTemplate: "Respond with exactly hello.",
+        proprioRuntimeSkills: [skill],
+        proprioSkillSync: { desiredSkills: [skill.key] },
+      },
+    }));
+
+    expect(result.exitCode).toBe(0);
+    expect(result.sessionParams?.skills).toEqual({ mode: "probe_disabled", selectedSkills: [], commandNotes: [] });
+    expect(runtimes).toHaveLength(1);
   });
 
   it("sends assignment-owned markdown and ordered distinct wake comments at the ACP boundary", async () => {

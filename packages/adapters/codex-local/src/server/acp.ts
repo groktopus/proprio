@@ -199,7 +199,8 @@ async function prepareCodexRemoteManagedHome(
     || (!input.config.managedAiConnection && (process.env.OPENAI_API_KEY?.trim() || process.env.CODEX_API_KEY?.trim())),
   );
   // Curated allowlist temp dir (auth/config/skills only); caller owns cleanup.
-  const stagedCodexHomeDir = await stageCodexHomeForSync(effectiveCodexHome, { runId });
+  const includeSkills = input.config.probeDisableSkills !== true;
+  const stagedCodexHomeDir = await stageCodexHomeForSync(effectiveCodexHome, { runId, includeSkills });
   let stagedRuntime;
   try {
     stagedRuntime = await input.stage([
@@ -538,15 +539,14 @@ function isNonEmpty(value: unknown): value is string {
 
 export async function testCodexAcpEnvironment(
   ctx: AdapterEnvironmentTestContext,
-  dependencies: {
-    runInference?: (context: AdapterExecutionContext) => Promise<AdapterExecutionResult>;
-  } = {},
 ): Promise<AdapterEnvironmentTestResult> {
   const checks: AdapterEnvironmentCheck[] = [];
   const config = parseObject(ctx.config);
   const target = ctx.executionTarget ?? null;
   const targetIsRemote = target?.kind === "remote";
   const targetIsSandbox = target?.kind === "remote" && target.transport === "sandbox";
+  const sshWorkspaceInPlace = target?.kind === "remote" &&
+    target.transport === "ssh" && target.workspaceRealization?.mode === "in_place";
 
   checks.push({
     code: "codex_engine_selected",
@@ -593,20 +593,28 @@ export async function testCodexAcpEnvironment(
   });
 
   const command = await resolveCodexAcpCommandForTarget(config, target);
-  const commandResolvable = await commandIsResolvable(command, {
-    config,
-    executionTarget: ctx.executionTarget,
-  });
-  checks.push({
-    code: commandResolvable ? "codex_acp_command_resolvable" : "codex_acp_command_missing",
-    level: commandResolvable ? "info" : "error",
-    message: commandResolvable
-      ? `Codex ACP server command is executable: ${command}`
-      : `Codex ACP server command is not available: ${command}`,
-    hint: commandResolvable
-      ? undefined
-      : "Install dependencies so @agentclientprotocol/codex-acp is present, or set agentCommand to a valid Codex ACP server command.",
-  });
+  // Fail closed before any SSH command resolution: an in-place workspace is
+  // the caller's authoritative tree and cannot be exposed to a managed probe.
+  // The dedicated workspace check below is the only result needed for this
+  // unsupported shape, and avoiding SSH here keeps the failure deterministic.
+  const commandResolvable = sshWorkspaceInPlace && config.managedAiConnection
+    ? false
+    : await commandIsResolvable(command, {
+      config,
+      executionTarget: ctx.executionTarget,
+    });
+  if (!(sshWorkspaceInPlace && config.managedAiConnection)) {
+    checks.push({
+      code: commandResolvable ? "codex_acp_command_resolvable" : "codex_acp_command_missing",
+      level: commandResolvable ? "info" : "error",
+      message: commandResolvable
+        ? `Codex ACP server command is executable: ${command}`
+        : `Codex ACP server command is not available: ${command}`,
+      hint: commandResolvable
+        ? undefined
+        : "Install dependencies so @agentclientprotocol/codex-acp is present, or set agentCommand to a valid Codex ACP server command.",
+    });
+  }
 
   const envConfig = parseObject(config.env);
   if (!targetIsRemote) {
@@ -729,6 +737,13 @@ export async function testCodexAcpEnvironment(
         level: "error",
         message: "Select a Codex model before testing this managed connection.",
       });
+    } else if (sshWorkspaceInPlace) {
+      checks.push({
+        code: "codex_acp_probe_workspace_unsupported",
+        level: "error",
+        message: "Managed Codex ACP probes cannot run against an SSH in-place workspace.",
+        hint: "Use an isolated SSH workspace realization or switch this probe to the Codex CLI engine.",
+      });
     } else {
       const runId = `codex-acp-envtest-${Date.now()}-${Math.random().toString(16).slice(2)}`;
       // Never run a managed probe with the caller's real workspace as the cwd.
@@ -750,6 +765,9 @@ export async function testCodexAcpEnvironment(
           ...config,
           cwd: probeWorkspace,
           probeWorkspaceIsolated: true,
+          permissionMode: "deny-all",
+          nonInteractivePermissions: "deny",
+          probeDisableSkills: true,
           engine: "acp",
           mode: "oneshot",
           warmHandleIdleMs: 0,
@@ -763,7 +781,9 @@ export async function testCodexAcpEnvironment(
         onLog: async () => {},
       };
       try {
-        const inference = await (dependencies.runInference ?? createCodexAcpExecutor())(probeContext);
+        const inference = await createCodexAcpExecutor({
+          skipProprioCallbackBridgeForRemoteProcessSession: true,
+        })(probeContext);
         const normalizedSummary = (inference.summary ?? "").trim().replace(/\s+/g, " ").toLocaleLowerCase();
         if (!inference.timedOut && inference.exitCode === 0 && normalizedSummary === "hello") {
           checks.push({
