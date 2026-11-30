@@ -6,6 +6,7 @@ const head = "a".repeat(40);
 const related = ["packages/db/src/migrate.ts"];
 const automatic = { head, manual: false };
 const pass = [{ name: "durable-work / source-and-runner", conclusion: "success" }];
+const trustedPass = [{ context: "trusted durable-work acceptance", state: "success" }];
 
 test("binds automated evidence to the exact PR workflow head", () => {
   const run = { path: ".github/workflows/stability-smoke.yml", event: "pull_request", head_sha: head };
@@ -39,6 +40,20 @@ test("requires one passing qualification for an applicable diff", () => {
     assert.equal(qualificationDecision(related, automatic, jobs).state, "failure");
   }
   assert.equal(qualificationDecision(["ui/src/pages/Inbox.tsx"], automatic, []).state, "success");
+});
+
+test("preserves a prior trusted acceptance when the new qualification is absent or skipped", () => {
+  for (const jobs of [[], [{ ...pass[0], conclusion: "skipped" }]]) {
+    assert.equal(qualificationDecision(related, automatic, jobs, trustedPass).state, "success");
+  }
+  for (const jobs of [[], [{ ...pass[0], conclusion: "skipped" }]]) {
+    assert.equal(qualificationDecision(related, automatic, jobs, []).state, "failure");
+  }
+});
+
+test("an executed qualification replaces the prior trusted acceptance", () => {
+  assert.equal(qualificationDecision(related, automatic, [{ ...pass[0], conclusion: "failure" }], trustedPass).state, "failure");
+  assert.equal(qualificationDecision(related, automatic, pass, trustedPass).state, "success");
 });
 
 test("routes both sides of a file rename", () => {
