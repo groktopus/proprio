@@ -633,7 +633,7 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
       // complete inference with the configured model. Legacy Claude ACP
       // adoption therefore requires its own positive hello result.
       if (adapterType === "claude_local" && context.config.engine === "acp"
-        && !result.checks.some(check => /hello_probe_(passed|succeeded)$/.test(check.code))) {
+        && !result.checks.some(check => check.code === "claude_hello_probe_passed" && check.level === "info")) {
         result.status = "fail";
         result.checks.push({
           code: "ai_connection_validation_incomplete",
@@ -651,7 +651,10 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
       result.checks.push(...probe.checks);
       result.status = probe.status === "fail" ? "fail" : result.status === "warn" || probe.status === "warn" ? "warn" : "pass";
     }
-    if (!result.checks.some(check => /hello_probe_(passed|succeeded)$/.test(check.code))) {
+    const hasInferenceHello = adapterType === "claude_local" && context.config.engine === "acp"
+      ? result.checks.some(check => check.code === "claude_hello_probe_passed" && check.level === "info")
+      : result.checks.some(check => /hello_probe_(passed|succeeded)$/.test(check.code));
+    if (!hasInferenceHello) {
       result.status = "fail";
       result.checks.push({ code: "ai_connection_validation_incomplete", level: "error", message: "The selected account has not completed a provider hello test. Retry before adopting it." });
     }

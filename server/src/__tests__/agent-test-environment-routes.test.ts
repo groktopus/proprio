@@ -1383,7 +1383,7 @@ describe("agent test-environment route", () => {
     const selectedEngineProbe = vi.fn(async (_context: AdapterEnvironmentTestContext) => ({
       adapterType: "claude_local",
       status: "pass" as const,
-      checks: [{ code: "claude_acp_login_probe_unavailable", level: "warn" as const, message: "Probe did not complete." }],
+      checks: [{ code: "claude_hello_probe_passed", level: "warn" as const, message: "Probe reported a warning." }],
       testedAt: new Date(0).toISOString(),
     }));
     registerServerAdapter({ ...externalAdapter, type: "claude_local", testEnvironment: selectedEngineProbe });

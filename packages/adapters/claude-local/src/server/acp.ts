@@ -707,6 +707,33 @@ function buildAcpLoginProbeUnavailableCheck(
  */
 type ClaudeAcpProbeExecutor = (ctx: AdapterExecutionContext) => Promise<AdapterExecutionResult>;
 
+// The probe receives the selected provider credential and model, but must not
+// let adapter-configured process controls change which executable or network
+// route the ACP child uses. The ACP engine supplies its own trusted host
+// projection (or the target's native environment) for those concerns.
+const CLAUDE_ACP_PROBE_BLOCKED_ENV_KEYS = new Set([
+  "PATH",
+  "PATHEXT",
+  "NODE_OPTIONS",
+  "NODE_PATH",
+  "LD_PRELOAD",
+  "DYLD_INSERT_LIBRARIES",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "NO_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+  "no_proxy",
+]);
+
+function sanitizeClaudeAcpProbeEnv(env: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(env).filter(([key]) => !CLAUDE_ACP_PROBE_BLOCKED_ENV_KEYS.has(key)),
+  );
+}
+
 function buildClaudeAcpProbeContext(input: {
   config: Record<string, unknown>;
   target: AdapterExecutionTarget | null;
@@ -759,9 +786,9 @@ export async function probeClaudeAcpSandboxLogin(input: {
 }, execute: ClaudeAcpProbeExecutor = createClaudeAcpExecutor()): Promise<AdapterEnvironmentCheck[]> {
   const targetIsRemote = input.target?.kind === "remote";
   const targetIsSandbox = input.target?.kind === "remote" && input.target.transport === "sandbox";
-  const env = input.env ?? Object.fromEntries(
+  const env = sanitizeClaudeAcpProbeEnv(input.env ?? Object.fromEntries(
     Object.entries(parseObject(input.config.env)).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
-  );
+  ));
   // Model selection is host configuration, independent of whether provider
   // credentials are managed. Only inherit this one model value; managed
   // connections must never inherit unrelated host credentials or routing.

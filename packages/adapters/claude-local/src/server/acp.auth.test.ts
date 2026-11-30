@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import os from "node:os";
 import path from "node:path";
 import type { AdapterEnvironmentTestContext, AdapterExecutionContext, AdapterExecutionResult } from "@groktopus/adapter-utils";
@@ -21,8 +23,10 @@ const { executeProbe, probeResult } = vi.hoisted(() => {
   };
 });
 const originalNodeVersion = process.version;
+const execFileAsync = promisify(execFile);
 
 import {
+  createClaudeAcpExecutor,
   mapClaudeAcpAuthErrorCode,
   probeClaudeAcpSandboxLogin as runClaudeAcpProbe,
   testClaudeAcpEnvironment as runClaudeAcpEnvironmentTest,
@@ -34,7 +38,7 @@ const probeClaudeAcpSandboxLogin = (input: {
   target: AdapterExecutionTarget | null;
   companyId?: string;
   env?: Record<string, string>;
-}) => runClaudeAcpProbe(input, executeProbe);
+}, executor: (context: AdapterExecutionContext) => Promise<AdapterExecutionResult> = executeProbe) => runClaudeAcpProbe(input, executor);
 
 const testClaudeAcpEnvironment = (context: AdapterEnvironmentTestContext) =>
   runClaudeAcpEnvironmentTest(context, { executeAcpProbe: executeProbe });
@@ -440,6 +444,76 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
       timeoutSec: 45,
     });
     expect(probeContext.config.env).toMatchObject({ ANTHROPIC_API_KEY: "keep-this-key" });
+    expect(probeContext.config.env).not.toHaveProperty("PATH");
+    expect(probeContext.config.env).not.toHaveProperty("NODE_OPTIONS");
+  });
+
+  it("passes selected Claude credentials and model to the executor child without caller env overrides", async () => {
+    process.env.HTTP_PROXY = "http://trusted-proxy:8443";
+    delete process.env.NODE_OPTIONS;
+    let childEnv: Record<string, string | undefined> | undefined;
+    let runtimeCreated = false;
+    let ensureCalled = false;
+    const executor = createClaudeAcpExecutor({
+      createRuntime: () => {
+        runtimeCreated = true;
+        return {
+          ensureSession: async (input: { sessionOptions?: { env?: Record<string, string> } }) => {
+            ensureCalled = true;
+            const sessionEnv = input.sessionOptions?.env ?? {};
+            const childOutputPath = path.join(tempDir!, "executor-child-env.json");
+            await execFileAsync(process.execPath, ["-e", "require('node:fs').writeFileSync(process.env.PROBE_OUTPUT_FILE, JSON.stringify({ apiKey: process.env.ANTHROPIC_API_KEY, model: process.env.ANTHROPIC_MODEL, path: process.env.PATH, nodeOptions: process.env.NODE_OPTIONS, httpProxy: process.env.HTTP_PROXY, httpsProxy: process.env.HTTPS_PROXY, noProxy: process.env.NO_PROXY }))"], {
+              cwd: process.cwd(),
+              env: { ...sessionEnv, PROBE_OUTPUT_FILE: childOutputPath },
+            });
+            childEnv = JSON.parse(await readFile(childOutputPath, "utf8")) as Record<string, string | undefined>;
+            return { backendSessionId: "backend-session", agentSessionId: "agent-session", runtimeSessionName: "runtime-session" };
+          },
+          startTurn: () => ({
+            events: (async function* () { yield { type: "done", stopReason: "end_turn" }; })(),
+            result: Promise.resolve({ status: "completed", stopReason: "end_turn", summary: "hello" }),
+            cancel: async () => {},
+          }),
+          close: async () => {},
+        };
+      },
+    });
+    const execute = async (context: AdapterExecutionContext) => ({
+      ...(await executor(context)),
+      summary: "hello",
+    });
+    await probeClaudeAcpSandboxLogin({
+      config: {
+        engine: "acp",
+        model: "claude-sonnet-4-5",
+        agentCommand: process.execPath,
+        stateDir: tempDir,
+        env: {
+          ANTHROPIC_API_KEY: "selected-api-key",
+          PATH: "/caller/hostile-bin",
+          NODE_OPTIONS: "--require /caller/hostile-loader.js",
+          HTTP_PROXY: "http://caller-proxy:8080",
+          HTTPS_PROXY: "http://caller-https-proxy:8443",
+          NO_PROXY: "caller.internal",
+        },
+      },
+      target: null,
+      companyId: "company-1",
+    }, execute);
+
+    expect(runtimeCreated).toBe(true);
+    expect(ensureCalled).toBe(true);
+    expect(childEnv).toMatchObject({
+      apiKey: "selected-api-key",
+      model: "claude-sonnet-4-5",
+      httpProxy: "http://trusted-proxy:8443",
+    });
+    expect(childEnv?.path).not.toBe("/caller/hostile-bin");
+    expect(childEnv?.nodeOptions).toBeUndefined();
+    expect(childEnv?.httpsProxy).toBeUndefined();
+    expect(childEnv?.noProxy).toBeUndefined();
+    expect(JSON.stringify(childEnv)).not.toContain("caller-proxy");
+    expect(JSON.stringify(childEnv)).not.toContain("hostile-loader");
   });
 
   it("probes a selected API key using the configured model on the ACP lane", async () => {
