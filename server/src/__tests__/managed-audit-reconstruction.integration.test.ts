@@ -267,6 +267,7 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects from
       watermark: snapshot.body.watermark,
     });
     const events = page.body.events as Array<{ invocationId: string; phase: string; status: string }>;
+    expect(events, "completed audit export should contain its advertised event count").toHaveLength(snapshot.body.eventCount);
     const fingerprints = new Map<string, string>();
     for (const [marker, ids] of cases) {
       const reviewerRuns = await api("GET", `/issues/${ids.issueId}/runs`);
