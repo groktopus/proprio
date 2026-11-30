@@ -24,7 +24,6 @@ const currentRun = {
   headSha,
   baseSha,
   currentRunId: "9999",
-  currentRunStartedAt: "2026-11-30T00:05:00Z",
 };
 
 const smokeCheckRun = (overrides = {}) => ({
@@ -51,7 +50,6 @@ test("skips expensive lanes for title and body edits", () => {
   assert.equal(smokeEvidenceCheckout.with["persist-credentials"], false);
   assert.deepEqual(workflowConfig.jobs.smoke.permissions, { checks: "read", contents: "read" });
   assert.equal(smokeStep.env.CURRENT_RUN_ID, "${{ github.run_id }}");
-  assert.equal(smokeStep.env.CURRENT_RUN_STARTED_AT, "${{ github.run_started_at }}");
 });
 
 test("keeps base retargeting and normal triggers on the full lanes", () => {
@@ -130,22 +128,59 @@ test("rejects stale head or base evidence", () => {
 });
 
 test("rejects pending and cancelled latest smoke results", () => {
-  const pending = smokeCheckRun({ status: "in_progress", conclusion: null });
+  const olderSuccess = smokeCheckRun({ id: 1, created_at: "2026-11-30T00:00:00Z" });
+  const pending = smokeCheckRun({ id: 2, created_at: "2026-11-30T00:01:00Z", status: "in_progress", conclusion: null });
   const cancelled = smokeCheckRun({ id: 2, created_at: "2026-11-30T00:01:00Z", conclusion: "cancelled" });
-  assert.equal(latestPriorSmokeCheck([pending], currentRun).ok, false);
-  assert.equal(latestPriorSmokeCheck([cancelled], currentRun).ok, false);
+  assert.equal(latestPriorSmokeCheck([olderSuccess, pending], currentRun).ok, false);
+  assert.equal(latestPriorSmokeCheck([olderSuccess, cancelled], currentRun).ok, false);
+});
+
+test("rejects ambiguous latest runs that share a second-resolution timestamp", () => {
+  const sameSecond = "2026-11-30T00:01:00Z";
+  const success = smokeCheckRun({ id: 2, created_at: sameSecond });
+  const failure = smokeCheckRun({ id: 3, created_at: sameSecond, conclusion: "failure" });
+  const pending = smokeCheckRun({ id: 4, created_at: sameSecond, status: "in_progress", conclusion: null });
+  const ambiguous = {
+    ok: false,
+    reason: "latest prior smoke check runs have an ambiguous timestamp",
+  };
+
+  assert.deepEqual(latestPriorSmokeCheck([success, failure], currentRun), ambiguous);
+  assert.deepEqual(latestPriorSmokeCheck([failure, success], currentRun), ambiguous);
+  assert.deepEqual(latestPriorSmokeCheck([success, pending], currentRun), ambiguous);
+  assert.deepEqual(latestPriorSmokeCheck([pending, success], currentRun), ambiguous);
 });
 
 test("excludes the current workflow run even if its check run appears in the API response", () => {
+  const olderSuccess = smokeCheckRun({ id: 111, created_at: "2026-11-30T00:00:00Z" });
   const currentPending = smokeCheckRun({
     id: 999,
     status: "in_progress",
     conclusion: null,
-    created_at: "2026-11-30T00:04:59Z",
+    created_at: "2026-11-30T00:01:00Z",
     details_url: "https://github.com/groktopus/proprio/actions/runs/9999/job/7777",
   });
-  assert.deepEqual(latestPriorSmokeCheck([smokeCheckRun(), currentPending], currentRun), {
+  assert.deepEqual(latestPriorSmokeCheck([olderSuccess, currentPending], currentRun), {
     ok: true,
     checkRunId: 111,
+  });
+});
+
+test("does not accept the current workflow run as prior evidence", () => {
+  const currentSuccess = smokeCheckRun({
+    id: 999,
+    details_url: "https://github.com/groktopus/proprio/actions/runs/9999/job/7777",
+  });
+  assert.deepEqual(latestPriorSmokeCheck([currentSuccess], currentRun), {
+    ok: false,
+    reason: "no prior smoke check run for this pull request",
+  });
+});
+
+test("fails closed when a matching check has no identifiable Actions run URL", () => {
+  const checkWithoutUrl = smokeCheckRun({ details_url: null });
+  assert.deepEqual(latestPriorSmokeCheck([checkWithoutUrl], currentRun), {
+    ok: false,
+    reason: "cannot identify the workflow run for prior smoke evidence",
   });
 });
