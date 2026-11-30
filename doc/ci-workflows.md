@@ -41,8 +41,10 @@ Fork runs use no secrets, a read-only token, and checkout without credential
 persistence. GitHub can require a maintainer to approve a fork workflow run.
 
 For a fork contribution, open or retarget the pull request to `main`. If
-GitHub holds its workflow, a maintainer reviews the proposed changes, opens **Awaiting approval** to see the **Merge status** panel, then
-selects **Approve workflows to run**. Open the run from the Checks tab and
+GitHub holds its workflow, a maintainer reviews the proposed changes for
+workflow execution safety, opens **Awaiting approval** to see the **Merge
+status** panel, then selects **Approve workflows to run**. This approves
+execution only; it is not a PR review or merge approval. Open the run from the Checks tab and
 match its head SHA to the pull request's current head. Confirm that
 `stability-checks` executed and passed, and that the required `smoke` check
 passed. The aggregate job requires a successful test job and routing job, plus
@@ -100,14 +102,16 @@ non-failing pull requests** enabled. Use a 90-minute check timeout to cover the
 existing required check. To stop the pilot, remove the queue requirement and
 retain the required `smoke` check for pull requests.
 
-After the required `smoke` check and review pass, use **Add to merge queue**
-on the pull request. Changes under `.github/workflows/` require maintainer
-review, and pushing a new commit dismisses an earlier approval. If an entry
+After the required `smoke` check and exact-head self-review and focused
+verification pass, use **Add to merge queue** on the pull request. Changes
+under `.github/workflows/` require security review of permissions, event
+context, secrets, and trust boundaries. A new commit requires fresh exact-head
+CI and self-review evidence. If an entry
 fails, open its merge queue check and confirm the tested SHA before fixing or
 requeueing it. An ordinary main-branch update does not require a rebase.
 
 Track conflict repairs, freshness-only pushes, and the median and 95th
-percentile time from approval or maintainer sign-off to merge. Increase queue
+percentile time from exact-head verification completion to merge. Increase queue
 build concurrency only if ready changes are waiting and runners have spare
 capacity.
 
