@@ -1972,9 +1972,8 @@ describe("agent test-environment route", () => {
       const limited = await request(app).post(path).send(body);
 
       expect(limited.status).toBe(429);
-      expect(limited.body.retryAfterSeconds).toBeGreaterThanOrEqual(58);
-      expect(limited.body.retryAfterSeconds).toBeLessThanOrEqual(60);
-      expect(limited.headers["retry-after"]).toBe(String(limited.body.retryAfterSeconds));
+      expect(limited.body.retryAfterSeconds).toBe(59);
+      expect(limited.headers["retry-after"]).toBe("59");
     } finally {
       clock.mockRestore();
     }
