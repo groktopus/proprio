@@ -18,11 +18,12 @@ promotion lane below; do not treat source qualification as image qualification.
   immutable image digest, the Compose qualification run ID and attempt, and
   the retained `qualification.json` record. Require successful Compose checks
   from that same run; a failed Compose attempt requires a new full
-  qualification run, never only a promotion rerun or an older candidate.
+  qualification run, even when the source SHA is unchanged; never only a
+  promotion rerun or an older candidate.
 - On a clean Linux host, retain the exact host identity, Docker/Compose
   versions, Compose files and overrides, source SHA, digest, pull result, and
-  state/restore evidence. Verify the public tag, provenance, and SBOM resolve
-  to the same immutable digest before promotion.
+  state/restore evidence. Verify anonymous candidate-by-digest access,
+  provenance, and SBOM before promotion.
 - Check managed update and rollback, fresh-target restore, interruption and
   cancellation, disk-pressure diagnostics, and browser task readback. When
   tracked migration SQL changes, check the active-run migration case against

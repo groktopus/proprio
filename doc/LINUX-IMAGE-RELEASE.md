@@ -62,10 +62,11 @@ image itself remains available through the candidate digest/tag used by the
 release workflow.
 
 If any Compose qualification check fails, the candidate is not qualified. Start
-a new full candidate qualification run as a new attempt, recording its new
-source SHA, digest, run ID, and attempt. Never rerun only promotion, reuse an
-older qualification record, or substitute an older candidate for a failed
-Compose attempt.
+a new full candidate qualification run as a new attempt, recording that run's
+source SHA, digest, run ID, and attempt. The source SHA may be unchanged when
+the same source is qualified again. Never rerun only promotion, reuse an older
+qualification record, or substitute an older candidate for a failed Compose
+attempt.
 
 The first GHCR package may start private. After qualification, a package
 administrator sets its visibility to public in Package settings. If the
@@ -89,9 +90,9 @@ Before promotion:
    candidate qualification run. Record its exact source SHA, digest, run ID,
    and attempt from the retained `qualification.json` record.
 2. On a clean Linux amd64 host, anonymously pull the candidate by digest,
-   verify its public tag, provenance, and SPDX SBOM, and exercise the
-   advertised authenticated Compose topology with persisted state. Keep the
-   exact host, Compose version/configuration, source SHA, and digest evidence.
+   verify its provenance and SPDX SBOM, and exercise the advertised
+   authenticated Compose topology with persisted state. Keep the exact host,
+   Compose version/configuration, source SHA, and digest evidence.
 3. Qualify an upgrade from the previous known-good image, or rehearse the
    documented rollback/restore procedure using its retained digest,
    configuration, and backup. Record which path passed and the resulting
@@ -102,9 +103,8 @@ Before promotion:
    bootstrap check passes. Do not change private browser-claim behavior.
 5. Publish the matching GitHub source release `v0.0.x` at the exact qualified
    source SHA, then run `promote` with the same source SHA, candidate digest,
-   qualification run ID, and attempt. Verify that the public version tag,
-   provenance, and SBOM all resolve to that same digest; promotion must not
-   rebuild or substitute an image.
+   qualification run ID, and attempt. Promotion must not rebuild or substitute
+   an image.
 
 After promotion, on a clean Linux amd64 host verify the public version tag and
 include this pull-by-tag example, its immutable digest, compatible Compose
@@ -115,6 +115,9 @@ run, and upgrade or rollback evidence in the GitHub release notes:
 docker pull --platform linux/amd64 ghcr.io/groktopus/proprio:linux-0.0.x
 docker pull --platform linux/amd64 ghcr.io/groktopus/proprio@sha256:<qualified-digest>
 ```
+
+Verify that the public version tag, provenance, and SPDX SBOM all resolve to
+the same promoted digest.
 
 Leave the optional remote provider pack unadvertised until it passes separate
 qualification.
