@@ -309,7 +309,7 @@ describe("agent test-environment route", () => {
     const previous = getServerAdapter("proprio_runner");
     const probe = vi.fn(async () => ({ adapterType: "proprio_runner", status: "warn" as const, testedAt: new Date().toISOString(),
       checks: [{ code: "cursor_cloud_account_ready", level: "info" as const, message: "Synthetic account probe; no prompt." }] }));
-    registerServerAdapter({ ...externalAdapter, type: "proprio_runner", testEnvironment: probe });
+    registerServerAdapter({ ...externalAdapter, type: "proprio_runner", environmentTestCapabilities: { localHostProcess: true, remote: true, providerApi: true }, testEnvironment: probe });
     try {
       const id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
       const adapterConfig = { provider: "cursor_cloud", model: "caller-model", repoUrl: "https://github.com/example/qualification", env: { CURSOR_API_KEY: "synthetic" } };
@@ -1079,6 +1079,126 @@ describe("agent test-environment route", () => {
       expect(mockEnvironmentRuntime.acquireRunLease).not.toHaveBeenCalled();
       expect(mockResolveEnvironmentExecutionTarget).not.toHaveBeenCalled();
     } finally {
+      platform.mockRestore();
+    }
+  });
+
+  it("denies an agent's local Proprio Runner ACP probe despite the adapter's remote and provider capabilities", async () => {
+    const platform = stubLinuxPlatform();
+    const { registerServerAdapter, getServerAdapter, unregisterServerAdapter } = await import("../adapters/index.js");
+    const previous = getServerAdapter("proprio_runner");
+    unregisterServerAdapter("proprio_runner");
+    const acpxProbe = vi.fn(async () => ({
+      adapterType: "proprio_runner" as const,
+      status: "pass" as const,
+      checks: [],
+      testedAt: new Date(0).toISOString(),
+    }));
+    registerServerAdapter({ ...externalAdapter, type: "proprio_runner", testEnvironment: acpxProbe });
+
+    try {
+      const app = await createApp({
+        type: "agent",
+        agentId: "agent-actor",
+        companyId: "company-1",
+        source: "agent_jwt",
+        onBehalfOfUserId: "local-board",
+        onBehalfOfMemberships: [{ companyId: "company-1", membershipRole: "owner", status: "active" }],
+      });
+      const response = await request(app)
+        .post("/api/companies/company-1/adapters/proprio_runner/test-environment")
+        .send({ adapterConfig: { provider: "acpx", acpxAgent: "claude", model: "claude-opus-5-5" } });
+
+      expect(response.status).toBe(403);
+      expect(response.body.error).toContain("Board access required");
+      expect(acpxProbe).not.toHaveBeenCalled();
+      expect(mockSecretService.resolveAdapterConfigForRuntime).not.toHaveBeenCalled();
+    } finally {
+      unregisterServerAdapter("proprio_runner");
+      if (previous) registerServerAdapter(previous);
+      platform.mockRestore();
+    }
+  });
+
+  it("allows an agent's proven remote Proprio Runner ACP probe on non-Linux", async () => {
+    const platform = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    const { registerServerAdapter, getServerAdapter, unregisterServerAdapter } = await import("../adapters/index.js");
+    const previous = getServerAdapter("proprio_runner");
+    unregisterServerAdapter("proprio_runner");
+    const acpxProbe = vi.fn(async () => ({
+      adapterType: "proprio_runner" as const,
+      status: "pass" as const,
+      checks: [],
+      testedAt: new Date(0).toISOString(),
+    }));
+    registerServerAdapter({ ...externalAdapter, type: "proprio_runner", testEnvironment: acpxProbe });
+    const target = {
+      kind: "remote",
+      transport: "sandbox",
+      remoteCwd: "/home/user/proprio-workspace",
+      runner: { execute: vi.fn() },
+    } as const;
+    mockResolveEnvironmentExecutionTarget.mockResolvedValue(target);
+
+    try {
+      const app = await createApp({
+        type: "agent",
+        agentId: "agent-actor",
+        companyId: "company-1",
+        source: "agent_jwt",
+        onBehalfOfUserId: "local-board",
+        onBehalfOfMemberships: [{ companyId: "company-1", membershipRole: "owner", status: "active" }],
+      });
+      const response = await request(app)
+        .post("/api/companies/company-1/adapters/proprio_runner/test-environment")
+        .send({ environmentId: "11111111-1111-4111-8111-111111111111", adapterConfig: { provider: "acpx", acpxAgent: "claude", model: "claude-opus-5-5" } });
+
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(acpxProbe).toHaveBeenCalledWith(expect.objectContaining({ executionTarget: target }));
+    } finally {
+      unregisterServerAdapter("proprio_runner");
+      if (previous) registerServerAdapter(previous);
+      platform.mockRestore();
+    }
+  });
+
+  it("allows an agent's proven Proprio Runner provider API probe on non-Linux", async () => {
+    const platform = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    const { registerServerAdapter, getServerAdapter, unregisterServerAdapter } = await import("../adapters/index.js");
+    const previous = getServerAdapter("proprio_runner");
+    unregisterServerAdapter("proprio_runner");
+    const providerProbe = vi.fn(async () => ({
+      adapterType: "proprio_runner" as const,
+      status: "warn" as const,
+      checks: [],
+      testedAt: new Date(0).toISOString(),
+    }));
+    registerServerAdapter({ ...externalAdapter, type: "proprio_runner", environmentTestCapabilities: { localHostProcess: true, remote: true, providerApi: true }, testEnvironment: providerProbe });
+    mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableManagedSandboxOnly: false, enableNativeRunner: true });
+
+    try {
+      const app = await createApp({
+        type: "agent",
+        agentId: "agent-actor",
+        companyId: "company-1",
+        source: "agent_jwt",
+        onBehalfOfUserId: "local-board",
+        onBehalfOfMemberships: [{ companyId: "company-1", membershipRole: "owner", status: "active" }],
+      });
+      const response = await request(app)
+        .post("/api/companies/company-1/adapters/proprio_runner/test-environment")
+        .send({ adapterConfig: {
+          provider: "cursor_cloud",
+          model: "caller-model",
+          repoUrl: "https://github.com/example/qualification",
+          env: { CURSOR_API_KEY: "synthetic" },
+        } });
+
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(providerProbe).toHaveBeenCalledWith(expect.objectContaining({ executionTarget: null }));
+    } finally {
+      unregisterServerAdapter("proprio_runner");
+      if (previous) registerServerAdapter(previous);
       platform.mockRestore();
     }
   });

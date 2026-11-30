@@ -1524,19 +1524,49 @@ export function agentRoutes(
    * placements do not launch a host process, and a selected non-local
    * environment owns its own execution boundary, so those paths stay usable.
    */
+  type AdapterProbeExecutionPath = "local_host_process" | "remote" | "provider_api";
+
+  function adapterProbeExecutionPath(
+    adapterType: string,
+    adapterConfig: Record<string, unknown>,
+    companyId: string,
+    executionTarget: AdapterExecutionTarget | null,
+    capabilities: ServerAdapterModule["environmentTestCapabilities"],
+  ): AdapterProbeExecutionPath {
+    if (executionTarget?.kind === "remote") return "remote";
+    if (adapterType === "proprio_runner") {
+      try {
+        const profile = resolveProprioRunnerProviderProfile(adapterConfig, { companyId });
+        if (["cursor_cloud", "muse", "grok_bot", "openai_dot", "claude_managed", "aws_agentcore"].includes(profile.provider)) {
+          return "provider_api";
+        }
+      } catch {
+        // Invalid provider configuration fails closed as a local process path.
+      }
+    }
+    return capabilities?.providerApi === true ? "provider_api" : "local_host_process";
+  }
+
   function assertAdapterProbeExecutionAuthorized(
     req: Request,
+    adapterType: string,
+    adapterConfig: Record<string, unknown>,
+    companyId: string,
     executionTarget: AdapterExecutionTarget | null,
     adapter: Pick<ServerAdapterModule, "environmentTestCapabilities">,
   ) {
     const capabilities = adapter.environmentTestCapabilities;
-    if (executionTarget?.kind === "remote") {
+    const path = adapterProbeExecutionPath(adapterType, adapterConfig, companyId, executionTarget, capabilities);
+    if (path === "remote") {
       // A remote-shaped target is not proof that this adapter's test honors
       // it. Only the adapter's explicit capability can authorize this path.
       if (capabilities?.remote === true) return;
       throw boardAccessRequired(req);
     }
-    if (capabilities?.providerApi === true) return;
+    if (path === "provider_api") {
+      if (capabilities?.providerApi === true) return;
+      throw boardAccessRequired(req);
+    }
     // Any remaining path would launch on the Proprio control-plane host. Keep
     // that path Linux-only and require the adapter to declare it explicitly;
     // agent keys still are not host-process authority even when both checks
@@ -3574,7 +3604,7 @@ export function agentRoutes(
           res.json({ adapterType: type, status, testedAt: new Date().toISOString(), checks });
           return;
         }
-        assertAdapterProbeExecutionAuthorized(req, executionTarget, adapter);
+        assertAdapterProbeExecutionAuthorized(req, type, adapterConfigForTest, companyId, executionTarget, adapter);
         const normalizedAdapterConfig = await secretsSvc.normalizeAdapterConfigForPersistence(
           companyId,
           adapterConfigForTest,
