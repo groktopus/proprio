@@ -1027,7 +1027,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         throw new Error("native_runtime_mode_conflict");
       }
       const lockedProfile = parseObject(lockedRun.runnerProfileJson);
-      const admissionReusedAtLock = lockedProfile.nativeExecutionInput !== undefined;
+      const admissionReusedAtLock = lockedProfile.nativeExecutionInput != null;
       const committedNativeExecutionInput = admissionReusedAtLock
         ? lockedProfile.nativeExecutionInput
         : nativeExecution;

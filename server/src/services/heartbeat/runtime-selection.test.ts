@@ -1119,7 +1119,7 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
       target: null, workspaceId: null,
     });
     direct.workspace.executionTarget = { kind: "remote", transport: "sandbox", remoteCwd: "/workspace", runner: { execute } } as never;
-    await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeModelFallback: {
+    await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: null, nativeModelFallback: {
       requestedModel: "gpt-6.1-sol", effectiveModel: "gpt-6-sol", codexCliVersion: "0.157.0",
     } } }).where(eq(heartbeatRuns.id, directRun.id));
     const directAdmission = await selectHeartbeatRuntime(db, direct);
