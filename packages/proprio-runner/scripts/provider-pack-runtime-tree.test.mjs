@@ -8,6 +8,7 @@ import {
   removeControllerArtifactsFromProviderPack,
   removeForeignLibcPackagesFromProviderPack,
   removePnpmStoreEntries,
+  removeWorkspaceSelfLink,
   sha256Tree,
 } from "./provider-pack-runtime-tree.mjs";
 
@@ -113,6 +114,24 @@ test("removes packages built only for another libc and every link into them", ()
     // The emptied top-level scope goes too; the shared hoisted scope keeps its glibc link.
     assert.equal(existsSync(join(pack, "node_modules", "@scope")), false);
     assert.deepEqual(readdirSync(join(pack, "node_modules", ".pnpm", "node_modules", "@scope")), ["native-linux-x64"]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("removes the scoped workspace self-link without touching its target", () => {
+  const root = mkdtempSync(join(tmpdir(), "provider-pack-self-link-"));
+  try {
+    const pack = join(root, "pack");
+    const target = join(root, "workspace-target");
+    mkdirSync(target, { recursive: true });
+    writeFileSync(join(target, "package.json"), JSON.stringify({ name: "@groktopus/proprio-runner" }));
+    const linkPath = join(pack, "node_modules", ".pnpm", "node_modules", "@groktopus", "proprio-runner");
+    mkdirSync(dirname(linkPath), { recursive: true });
+    symlinkSync(target, linkPath, "dir");
+
+    removeWorkspaceSelfLink(pack, "@groktopus/proprio-runner");
+
+    assert.equal(lstatExists(linkPath), false);
+    assert.equal(readFileSync(join(target, "package.json"), "utf8"), JSON.stringify({ name: "@groktopus/proprio-runner" }));
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
