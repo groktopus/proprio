@@ -23,11 +23,11 @@ const COMMENT_SIGNATURE = '— commitperclip';
 
 function buildComment(author, failures, informational) {
   if (failures.length === 0 && informational.length === 0) {
-    return `✅ All checks passing — ready for Greptile review and maintainer approval.\n\n${COMMENT_SIGNATURE}`;
+    return `✅ Required quality checks are passing. Protected-branch and merge-queue gates still apply before merge. Automated review, including Greptile, is optional. Codex-authored PRs from the sole maintainer account do not need separate maintainer approval.\n\n${COMMENT_SIGNATURE}`;
   }
 
   const lines = [
-    `Hey @${author}! Before this PR can be reviewed, a few things need attention:\n`,
+    `Hey @${author}! Before this PR can proceed, a few required checks need attention:\n`,
   ];
 
   if (failures.length > 0) {
