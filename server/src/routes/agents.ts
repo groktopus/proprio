@@ -652,7 +652,7 @@ export function agentRoutes(
   function adapterTestRateLimitKey(req: Request, companyId: string): string {
     if (req.actor.type === "board" && req.actor.userId) return `user:${companyId}:${req.actor.userId}`;
     if (req.actor.type === "agent" && req.actor.agentId) return `agent:${companyId}:${req.actor.agentId}`;
-    return `ip:${companyId}:${ipKeyGenerator(req.ip ?? req.socket.remoteAddress ?? "0.0.0.0")}`;
+    return `ip:${companyId}:${ipKeyGenerator(req.socket.remoteAddress ?? "0.0.0.0")}`;
   }
 
   // This route can allocate a remote computer or make a provider request. Use
@@ -3554,7 +3554,9 @@ export function agentRoutes(
           const status: AdapterEnvironmentTestResult["status"] = checks.some(check => check.level === "error")
             ? "fail"
             : checks.some(check => check.level === "warn") ? "warn" : "fail";
-          if (status === "fail") releaseStatus = "failed";
+          // No probe ran: never report a successfully released lease, even if
+          // the diagnostic itself is only a warning.
+          releaseStatus = "failed";
           res.json({ adapterType: type, status, testedAt: new Date().toISOString(), checks });
           return;
         }

@@ -223,6 +223,10 @@ async function createApp(actor: Record<string, unknown> = {}) {
   return app;
 }
 
+function stubLinuxPlatform() {
+  return vi.spyOn(process, "platform", "get").mockReturnValue("linux");
+}
+
 async function unregisterTestAdapter(type: string) {
   const { unregisterServerAdapter } = await import("../adapters/index.js");
   unregisterServerAdapter(type);
@@ -907,6 +911,7 @@ describe("agent test-environment route", () => {
     const { registerServerAdapter, getServerAdapter, unregisterServerAdapter } = await import("../adapters/index.js");
     const previous = getServerAdapter("codex_local");
     unregisterServerAdapter("codex_local");
+    const platform = stubLinuxPlatform();
     const codexProbe = vi.fn(async (_context: AdapterEnvironmentTestContext) => ({
       adapterType: "codex_local" as const,
       status: "pass" as const,
@@ -945,6 +950,7 @@ describe("agent test-environment route", () => {
       expect(mockEnvironmentRuntime.acquireRunLease).toHaveBeenCalledOnce();
       expect(mockSecretService.resolveAdapterConfigForRuntime).toHaveBeenCalledOnce();
     } finally {
+      platform.mockRestore();
       unregisterServerAdapter("codex_local");
       if (previous) registerServerAdapter(previous);
     }
@@ -1094,6 +1100,9 @@ describe("agent test-environment route", () => {
     expect(testEnvironmentSpy).not.toHaveBeenCalled();
     expect(mockSecretService.normalizeAdapterConfigForPersistence).not.toHaveBeenCalled();
     expect(mockSecretService.resolveAdapterConfigForRuntime).not.toHaveBeenCalled();
+    // A warning diagnostic still means no probe ran, so the lease is released
+    // as failed rather than being reported as a successful test allocation.
+    expect(mockReleaseRunLease).toHaveBeenCalledOnce();
     expect(mockReleaseRunLease).toHaveBeenCalledWith(expect.objectContaining({ status: "failed" }));
   });
 
@@ -1960,6 +1969,7 @@ describe("agent test-environment route", () => {
 
   it("uses the socket IP fallback when no authenticated actor identity is available", async () => {
     const app = await createApp({ userId: undefined });
+    app.set("trust proxy", true);
     const path = "/api/companies/company-1/adapters/external_test/test-environment";
     const body = { adapterConfig: {} };
 
@@ -1973,32 +1983,37 @@ describe("agent test-environment route", () => {
   }, 20_000);
 
   it("keys agent callers by their authenticated agent identity", async () => {
-    mockAgentService.getById.mockImplementation(async (id: string) => ({ id, companyId: "company-1" }));
-    mockResolveEnvironmentExecutionTarget.mockResolvedValue({
-      kind: "remote",
-      transport: "sandbox",
-      remoteCwd: "/workspace",
-      runner: { execute: vi.fn() },
-    });
-    const actor = {
-      type: "agent",
-      agentId: "actor-agent-1",
-      companyId: "company-1",
-      source: "agent_jwt",
-      onBehalfOfUserId: "local-board",
-      onBehalfOfMemberships: [{ companyId: "company-1", membershipRole: "owner", status: "active" }],
-    };
-    const app = await createApp(actor);
-    const path = "/api/companies/company-1/adapters/external_test/test-environment";
-    const body = { adapterConfig: {}, environmentId: "11111111-1111-4111-8111-111111111111" };
+    const platform = stubLinuxPlatform();
+    try {
+      mockAgentService.getById.mockImplementation(async (id: string) => ({ id, companyId: "company-1" }));
+      mockResolveEnvironmentExecutionTarget.mockResolvedValue({
+        kind: "remote",
+        transport: "sandbox",
+        remoteCwd: "/workspace",
+        runner: { execute: vi.fn() },
+      });
+      const actor = {
+        type: "agent",
+        agentId: "actor-agent-1",
+        companyId: "company-1",
+        source: "agent_jwt",
+        onBehalfOfUserId: "local-board",
+        onBehalfOfMemberships: [{ companyId: "company-1", membershipRole: "owner", status: "active" }],
+      };
+      const app = await createApp(actor);
+      const path = "/api/companies/company-1/adapters/external_test/test-environment";
+      const body = { adapterConfig: {}, environmentId: "11111111-1111-4111-8111-111111111111" };
 
-    for (let attempt = 0; attempt < 10; attempt += 1) {
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        await request(app).post(path).send(body).expect(200);
+      }
+      await request(app).post(path).send(body).expect(429);
+
+      actor.agentId = "actor-agent-2";
       await request(app).post(path).send(body).expect(200);
+    } finally {
+      platform.mockRestore();
     }
-    await request(app).post(path).send(body).expect(429);
-
-    actor.agentId = "actor-agent-2";
-    await request(app).post(path).send(body).expect(200);
   }, 20_000);
 });
 
