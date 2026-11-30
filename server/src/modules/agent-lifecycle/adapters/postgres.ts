@@ -119,6 +119,19 @@ async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: Lifec
     agent.lifecycleRequiredPluginIds.some(id => !agent.lifecycleOperation!.completedPluginIds.includes(id)))) return null;
   if (command === "retry") {
     transition(agent.lifecycleState, command);
+    if (agent.lifecycleState === "ready") {
+      await effects.notifyWork(tx);
+      if (agent.status !== "paused") await effects.beforeStatusChange(tx, agent.companyId, agent.id, agent.status, "paused");
+      const [updated] = await tx.update(agents).set({
+        lifecycleState: "verifying", status: "paused", lifecycleVersion: agent.lifecycleVersion + 1,
+        lifecycleError: null, harnessVerifiedDigest: null, harnessVerifiedAt: null,
+        lifecycleOperation: { responsibleUserId: agent.lifecycleOperation?.responsibleUserId,
+          id: randomUUID(), hostComplete: false, completedPluginIds: [], attempts: 0, resumeState: "ready" },
+        pausedAt: new Date(), updatedAt: new Date(),
+      }).where(eq(agents.id, agent.id)).returning();
+      if (updated && agent.status !== "paused") await effects.recordStatus(tx, agent.companyId, agent.id, agent.status, "paused");
+      return updated;
+    }
     if (agent.lifecycleOperation?.leaseUntil && Date.parse(agent.lifecycleOperation.leaseUntil) > Date.now()) {
       await effects.notifyWork(tx);
       const [requested] = await tx.update(agents).set({ lifecycleOperation:

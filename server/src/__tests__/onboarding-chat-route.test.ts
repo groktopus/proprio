@@ -3,13 +3,14 @@ import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, authUsers, companies, companyOnboardingSeeds, goals, heartbeatRuns, issues, projects } from "@groktopus/db";
+import { activityLog, agents, agentWakeupRequests, authUsers, companies, companyOnboardingSeeds, goals, heartbeatRuns, issues, projects } from "@groktopus/db";
 import { onboardingChatRoutes } from "../routes/onboarding-chat.js";
 import { issueService } from "../services/issues.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { documentService } from "../services/documents.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { ONBOARDING_CHAT_GREETING_REASON } from "../services/onboarding-chat-prompt.js";
+import { lockAgentOnboardingReadiness } from "../lib/agent-onboarding-readiness-lock.js";
 import { prepareConversationTurn, settleConversationTurn } from "../services/agent-conversations.js";
 import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
 import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
@@ -21,7 +22,8 @@ describeEmbeddedPostgres("onboarding chat", () => {
     const owner = await seedCompanyWithBoardAccess(ctx.db, "New company");
     await ctx.db.insert(authUsers).values({ id: owner.userId, name: "Owner", email: `${owner.userId}@example.test`,
       createdAt: new Date(), updatedAt: new Date() });
-    const [agent] = await ctx.db.insert(agents).values({ companyId: owner.companyId, name: "Ada", role: "ceo", status: "idle", adapterType: "process" }).returning();
+    const [agent] = await ctx.db.insert(agents).values({ companyId: owner.companyId, name: "Ada", role: "ceo", status: "idle", adapterType: "process",
+      harnessVerifiedDigest: "fixture-harness-proof" }).returning();
     const wakeup = vi.fn(async (_agentId, options) => {
       await ctx.db.insert(agentWakeupRequests).values({ companyId: owner.companyId, agentId: agent.id,
         source: options.source, reason: options.reason, status: "pending", idempotencyKey: options.idempotencyKey });
@@ -39,7 +41,8 @@ describeEmbeddedPostgres("onboarding chat", () => {
       expect(response.status).toBe(200);
       expect(response.body).toMatchObject({ identifier: null, issueNumber: null });
     }
-    const [colleague] = await ctx.db.insert(agents).values({ companyId, name: "Grace", role: "engineer", status: "idle", adapterType: "process" }).returning();
+    const [colleague] = await ctx.db.insert(agents).values({ companyId, name: "Grace", role: "engineer", status: "idle", adapterType: "process",
+      harnessVerifiedDigest: "fixture-harness-proof" }).returning();
     const secondChat = await request(app).post(`/api/companies/${companyId}/chats/${colleague.id}/onboarding`);
     expect(secondChat.status).toBe(200);
     expect(secondChat.body).toMatchObject({ identifier: null, issueNumber: null });
@@ -72,6 +75,48 @@ describeEmbeddedPostgres("onboarding chat", () => {
       reason: ONBOARDING_CHAT_GREETING_REASON, requestedByActorId: userId, manualUserWake: true,
       contextSnapshot: expect.objectContaining({ issueId: first.body.id }),
     }));
+  });
+
+  it.each([
+    { name: "lifecycle verification", patch: { lifecycleState: "verifying" as const, status: "paused" as const }, reason: "lifecycle_in_progress" },
+    { name: "a held agent", patch: { lifecycleHolds: ["manual"] }, reason: "lifecycle_held" },
+    { name: "an unverified agent", patch: { harnessVerifiedDigest: null }, reason: "harness_unverified" },
+    { name: "a paused agent", patch: { status: "paused" as const }, reason: "agent_not_invokable" },
+  ])("denies onboarding for $name without creating durable work", async ({ patch, reason }) => {
+    const { companyId, app, path, wakeup } = await setup();
+    await ctx.db.update(agents).set(patch).where(eq(agents.companyId, companyId));
+    const response = await request(app).post(path);
+    expect(response.status).toBe(409);
+    expect(response.body).toMatchObject({ code: "onboarding_agent_not_ready", details: { code: "onboarding_agent_not_ready", reason } });
+    expect(JSON.stringify(response.body)).not.toMatch(/provider|credential|config/i);
+    expect(await ctx.db.select().from(issues).where(eq(issues.companyId, companyId))).toHaveLength(0);
+    expect(await ctx.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId))).toHaveLength(0);
+    expect(await ctx.db.select().from(activityLog).where(eq(activityLog.companyId, companyId))).toHaveLength(0);
+    expect(wakeup).not.toHaveBeenCalled();
+  });
+
+  it("serializes greeting admission with a competing proof invalidation", async () => {
+    const { agent, app, path, wakeup } = await setup();
+    await request(app).post(path).expect(200);
+    let release!: () => void;
+    let acquired!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const lockAcquired = new Promise<void>(resolve => { acquired = resolve; });
+    const competingUpdate = ctx.db.transaction(async tx => {
+      await lockAgentOnboardingReadiness(tx, agent.id);
+      acquired();
+      await held;
+      await tx.update(agents).set({ harnessVerifiedDigest: null, harnessVerifiedAt: null }).where(eq(agents.id, agent.id));
+    });
+    await lockAcquired;
+    const greeting = request(app).post(`${path}/greeting`);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(wakeup).not.toHaveBeenCalled();
+    release();
+    await competingUpdate;
+    expect((await greeting).status).toBe(409);
+    expect(wakeup).not.toHaveBeenCalled();
+    expect(await ctx.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agent.id))).toHaveLength(0);
   });
 
   it("respects company access, keeps another person's chat private, and skips a welcome after a user reply", async () => {

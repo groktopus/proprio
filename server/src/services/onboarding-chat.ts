@@ -1,15 +1,50 @@
 import { and, eq, isNull, ne, sql } from "drizzle-orm";
-import { agentWakeupRequests, companies, companyOnboardingSeeds, goals, heartbeatRuns, issueComments, withDedicatedDbConnection, type Db } from "@groktopus/db";
+import { agentWakeupRequests, agents, companies, companyOnboardingSeeds, goals, heartbeatRuns, issueComments, withDedicatedDbConnection, type Db } from "@groktopus/db";
 import { ONBOARDING_CHAT_ORIGIN_KIND } from "@groktopus/shared";
+import { conflict } from "../errors.js";
+import { evaluateAgentInvokabilityFromDb } from "./agent-invokability.js";
 import { issueService } from "./issues.js";
 import { logActivity } from "./activity-log.js";
+import { lockAgentOnboardingReadiness } from "../lib/agent-onboarding-readiness-lock.js";
 import type { heartbeatService } from "./heartbeat.js";
 import { ONBOARDING_CHAT_GREETING_REASON } from "./onboarding-chat-prompt.js";
+
+const ONBOARDING_READINESS_ERROR = "The agent is not ready for onboarding chat. Retry after setup or verification completes.";
+
+function onboardingReadinessConflict(reason: string, retryable = true): never {
+  throw conflict(ONBOARDING_READINESS_ERROR, {
+    code: "onboarding_agent_not_ready",
+    reason,
+    retryable,
+    recovery: "retry_agent_lifecycle",
+  });
+}
+
+/** The onboarding boundary admits only agents whose saved harness proof still applies. */
+export async function assertOnboardingAgentReady(db: Db, input: { companyId: string; agentId: string }) {
+  const [agent] = await db.select().from(agents).where(and(
+    eq(agents.id, input.agentId),
+    eq(agents.companyId, input.companyId),
+  )).limit(1);
+  if (!agent) onboardingReadinessConflict("agent_unavailable", false);
+
+  if (agent.lifecycleState !== "ready") {
+    const failed = Boolean(agent.lifecycleError) || agent.lifecycleOperation?.retryRequired === true;
+    onboardingReadinessConflict(failed ? "lifecycle_failed" : "lifecycle_in_progress");
+  }
+  if (agent.lifecycleHolds.length > 0) onboardingReadinessConflict("lifecycle_held");
+
+  const invokability = await evaluateAgentInvokabilityFromDb(db, agent);
+  if (!invokability.invokable) onboardingReadinessConflict("agent_not_invokable");
+  if (!agent.harnessVerifiedDigest) onboardingReadinessConflict("harness_unverified");
+  return agent;
+}
 
 /** Called by Finish, before navigation. Opening a conversation never starts work. */
 export async function ensureOnboardingChat(db: Db, input: {
   companyId: string; agentId: string; agentName: string; userId: string;
 }) {
+  await assertOnboardingAgentReady(db, input);
   const svc = issueService(db);
   const existing = await svc.getConversation(input.companyId, input.agentId, input.userId);
   if (existing) return existing;
@@ -48,9 +83,13 @@ export async function startOnboardingGreeting(db: Db, issue: Parameters<typeof o
 }, userId: string, wakeup: ReturnType<typeof heartbeatService>["wakeup"]) {
   return withDedicatedDbConnection(db, lockDb => lockDb.transaction(async lock => {
     await lock.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`onboarding-greeting:${issue.id}`}, 0))`);
-    if (!issue.conversationAgentId || !(await onboardingGreetingNeeded(db, issue))) return false;
+    if (!issue.conversationAgentId || !(await onboardingGreetingNeeded(lock, issue))) return false;
+    await lockAgentOnboardingReadiness(lock, issue.conversationAgentId);
+    // Re-read the authoritative agent state under the greeting lock immediately
+    // before wake admission. The opening check is only an early UX guard.
+    await assertOnboardingAgentReady(lock, { companyId: issue.companyId, agentId: issue.conversationAgentId });
     const key = `onboarding-chat-greeting:${issue.id}`;
-    const [receipt] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+    const [receipt] = await lock.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
       .leftJoin(heartbeatRuns, eq(heartbeatRuns.id, agentWakeupRequests.runId))
       .where(and(eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.agentId, issue.conversationAgentId),
         eq(agentWakeupRequests.idempotencyKey, key), ne(agentWakeupRequests.status, "skipped"), ne(agentWakeupRequests.status, "failed"),
@@ -64,7 +103,7 @@ export async function startOnboardingGreeting(db: Db, issue: Parameters<typeof o
       contextSnapshot: { issueId: issue.id, taskId: issue.id, wakeReason: ONBOARDING_CHAT_GREETING_REASON },
     });
     if (!run) throw new Error("The welcome could not start. Please try again.");
-    await logActivity(db, { companyId: issue.companyId, actorType: "user", actorId: userId,
+    await logActivity(lock, { companyId: issue.companyId, actorType: "user", actorId: userId,
       action: "issue.onboarding_welcome_started", entityType: "issue", entityId: issue.id,
       details: { agentId: issue.conversationAgentId, runId: run.id } });
     return true;

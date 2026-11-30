@@ -1037,7 +1037,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect((await lifecycle.get(agent.id))!.lifecycleVersion).toBeGreaterThan(claimed.lifecycleVersion);
   });
 
-  it("invalidates only changed execution configuration during setup", async () => {
+  it("invalidates changed execution configuration and re-runs verification for ready agents", async () => {
     const lifecycle = createAgentLifecycle(db);
     const agent = await hire();
     const before = await current(agent.id);
@@ -1050,8 +1050,16 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await work.process(agent.id);
     const ready = await current(agent.id);
     expect(ready.lifecycleState).toBe("ready");
+    await db.update(agents).set({ harnessVerifiedDigest: "verified-before-change", harnessVerifiedAt: new Date() }).where(eq(agents.id, agent.id));
     await lifecycle.updateConfiguration(agent.id, { adapterConfig: { command: "echo" } });
-    expect(await current(agent.id)).toMatchObject({ lifecycleState: "ready", lifecycleVersion: ready.lifecycleVersion });
+    expect(await current(agent.id)).toMatchObject({ lifecycleState: "verifying", status: "paused", lifecycleVersion: ready.lifecycleVersion + 1,
+      harnessVerifiedDigest: null, harnessVerifiedAt: null });
+    await work.process(agent.id);
+    expect(await current(agent.id)).toMatchObject({ lifecycleState: "ready", status: "idle" });
+    await lifecycle.retry(agent.id);
+    expect(await current(agent.id)).toMatchObject({ lifecycleState: "verifying", status: "paused", harnessVerifiedDigest: null });
+    await work.process(agent.id);
+    expect(await current(agent.id)).toMatchObject({ lifecycleState: "ready", status: "idle" });
   });
 
   it("rejects identity, accounting, and unknown fields through every configuration entry point", async () => {
