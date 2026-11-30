@@ -135,6 +135,22 @@ test("removes the scoped workspace self-link without touching its target", () =>
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test("rejects traversal package names without touching sibling paths", () => {
+  const root = mkdtempSync(join(tmpdir(), "provider-pack-self-link-invalid-"));
+  try {
+    const pack = join(root, "pack");
+    const sibling = join(pack, "node_modules", ".pnpm", "node_modules", "sibling");
+    mkdirSync(sibling, { recursive: true });
+    writeFileSync(join(sibling, "sentinel"), "keep\n");
+
+    for (const packageName of ["@groktopus/.", "@groktopus/.."]) {
+      assert.throws(() => removeWorkspaceSelfLink(pack, packageName), /Invalid workspace package name/);
+    }
+
+    assert.equal(readFileSync(join(sibling, "sentinel"), "utf8"), "keep\n");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("keeps every package when the pack has no libc or the libc matches", () => {
   const root = mkdtempSync(join(tmpdir(), "provider-pack-libc-noop-"));
   try {
