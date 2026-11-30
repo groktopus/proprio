@@ -1128,6 +1128,44 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     expect(directRunAfterAdmission.runnerProfileJson?.nativeModelFallback).toBeNull();
   });
 
+  it("keeps a competing selector's stale profile snapshot from replacing the locked fallback record", async () => {
+    const { input, run, agent } = await fixture();
+    const nativeSessionId = randomUUID();
+    await db.update(heartbeatRuns).set({ nativeSessionId }).where(eq(heartbeatRuns.id, run.id));
+    input.run = await read(run.id);
+    await db.update(agents).set({ adapterConfig: { provider: "codex", model: "gpt-6.1-sol" } })
+      .where(eq(agents.id, agent.id));
+    input.agent = (await db.select().from(agents).where(eq(agents.id, agent.id)))[0]!;
+    const execute = vi.fn(async ({ command }: { command: string }) => command === "sh"
+      ? { exitCode: 0, stdout: "/opt/proprio-runner/bin/codex\n", stderr: "", timedOut: false }
+      : { exitCode: 0, stdout: "codex-cli 0.157.0\n", stderr: "", timedOut: false });
+    input.workspace.executionTarget = { kind: "remote", transport: "sandbox", remoteCwd: "/workspace", runner: { execute } } as never;
+    const winningSelection = await selectHeartbeatRuntime(db, input);
+    expect(winningSelection).toMatchObject({ selected: true, nativeExecution: { provider: { kind: "codex", model: "gpt-6-sol" } } });
+    if (!winningSelection.selected || !winningSelection.nativeExecution) throw new Error("Expected native selection");
+    const admitted = await read(run.id);
+    const staleSelectorInput = {
+      ...input,
+      run: admitted,
+      session: {
+        ...input.session,
+        persistedNativeExecutionInput: winningSelection.nativeExecution,
+        persistedRunnerProfile: {
+          ...admitted.runnerProfileJson,
+          nativeModelFallback: { requestedModel: "gpt-6.1-sol", effectiveModel: "gpt-6-sol", codexCliVersion: "0.158.0" },
+        },
+      },
+    };
+    const competingSelection = await selectHeartbeatRuntime(db, staleSelectorInput);
+    expect(competingSelection).toMatchObject({ selected: true, nativeExecution: { provider: { kind: "codex", model: "gpt-6-sol" } } });
+
+    const persisted = await read(run.id);
+    expect(persisted.runnerProfileJson?.nativeExecutionInput).toMatchObject({ provider: { kind: "codex", model: "gpt-6-sol" } });
+    expect(persisted.runnerProfileJson?.nativeModelFallback).toEqual({
+      requestedModel: "gpt-6.1-sol", effectiveModel: "gpt-6-sol", codexCliVersion: "0.157.0",
+    });
+  });
+
   it("preserves only server-owned admission and dispatch evidence when recording legacy selection", async () => {
     const { input, run } = await fixture("process");
     const admission = { version: 1, kind: "fixture" }, dispatch = { entered: true };
