@@ -35,14 +35,17 @@ export async function projectCompanyHolds(db: Db, effects: LifecycleEffects, com
     if (!company) return 0;
     // Company is locked by the accounting boundary; select only stale projections.
     const lockedIds: string[] = [];
+    const maxCandidatesExamined = 1_000;
+    let candidatesExamined = 0;
     let afterId: string | undefined;
-    while (lockedIds.length < 100) {
+    while (lockedIds.length < 100 && candidatesExamined < maxCandidatesExamined) {
       const candidates = await tx.select({ id: agents.id }).from(agents).where(and(
         eq(agents.companyId, candidate.companyId),
         companyHoldMismatch(sql`${company.status}::text`),
         afterId ? gt(agents.id, afterId) : undefined,
-      )).orderBy(asc(agents.id)).limit(100);
+      )).orderBy(asc(agents.id)).limit(Math.min(100, maxCandidatesExamined - candidatesExamined));
       if (!candidates.length) break;
+      candidatesExamined += candidates.length;
       afterId = candidates[candidates.length - 1]!.id;
       for (const row of candidates) {
         if (await lockAgentOnboardingReadiness(tx, row.id, { skipLocked: true })) lockedIds.push(row.id);
