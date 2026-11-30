@@ -309,6 +309,8 @@ jobs:
           unzip -p "$evidence/qualification.zip" qualification.json > "$evidence/qualification.json"
           record_size="$(stat -c '%s' "$evidence/qualification.json")"
           [[ "$record_size" =~ ^[1-9][0-9]*$ && "$record_size" -le 4096 ]]
+          qualified_digest="$(jq -er '.digest' "$evidence/qualification.json")"
+          [[ "$qualified_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
 
           QUALIFICATION_RUN_ID="$QUALIFICATION_RUN_ID" \
           QUALIFICATION_ATTEMPT="$QUALIFICATION_ATTEMPT" \
@@ -326,4 +328,6 @@ jobs:
         run: |
           set -euo pipefail
           printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          scripts/ci/promote-linux-image.sh "$SOURCE_SHA" "$CANDIDATE_DIGEST" "$CANDIDATE_DIGEST" "$RELEASE_TAG" | tee -a "$GITHUB_STEP_SUMMARY"
+          qualified_digest="$(jq -er '.digest' "$RUNNER_TEMP/linux-image-qualification/qualification.json")"
+          [[ "$qualified_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          scripts/ci/promote-linux-image.sh "$SOURCE_SHA" "$CANDIDATE_DIGEST" "$qualified_digest" "$RELEASE_TAG" | tee -a "$GITHUB_STEP_SUMMARY"

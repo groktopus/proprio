@@ -117,6 +117,11 @@ test("checks run metadata before requesting the qualification artifact", () => {
   assert.match(promotionStep, /qualification\.json/);
   assert.doesNotMatch(promotionStep, /linux-image-build-/);
   assert.doesNotMatch(promotionStep, /unzip -q .* -d/);
+  const promoteStep = source.match(/- name: Promote only the matching signed digest[\s\S]*?(?=\n      - name:|\n  [a-z_]+:|$)/)?.[0];
+  assert.ok(promoteStep, "promotion step exists");
+  assert.match(promoteStep, /qualified_digest=.*qualification\.json/);
+  assert.match(promoteStep, /promote-linux-image\.sh "\$SOURCE_SHA" "\$CANDIDATE_DIGEST" "\$qualified_digest"/);
+  assert.doesNotMatch(promoteStep, /promote-linux-image\.sh "\$SOURCE_SHA" "\$CANDIDATE_DIGEST" "\$CANDIDATE_DIGEST"/);
 });
 
 test("rejects malformed exact-candidate inputs", t => {
