@@ -568,6 +568,12 @@ admission and stops the sandbox before waiting for outstanding setup commands.
 The host requires a receipt for the exact company, run, and provider lease before
 abandoning the blocked setup RPC. Normal completion still drains work gracefully.
 
+The ACP execution signal also reaches SSH archive and workspace staging. A waiter
+for the staging lease can abort before it enters the stage. Cancellation discards
+partial remote state and private runtime directories, then waits for bounded SSH
+and tar child exit before it reports the stop. This applies to Proprio-managed
+staging only; it does not cancel arbitrary provider processes.
+
 Late setup responses cannot launch the agent. A cancelled sandbox cannot resume
 while its old provider requests are still settling; a retry receives an explicit
 error instead. If termination cannot be verified, the adapter keeps ownership
