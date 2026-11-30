@@ -113,17 +113,17 @@ export const QUALIFIED_ACPX_PROFILE_DATA = {
 
 export const CURSOR_DISTRIBUTION_PINS = {
   "darwin-arm64": {
-    "closureSha256": "257424bd48e35412091c6adfc61e4648e836757ec1d240d890bba81a24918c30",
+    "closureSha256": "09ee142455eda62c60796db29dfe9c179517268f3c82acf599b547c25354240a",
     "executable": "node",
     "entrypoint": "index.js"
   },
   "darwin-x64": {
-    "closureSha256": "6f28c799c5afdc64fbdff8a2157f565f17ae7615efe014ac389d63bf70cf2be2",
+    "closureSha256": "557925840019738d024582e6302dc57470a121cf420d3c66db198d13798856a5",
     "executable": "node",
     "entrypoint": "index.js"
   },
   "linux-x64": {
-    "closureSha256": "eadb8bb8ffb0450455b15b88c9b230307a9e149958a0c452d16dd157b4633d74",
+    "closureSha256": "bb8cb7dcbb1c9412023c3bb54b159570d979401c31cea59bdd79d2095087a221",
     "executable": "node",
     "entrypoint": "index.js"
   }
