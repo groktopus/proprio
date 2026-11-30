@@ -44,27 +44,32 @@ export async function assertOnboardingAgentReady(db: Db, input: { companyId: str
 export async function ensureOnboardingChat(db: Db, input: {
   companyId: string; agentId: string; agentName: string; userId: string;
 }) {
-  await assertOnboardingAgentReady(db, input);
-  const svc = issueService(db);
-  const existing = await svc.getConversation(input.companyId, input.agentId, input.userId);
-  if (existing) return existing;
-  const [company] = await db.select({ name: companies.name }).from(companies).where(eq(companies.id, input.companyId));
-  const [seed] = await db.select().from(companyOnboardingSeeds).where(eq(companyOnboardingSeeds.companyId, input.companyId));
-  const companyGoals = await db.select({ title: goals.title, description: goals.description }).from(goals)
-    .where(and(eq(goals.companyId, input.companyId), eq(goals.level, "company")));
-  const issue = await svc.create(input.companyId, {
-    title: `Chat with ${input.agentName}`,
-    description: JSON.stringify({ organization: company?.name, goals: companyGoals,
-      initialIdea: seed?.firstTaskTitle, initialDetails: seed?.firstTaskDetails }),
-    originKind: ONBOARDING_CHAT_ORIGIN_KIND,
-    conversationAgentId: input.agentId, conversationUserId: input.userId,
-    assigneeAgentId: input.agentId, createdByUserId: input.userId,
-    conversationState: "waiting", status: "in_review",
-  });
-  await logActivity(db, { companyId: input.companyId, actorType: "user", actorId: input.userId,
-    action: "issue.conversation_opened", entityType: "issue", entityId: issue.id,
-    details: { agentId: input.agentId, onboarding: true } });
-  return issue;
+  return withDedicatedDbConnection(db, lockDb => lockDb.transaction(async lock => {
+    // Hold the same admission lock through the check and conversation create;
+    // lifecycle invalidation cannot commit between those two operations.
+    await lockAgentOnboardingReadiness(lock, input.agentId);
+    await assertOnboardingAgentReady(lock, input);
+    const svc = issueService(db);
+    const existing = await issueService(lock).getConversation(input.companyId, input.agentId, input.userId);
+    if (existing) return existing;
+    const [company] = await lock.select({ name: companies.name }).from(companies).where(eq(companies.id, input.companyId));
+    const [seed] = await lock.select().from(companyOnboardingSeeds).where(eq(companyOnboardingSeeds.companyId, input.companyId));
+    const companyGoals = await lock.select({ title: goals.title, description: goals.description }).from(goals)
+      .where(and(eq(goals.companyId, input.companyId), eq(goals.level, "company")));
+    const issue = await svc.create(input.companyId, {
+      title: `Chat with ${input.agentName}`,
+      description: JSON.stringify({ organization: company?.name, goals: companyGoals,
+        initialIdea: seed?.firstTaskTitle, initialDetails: seed?.firstTaskDetails }),
+      originKind: ONBOARDING_CHAT_ORIGIN_KIND,
+      conversationAgentId: input.agentId, conversationUserId: input.userId,
+      assigneeAgentId: input.agentId, createdByUserId: input.userId,
+      conversationState: "waiting", status: "in_review",
+    }, lock);
+    await logActivity(lock, { companyId: input.companyId, actorType: "user", actorId: input.userId,
+      action: "issue.conversation_opened", entityType: "issue", entityId: issue.id,
+      details: { agentId: input.agentId, onboarding: true } });
+    return issue;
+  }));
 }
 
 /** A typed reply or /new supersedes a welcome that has not started yet. */

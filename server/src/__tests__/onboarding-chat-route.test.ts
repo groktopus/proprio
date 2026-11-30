@@ -95,6 +95,30 @@ describeEmbeddedPostgres("onboarding chat", () => {
     expect(wakeup).not.toHaveBeenCalled();
   });
 
+  it("serializes conversation creation with a competing proof invalidation", async () => {
+    const { agent, app, path, companyId, wakeup } = await setup();
+    let release!: () => void;
+    let acquired!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const lockAcquired = new Promise<void>(resolve => { acquired = resolve; });
+    const competingUpdate = ctx.db.transaction(async tx => {
+      await lockAgentOnboardingReadiness(tx, agent.id);
+      acquired();
+      await held;
+      await tx.update(agents).set({ harnessVerifiedDigest: null, harnessVerifiedAt: null }).where(eq(agents.id, agent.id));
+    });
+    await lockAcquired;
+    const opening = request(app).post(path);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(await ctx.db.select().from(issues).where(eq(issues.companyId, companyId))).toHaveLength(0);
+    release();
+    await competingUpdate;
+    expect((await opening).status).toBe(409);
+    expect(await ctx.db.select().from(issues).where(eq(issues.companyId, companyId))).toHaveLength(0);
+    expect(await ctx.db.select().from(activityLog).where(eq(activityLog.companyId, companyId))).toHaveLength(0);
+    expect(wakeup).not.toHaveBeenCalled();
+  });
+
   it("serializes greeting admission with a competing proof invalidation", async () => {
     const { agent, app, path, wakeup } = await setup();
     await request(app).post(path).expect(200);
