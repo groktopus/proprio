@@ -235,6 +235,16 @@ describe("native ACPX environment checks", () => {
     expect(result.checks.map(check => check.code)).toEqual(["claude_hello_probe_passed"]);
   });
 
+  it("does not require a Claude CLI hello probe for managed API-key connections", async () => {
+    const result = await requireServerAdapter("proprio_runner").testEnvironment!({ ...context,
+      config: { ...context.config, managedAiConnection: { method: "api_key" }, env: { ANTHROPIC_API_KEY: "test-key" } },
+    });
+    expect(result).toMatchObject({ status: "pass", checks: [{ code: "acpx_runtime_ready", level: "info" }] });
+    expect(probeInstallation).not.toHaveBeenCalled();
+    expect(nativeClaudeProbe).not.toHaveBeenCalled();
+    expect(verifyApiKey).not.toHaveBeenCalled();
+  });
+
   it.each(["verified", "rejected", "unavailable", "missing", "managed"])("keeps remote Grok adoption tied to account verification: %s", async state => {
     if (state === "rejected") verifyApiKey.mockRejectedValue({ details: { code: "ai_connection_api_key_rejected" } });
     if (state === "unavailable") verifyApiKey.mockRejectedValue(new Error("Provider unavailable"));
