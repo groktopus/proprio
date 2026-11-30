@@ -51,9 +51,17 @@ export function harnessVerificationDigest(input: {
   return `v3:hmac-sha256:${input.configurationRevision}:${proof}`;
 }
 
+/** A successful probe without an immutable runner cannot be reused, but it can
+ * still authorize onboarding until the bound agent revision changes. */
+export function harnessVerificationAdmissionReceipt(configurationRevision: string) {
+  return `v3-admission-only:${configurationRevision}`;
+}
+
 export function hasCurrentHarnessVerificationProof(agent: typeof agents.$inferSelect): boolean {
   const match = /^v3:hmac-sha256:([a-f0-9]{64}):[a-f0-9]{64}$/.exec(agent.harnessVerifiedDigest ?? "");
-  return match?.[1] === agentConfigurationRevision(agent);
+  const admissionOnly = /^v3-admission-only:([a-f0-9]{64})$/.exec(agent.harnessVerifiedDigest ?? "");
+  const revision = agentConfigurationRevision(agent);
+  return match?.[1] === revision || admissionOnly?.[1] === revision;
 }
 
 export function assertHarnessTestPassed(result: AdapterEnvironmentTestResult) {
@@ -198,8 +206,10 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
       // pass only for the account it actually tested.
       const sameAccount = !selected || (probed.account?.connectionId === selected.attribution.connectionId
         && probed.account?.grantId === selected.attribution.grantId);
-      const verifiedDigest = digest && sameEpochs && sameAccount
-        ? harnessVerificationDigest({ adapterType: agent.adapterType, config, account: accountWith(verifiedVersions), environmentId, runner, configurationRevision })
+      const verifiedDigest = sameEpochs && sameAccount
+        ? digest
+          ? harnessVerificationDigest({ adapterType: agent.adapterType, config, account: accountWith(verifiedVersions), environmentId, runner, configurationRevision })
+          : harnessVerificationAdmissionReceipt(configurationRevision)
         : null;
       // Record the pass before the lifecycle step completes, so a restart in
       // between reuses it instead of testing again.

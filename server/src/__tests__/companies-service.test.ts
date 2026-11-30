@@ -42,6 +42,7 @@ import { companyService } from "../services/companies.js";
 import { deriveIssuePrefixBase } from "../services/issue-prefix.js";
 import { readBuiltInAgentMarker } from "../lib/built-in-agent-metadata.js";
 import { builtInAgentService, reconcileBuiltInAgentsOnStartup } from "../services/built-in-agents.js";
+import { lockAgentOnboardingReadiness } from "../lib/agent-onboarding-readiness-lock.js";
 
 const externalUrl = resolveExternalTestDatabaseUrl("PROPRIO_COMPANIES_TEST_DATABASE_URL");
 const embeddedPostgresSupport = externalUrl ? { supported: true, reason: undefined } : await getEmbeddedPostgresTestSupport();
@@ -379,6 +380,34 @@ describeEmbeddedPostgres("companyService", () => {
     expect((await db.select().from(agents).where(eq(agents.id, agentId)))[0]).toMatchObject({ lifecycleState: "ready", status: "idle" });
     const [fresh] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "queued", invocationSource: "on_demand" }).returning();
     await expect(reserveRunBudget(db, companyId, fresh.id, null)).resolves.toMatchObject({ runId: fresh.id, reused: false });
+  });
+
+  it("does not commit a company pause without fencing a readiness-contended active agent", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Contended transition", issuePrefix: `C${companyId.slice(0, 6)}` });
+    await insertAgents({ id: agentId, companyId, name: "Contended target", adapterType: "process", status: "running" });
+    await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", invocationSource: "on_demand" });
+    let release!: () => void;
+    let acquired!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const lockAcquired = new Promise<void>(resolve => { acquired = resolve; });
+    const blocker = db.transaction(async tx => {
+      await lockAgentOnboardingReadiness(tx, agentId);
+      acquired();
+      await held;
+    });
+    await lockAcquired;
+    try {
+      await expect(companyService(db).update(companyId, { status: "paused" })).rejects.toMatchObject({
+        status: 409, details: { code: "company_lifecycle_busy", retryable: true },
+      });
+    } finally {
+      release();
+      await blocker;
+    }
+    expect((await db.select({ status: companies.status }).from(companies).where(eq(companies.id, companyId)))[0]?.status).toBe("active");
+    expect((await db.select({ status: agents.status }).from(agents).where(eq(agents.id, agentId)))[0]?.status).toBe("running");
   });
 
   it("reactivates only agents paused because the company was archived", async () => {

@@ -1,5 +1,5 @@
 import { and, eq, isNull, ne, sql } from "drizzle-orm";
-import { agentWakeupRequests, agents, companies, companyOnboardingSeeds, goals, heartbeatRuns, issueComments, issues, withDedicatedDbConnection, type Db } from "@groktopus/db";
+import { agentWakeupRequests, agents, aiProviderDefaults, companies, companyOnboardingSeeds, companySecrets, connectionGrants, environments, goals, heartbeatRuns, issueComments, issues, toolConnections, withDedicatedDbConnection, type Db } from "@groktopus/db";
 import { ONBOARDING_CHAT_ORIGIN_KIND } from "@groktopus/shared";
 import { conflict } from "../errors.js";
 import { evaluateAgentInvokabilityFromDb } from "./agent-invokability.js";
@@ -38,6 +38,20 @@ export async function assertOnboardingAgentReady(db: Db, input: { companyId: str
   const invokability = await evaluateAgentInvokabilityFromDb(db, agent);
   if (!invokability.invokable) onboardingReadinessConflict("agent_not_invokable");
   if (!hasCurrentHarnessVerificationProof(agent)) onboardingReadinessConflict("harness_unverified");
+  if (!agent.harnessVerifiedAt) onboardingReadinessConflict("harness_unverified");
+  const [secret, grant, connection, defaultAccount, environment] = await Promise.all([
+    db.select({ updatedAt: companySecrets.updatedAt }).from(companySecrets).where(eq(companySecrets.companyId, agent.companyId)).for("share"),
+    db.select({ updatedAt: connectionGrants.updatedAt }).from(connectionGrants).where(eq(connectionGrants.companyId, agent.companyId)).for("share"),
+    db.select({ updatedAt: toolConnections.updatedAt }).from(toolConnections).where(eq(toolConnections.companyId, agent.companyId)).for("share"),
+    db.select({ updatedAt: aiProviderDefaults.updatedAt }).from(aiProviderDefaults).where(eq(aiProviderDefaults.companyId, agent.companyId)).for("share"),
+    agent.defaultEnvironmentId
+      ? db.select({ updatedAt: environments.updatedAt }).from(environments).where(eq(environments.id, agent.defaultEnvironmentId)).limit(1).for("share")
+      : Promise.resolve([] as Array<{ updatedAt: Date }>),
+  ]);
+  const latestDependencyChange = [...secret, ...grant, ...connection, ...defaultAccount, ...environment].map(row => row.updatedAt)
+    .filter((value): value is Date => value instanceof Date)
+    .reduce((latest, value) => value > latest ? value : latest, new Date(0));
+  if (latestDependencyChange > agent.harnessVerifiedAt) onboardingReadinessConflict("harness_unverified");
   return agent;
 }
 

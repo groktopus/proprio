@@ -1,5 +1,6 @@
 import { agents, companies, heartbeatRuns, type Db } from "@groktopus/db";
 import { and, asc, eq, inArray, sql, type SQLWrapper } from "drizzle-orm";
+import { conflict } from "../../../errors.js";
 import type { LifecycleEffects } from "./effects.js";
 import { applyAgentPolicyHoldsInTransaction } from "./postgres.js";
 import { lockAgentOnboardingReadiness } from "../../../lib/agent-onboarding-readiness-lock.js";
@@ -75,7 +76,12 @@ export async function fenceActiveCompanyAgentStopsInTransaction(tx: Db, effects:
     )).orderBy(asc(agents.id));
     const lockedIds: string[] = [];
     for (const row of candidates) {
-      if (await lockAgentOnboardingReadiness(tx, row.id, { skipLocked: true })) lockedIds.push(row.id);
+      if (!await lockAgentOnboardingReadiness(tx, row.id, { skipLocked: true })) {
+        throw conflict("Company lifecycle is busy. Retry the company transition.", {
+          code: "company_lifecycle_busy", retryable: true,
+        });
+      }
+      lockedIds.push(row.id);
     }
     const rows = lockedIds.length ? await tx.select().from(agents).where(and(eq(agents.companyId, companyId),
       inArray(agents.id, lockedIds),

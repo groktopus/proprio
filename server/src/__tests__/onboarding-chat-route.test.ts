@@ -3,7 +3,7 @@ import express from "express";
 import request from "supertest";
 import { eq, sql } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
-import { activityLog, agents, agentWakeupRequests, authUsers, companies, companyOnboardingSeeds, goals, heartbeatRuns, issues, projects } from "@groktopus/db";
+import { activityLog, agents, agentWakeupRequests, authUsers, companies, companyOnboardingSeeds, companySecrets, environments, goals, heartbeatRuns, issues, projects } from "@groktopus/db";
 import { onboardingChatRoutes } from "../routes/onboarding-chat.js";
 import { issueService } from "../services/issues.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
@@ -40,6 +40,7 @@ describeEmbeddedPostgres("onboarding chat", () => {
     const [insertedAgent] = await ctx.db.insert(agents).values({ companyId: owner.companyId, name: "Ada", role: "ceo", status: "idle", adapterType: "process" }).returning();
     const [agent] = await ctx.db.update(agents).set({
       harnessVerifiedDigest: `v3:hmac-sha256:${agentConfigurationRevision(insertedAgent)}:${"a".repeat(64)}`,
+      harnessVerifiedAt: new Date(),
     }).where(eq(agents.id, insertedAgent.id)).returning();
     const wakeup = vi.fn(async (_agentId, options) => {
       await ctx.db.insert(agentWakeupRequests).values({ companyId: owner.companyId, agentId: agent.id,
@@ -61,6 +62,7 @@ describeEmbeddedPostgres("onboarding chat", () => {
     const [insertedColleague] = await ctx.db.insert(agents).values({ companyId, name: "Grace", role: "engineer", status: "idle", adapterType: "process" }).returning();
     const [colleague] = await ctx.db.update(agents).set({
       harnessVerifiedDigest: `v3:hmac-sha256:${agentConfigurationRevision(insertedColleague)}:${"b".repeat(64)}`,
+      harnessVerifiedAt: new Date(),
     }).where(eq(agents.id, insertedColleague.id)).returning();
     const secondChat = await request(app).post(`/api/companies/${companyId}/chats/${colleague.id}/onboarding`);
     expect(secondChat.status).toBe(200);
@@ -126,6 +128,38 @@ describeEmbeddedPostgres("onboarding chat", () => {
     expect(await ctx.db.select().from(issues).where(eq(issues.companyId, companyId))).toHaveLength(0);
   });
 
+  it("rejects a proof after a credential dependency rotates", async () => {
+    const { agent, app, path, companyId } = await setup();
+    const [secret] = await ctx.db.insert(companySecrets).values({ companyId, key: "harness-fixture", name: "Harness fixture" }).returning();
+    const verifiedAt = new Date();
+    const [current] = await ctx.db.select().from(agents).where(eq(agents.id, agent.id));
+    await ctx.db.update(agents).set({
+      harnessVerifiedDigest: `v3:hmac-sha256:${agentConfigurationRevision(current)}:${"d".repeat(64)}`,
+      harnessVerifiedAt: verifiedAt,
+    }).where(eq(agents.id, agent.id));
+    await ctx.db.update(companySecrets).set({ updatedAt: new Date(verifiedAt.getTime() + 1000) }).where(eq(companySecrets.id, secret.id));
+    const response = await request(app).post(path);
+    expect(response.status).toBe(409);
+    expect(response.body).toMatchObject({ details: { reason: "harness_unverified" } });
+  });
+
+  it("rejects a proof after the selected runner environment changes", async () => {
+    const { agent, app, path } = await setup();
+    const [environment] = await ctx.db.insert(environments).values({ name: `Harness runner ${agent.id}`, driver: "sandbox" }).returning();
+    await ctx.db.update(agents).set({ defaultEnvironmentId: environment.id }).where(eq(agents.id, agent.id));
+    const [current] = await ctx.db.select().from(agents).where(eq(agents.id, agent.id));
+    const verifiedAt = new Date();
+    await ctx.db.update(agents).set({
+      harnessVerifiedDigest: `v3:hmac-sha256:${agentConfigurationRevision(current)}:${"e".repeat(64)}`,
+      harnessVerifiedAt: verifiedAt,
+    }).where(eq(agents.id, agent.id));
+    await ctx.db.update(environments).set({ config: { image: "registry.example/runner@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, updatedAt: new Date(verifiedAt.getTime() + 1000) })
+      .where(eq(environments.id, environment.id));
+    const response = await request(app).post(path);
+    expect(response.status).toBe(409);
+    expect(response.body).toMatchObject({ details: { reason: "harness_unverified" } });
+  });
+
   it("serializes conversation creation with a competing proof invalidation", async () => {
     const { agent, app, path, companyId, wakeup } = await setup();
     let release!: () => void;
@@ -139,7 +173,7 @@ describeEmbeddedPostgres("onboarding chat", () => {
       await tx.update(agents).set({ harnessVerifiedDigest: null, harnessVerifiedAt: null }).where(eq(agents.id, agent.id));
     });
     await lockAcquired;
-    const opening = request(app).post(path);
+    const opening = request(app).post(path).then(response => response);
     try {
       await waitForAdvisoryWaiter();
       expect(await ctx.db.select().from(issues).where(eq(issues.companyId, companyId))).toHaveLength(0);
@@ -167,7 +201,7 @@ describeEmbeddedPostgres("onboarding chat", () => {
       await tx.update(agents).set({ harnessVerifiedDigest: null, harnessVerifiedAt: null }).where(eq(agents.id, agent.id));
     });
     await lockAcquired;
-    const greeting = request(app).post(`${path}/greeting`);
+    const greeting = request(app).post(`${path}/greeting`).then(response => response);
     try {
       await waitForAdvisoryWaiter();
       expect(wakeup).not.toHaveBeenCalled();

@@ -259,7 +259,8 @@ describePostgres("saved harness account preflight", () => {
     await expect(verify()).resolves.toBe("complete");
     await expect(verify()).resolves.toBe("complete");
     expect(localProbe).toHaveBeenCalledTimes(2);
-    expect((await db.select().from(agents).where(eq(agents.id, agent.id)))[0]!.harnessVerifiedDigest).toBeNull();
+    const [verified] = await db.select().from(agents).where(eq(agents.id, agent.id));
+    expect(verified!.harnessVerifiedDigest).toBe(`v3-admission-only:${agentConfigurationRevision(verified!)}`);
   });
 
   it("does not record a failed verification", async () => {
