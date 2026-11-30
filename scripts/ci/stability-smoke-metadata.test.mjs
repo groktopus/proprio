@@ -19,6 +19,7 @@ const testedShaForEvent = ({ pullRequestHeadSha, githubSha }) => pullRequestHead
 
 const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);
+const smokeWorkflowPath = ".github/workflows/stability-smoke.yml";
 const currentRun = {
   pullRequestNumber: 406,
   headSha,
@@ -29,7 +30,11 @@ const currentRun = {
 const latestPrior = (checkRuns, overrides = currentRun) => {
   const workflowRuns = new Map(checkRuns.map(run => {
     const workflowRunId = run.details_url?.match(/\/actions\/runs\/(\d+)(?:\/|$)/)?.[1];
-    return [workflowRunId, { id: Number(workflowRunId), created_at: run.created_at }];
+    return [workflowRunId, {
+      id: Number(workflowRunId),
+      created_at: run.created_at,
+      path: run.workflowRunPath ?? smokeWorkflowPath,
+    }];
   }).filter(([id]) => id));
   return latestPriorSmokeCheck(checkRuns, { ...currentRun, ...overrides, workflowRuns: overrides.workflowRuns ?? workflowRuns });
 };
@@ -92,9 +97,17 @@ test("accepts successful prior smoke evidence for the exact PR, head, and base",
   assert.deepEqual(latestPrior([smokeCheckRun()], currentRun), { ok: true, checkRunId: 111 });
 });
 
+test("does not accept a smoke check from an unrelated workflow", () => {
+  const unrelatedSmoke = smokeCheckRun({ workflowRunPath: ".github/workflows/other.yml" });
+  assert.deepEqual(latestPrior([unrelatedSmoke], currentRun), {
+    ok: false,
+    reason: "no prior smoke check run for this pull request",
+  });
+});
+
 test("orders evidence by the Actions workflow run when CheckRun created_at is null", () => {
   const checkRun = smokeCheckRun({ created_at: null, workflowRunId: 4321 });
-  const workflowRuns = new Map([["4321", { id: 4321, created_at: "2026-11-30T00:03:00Z" }]]);
+  const workflowRuns = new Map([["4321", { id: 4321, created_at: "2026-11-30T00:03:00Z", path: smokeWorkflowPath }]]);
   assert.deepEqual(latestPrior([checkRun], { workflowRuns }), { ok: true, checkRunId: 111 });
 });
 
@@ -102,8 +115,8 @@ test("rejects the latest failed smoke result instead of falling back to an older
   const olderSuccess = smokeCheckRun({ id: 1, created_at: "2026-11-30T00:02:00Z" });
   const latestFailure = smokeCheckRun({ id: 2, created_at: null, conclusion: "failure" });
   const workflowRuns = new Map([
-    ["1", { id: 1, created_at: "2026-11-30T00:00:00Z" }],
-    ["2", { id: 2, created_at: "2026-11-30T00:01:00Z" }],
+    ["1", { id: 1, created_at: "2026-11-30T00:00:00Z", path: smokeWorkflowPath }],
+    ["2", { id: 2, created_at: "2026-11-30T00:01:00Z", path: smokeWorkflowPath }],
   ]);
   assert.deepEqual(latestPrior([olderSuccess, latestFailure], { workflowRuns }), {
     ok: false,

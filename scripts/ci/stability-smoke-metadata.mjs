@@ -2,6 +2,7 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 
 const CHECK_RUNS_PER_PAGE = 100;
+const STABILITY_SMOKE_WORKFLOW_PATH = ".github/workflows/stability-smoke.yml";
 
 export function latestPriorSmokeCheck(checkRuns, {
   pullRequestNumber,
@@ -38,10 +39,14 @@ export function latestPriorSmokeCheck(checkRuns, {
   if (priorRuns.some(entry => entry.workflowRun?.id !== Number(entry.workflowRunId) || !Number.isFinite(Date.parse(entry.workflowRun.created_at ?? "")))) {
     return { ok: false, reason: "prior Actions workflow run has invalid ordering metadata" };
   }
-  priorRuns.sort((a, b) => Date.parse(b.workflowRun.created_at) - Date.parse(a.workflowRun.created_at));
-  const latestEntry = priorRuns[0];
+  if (priorRuns.some(entry => typeof entry.workflowRun.path !== "string")) {
+    return { ok: false, reason: "prior Actions workflow run has invalid workflow identity metadata" };
+  }
+  const smokeWorkflowRuns = priorRuns.filter(entry => entry.workflowRun.path === STABILITY_SMOKE_WORKFLOW_PATH);
+  smokeWorkflowRuns.sort((a, b) => Date.parse(b.workflowRun.created_at) - Date.parse(a.workflowRun.created_at));
+  const latestEntry = smokeWorkflowRuns[0];
   if (!latestEntry) return { ok: false, reason: "no prior smoke check run for this pull request" };
-  if (priorRuns[1] && Date.parse(priorRuns[1].workflowRun.created_at) === Date.parse(latestEntry.workflowRun.created_at)) {
+  if (smokeWorkflowRuns[1] && Date.parse(smokeWorkflowRuns[1].workflowRun.created_at) === Date.parse(latestEntry.workflowRun.created_at)) {
     return { ok: false, reason: "latest prior smoke check runs have an ambiguous timestamp" };
   }
 
