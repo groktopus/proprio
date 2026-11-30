@@ -26,7 +26,7 @@ import { resolveHeartbeatNativeRuntimeMode } from "../native-runtime/runtime-mod
 import { claimNativeRestartRecoveries } from "../native-runtime/native-restart-recovery.js";
 import { buildNativeModelEnvelope, canonicalNativeRuntimeContextDigest } from "../../vendor/proprio-runner/index.js";
 import * as runner from "../../vendor/proprio-runner/index.js";
-import { prepareAndSelectHeartbeatRuntime, selectHeartbeatRuntime, type HeartbeatRuntimeSelectionInput } from "./runtime-selection.js";
+import { prepareAndSelectHeartbeatRuntime, selectHeartbeatRuntime, type HeartbeatRuntimeSelectionInput, type HeartbeatRuntimeSelectionResult } from "./runtime-selection.js";
 import { resolveRunnerEnvironmentForRun, resolveWarmRunnerIdleTimeoutMsForRun } from "../runner-environment-lifecycle.js";
 import { reserveRunBudget } from "../budget-reservations.js";
 import { legacyControllerClaim } from "../legacy-controller-lease.js";
@@ -1126,6 +1126,89 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     expect(directAdmission).toMatchObject({ selected: true, nativeExecution: { provider: { kind: "codex", model: "gpt-6-sol" } } });
     const directRunAfterAdmission = await read(directRun.id);
     expect(directRunAfterAdmission.runnerProfileJson?.nativeModelFallback).toBeNull();
+  });
+
+  it("emits only the committed fallback when competing selectors choose different models", async () => {
+    const { input, run, agent, issue } = await fixture();
+    const requestedModel = "gpt-6.2-sol";
+    // Keep both selectors in the pre-admission phase so the row lock, rather
+    // than preparation order, decides which fallback becomes authoritative.
+    let ready = 0;
+    let release!: () => void;
+    const bothReady = new Promise<void>(resolve => { release = resolve; });
+    const beforeAdmission = async () => {
+      ready += 1;
+      if (ready === 2) release();
+      await bothReady;
+    };
+    const makeSelector = (cliVersion: string) => {
+      const candidateAgent = { ...agent, adapterConfig: { provider: "codex", model: requestedModel } };
+      const events: Array<{ eventType: string; payload?: Record<string, unknown> }> = [];
+      const comments = vi.fn(async () => ({} as never));
+      const observedFallbacks: unknown[] = [];
+      const execute = vi.fn(async ({ command }: { command: string }) => command === "sh"
+        ? { exitCode: 0, stdout: "/opt/proprio-runner/bin/codex\n", stderr: "", timedOut: false }
+        : { exitCode: 0, stdout: `codex-cli ${cliVersion}\n`, stderr: "", timedOut: false });
+      const selectorInput: HeartbeatRuntimeSelectionInput = {
+        ...input,
+        agent: candidateAgent,
+        nativeRuntimeResolution: resolveHeartbeatNativeRuntimeMode({
+          persisted: run, enabled: true, runtimeConfig: {}, adapterConfig: candidateAgent.adapterConfig,
+          agent: candidateAgent, issue, target: null, workspaceId: null,
+        }),
+        workspace: { ...input.workspace, executionTarget: { kind: "remote", transport: "sandbox", remoteCwd: "/workspace", runner: { execute } } as never },
+        beforeNativeRuntimeSelection: beforeAdmission,
+        onAdapterEvent: vi.fn(async event => {
+          events.push(event);
+          const persisted = await read(run.id);
+          observedFallbacks.push(persisted.runnerProfileJson?.nativeModelFallback);
+        }),
+        issuesSvc: { addComment: comments },
+      };
+      return { selectorInput, events, comments, observedFallbacks };
+    };
+    const first = makeSelector("0.160.0");
+    const second = makeSelector("0.157.0");
+    const outcomes = await Promise.allSettled([
+      selectHeartbeatRuntime(db, first.selectorInput),
+      selectHeartbeatRuntime(db, second.selectorInput),
+    ]);
+    const fulfilled = outcomes.filter((outcome): outcome is PromiseFulfilledResult<HeartbeatRuntimeSelectionResult> => outcome.status === "fulfilled");
+    const rejected = outcomes.filter((outcome): outcome is PromiseRejectedResult => outcome.status === "rejected");
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0]!.reason).toMatchObject({ message: "native_execution_input_persisted_binding_mismatch" });
+    const loser = outcomes[0]!.status === "rejected" ? first : second;
+
+    const persisted = await read(run.id);
+    const persistedFallback = persisted.runnerProfileJson?.nativeModelFallback as Record<string, unknown>;
+    expect(persistedFallback).toMatchObject({ requestedModel });
+    expect(["gpt-6.1-sol", "gpt-5.6-sol"]).toContain(persistedFallback.effectiveModel);
+    expect((persisted.runnerProfileJson?.nativeExecutionInput as { provider: { model: string } }).provider.model)
+      .toBe(persistedFallback.effectiveModel);
+    const emitted = [...first.events, ...second.events];
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]).toMatchObject({ eventType: "runner.model_fallback", payload: persistedFallback });
+    expect([...first.comments.mock.calls, ...second.comments.mock.calls]).toHaveLength(1);
+    expect([...first.observedFallbacks, ...second.observedFallbacks]).toEqual([persistedFallback]);
+
+    const retryEvents: Array<{ eventType: string; payload?: Record<string, unknown> }> = [];
+    const retryComments = vi.fn(async () => ({} as never));
+    const retryInput: HeartbeatRuntimeSelectionInput = {
+      ...loser.selectorInput,
+      run: persisted,
+      session: {
+        ...loser.selectorInput.session,
+        persistedNativeExecutionInput: persisted.runnerProfileJson?.nativeExecutionInput as NonNullable<HeartbeatRuntimeSelectionInput["session"]["persistedNativeExecutionInput"]>,
+        persistedRunnerProfile: persisted.runnerProfileJson ?? {},
+      },
+      onAdapterEvent: vi.fn(async event => { retryEvents.push(event); }),
+      issuesSvc: { addComment: retryComments },
+    };
+    await expect(selectHeartbeatRuntime(db, retryInput)).resolves.toMatchObject({ selected: true });
+    expect(retryEvents).toHaveLength(0);
+    expect(retryComments).not.toHaveBeenCalled();
+    expect((await read(run.id)).runnerProfileJson?.nativeModelFallback).toEqual(persistedFallback);
   });
 
   it("keeps a competing selector's stale profile snapshot from replacing the locked fallback record", async () => {
