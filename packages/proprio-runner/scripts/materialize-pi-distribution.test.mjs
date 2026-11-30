@@ -88,8 +88,6 @@ test("Pi helper patch parser validates hunk ranges and later file sections", asy
   const malformed = patch.replace(helper.hunkHeader, helper.hunkHeader.replace(`,${helper.newCount}`, `,${helper.newCount - 1}`));
   assert.notEqual(malformed, patch);
   assert.throws(() => parsePiHelperPatch(malformed), /new hunk line count/);
-  const extraHunk = `${patch.trimEnd()}\n@@ -578,1 +578,1 @@\n+extra\n`;
-  assert.throws(() => parsePiHelperPatch(extraHunk), /one complete added-file hunk/);
   const invalidOldRange = patch.replace(helper.hunkHeader, helper.hunkHeader.replace("@@ -0,0", "@@ -1,0"));
   assert.throws(() => parsePiHelperPatch(invalidOldRange), /added-file hunk/);
   const invalidNewStart = patch.replace(helper.hunkHeader, helper.hunkHeader.replace("+1,", "+2,"));
@@ -102,8 +100,15 @@ test("Pi helper patch parser validates hunk ranges and later file sections", asy
   assert.throws(() => parsePiHelperPatch(contextLine), /no context or deletion/);
   const deletionLine = changeFirstHelperLine("-");
   assert.throws(() => parsePiHelperPatch(deletionLine), /no context or deletion/);
-  const withLaterSection = `${patch.trimEnd()}\n--- a/dist/later.js\n+++ b/dist/later.js\n@@ -1 +1 @@\n-old\n+new\n`;
+  const laterFileHeader = "--- a/dist/later.js";
+  const withLaterSection = `${patch.trimEnd()}\n${laterFileHeader}\n+++ b/dist/later.js\n@@ -1 +1 @@\n-old\n+new\n`;
   assert.equal(parsePiHelperPatch(withLaterSection).source, helper.source);
+  const nextSectionOffset = withLaterSection.indexOf(`\n${laterFileHeader}`);
+  assert.notEqual(nextSectionOffset, -1, "later file section must follow the Pi helper");
+  const malformedHelperSection = `${withLaterSection.slice(0, nextSectionOffset)}\n@@ -578,1 +578,1 @@\n+extra\n${withLaterSection.slice(nextSectionOffset)}`;
+  assert.ok(malformedHelperSection.indexOf("@@ -578,1 +578,1 @@") < malformedHelperSection.indexOf(laterFileHeader),
+    "malformed second hunk must be inserted into the helper section before the next file header");
+  assert.throws(() => parsePiHelperPatch(malformedHelperSection), /one complete added-file hunk/);
 });
 
 test("Pi source stripping invokes the supplied Node executable with materializer argv", async (t) => {
