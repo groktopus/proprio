@@ -93,6 +93,11 @@ import { configuredSecretGuidance } from "../native-runtime/configured-secret-gu
 
 type Run = typeof heartbeatRuns.$inferSelect;
 type Agent = typeof agents.$inferSelect;
+type NativeModelFallback = {
+  requestedModel: string | null;
+  effectiveModel: string | null;
+  codexCliVersion: string;
+};
 type IssueContext = Awaited<ReturnType<ReturnType<typeof createHeartbeatRunPreparation>["getIssueExecutionContext"]>> | null;
 type IssueRef = Parameters<typeof ensureNativeCompletionContract>[0]["issue"] & Parameters<typeof buildNativeExecutionInput>[0]["issue"];
 
@@ -242,9 +247,9 @@ export async function postNativeModelFallbackWarning(input: {
   onEvent: (event: AdapterRuntimeEvent) => Promise<void>;
   issueId: string;
   runId: string;
-  requestedModel: string | null;
-  effectiveModel: string | null;
-  codexCliVersion: string;
+  requestedModel: NativeModelFallback["requestedModel"];
+  effectiveModel: NativeModelFallback["effectiveModel"];
+  codexCliVersion: NativeModelFallback["codexCliVersion"];
 }): Promise<void> {
   const message = `Using ${input.effectiveModel} because the sandbox's Codex ${input.codexCliVersion} does not support ${input.requestedModel}. Work will continue with the compatible model. Update the sandbox's Codex CLI to use the requested model.`;
   await input.onEvent({
@@ -338,7 +343,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
     authorityCwd: sshAuthority?.location?.remoteCwd ?? null,
   });
   let nativeExecution: NativeExecutionInput | null = null;
-  let nativeModelFallback: { requestedModel: string | null; effectiveModel: string | null; codexCliVersion: string } | null = null;
+  let nativeModelFallback: NativeModelFallback | null = null;
   let toolRefreshOnResume: boolean | undefined;
   let getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   let nativeRunnerInstanceId: string | null = null;
@@ -828,12 +833,6 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             codexCliVersion: codexCliVersion!,
           }
         : null;
-      if (nativeModelFallback) {
-        await postNativeModelFallbackWarning({
-          issuesSvc, onEvent: onAdapterEvent, issueId: issueRef.id, runId: run.id,
-          ...nativeModelFallback,
-        });
-      }
       const workspaceMigration = persistedExecutionWorkspace?.metadata?.nativeWorkspaceMigration
         ? await readNativeWorkspaceMigration(db, { companyId: agent.companyId, id: nativeExecutionWorkspaceId }) : null;
       const buildExecution = ({ normalizedSessionId, resumedSession }: { normalizedSessionId: string; resumedSession: boolean }) =>
@@ -1032,7 +1031,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         ? lockedProfile.nativeExecutionInput
         : nativeExecution;
       const committedNativeModelFallback = admissionReusedAtLock
-        ? lockedProfile.nativeModelFallback ?? null
+        ? (lockedProfile.nativeModelFallback as NativeModelFallback | null | undefined) ?? null
         : nativeModelFallback;
       const runtimeSkillPreservation = await bindStagedNativeRuntimeSkillAssets(tx as unknown as Db, {
         companyId: lockedRun.companyId, agentId: lockedRun.agentId, runId: lockedRun.id, issueId: issueRef.id,
@@ -1161,9 +1160,18 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           phase: "observed",
         })
         .onConflictDoNothing());
-      return true;
+      return {
+        selected: true as const,
+        persistedFallback: admissionReusedAtLock ? null : committedNativeModelFallback,
+      };
     });
     if (!nativeSelected) return { selected: false };
+    if (nativeSelected.persistedFallback) {
+      await postNativeModelFallbackWarning({
+        issuesSvc, onEvent: onAdapterEvent, issueId: issueRef.id, runId: run.id,
+        ...nativeSelected.persistedFallback,
+      });
+    }
     stopControllerLease();
     if (nativeExecution?.provider.kind !== "cursor_cloud" && !activeEnvironmentLease) throw new Error("native_environment_lease_unavailable");
     nativeWorkspaceSync = nativeExecution?.provider.kind === "cursor_cloud" || readRemoteWorkspaceAuthority(persistedExecutionWorkspace?.metadata) ? null
