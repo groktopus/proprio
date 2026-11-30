@@ -1094,6 +1094,8 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     expect(execute).toHaveBeenCalled();
     expect(selected).toMatchObject({ selected: true, nativeExecution: { provider: { kind: "codex", model: "gpt-6-sol" } } });
     const persisted = await read(run.id);
+    expect((persisted.runnerProfileJson?.nativeExecutionInput as { provider: { model: string } }).provider.model)
+      .toBe("gpt-6-sol");
     expect(persisted.runnerProfileJson?.nativeModelFallback).toEqual({
       requestedModel: "gpt-6.1-sol", effectiveModel: "gpt-6-sol", codexCliVersion: "0.157.0",
     });
