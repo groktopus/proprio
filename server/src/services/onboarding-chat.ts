@@ -48,7 +48,7 @@ export async function ensureOnboardingChat(db: Db, input: {
     // Hold the same admission lock through the check and conversation create;
     // lifecycle invalidation cannot commit between those two operations.
     await lockAgentOnboardingReadiness(lock, input.agentId);
-    await assertOnboardingAgentReady(lock, input);
+    await assertOnboardingAgentReady(lock as unknown as Db, input);
     const svc = issueService(db);
     const existing = await lock.select().from(issues).where(and(
       eq(issues.companyId, input.companyId), eq(issues.conversationAgentId, input.agentId),
@@ -68,7 +68,7 @@ export async function ensureOnboardingChat(db: Db, input: {
       assigneeAgentId: input.agentId, createdByUserId: input.userId,
       conversationState: "waiting", status: "in_review",
     }, lock);
-    await logActivity(lock, { companyId: input.companyId, actorType: "user", actorId: input.userId,
+    await logActivity(lock as unknown as Db, { companyId: input.companyId, actorType: "user", actorId: input.userId,
       action: "issue.conversation_opened", entityType: "issue", entityId: issue.id,
       details: { agentId: input.agentId, onboarding: true } });
     return issue;
@@ -91,11 +91,11 @@ export async function startOnboardingGreeting(db: Db, issue: Parameters<typeof o
 }, userId: string, wakeup: ReturnType<typeof heartbeatService>["wakeup"]) {
   return withDedicatedDbConnection(db, lockDb => lockDb.transaction(async lock => {
     await lock.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`onboarding-greeting:${issue.id}`}, 0))`);
-    if (!issue.conversationAgentId || !(await onboardingGreetingNeeded(lock, issue))) return false;
+    if (!issue.conversationAgentId || !(await onboardingGreetingNeeded(lock as unknown as Db, issue))) return false;
     await lockAgentOnboardingReadiness(lock, issue.conversationAgentId);
     // Re-read the authoritative agent state under the greeting lock immediately
     // before wake admission. The opening check is only an early UX guard.
-    await assertOnboardingAgentReady(lock, { companyId: issue.companyId, agentId: issue.conversationAgentId });
+    await assertOnboardingAgentReady(lock as unknown as Db, { companyId: issue.companyId, agentId: issue.conversationAgentId });
     const key = `onboarding-chat-greeting:${issue.id}`;
     const [receipt] = await lock.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
       .leftJoin(heartbeatRuns, eq(heartbeatRuns.id, agentWakeupRequests.runId))
@@ -111,7 +111,7 @@ export async function startOnboardingGreeting(db: Db, issue: Parameters<typeof o
       contextSnapshot: { issueId: issue.id, taskId: issue.id, wakeReason: ONBOARDING_CHAT_GREETING_REASON },
     });
     if (!run) throw new Error("The welcome could not start. Please try again.");
-    await logActivity(lock, { companyId: issue.companyId, actorType: "user", actorId: userId,
+    await logActivity(lock as unknown as Db, { companyId: issue.companyId, actorType: "user", actorId: userId,
       action: "issue.onboarding_welcome_started", entityType: "issue", entityId: issue.id,
       details: { agentId: issue.conversationAgentId, runId: run.id } });
     return true;
