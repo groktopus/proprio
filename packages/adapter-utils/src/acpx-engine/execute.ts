@@ -96,6 +96,7 @@ import {
   removeMaintainerOnlySkillSymlinks,
   removeUnselectedProprioSkillSymlinks,
   PROPRIO_FEEDBACK_SKILL_KEYS,
+  AGENT_IDENTITY_ENV_KEYS,
   rewriteWorkspaceCwdEnvVarsForExecution,
   shapeProprioWorkspaceEnvForExecution,
   type ProprioSkillEntry,
@@ -399,6 +400,12 @@ export type AcpxTerminalFailureClassification = Pick<
 export interface AcpxEngineExecutorOptions {
   createRuntime?: AcpxRuntimeFactory;
   now?: () => number;
+  /**
+   * Skip the Proprio callback bridge only when ACPX uses a remote process-session
+   * target. The process-session bridge and its launch environment remain active.
+   * Defaults to false so existing callers keep current behavior.
+   */
+  skipProprioCallbackBridgeForRemoteProcessSession?: boolean;
   /** Inspect terminal provider text in memory; return only recovery labels and a timestamp. */
   classifyTerminalSessionFailure?: (
     failure: AcpxTerminalSessionFailure,
@@ -2554,7 +2561,9 @@ async function buildRuntime(input: {
           "[proprio] Reusing the staged in-sandbox runtime for this resumed session (no workspace re-ship / managed-home re-seed).\n",
         ),
       startProprioBridge: (runtimeRootDir) =>
-        startAdapterExecutionTargetProprioBridge({
+        input.deps.skipProprioCallbackBridgeForRemoteProcessSession && useRemoteProcessSession
+          ? Promise.resolve(null)
+          : startAdapterExecutionTargetProprioBridge({
           runId,
           target: remoteTarget.transport === "sandbox" ? { ...remoteTarget, streamRunLogs: false } : remoteTarget,
           runtimeRootDir,
@@ -2585,11 +2594,15 @@ async function buildRuntime(input: {
         }),
       measureBridgeStep: (step, run) =>
         measureStartupStep(input.ctx, nowMs, step, run, concurrentBridgeStepMetrics),
-      finalizeLaunchEnv: (contributions) =>
-        finalizeLaunchEnvironment(env, contributions, {
+      finalizeLaunchEnv: (contributions) => {
+        const launchEnv = finalizeLaunchEnvironment(env, contributions, {
           acpxAgent,
           inheritHostEnvironment: !useRemoteProcessSession,
-        }).env,
+        }).env;
+        return input.deps.skipProprioCallbackBridgeForRemoteProcessSession && useRemoteProcessSession
+          ? removeProprioControlPlaneEnvironment(launchEnv)
+          : launchEnv;
+      },
       onProprioBridgeLog: () =>
         input.ctx.onLog("stdout", "[proprio] Sandbox ACP API callback bridge enabled for this run.\n"),
       stopBridges: async ({ controlBridge, agentBridge }) => {
@@ -2929,6 +2942,25 @@ function resolveRuntimeEnv(
     finalEnv.DEFAULT_AUTH_REQUEST = JSON.stringify({ methodId: "api-key" });
   }
   return finalEnv;
+}
+
+// A remote process-session launch without the callback bridge must not inherit
+// server control-plane credentials or callback routing. PROPRIO_RUNTIME_API_URL
+// is the server-side alias used only to derive PROPRIO_API_URL, so it is also
+// stale in this no-callback path; provider credentials and task/workspace env
+// remain available for inference.
+function removeProprioControlPlaneEnvironment(env: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(env).filter(([key]) => {
+      const normalizedKey = key.toUpperCase();
+      return normalizedKey !== "PROPRIO_API_URL" &&
+        normalizedKey !== "PROPRIO_RUNTIME_API_URL" &&
+        normalizedKey !== "PROPRIO_API_KEY" &&
+        normalizedKey !== "PROPRIO_API_BRIDGE_MODE" &&
+        !normalizedKey.startsWith("PROPRIO_BRIDGE_") &&
+        !AGENT_IDENTITY_ENV_KEYS.includes(normalizedKey);
+    }),
+  );
 }
 
 function mergeRuntimeEnvironment(

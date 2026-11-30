@@ -51,7 +51,11 @@ import {
   ACPX_STALLED_TOOL_TIMEOUT_MS,
 } from "./constants.js";
 import { sessionCodec } from "./session-codec.js";
-import { resolveProprioInstanceRootForAdapter, runChildProcess } from "../server-utils.js";
+import {
+  AGENT_IDENTITY_ENV_KEYS,
+  resolveProprioInstanceRootForAdapter,
+  runChildProcess,
+} from "../server-utils.js";
 import { createPromptContextFixture } from "../test-fixtures/prompt-context.js";
 import { setExpensiveWorkspaceGitExecutor } from "../git-workspace-sync.js";
 import { createWorkspaceRestoreTeardown } from "../workspace-restore-teardown.js";
@@ -198,6 +202,7 @@ async function runExecutor(
     executionTarget?: Record<string, unknown>;
     runtimeMcp?: AdapterRuntimeMcpAccess;
     prepareRemoteManagedHome?: AcpxEngineExecutorOptions["prepareRemoteManagedHome"];
+    skipProprioCallbackBridgeForRemoteProcessSession?: AcpxEngineExecutorOptions["skipProprioCallbackBridgeForRemoteProcessSession"];
     startupTraceContext?: AdapterExecutionContext["startupTraceContext"];
   } = {},
 ) {
@@ -220,6 +225,9 @@ async function runExecutor(
     ...(options.stagedRuntimes ? { stagedRuntimes: options.stagedRuntimes } : {}),
     ...(options.prepareRemoteManagedHome
       ? { prepareRemoteManagedHome: options.prepareRemoteManagedHome }
+      : {}),
+    ...(options.skipProprioCallbackBridgeForRemoteProcessSession
+      ? { skipProprioCallbackBridgeForRemoteProcessSession: true }
       : {}),
     createRuntime: (runtimeInput) => {
       runtimeOptions.push(runtimeInput as unknown as Record<string, unknown>);
@@ -4339,6 +4347,71 @@ describe("ACPX engine remote sandbox staging seam (PR 1: workspace + cwd)", () =
     expect(bridgeExecEnv?.PROPRIO_API_KEY).toBeUndefined();
   });
 
+  it("can skip the unused Proprio bridge while keeping the remote process-session bridge", async () => {
+    const { stateDir, localCwd, executionTarget } = await setupRemoteSandbox();
+    let launchEnv: Record<string, string> | undefined;
+    vi.mocked(startAdapterExecutionTargetProcessSessionBridge).mockImplementationOnce(async (input) => {
+      const launchEnvSource = input.env;
+      launchEnv = await (typeof launchEnvSource === "function" ? launchEnvSource() : launchEnvSource);
+      return { agentCommand: "/fixture/agent-proxy.cjs", stop: async () => {} } as never;
+    });
+
+    const { result } = await runExecutor(
+      {
+        agent: "custom",
+        agentCommand: "node ./fake-acp.js",
+        stateDir,
+        cwd: localCwd,
+        env: {
+          OPENAI_API_KEY: "provider-inference-key",
+          PROPRIO_API_BRIDGE_MODE: "stale-bridge-mode",
+          PROPRIO_BRIDGE_TOKEN: "stale-bridge-token",
+          PROPRIO_RUNTIME_API_URL: "stale-runtime-url",
+        },
+      },
+      {
+        authToken: "real-run-jwt",
+        agentIdentity: {
+          keyId: "identity-key-id",
+          publicKeyPem: "identity-public-key",
+          privateKeyPem: "identity-private-key",
+        },
+        context: {
+          taskId: "task-1",
+          proprioWorkspace: {
+            cwd: localCwd,
+            source: "fixture",
+            strategy: "worktree",
+            workspaceId: "workspace-1",
+          },
+        },
+        executionTarget,
+        skipProprioCallbackBridgeForRemoteProcessSession: true,
+      },
+    );
+
+    expect(result.exitCode).toBe(0);
+    expect(startAdapterExecutionTargetProprioBridge).not.toHaveBeenCalled();
+    expect(startAdapterExecutionTargetProcessSessionBridge).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(startAdapterExecutionTargetProcessSessionBridge).mock.calls[0]![0].env).toBeTypeOf("function");
+    expect(launchEnv).toMatchObject({ OPENAI_API_KEY: "provider-inference-key" });
+    expect(launchEnv?.PROPRIO_API_URL).toBeUndefined();
+    expect(launchEnv?.PROPRIO_API_KEY).toBeUndefined();
+    expect(launchEnv?.PROPRIO_API_BRIDGE_MODE).toBeUndefined();
+    expect(launchEnv?.PROPRIO_BRIDGE_TOKEN).toBeUndefined();
+    expect(launchEnv?.PROPRIO_RUNTIME_API_URL).toBeUndefined();
+    for (const key of AGENT_IDENTITY_ENV_KEYS) {
+      expect(launchEnv?.[key]).toBeUndefined();
+    }
+    expect(launchEnv).toMatchObject({
+      PROPRIO_TASK_ID: "task-1",
+      PROPRIO_WORKSPACE_CWD: executionTarget.remoteCwd,
+      PROPRIO_WORKSPACE_SOURCE: "fixture",
+      PROPRIO_WORKSPACE_STRATEGY: "worktree",
+      PROPRIO_WORKSPACE_ID: "workspace-1",
+    });
+  });
+
   it("publishes referenced-project workspace hints repointed at their staged sandbox directories", async () => {
     const { root, stateDir, localCwd, executionTarget } = await setupRemoteSandbox();
     // A referenced project with a real host tree, so the sandbox transport stages it and returns a
@@ -4532,7 +4605,7 @@ describe("ACPX engine remote sandbox staging seam (PR 1: workspace + cwd)", () =
       agentCommand: "node ./fake-acp.js",
       stateDir: path.join(root, "state"),
       cwd: localCwd,
-    });
+    }, { skipProprioCallbackBridgeForRemoteProcessSession: true });
 
     // A local (non-remote) run never crosses the staging seam or starts a
     // bridge, and session/new stays on the HOST cwd — byte-identical to today.
