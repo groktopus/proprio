@@ -173,6 +173,18 @@ describe("sandbox run site", () => {
     expect(scopeOf("agent_bridge")).toBe("per_run");
   });
 
+  it("does not start provider transport after staging cancellation", async () => {
+    const controller = new AbortController();
+    const { site, bridgeCalls } = makeSite({ signal: controller.signal });
+    await site.placeWorkspace(makeContext("cancel-after-stage"));
+    const reason = new DOMException("transport cancelled", "AbortError");
+    controller.abort(reason);
+
+    await expect(site.startTransport(makeContext("cancel-after-stage"))).rejects.toBe(reason);
+    expect(bridgeCalls).toEqual([]);
+    site.stagingLeaseRelease?.();
+  });
+
   it("test_sandbox_site_place_workspace_carries_referenced_project_failure_reason", async () => {
     // A referenced project that fails to stage carries its failure reason back on
     // the placed-workspace result, so a reader of the run learns why it dropped.

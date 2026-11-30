@@ -159,14 +159,16 @@ export async function prepareRemoteManagedRuntime(input: {
   let privateRuntimeDir: string | null = null;
   const cleanupPrivateRuntime = async () => {
     if (!privateRuntimeDir) return;
-    await runSshCommand(input.spec, `rm -rf -- ${shellQuote(privateRuntimeDir)}`, { timeoutMs: 15_000 });
+    const remoteDir = privateRuntimeDir;
+    await runSshCommand(input.spec, `rm -rf -- ${shellQuote(remoteDir)}`, { timeoutMs: 15_000 });
     privateRuntimeDir = null;
   };
 
   const assetDirs: Record<string, string> = {};
   const additionalSourceDirs: Record<string, string> = {};
   const partialAdditionalSourceDirs: Record<string, string> = {};
-  const discardPartialRemoteStage = async () => {
+  const discardPartialRemoteStage = async (): Promise<unknown[]> => {
+    const errors: unknown[] = [];
     const dirs = syncWorkspace
       ? [workspaceRemoteDir]
       : input.privateRuntime
@@ -177,8 +179,29 @@ export async function prepareRemoteManagedRuntime(input: {
             ...Object.values(partialAdditionalSourceDirs),
           ];
     for (const remoteDir of new Set(dirs)) {
-      await runSshCommand(input.spec, `rm -rf -- ${shellQuote(remoteDir)}`, { timeoutMs: 15_000 });
+      try {
+        await runSshCommand(input.spec, `rm -rf -- ${shellQuote(remoteDir)}`, { timeoutMs: 15_000 });
+      } catch (error) {
+        errors.push(error);
+      }
     }
+    return errors;
+  };
+  const rethrowAfterCleanup = async (stagingError: unknown): Promise<never> => {
+    const cleanupErrors = await discardPartialRemoteStage();
+    try {
+      await cleanupPrivateRuntime();
+    } catch (error) {
+      cleanupErrors.push(error);
+    }
+    if (cleanupErrors.length > 0) {
+      throw new AggregateError(
+        [stagingError, ...cleanupErrors],
+        "SSH remote staging cleanup failed",
+        { cause: stagingError },
+      );
+    }
+    throw stagingError;
   };
 
   let preparedWorkspace: Awaited<ReturnType<typeof prepareWorkspaceForSshExecution>> | null = null;
@@ -195,15 +218,10 @@ export async function prepareRemoteManagedRuntime(input: {
       })
       : null;
   } catch (error) {
-    try {
-      // Workspace preparation can fail after it has created a partial remote
-      // tree. Never merge that partial/empty tree back onto the intact host
-      // workspace; discard only the deterministic staging directory instead.
-      await discardPartialRemoteStage();
-    } finally {
-      await cleanupPrivateRuntime();
-    }
-    throw error;
+    // Workspace preparation can fail after it has created a partial remote
+    // tree. Never merge that partial/empty tree back onto the intact host
+    // workspace; discard only the deterministic staging directory instead.
+    await rethrowAfterCleanup(error);
   }
   const projectRepositories = preparedWorkspace?.repositories ?? [];
   let baselineSnapshot: DirectorySnapshot | null = null;
@@ -232,12 +250,7 @@ export async function prepareRemoteManagedRuntime(input: {
     // enter remote asset staging or return a prepared runtime after that point.
     input.signal?.throwIfAborted();
   } catch (error) {
-    try {
-      await discardPartialRemoteStage();
-    } finally {
-      await cleanupPrivateRuntime();
-    }
-    throw error;
+    await rethrowAfterCleanup(error);
   }
 
   try {
@@ -249,7 +262,6 @@ export async function prepareRemoteManagedRuntime(input: {
       if (!/^\/tmp\/proprio-ssh-runtime\.[A-Za-z0-9]+$/.test(directory)) throw new Error("SSH private runtime directory unavailable");
       runtimeRootDir = privateRuntimeDir = directory;
       if (input.signal?.aborted) {
-        await cleanupPrivateRuntime();
         input.signal.throwIfAborted();
       }
     }
@@ -269,12 +281,9 @@ export async function prepareRemoteManagedRuntime(input: {
       });
     }
   } catch (error) {
-    try {
-      // Asset staging has not launched the provider. Preserve the intact local
-      // workspace and discard only this run's partial remote staging tree.
-      await discardPartialRemoteStage();
-    } finally { await cleanupPrivateRuntime(); }
-    throw error;
+    // Asset staging has not launched the provider. Preserve the intact local
+    // workspace and discard only this run's partial remote staging tree.
+    await rethrowAfterCleanup(error);
   }
 
   // Stage each referenced (additional) project as a plain, read-only tree in its
@@ -319,12 +328,7 @@ export async function prepareRemoteManagedRuntime(input: {
       additionalSourceDirs[projectId] = remoteDir;
     } catch (error) {
       if (input.signal?.aborted) {
-        try {
-          await discardPartialRemoteStage();
-        } finally {
-          await cleanupPrivateRuntime();
-        }
-        throw error;
+        await rethrowAfterCleanup(error);
       }
       console.warn(
         `[proprio] Failed to stage referenced project ${projectId}; skipping it. ${String(error)}`,
@@ -337,12 +341,7 @@ export async function prepareRemoteManagedRuntime(input: {
     // an aborted run never returns a prepared runtime to the provider.
     input.signal?.throwIfAborted();
   } catch (error) {
-    try {
-      await discardPartialRemoteStage();
-    } finally {
-      await cleanupPrivateRuntime();
-    }
-    throw error;
+    await rethrowAfterCleanup(error);
   }
 
   const restore = async (onProgress?: RuntimeProgressSink) => {

@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -68,18 +68,25 @@ describe("SSH staging cancellation", () => {
 
   it("waits for an SSH command child that ignores SIGTERM before rejecting", async () => {
     const actual = await vi.importActual<typeof import("node:child_process")>("node:child_process");
+    const root = await mkdtemp(path.join(os.tmpdir(), "ssh-abort-ready-"));
+    roots.push(root);
+    const readyFile = path.join(root, "ready");
+    let childReady: Promise<void> | undefined;
     vi.mocked(spawn).mockImplementationOnce((_file, _args, options) => {
-      const child = actual.spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); process.stdout.write('ready\\n'); setInterval(() => {}, 60000)"], options);
+      const child = actual.spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); require('node:fs').writeFileSync(process.argv[1], 'ready\\n'); setInterval(() => {}, 60000)", readyFile], options);
       children.push(child);
+      childReady = vi.waitFor(async () => {
+        await expect(readFile(readyFile, "utf8")).resolves.toBe("ready\n");
+      });
       return child;
     });
     const controller = new AbortController();
     const reason = new DOMException("command stopped", "AbortError");
     const operation = runSshCommand(spec, "true", { signal: controller.signal });
     await vi.waitFor(() => expect(children).toHaveLength(1));
-    // Let the child install its SIGTERM handler before the test switches to
-    // fake timers for the five-second escalation window.
-    await new Promise(resolve => setTimeout(resolve, 25));
+    // The child writes an explicit ready\n marker before the fake timers arm
+    // the five-second escalation window. This removes signal-handler timing.
+    await childReady;
     vi.useFakeTimers();
     try {
       controller.abort(reason);

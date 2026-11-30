@@ -99,6 +99,35 @@ describe("remote managed runtime", () => {
     expect(await readFile(path.join(root, "intact.txt"), "utf8")).toBe("keep me");
   });
 
+  it("attempts every remote cleanup and preserves the primary staging failure", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "proprio-ssh-cleanup-failure-"));
+    cleanupDirs.push(root);
+    const stagingFailure = new Error("second asset upload failed");
+    const cleanupFailure = new Error("first remote cleanup failed");
+    syncDirectoryToSsh
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(stagingFailure);
+    runSshCommand
+      .mockRejectedValueOnce(cleanupFailure)
+      .mockResolvedValueOnce({ stdout: "", stderr: "" });
+
+    await expect(prepareRemoteManagedRuntime({
+      spec: { host: "127.0.0.1", port: 2222, username: "fixture", remoteWorkspacePath: "/app", remoteCwd: "/app", privateKey: null, knownHosts: null, strictHostKeyChecking: true },
+      runId: "cleanup-failure", adapterKey: "test", workspaceLocalDir: root, syncWorkspace: false,
+      assets: [{ key: "first", localDir: root }, { key: "second", localDir: root }],
+    })).rejects.toMatchObject({
+      cause: stagingFailure,
+      errors: [stagingFailure, cleanupFailure],
+    });
+    expect(runSshCommand).toHaveBeenCalledTimes(2);
+    expect(runSshCommand).toHaveBeenNthCalledWith(
+      2,
+      expect.anything(),
+      "rm -rf -- '/app/.proprio-runtime/test/second'",
+      expect.objectContaining({ timeoutMs: 15_000 }),
+    );
+  });
+
   it("discards the remote stage when cancellation wins after baseline capture", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "proprio-ssh-baseline-abort-"));
     cleanupDirs.push(root);
@@ -164,6 +193,29 @@ describe("remote managed runtime", () => {
       privateRuntime: true, signal: controller.signal,
     })).rejects.toBe(reason);
     expect(runSshCommand).toHaveBeenCalledWith(expect.anything(), "rm -rf -- '/tmp/proprio-ssh-runtime.justcreated'", expect.objectContaining({ timeoutMs: 15_000 }));
+  });
+
+  it("preserves an abort as the primary error when private cleanup fails", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "proprio-ssh-runtime-cleanup-failure-"));
+    cleanupDirs.push(root);
+    const controller = new AbortController();
+    const reason = new DOMException("runtime stage stopped", "AbortError");
+    const cleanupFailure = new Error("private runtime cleanup failed");
+    runSshCommand
+      .mockImplementationOnce(async () => {
+        controller.abort(reason);
+        return { stdout: "/tmp/proprio-ssh-runtime.justcreated\n", stderr: "" };
+      })
+      .mockRejectedValueOnce(cleanupFailure);
+
+    await expect(prepareRemoteManagedRuntime({
+      spec: { host: "127.0.0.1", port: 2222, username: "fixture", remoteWorkspacePath: "/app", remoteCwd: "/app", privateKey: null, knownHosts: null, strictHostKeyChecking: true },
+      runId: "runtime-cleanup-failure", adapterKey: "test", workspaceLocalDir: root, syncWorkspace: false,
+      privateRuntime: true, signal: controller.signal,
+    })).rejects.toMatchObject({
+      cause: reason,
+      errors: [reason, cleanupFailure],
+    });
   });
 
 

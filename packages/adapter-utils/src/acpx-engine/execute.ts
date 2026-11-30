@@ -2697,6 +2697,10 @@ async function buildRuntime(input: {
   const startTransportStart = nowMs();
   try {
     if (useRemoteProcessSession && sandboxSite) {
+      // Staging and the provider transport are separate phases. Recheck the
+      // run signal at their ownership boundary so SSH cannot launch after the
+      // final transfer loses the cancellation race.
+      input.ctx.signal?.throwIfAborted();
       // The sandbox run site brings up both host-side bridges concurrently, keeps
       // the one proprio-env → process-session-launch dependency at a single
       // sequencing point, settles both starts, and returns the started handles

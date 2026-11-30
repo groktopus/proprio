@@ -350,6 +350,9 @@ export function createSandboxRunSite(options: SandboxRunSiteOptions): SandboxRun
     },
 
     async startTransport(): Promise<SandboxRunSiteTransport> {
+      // A run can be canceled after the final transfer and before the engine
+      // asks for the provider transport. Do not start either bridge in that gap.
+      options.signal?.throwIfAborted();
       // Bring up both host-side bridges concurrently. Their remote subtrees are
       // disjoint, so their env-independent setup overlaps. The one real
       // dependency — the proprio bridge's returned env must reach the
