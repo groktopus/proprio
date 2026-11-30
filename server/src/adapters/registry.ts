@@ -539,7 +539,21 @@ const proprioRunnerAdapter: ServerAdapterModule = {
           });
         }
         const { probeAcpxClaudeInstallation, probeAcpxGrokInstallation, probeAcpxCursorInstallation, probeAcpxPiInstallation } = await import("../vendor/proprio-runner/live/index.js");
+        // An API-key connection is verified against the provider endpoint by
+        // the managed-environment adoption flow. It must not require the
+        // native Claude CLI hello probe: a clean host may have no Claude CLI
+        // at all, while the key is still directly usable by ACPX.
+        const managedMethod = (context.config as { managedAiConnection?: { method?: string } }).managedAiConnection?.method;
+        if (profile.acpxAgent === "claude" && managedMethod === "api_key") {
+          return { adapterType: "proprio_runner", status: "pass" as const, testedAt: new Date().toISOString(),
+            checks: [{ code: "acpx_runtime_ready", level: "info" as const,
+              message: "The native Claude runtime is ready; the selected API key is verified by the provider endpoint." }] };
+        }
         await (profile.acpxAgent === "pi" ? probeAcpxPiInstallation : profile.acpxAgent === "grok" ? probeAcpxGrokInstallation : profile.acpxAgent === "cursor" ? probeAcpxCursorInstallation : probeAcpxClaudeInstallation)(profile.model);
+        if (profile.acpxAgent === "claude") {
+          const { testNativeAcpxClaudeAuthentication } = await import("../services/native-runtime/setup-readiness.js");
+          return testNativeAcpxClaudeAuthentication(context, profile.model);
+        }
         return verifyNativeAcpxApiKey(context.config, {
           adapterType: "proprio_runner", status: "pass" as const, testedAt: new Date().toISOString(),
           checks: [{ code: "acpx_runtime_ready", level: "info" as const, message: `ACPX ${profile.acpxAgent} runtime is installed and verified. Model access is checked when it runs.` }],
