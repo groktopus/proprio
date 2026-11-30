@@ -649,21 +649,26 @@ export function agentRoutes(
   // Rate-limit the start route: a small window per company and owner (SR-4).
   const setupTokenRateLimiter = createInviteRateLimiter({ windowMs: 60_000, maxRequests: 5 });
 
-  function adapterTestRateLimitKey(req: Request, companyId: string): string {
-    if (req.actor.type === "board" && req.actor.userId) return `user:${companyId}:${req.actor.userId}`;
-    if (req.actor.type === "agent" && req.actor.agentId) return `agent:${companyId}:${req.actor.agentId}`;
-    return `ip:${companyId}:${ipKeyGenerator(req.socket.remoteAddress ?? "0.0.0.0")}`;
+  function adapterTestRateLimitKey(req: Request): string {
+    // This middleware runs before company authorization, so never key on the
+    // caller-supplied path companyId. A caller gets one bounded budget across
+    // company paths, including nonexistent and unauthorized IDs.
+    if (req.actor.type === "board" && req.actor.userId) return `user:${req.actor.userId}`;
+    if (req.actor.type === "agent" && req.actor.agentId) return `agent:${req.actor.agentId}`;
+    return `ip:${ipKeyGenerator(req.socket.remoteAddress ?? "0.0.0.0")}`;
   }
 
   // This route can allocate a remote computer or make a provider request. Use
   // the standard Express limiter at the route boundary so every request is
   // covered before authentication/configuration branches (and so CodeQL can
-  // verify the abuse guard). The limiter is intentionally per worker: the
-  // deployment model does not migrate local probe slots between workers.
+  // verify the abuse guard). Its budget is per authenticated caller (or socket
+  // peer when no caller identity exists), across all company paths. The
+  // limiter is intentionally per worker: the deployment model does not
+  // migrate local probe slots between workers.
   const adapterTestRateLimiter = rateLimit({
     windowMs: 60_000,
     limit: 10,
-    keyGenerator: req => adapterTestRateLimitKey(req, String(req.params.companyId ?? "unknown")),
+    keyGenerator: req => adapterTestRateLimitKey(req),
     standardHeaders: "draft-7",
     legacyHeaders: false,
     handler: (req, res, _next, options) => {
@@ -3532,7 +3537,7 @@ export function agentRoutes(
         res.json(pluginRunnerAiConnectionRequiredTestResult(type, preconfiguredTestHome));
         return;
       }
-      const releaseInFlight = acquireAdapterTestInFlight(adapterTestRateLimitKey(req, companyId));
+      const releaseInFlight = acquireAdapterTestInFlight(adapterTestRateLimitKey(req));
       if (!releaseInFlight) {
         res.setHeader("Retry-After", "1");
         res.status(429).json({

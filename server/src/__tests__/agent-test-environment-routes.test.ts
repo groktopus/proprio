@@ -1004,34 +1004,40 @@ describe("agent test-environment route", () => {
   });
 
   it("denies an agent when a remote target has no executor instead of falling back to the host", async () => {
-    mockAgentService.getById.mockResolvedValue({
-      id: "agent-actor",
-      companyId: "company-1",
-      adapterType: "external_test",
-      adapterConfig: {},
-      runtimeConfig: {},
-    });
-    mockResolveEnvironmentExecutionTarget.mockResolvedValue({
-      kind: "remote",
-      transport: "sandbox",
-      remoteCwd: "/home/user/proprio-workspace",
-    });
-    const app = await createApp({
-      type: "agent",
-      agentId: "agent-actor",
-      companyId: "company-1",
-      source: "agent_jwt",
-      onBehalfOfUserId: "local-board",
-      onBehalfOfMemberships: [{ companyId: "company-1", membershipRole: "owner", status: "active" }],
-    });
+    const platform = stubLinuxPlatform();
+    try {
+      mockAgentService.getById.mockResolvedValue({
+        id: "agent-actor",
+        companyId: "company-1",
+        adapterType: "external_test",
+        adapterConfig: {},
+        runtimeConfig: {},
+      });
+      mockResolveEnvironmentExecutionTarget.mockResolvedValue({
+        kind: "remote",
+        transport: "sandbox",
+        remoteCwd: "/home/user/proprio-workspace",
+      });
+      const app = await createApp({
+        type: "agent",
+        agentId: "agent-actor",
+        companyId: "company-1",
+        source: "agent_jwt",
+        onBehalfOfUserId: "local-board",
+        onBehalfOfMemberships: [{ companyId: "company-1", membershipRole: "owner", status: "active" }],
+      });
 
-    const response = await request(app)
-      .post("/api/companies/company-1/adapters/external_test/test-environment")
-      .send({ environmentId: "11111111-1111-4111-8111-111111111111", adapterConfig: {} });
+      const response = await request(app)
+        .post("/api/companies/company-1/adapters/external_test/test-environment")
+        .send({ environmentId: "11111111-1111-4111-8111-111111111111", adapterConfig: {} });
 
-    expect(response.status).toBe(403);
-    expect(response.body.error).toContain("Board access required");
-    expect(testEnvironmentSpy).not.toHaveBeenCalled();
+      expect(response.status).toBe(403);
+      expect(response.body.error).toContain("Board access required");
+      expect(mockResolveEnvironmentExecutionTarget).toHaveBeenCalled();
+      expect(testEnvironmentSpy).not.toHaveBeenCalled();
+    } finally {
+      platform.mockRestore();
+    }
   });
 
   it("fails closed for agent probes on non-Linux hosts", async () => {
@@ -1073,39 +1079,44 @@ describe("agent test-environment route", () => {
   });
 
   it("returns an unavailable remote target diagnostic to an agent without resolving credentials or probing the host", async () => {
-    mockAgentService.getById.mockResolvedValue({
-      id: "agent-actor",
-      companyId: "company-1",
-      adapterType: "external_test",
-      adapterConfig: {},
-      runtimeConfig: {},
-    });
-    mockResolveEnvironmentExecutionTarget.mockResolvedValue(null);
-    const app = await createApp({
-      type: "agent",
-      agentId: "agent-actor",
-      companyId: "company-1",
-      source: "agent_jwt",
-      onBehalfOfUserId: "local-board",
-      onBehalfOfMemberships: [{ companyId: "company-1", membershipRole: "owner", status: "active" }],
-    });
-    const response = await request(app)
-      .post("/api/companies/company-1/adapters/external_test/test-environment")
-      .send({ environmentId: "11111111-1111-4111-8111-111111111111", adapterConfig: {} });
+    const platform = stubLinuxPlatform();
+    try {
+      mockAgentService.getById.mockResolvedValue({
+        id: "agent-actor",
+        companyId: "company-1",
+        adapterType: "external_test",
+        adapterConfig: {},
+        runtimeConfig: {},
+      });
+      mockResolveEnvironmentExecutionTarget.mockResolvedValue(null);
+      const app = await createApp({
+        type: "agent",
+        agentId: "agent-actor",
+        companyId: "company-1",
+        source: "agent_jwt",
+        onBehalfOfUserId: "local-board",
+        onBehalfOfMemberships: [{ companyId: "company-1", membershipRole: "owner", status: "active" }],
+      });
+      const response = await request(app)
+        .post("/api/companies/company-1/adapters/external_test/test-environment")
+        .send({ environmentId: "11111111-1111-4111-8111-111111111111", adapterConfig: {} });
 
-    expect(response.status, JSON.stringify(response.body)).toBe(200);
-    expect(response.body).toMatchObject({
-      adapterType: "external_test",
-      status: "warn",
-      checks: [expect.objectContaining({ code: "environment_target_unsupported", level: "warn" })],
-    });
-    expect(testEnvironmentSpy).not.toHaveBeenCalled();
-    expect(mockSecretService.normalizeAdapterConfigForPersistence).not.toHaveBeenCalled();
-    expect(mockSecretService.resolveAdapterConfigForRuntime).not.toHaveBeenCalled();
-    // A warning diagnostic still means no probe ran, so the lease is released
-    // as failed rather than being reported as a successful test allocation.
-    expect(mockReleaseRunLease).toHaveBeenCalledOnce();
-    expect(mockReleaseRunLease).toHaveBeenCalledWith(expect.objectContaining({ status: "failed" }));
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(response.body).toMatchObject({
+        adapterType: "external_test",
+        status: "warn",
+        checks: [expect.objectContaining({ code: "environment_target_unsupported", level: "warn" })],
+      });
+      expect(testEnvironmentSpy).not.toHaveBeenCalled();
+      expect(mockSecretService.normalizeAdapterConfigForPersistence).not.toHaveBeenCalled();
+      expect(mockSecretService.resolveAdapterConfigForRuntime).not.toHaveBeenCalled();
+      // A warning diagnostic still means no probe ran, so the lease is released
+      // as failed rather than being reported as a successful test allocation.
+      expect(mockReleaseRunLease).toHaveBeenCalledOnce();
+      expect(mockReleaseRunLease).toHaveBeenCalledWith(expect.objectContaining({ status: "failed" }));
+    } finally {
+      platform.mockRestore();
+    }
   });
 
   it("does not treat request-supplied managed runtime markers as selected auth", async () => {
@@ -1966,17 +1977,39 @@ describe("agent test-environment route", () => {
     await Promise.all([second, third]);
   });
 
-  it("isolates adapter probe budgets by company", async () => {
-    const app = await createApp({ companyIds: ["company-1", "company-2"], userId: "user-1" });
+  it("shares adapter probe budgets across company paths for one board user", async () => {
+    const actor = { companyIds: ["company-1", "company-2"], userId: "user-1" };
+    const app = await createApp(actor);
     const body = { adapterConfig: {} };
 
     for (let attempt = 0; attempt < 10; attempt += 1) {
       await request(app).post("/api/companies/company-1/adapters/external_test/test-environment").send(body).expect(200);
     }
     await request(app).post("/api/companies/company-1/adapters/external_test/test-environment").send(body).expect(429);
+    await request(app).post("/api/companies/company-2/adapters/external_test/test-environment").send(body).expect(429);
+
+    actor.userId = "user-2";
     await request(app).post("/api/companies/company-2/adapters/external_test/test-environment").send(body).expect(200);
 
     expect(testEnvironmentSpy).toHaveBeenCalledTimes(11);
+  }, 20_000);
+
+  it("shares one pre-auth probe budget across unauthorized company paths", async () => {
+    const app = await createApp({ userId: "unauthorized-user", source: "session" });
+    const body = { adapterConfig: {} };
+
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      await request(app)
+        .post(`/api/companies/nonexistent-company-${attempt}/adapters/external_test/test-environment`)
+        .send(body)
+        .expect(403);
+    }
+
+    const limited = await request(app)
+      .post("/api/companies/nonexistent-company-final/adapters/external_test/test-environment")
+      .send(body);
+    expect(limited.status).toBe(429);
+    expect(testEnvironmentSpy).not.toHaveBeenCalled();
   }, 20_000);
 
   it("does not let one board user bypass the limit by cycling saved agent IDs", async () => {
