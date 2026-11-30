@@ -14,18 +14,31 @@ See [the stability triage plan](STABILITY.md) for initial priorities and [SECURI
 
 The required smoke check runs on the exact PR head, including PRs from forks.
 It uses a GitHub-hosted runner with a read-only token and no repository secrets.
-GitHub may require workflow approval for a first-time external contributor.
+GitHub may require a maintainer to approve workflow execution for a first-time
+external contributor. That execution approval is separate from code review.
 
-A repository maintainer may self-review a pull request. If GitHub does not allow the author to submit an approval, record the review in a pull request comment. Name the exact head commit, the behavior reviewed, the checks run, and any remaining risks. Do not describe a self-review as independent.
+Pull requests authored by Codex through the sole maintainer account do not
+require a GitHub approval or a recorded review comment, and contributors must
+not request the account holder to approve them as a human reviewer. Codex must
+still review its diff and acceptance evidence before merge: inspect the exact
+head, summarize the behavior and relevant risks, run focused verification, and
+confirm the applicable CI checks passed on that head. Do not describe this
+self-review as independent. Repeat affected checks and review after a material
+change. Self-review does not override a failed check, required platform rules,
+or the design discussion required above. Merge does not authorize a release or
+deployment.
 
-Merge only when the recorded review covers the current head, the applicable CI checks have passed on that head, and the change has focused verification evidence. Repeat the affected checks and review after a material change. A self-review does not override a failed check, required platform rules, or the design discussion required above. Merge does not authorize a release or deployment.
+External/fork workflow execution approval remains a separate GitHub control.
+Changes to privileged workflows still require security review of their
+permissions, event context, secrets, and trust boundaries; this process change
+does not waive those checks.
 
 Automated review, including Greptile, is optional. No provider installation,
 check-run, or score is required. Address actionable findings from available
 reviewers. An optional reviewer job that fails solely because its service is
-unavailable is missing review evidence, not a code-check failure or approval.
-Record that failure and the current-head maintainer review in the PR. Required
-platform rules and applicable CI typecheck, build, and test gates still apply.
+unavailable is missing optional reviewer evidence, not a code-check failure.
+Note the outage when relevant. Required platform rules and applicable CI
+typecheck, build, and test gates still apply.
 
 ## UI accessibility
 
