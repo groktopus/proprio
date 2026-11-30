@@ -1,5 +1,5 @@
 import { and, eq, isNull, ne, sql } from "drizzle-orm";
-import { agentWakeupRequests, agents, companies, companyOnboardingSeeds, goals, heartbeatRuns, issueComments, withDedicatedDbConnection, type Db } from "@groktopus/db";
+import { agentWakeupRequests, agents, companies, companyOnboardingSeeds, goals, heartbeatRuns, issueComments, issues, withDedicatedDbConnection, type Db } from "@groktopus/db";
 import { ONBOARDING_CHAT_ORIGIN_KIND } from "@groktopus/shared";
 import { conflict } from "../errors.js";
 import { evaluateAgentInvokabilityFromDb } from "./agent-invokability.js";
@@ -49,13 +49,17 @@ export async function ensureOnboardingChat(db: Db, input: {
     // lifecycle invalidation cannot commit between those two operations.
     await lockAgentOnboardingReadiness(lock, input.agentId);
     await assertOnboardingAgentReady(lock, input);
-    const existing = await issueService(lock).getConversation(input.companyId, input.agentId, input.userId);
+    const svc = issueService(db);
+    const existing = await lock.select().from(issues).where(and(
+      eq(issues.companyId, input.companyId), eq(issues.conversationAgentId, input.agentId),
+      eq(issues.conversationUserId, input.userId),
+    )).then((rows) => rows[0] ?? null);
     if (existing) return existing;
     const [company] = await lock.select({ name: companies.name }).from(companies).where(eq(companies.id, input.companyId));
     const [seed] = await lock.select().from(companyOnboardingSeeds).where(eq(companyOnboardingSeeds.companyId, input.companyId));
     const companyGoals = await lock.select({ title: goals.title, description: goals.description }).from(goals)
       .where(and(eq(goals.companyId, input.companyId), eq(goals.level, "company")));
-    const issue = await issueService(lock).create(input.companyId, {
+    const issue = await svc.create(input.companyId, {
       title: `Chat with ${input.agentName}`,
       description: JSON.stringify({ organization: company?.name, goals: companyGoals,
         initialIdea: seed?.firstTaskTitle, initialDetails: seed?.firstTaskDetails }),
