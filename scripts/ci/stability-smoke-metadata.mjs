@@ -9,6 +9,7 @@ export function latestPriorSmokeCheck(checkRuns, {
   headSha,
   baseSha,
   currentRunId,
+  stabilityWorkflowId,
   workflowRuns,
 }) {
   if (!Number.isInteger(Number(pullRequestNumber)) || Number(pullRequestNumber) < 1) {
@@ -20,6 +21,9 @@ export function latestPriorSmokeCheck(checkRuns, {
   }
   if (!/^\d+$/.test(String(currentRunId))) {
     return { ok: false, reason: "invalid current workflow run identity" };
+  }
+  if (!Number.isInteger(stabilityWorkflowId) || stabilityWorkflowId < 1) {
+    return { ok: false, reason: "stability workflow identity is unavailable" };
   }
 
   const matchingRuns = checkRuns.filter(run => {
@@ -36,13 +40,13 @@ export function latestPriorSmokeCheck(checkRuns, {
   const priorRuns = matchingRunsWithIds
     .filter(entry => entry.workflowRunId !== String(currentRunId))
     .map(entry => ({ ...entry, workflowRun: workflowRuns?.get(entry.workflowRunId) }));
-  if (priorRuns.some(entry => entry.workflowRun?.id !== Number(entry.workflowRunId) || !Number.isFinite(Date.parse(entry.workflowRun.created_at ?? "")))) {
-    return { ok: false, reason: "prior Actions workflow run has invalid ordering metadata" };
-  }
-  if (priorRuns.some(entry => typeof entry.workflowRun.path !== "string")) {
+  if (priorRuns.some(entry => !Number.isInteger(entry.workflowRun?.workflow_id) || entry.workflowRun.workflow_id < 1)) {
     return { ok: false, reason: "prior Actions workflow run has invalid workflow identity metadata" };
   }
-  const smokeWorkflowRuns = priorRuns.filter(entry => isStabilitySmokeWorkflowPath(entry.workflowRun.path));
+  const smokeWorkflowRuns = priorRuns.filter(entry => entry.workflowRun.workflow_id === stabilityWorkflowId);
+  if (smokeWorkflowRuns.some(entry => entry.workflowRun.id !== Number(entry.workflowRunId) || !Number.isFinite(Date.parse(entry.workflowRun.created_at ?? "")))) {
+    return { ok: false, reason: "prior Actions workflow run has invalid ordering metadata" };
+  }
   smokeWorkflowRuns.sort((a, b) => Date.parse(b.workflowRun.created_at) - Date.parse(a.workflowRun.created_at));
   const latestEntry = smokeWorkflowRuns[0];
   if (!latestEntry) return { ok: false, reason: "no prior smoke check run for this pull request" };
@@ -64,12 +68,6 @@ export function latestPriorSmokeCheck(checkRuns, {
   }
 
   return { ok: true, checkRunId: latest.id };
-}
-
-function isStabilitySmokeWorkflowPath(workflowPath) {
-  return workflowPath === STABILITY_SMOKE_WORKFLOW_PATH ||
-    workflowPath.startsWith(`${STABILITY_SMOKE_WORKFLOW_PATH}@`) &&
-    workflowPath.length > STABILITY_SMOKE_WORKFLOW_PATH.length + 1;
 }
 
 function workflowRunIdFromDetailsUrl(detailsUrl) {
@@ -130,6 +128,35 @@ export async function fetchWorkflowRuns({ apiUrl, repository, workflowRunIds, to
   return workflowRuns;
 }
 
+export async function fetchStabilityWorkflowId({ apiUrl, repository, token, fetchImpl = fetch }) {
+  const apiRoot = apiUrl.endsWith("/") ? apiUrl : `${apiUrl}/`;
+  const repositoryPath = repository.split("/").map(encodeURIComponent).join("/");
+  const matches = [];
+  for (let page = 1; ; page += 1) {
+    const url = new URL(`repos/${repositoryPath}/actions/workflows`, apiRoot);
+    url.searchParams.set("per_page", String(CHECK_RUNS_PER_PAGE));
+    url.searchParams.set("page", String(page));
+    const response = await fetchImpl(url, {
+      headers: {
+        Accept: "application/vnd.github+json",
+        Authorization: `Bearer ${token}`,
+        "X-GitHub-Api-Version": "2022-11-28",
+      },
+    });
+    if (!response.ok) throw new Error(`GitHub workflows API returned HTTP ${response.status}`);
+
+    const payload = await response.json();
+    if (!Array.isArray(payload.workflows)) throw new Error("GitHub workflows API returned an invalid response");
+    matches.push(...payload.workflows.filter(workflow => workflow.path === STABILITY_SMOKE_WORKFLOW_PATH));
+    if (payload.workflows.length < CHECK_RUNS_PER_PAGE) break;
+  }
+
+  if (matches.length !== 1 || !Number.isInteger(matches[0]?.id) || matches[0].id < 1) {
+    throw new Error("GitHub workflows API did not return a unique stability smoke workflow identity");
+  }
+  return matches[0].id;
+}
+
 async function main() {
   const {
     GITHUB_API_URL: apiUrl,
@@ -146,6 +173,7 @@ async function main() {
   }
 
   const checkRuns = await fetchSmokeCheckRuns({ apiUrl, repository, headSha, token });
+  const stabilityWorkflowId = await fetchStabilityWorkflowId({ apiUrl, repository, token });
   const matchingRunIds = new Set(checkRuns
     .filter(run => run.name === "smoke" && run.app?.slug === "github-actions")
     .filter(run => Array.isArray(run.pull_requests) && run.pull_requests.some(pr => pr.number === Number(pullRequestNumber)))
@@ -157,6 +185,7 @@ async function main() {
     headSha,
     baseSha,
     currentRunId,
+    stabilityWorkflowId,
     workflowRuns,
   });
   if (!result.ok) throw new Error(`Refusing metadata-only smoke success: ${result.reason}`);

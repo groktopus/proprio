@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { parse } from "yaml";
-import { latestPriorSmokeCheck } from "./stability-smoke-metadata.mjs";
+import { fetchStabilityWorkflowId, latestPriorSmokeCheck } from "./stability-smoke-metadata.mjs";
 
 const workflow = readFileSync(new URL("../../.github/workflows/stability-smoke.yml", import.meta.url), "utf8");
 const workflowConfig = parse(workflow);
@@ -20,6 +20,7 @@ const testedShaForEvent = ({ pullRequestHeadSha, githubSha }) => pullRequestHead
 const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);
 const smokeWorkflowPath = ".github/workflows/stability-smoke.yml";
+const stabilityWorkflowId = 42;
 const currentRun = {
   pullRequestNumber: 406,
   headSha,
@@ -30,13 +31,15 @@ const currentRun = {
 const latestPrior = (checkRuns, overrides = currentRun) => {
   const workflowRuns = new Map(checkRuns.map(run => {
     const workflowRunId = run.details_url?.match(/\/actions\/runs\/(\d+)(?:\/|$)/)?.[1];
+    const workflowPath = run.workflowRunPath ?? smokeWorkflowPath;
     return [workflowRunId, {
       id: Number(workflowRunId),
       created_at: run.created_at,
-      path: run.workflowRunPath ?? smokeWorkflowPath,
+      path: workflowPath,
+      workflow_id: run.workflowId ?? (workflowPath === smokeWorkflowPath || workflowPath.startsWith(`${smokeWorkflowPath}@`) ? stabilityWorkflowId : stabilityWorkflowId + 1),
     }];
   }).filter(([id]) => id));
-  return latestPriorSmokeCheck(checkRuns, { ...currentRun, ...overrides, workflowRuns: overrides.workflowRuns ?? workflowRuns });
+  return latestPriorSmokeCheck(checkRuns, { ...currentRun, stabilityWorkflowId, ...overrides, workflowRuns: overrides.workflowRuns ?? workflowRuns });
 };
 
 const smokeCheckRun = (overrides = {}) => ({
@@ -123,9 +126,61 @@ test("does not accept a ref-qualified unrelated workflow", () => {
   });
 });
 
+test("does not accept a colliding stability workflow path with a different workflow ID", () => {
+  const collision = smokeCheckRun({
+    workflowRunPath: `${smokeWorkflowPath}@other.yml`,
+    workflowId: stabilityWorkflowId + 1,
+  });
+  assert.deepEqual(latestPrior([collision], currentRun), {
+    ok: false,
+    reason: "no prior smoke check run for this pull request",
+  });
+});
+
+test("ignores malformed ordering metadata for a known unrelated workflow", () => {
+  const unrelated = smokeCheckRun({
+    id: 112,
+    created_at: "not-a-timestamp",
+    workflowId: stabilityWorkflowId + 1,
+  });
+  const smoke = smokeCheckRun({ id: 111 });
+  assert.deepEqual(latestPrior([unrelated, smoke], currentRun), { ok: true, checkRunId: 111 });
+});
+
+test("fails closed when a prior run has no identifiable workflow ID", () => {
+  const candidate = smokeCheckRun({ id: 112 });
+  const workflowRunId = "112";
+  const workflowRuns = new Map([[workflowRunId, {
+    id: 112,
+    created_at: "2026-11-30T00:00:00Z",
+    path: smokeWorkflowPath,
+  }]]);
+  assert.deepEqual(latestPrior([candidate], { workflowRuns }), {
+    ok: false,
+    reason: "prior Actions workflow run has invalid workflow identity metadata",
+  });
+});
+
+test("resolves the unique canonical stability workflow ID by exact path", async () => {
+  const fetchImpl = async url => {
+    assert.equal(url.pathname, "/repos/groktopus/proprio/actions/workflows");
+    return { ok: true, json: async () => ({ workflows: [
+      { id: 17, path: ".github/workflows/other.yml" },
+      { id: stabilityWorkflowId, path: smokeWorkflowPath },
+      { id: 18, path: `${smokeWorkflowPath}@other.yml` },
+    ] }) };
+  };
+  assert.equal(await fetchStabilityWorkflowId({
+    apiUrl: "https://api.github.com",
+    repository: "groktopus/proprio",
+    token: "test-token",
+    fetchImpl,
+  }), stabilityWorkflowId);
+});
+
 test("orders evidence by the Actions workflow run when CheckRun created_at is null", () => {
   const checkRun = smokeCheckRun({ created_at: null, workflowRunId: 4321 });
-  const workflowRuns = new Map([["4321", { id: 4321, created_at: "2026-11-30T00:03:00Z", path: smokeWorkflowPath }]]);
+  const workflowRuns = new Map([["4321", { id: 4321, created_at: "2026-11-30T00:03:00Z", path: smokeWorkflowPath, workflow_id: stabilityWorkflowId }]]);
   assert.deepEqual(latestPrior([checkRun], { workflowRuns }), { ok: true, checkRunId: 111 });
 });
 
@@ -133,8 +188,8 @@ test("rejects the latest failed smoke result instead of falling back to an older
   const olderSuccess = smokeCheckRun({ id: 1, created_at: "2026-11-30T00:02:00Z" });
   const latestFailure = smokeCheckRun({ id: 2, created_at: null, conclusion: "failure" });
   const workflowRuns = new Map([
-    ["1", { id: 1, created_at: "2026-11-30T00:00:00Z", path: smokeWorkflowPath }],
-    ["2", { id: 2, created_at: "2026-11-30T00:01:00Z", path: smokeWorkflowPath }],
+    ["1", { id: 1, created_at: "2026-11-30T00:00:00Z", path: smokeWorkflowPath, workflow_id: stabilityWorkflowId }],
+    ["2", { id: 2, created_at: "2026-11-30T00:01:00Z", path: smokeWorkflowPath, workflow_id: stabilityWorkflowId }],
   ]);
   assert.deepEqual(latestPrior([olderSuccess, latestFailure], { workflowRuns }), {
     ok: false,
