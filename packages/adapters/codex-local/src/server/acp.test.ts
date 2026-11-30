@@ -623,7 +623,7 @@ describe("codex_local ACP lane", () => {
 
   it.each([
     { label: "empty response", result: { exitCode: 0, summary: "", timedOut: false }, expectedCode: "codex_acp_hello_probe_failed" },
-    { label: "non-hello response", result: { exitCode: 0, summary: "I cannot complete this request.", timedOut: false }, expectedCode: "codex_acp_hello_probe_failed" },
+    { label: "non-hello response", result: { exitCode: 0, summary: "hello there", timedOut: false }, expectedCode: "codex_acp_hello_probe_failed" },
     { label: "timeout", result: { exitCode: null, summary: "", timedOut: true }, expectedCode: "codex_acp_hello_probe_timed_out" },
   ])("does not accept a Codex ACP probe with $label", async ({ result: inference, expectedCode }) => {
     const root = await makeTempRoot("proprio-codex-acp-inference-negative-");
@@ -644,11 +644,11 @@ describe("codex_local ACP lane", () => {
       },
     }, { runAcpInference: async () => ({ exitCode: inference.exitCode, signal: null, timedOut: inference.timedOut, summary: inference.summary }) });
 
-    expect(result.status).toBe("warn");
-    expect(result.checks).toContainEqual(expect.objectContaining({ code: expectedCode, level: "warn" }));
+    expect(result.status).toBe("fail");
+    expect(result.checks).toContainEqual(expect.objectContaining({ code: expectedCode, level: "error" }));
     expect(result.checks.some(check => check.code === "codex_acp_hello_probe_passed")).toBe(false);
     expect(JSON.stringify(result.checks)).not.toContain("selected-test-key");
-    expect(JSON.stringify(result.checks)).not.toContain("I cannot complete this request.");
+    expect(JSON.stringify(result.checks)).not.toContain("hello there");
   });
 
   it("detects shared managed Codex auth in ACP environment tests", async () => {

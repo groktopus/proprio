@@ -636,6 +636,21 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
         const rejected = error instanceof HttpError && asRecord(error.details)?.code === "ai_connection_api_key_rejected";
         result.checks.push({ code: rejected ? "ai_connection_api_key_rejected" : "ai_connection_verification_failed", level: "error", message: error instanceof HttpError ? error.message : "Could not verify the account. Try again." });
       }
+      // Codex ACP uses the selected account and model through a real ACP turn,
+      // even when the account also has an API key. Endpoint validation alone
+      // only proves that the key is accepted; it does not prove that this
+      // runtime can start, authenticate, and complete inference. Keep this
+      // gate specific to the ACP lane so legacy CLI/provider API adapters keep
+      // their existing adoption contract.
+      if (adapterType === "codex_local" && context.config.engine === "acp"
+        && !result.checks.some(check => check.code === "codex_acp_hello_probe_passed")) {
+        result.status = "fail";
+        result.checks.push({
+          code: "ai_connection_validation_incomplete",
+          level: "error",
+          message: "The selected Codex ACP account has not completed a hello test with the configured model. Retry before adopting it.",
+        });
+      }
       return finishManagedConnectionTest(adapterType, context, result);
     }
     let providerTestPassed = nativeClaudeHelloPassed;

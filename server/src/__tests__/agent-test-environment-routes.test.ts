@@ -1398,6 +1398,38 @@ describe("agent test-environment route", () => {
     }));
   });
 
+  it("blocks Codex ACP API-key adoption when the managed hello probe fails", async () => {
+    const apiKey = "sk-openai-codex-route-test";
+    const { registerServerAdapter, getServerAdapter, unregisterServerAdapter } = await import("../adapters/index.js");
+    const previous = getServerAdapter("codex_local");
+    unregisterServerAdapter("codex_local");
+    const codexProbe = vi.fn(async () => ({
+      adapterType: "codex_local" as const,
+      status: "warn" as const,
+      checks: [{ code: "codex_acp_hello_probe_failed", level: "warn" as const, message: "The selected runtime did not complete the hello turn." }],
+      testedAt: new Date(0).toISOString(),
+    }));
+    registerServerAdapter({ ...externalAdapter, type: "codex_local", testEnvironment: codexProbe });
+    mockPrepareManagedAiRuntime.mockImplementationOnce(async (_db: unknown, input: { config: Record<string, unknown> }) => ({
+      config: { ...input.config, env: { OPENAI_API_KEY: apiKey }, managedAiConnection: { provider: "openai", method: "api_key", mode: "responsible_user", identity: "openai-grant:local-board:0000000000000000" } },
+      attribution: { provider: "openai", method: "api_key", mode: "responsible_user" }, accountName: "My Codex Account", accountOwnerUserId: "local-board", identity: "openai-grant:local-board:0000000000000000", cleanup: vi.fn(async () => {}),
+    }));
+    try {
+      const app = await createApp();
+      const response = await request(app).post("/api/companies/company-1/adapters/codex_local/test-environment").send({
+        runner: "legacy", adapterConfig: { engine: "acp", model: "gpt-5.6" }, aiConnection: { provider: "openai", method: "api_key", mode: "responsible_user" },
+      });
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(response.body.status).toBe("fail");
+      expect(response.body.checks.map((check: { code: string }) => check.code)).toContain("ai_connection_validation_incomplete");
+      expect(mockValidateAiApiKey).toHaveBeenCalledWith("openai", apiKey);
+      expect(codexProbe).toHaveBeenCalledOnce();
+    } finally {
+      unregisterServerAdapter("codex_local");
+      if (previous) registerServerAdapter(previous);
+    }
+  });
+
   it("still fails subscription adoption when no hello probe can run", async () => {
     mockManagedRuntime("subscription");
     const { registerServerAdapter, getServerAdapter, unregisterServerAdapter } = await import("../adapters/index.js");

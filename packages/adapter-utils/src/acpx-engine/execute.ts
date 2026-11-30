@@ -2489,7 +2489,13 @@ async function buildRuntime(input: {
         const staged = await stageAcpRemoteRuntime({
           runId: sshWorkspaceRunId ?? runId,
           privateRuntime: remoteTarget.transport === "ssh",
-          syncWorkspace: remoteTarget.transport === "ssh" ? remoteTarget.workspaceRealization?.mode !== "in_place" : undefined,
+          // Environment probes may carry managed credential assets without
+          // uploading or restoring the caller's workspace. The adapter marks
+          // these runs explicitly; normal execution keeps the existing
+          // transport/workspace policy.
+          syncWorkspace: config.probeWorkspaceIsolated === true
+            ? false
+            : remoteTarget.transport === "ssh" ? remoteTarget.workspaceRealization?.mode !== "in_place" : undefined,
           target: remoteTarget,
           adapterKey: input.engine.adapterType,
           workspaceLocalDir: cwd,

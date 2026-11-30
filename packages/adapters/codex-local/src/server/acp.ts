@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
@@ -725,11 +726,16 @@ export async function testCodexAcpEnvironment(
     if (!model) {
       checks.push({
         code: "codex_acp_hello_probe_model_missing",
-        level: "warn",
+        level: "error",
         message: "Select a Codex model before testing this managed connection.",
       });
     } else {
       const runId = `codex-acp-envtest-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      // Never run a managed probe with the caller's real workspace as the cwd.
+      // The remote ACP lane uses this directory as the local staging source;
+      // the probe-only marker below also disables workspace sync while leaving
+      // the managed Codex home asset enabled.
+      const probeWorkspace = await fs.mkdtemp(path.join(os.tmpdir(), "proprio-codex-acp-probe-"));
       const probeContext: AdapterExecutionContext = {
         runId,
         agent: {
@@ -742,6 +748,8 @@ export async function testCodexAcpEnvironment(
         runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
         config: {
           ...config,
+          cwd: probeWorkspace,
+          probeWorkspaceIsolated: true,
           engine: "acp",
           mode: "oneshot",
           warmHandleIdleMs: 0,
@@ -756,7 +764,8 @@ export async function testCodexAcpEnvironment(
       };
       try {
         const inference = await (dependencies.runInference ?? createCodexAcpExecutor())(probeContext);
-        if (!inference.timedOut && inference.exitCode === 0 && /\bhello\b/i.test(inference.summary ?? "")) {
+        const normalizedSummary = (inference.summary ?? "").trim().replace(/\s+/g, " ").toLocaleLowerCase();
+        if (!inference.timedOut && inference.exitCode === 0 && normalizedSummary === "hello") {
           checks.push({
             code: "codex_acp_hello_probe_passed",
             level: "info",
@@ -765,7 +774,7 @@ export async function testCodexAcpEnvironment(
         } else {
           checks.push({
             code: inference.timedOut ? "codex_acp_hello_probe_timed_out" : "codex_acp_hello_probe_failed",
-            level: "warn",
+            level: "error",
             retryable: inference.timedOut,
             message: inference.timedOut
               ? "The Codex ACP hello probe timed out."
@@ -776,11 +785,13 @@ export async function testCodexAcpEnvironment(
       } catch {
         checks.push({
           code: "codex_acp_hello_probe_failed",
-          level: "warn",
+          level: "error",
           retryable: true,
           message: "The selected Codex ACP runtime did not complete the hello turn.",
           hint: "Retry the check. Confirm the selected account can use the configured model.",
         });
+      } finally {
+        await fs.rm(probeWorkspace, { recursive: true, force: true }).catch(() => {});
       }
     }
   }
