@@ -872,7 +872,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
   it("defers automatic policy changes while a task holds the agent lock", async () => {
     const agent = await hire("paused");
     await db.transaction(async tx => {
-      await tx.select().from(agents).where(eq(agents.id, agent.id)).for("update");
+      await lockAgentOnboardingReadiness(tx, agent.id);
       expect(await createLifecycleStore(db).change(agent.id, "reconcile")).toBeNull();
     });
     expect(await createLifecycleStore(db).change(agent.id, "reconcile")).not.toBeNull();
