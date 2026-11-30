@@ -122,6 +122,7 @@ const testEnvironmentSpy = vi.fn();
 
 const externalAdapter: ServerAdapterModule = {
   type: "external_test",
+  environmentTestCapabilities: { localHostProcess: true, remote: true },
   execute: async () => ({ exitCode: 0, signal: null, timedOut: false }),
   testEnvironment: testEnvironmentSpy,
 };
@@ -1003,45 +1004,12 @@ describe("agent test-environment route", () => {
     }
   });
 
-  it("denies an agent when a remote target has no executor instead of falling back to the host", async () => {
+  it("denies an unsupported agent remote probe instead of falling back to the host", async () => {
     const platform = stubLinuxPlatform();
-    try {
-      mockAgentService.getById.mockResolvedValue({
-        id: "agent-actor",
-        companyId: "company-1",
-        adapterType: "external_test",
-        adapterConfig: {},
-        runtimeConfig: {},
-      });
-      mockResolveEnvironmentExecutionTarget.mockResolvedValue({
-        kind: "remote",
-        transport: "sandbox",
-        remoteCwd: "/home/user/proprio-workspace",
-      });
-      const app = await createApp({
-        type: "agent",
-        agentId: "agent-actor",
-        companyId: "company-1",
-        source: "agent_jwt",
-        onBehalfOfUserId: "local-board",
-        onBehalfOfMemberships: [{ companyId: "company-1", membershipRole: "owner", status: "active" }],
-      });
-
-      const response = await request(app)
-        .post("/api/companies/company-1/adapters/external_test/test-environment")
-        .send({ environmentId: "11111111-1111-4111-8111-111111111111", adapterConfig: {} });
-
-      expect(response.status).toBe(403);
-      expect(response.body.error).toContain("Board access required");
-      expect(mockResolveEnvironmentExecutionTarget).toHaveBeenCalled();
-      expect(testEnvironmentSpy).not.toHaveBeenCalled();
-    } finally {
-      platform.mockRestore();
-    }
-  });
-
-  it("fails closed for agent probes on non-Linux hosts", async () => {
-    const platform = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    const { registerServerAdapter, getServerAdapter, unregisterServerAdapter } = await import("../adapters/index.js");
+    const previous = getServerAdapter("external_test");
+    unregisterServerAdapter("external_test");
+    registerServerAdapter({ ...externalAdapter, environmentTestCapabilities: { localHostProcess: true } });
     try {
       mockAgentService.getById.mockResolvedValue({
         id: "agent-actor",
@@ -1070,10 +1038,107 @@ describe("agent test-environment route", () => {
         .send({ environmentId: "11111111-1111-4111-8111-111111111111", adapterConfig: {} });
 
       expect(response.status).toBe(403);
+      expect(response.body.error).toContain("Board access required");
+      expect(mockResolveEnvironmentExecutionTarget).toHaveBeenCalled();
+      expect(testEnvironmentSpy).not.toHaveBeenCalled();
+    } finally {
+      unregisterServerAdapter("external_test");
+      if (previous) registerServerAdapter(previous);
+      platform.mockRestore();
+    }
+  });
+
+  it("fails closed for agent probes on non-Linux hosts", async () => {
+    const platform = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    try {
+      mockAgentService.getById.mockResolvedValue({
+        id: "agent-actor",
+        companyId: "company-1",
+        adapterType: "external_test",
+        adapterConfig: {},
+        runtimeConfig: {},
+      });
+      mockResolveEnvironmentExecutionTarget.mockResolvedValue({
+        kind: "local",
+      });
+      const app = await createApp({
+        type: "agent",
+        agentId: "agent-actor",
+        companyId: "company-1",
+        source: "agent_jwt",
+        onBehalfOfUserId: "local-board",
+        onBehalfOfMemberships: [{ companyId: "company-1", membershipRole: "owner", status: "active" }],
+      });
+
+      const response = await request(app)
+        .post("/api/companies/company-1/adapters/external_test/test-environment")
+        .send({ adapterConfig: {} });
+
+      expect(response.status).toBe(403);
       expect(testEnvironmentSpy).not.toHaveBeenCalled();
       expect(mockEnvironmentRuntime.acquireRunLease).not.toHaveBeenCalled();
       expect(mockResolveEnvironmentExecutionTarget).not.toHaveBeenCalled();
     } finally {
+      platform.mockRestore();
+    }
+  });
+
+  it("allows a proven remote agent probe on non-Linux without launching on the host", async () => {
+    const platform = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    try {
+      mockAgentService.getById.mockResolvedValue({
+        id: "agent-actor",
+        companyId: "company-1",
+        adapterType: "external_test",
+        adapterConfig: {},
+        runtimeConfig: {},
+      });
+      const target = {
+        kind: "remote",
+        transport: "sandbox",
+        remoteCwd: "/home/user/proprio-workspace",
+        runner: { execute: vi.fn() },
+      } as const;
+      mockResolveEnvironmentExecutionTarget.mockResolvedValue(target);
+      const app = await createApp({
+        type: "agent",
+        agentId: "agent-actor",
+        companyId: "company-1",
+        source: "agent_jwt",
+        onBehalfOfUserId: "local-board",
+        onBehalfOfMemberships: [{ companyId: "company-1", membershipRole: "owner", status: "active" }],
+      });
+
+      const response = await request(app)
+        .post("/api/companies/company-1/adapters/external_test/test-environment")
+        .send({ environmentId: "11111111-1111-4111-8111-111111111111", adapterConfig: {} });
+
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(mockResolveEnvironmentExecutionTarget).toHaveBeenCalled();
+      expect(testEnvironmentSpy).toHaveBeenCalledWith(expect.objectContaining({ executionTarget: target }));
+    } finally {
+      platform.mockRestore();
+    }
+  });
+
+  it("allows a declared provider API probe on non-Linux without a host process", async () => {
+    const platform = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    const { registerServerAdapter, getServerAdapter, unregisterServerAdapter } = await import("../adapters/index.js");
+    const previous = getServerAdapter("external_test");
+    unregisterServerAdapter("external_test");
+    registerServerAdapter({ ...externalAdapter, environmentTestCapabilities: { providerApi: true } });
+    try {
+      mockAgentService.getById.mockResolvedValue({ id: "agent-actor", companyId: "company-1", adapterType: "external_test", adapterConfig: {} });
+      const app = await createApp({ type: "agent", agentId: "agent-actor", companyId: "company-1", source: "agent_jwt" });
+      const response = await request(app)
+        .post("/api/companies/company-1/adapters/external_test/test-environment")
+        .send({ adapterConfig: {} });
+
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(testEnvironmentSpy).toHaveBeenCalled();
+    } finally {
+      unregisterServerAdapter("external_test");
+      if (previous) registerServerAdapter(previous);
       platform.mockRestore();
     }
   });
@@ -1893,20 +1958,26 @@ describe("agent test-environment route", () => {
   }, 20_000);
 
   it("reports the remaining limiter reset time after a mid-window rejection", async () => {
-    const app = await createApp({ userId: "mid-window-user" });
-    const path = "/api/companies/company-1/adapters/external_test/test-environment";
-    const body = { adapterConfig: {} };
+    const startedAt = 1_700_000_000_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(startedAt);
+    try {
+      const app = await createApp({ userId: "mid-window-user" });
+      const path = "/api/companies/company-1/adapters/external_test/test-environment";
+      const body = { adapterConfig: {} };
 
-    for (let attempt = 0; attempt < 10; attempt += 1) {
-      await request(app).post(path).send(body).expect(200);
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        await request(app).post(path).send(body).expect(200);
+      }
+      clock.mockReturnValue(startedAt + 1_100);
+      const limited = await request(app).post(path).send(body);
+
+      expect(limited.status).toBe(429);
+      expect(limited.body.retryAfterSeconds).toBeGreaterThanOrEqual(58);
+      expect(limited.body.retryAfterSeconds).toBeLessThanOrEqual(60);
+      expect(limited.headers["retry-after"]).toBe(String(limited.body.retryAfterSeconds));
+    } finally {
+      clock.mockRestore();
     }
-    await new Promise(resolve => setTimeout(resolve, 1_100));
-    const limited = await request(app).post(path).send(body);
-
-    expect(limited.status).toBe(429);
-    expect(limited.body.retryAfterSeconds).toBeGreaterThanOrEqual(1);
-    expect(limited.body.retryAfterSeconds).toBeLessThan(60);
-    expect(limited.headers["retry-after"]).toBe(String(limited.body.retryAfterSeconds));
   }, 20_000);
 
   it("caps concurrent probes per caller and releases the slot after completion", async () => {

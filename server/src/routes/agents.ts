@@ -163,6 +163,7 @@ import type { AdapterExecutionTarget } from "@groktopus/adapter-utils/execution-
 import type {
   AdapterEnvironmentCheck,
   AdapterEnvironmentTestResult,
+  ServerAdapterModule,
 } from "@groktopus/adapter-utils";
 import { evaluateCodexCredentialReadiness } from "@groktopus/adapter-codex-local/server";
 import type { AdapterAuthSignal, AdapterAuthSignalResponse, CodexAccountBindingClaim } from "@groktopus/shared";
@@ -1523,22 +1524,26 @@ export function agentRoutes(
    * placements do not launch a host process, and a selected non-local
    * environment owns its own execution boundary, so those paths stay usable.
    */
-  function assertAgentHostProbeAuthorized(
+  function assertAdapterProbeExecutionAuthorized(
     req: Request,
-    providerApiPlacement: unknown,
     executionTarget: AdapterExecutionTarget | null,
+    adapter: Pick<ServerAdapterModule, "environmentTestCapabilities">,
   ) {
-    if (req.actor.type !== "agent") return;
-    // Agent host probes are only supported on the Linux control-plane host.
-    // Keep the denial before any adapter invocation on other platforms.
-    if (process.platform !== "linux") throw boardAccessRequired(req);
-    if (providerApiPlacement) return;
-    if (executionTarget?.kind === "remote" && (
-      executionTarget.transport === "ssh"
-      || typeof executionTarget.runner === "object" && typeof executionTarget.runner?.execute === "function"
-      || typeof executionTarget.runnerTask === "function"
-    )) return;
-    throw boardAccessRequired(req);
+    const capabilities = adapter.environmentTestCapabilities;
+    if (executionTarget?.kind === "remote") {
+      // A remote-shaped target is not proof that this adapter's test honors
+      // it. Only the adapter's explicit capability can authorize this path.
+      if (capabilities?.remote === true) return;
+      throw boardAccessRequired(req);
+    }
+    if (capabilities?.providerApi === true) return;
+    // Any remaining path would launch on the Proprio control-plane host. Keep
+    // that path Linux-only and require the adapter to declare it explicitly;
+    // agent keys still are not host-process authority even when both checks
+    // pass. Board callers retain the normal local adapter path.
+    const hostProcessPath = adapter.environmentTestCapabilities?.localHostProcess === true;
+    if (!hostProcessPath || process.platform !== "linux") throw boardAccessRequired(req);
+    if (req.actor.type === "agent") throw boardAccessRequired(req);
   }
 
   function stripUntrustedManagedProbeMarkers(config: Record<string, unknown>): Record<string, unknown> {
@@ -3398,9 +3403,6 @@ export function agentRoutes(
       const companyId = req.params.companyId as string;
       let type = assertKnownAdapterType(req.params.type as string);
       await assertCanCreateAgentsForCompany(req, companyId);
-      // Do not resolve an environment or acquire a remote lease for an agent
-      // probe that this host cannot safely serve.
-      if (req.actor.type === "agent" && process.platform !== "linux") throw boardAccessRequired(req);
 
       const requestedBinding = req.body.aiConnection ? aiRuntimeConnectionBindingSchema.parse(req.body.aiConnection) : undefined;
       let aiBinding = requestedBinding?.mode === "router" ? undefined : requestedBinding;
@@ -3572,7 +3574,7 @@ export function agentRoutes(
           res.json({ adapterType: type, status, testedAt: new Date().toISOString(), checks });
           return;
         }
-        assertAgentHostProbeAuthorized(req, providerApiTest, executionTarget);
+        assertAdapterProbeExecutionAuthorized(req, executionTarget, adapter);
         const normalizedAdapterConfig = await secretsSvc.normalizeAdapterConfigForPersistence(
           companyId,
           adapterConfigForTest,
