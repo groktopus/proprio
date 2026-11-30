@@ -163,6 +163,24 @@ export async function prepareRemoteManagedRuntime(input: {
     privateRuntimeDir = null;
   };
 
+  const assetDirs: Record<string, string> = {};
+  const additionalSourceDirs: Record<string, string> = {};
+  const partialAdditionalSourceDirs: Record<string, string> = {};
+  const discardPartialRemoteStage = async () => {
+    const dirs = syncWorkspace
+      ? [workspaceRemoteDir]
+      : input.privateRuntime
+        ? []
+        : [
+            ...Object.values(assetDirs),
+            ...Object.values(additionalSourceDirs),
+            ...Object.values(partialAdditionalSourceDirs),
+          ];
+    for (const remoteDir of new Set(dirs)) {
+      await runSshCommand(input.spec, `rm -rf -- ${shellQuote(remoteDir)}`, { timeoutMs: 15_000 });
+    }
+  };
+
   let preparedWorkspace: Awaited<ReturnType<typeof prepareWorkspaceForSshExecution>> | null = null;
   try {
     preparedWorkspace = syncWorkspace
@@ -181,35 +199,47 @@ export async function prepareRemoteManagedRuntime(input: {
       // Workspace preparation can fail after it has created a partial remote
       // tree. Never merge that partial/empty tree back onto the intact host
       // workspace; discard only the deterministic staging directory instead.
-      await runSshCommand(input.spec, `rm -rf -- ${shellQuote(workspaceRemoteDir)}`, { timeoutMs: 15_000 });
+      await discardPartialRemoteStage();
     } finally {
       await cleanupPrivateRuntime();
     }
     throw error;
   }
   const projectRepositories = preparedWorkspace?.repositories ?? [];
-  const baselineSnapshot = preparedWorkspace
-    ? await captureDirectorySnapshot(input.workspaceLocalDir, {
-        exclude: preparedWorkspace.gitBacked
-          ? [
-              ...GIT_ARCHIVE_EXCLUDES,
-              ".proprio-runtime",
-              ...(projectRepositories.length > 0 ? [PROJECT_REPOSITORIES_DIR] : preparedWorkspace.excludedPaths ?? []),
-            ]
-          : [".proprio-runtime", ...(preparedWorkspace.excludedPaths ?? []), ...(input.workspaceFileMode === "all" ? input.workspaceExclude ?? [] : [])],
-      })
-    : null;
+  let baselineSnapshot: DirectorySnapshot | null = null;
   const repositoryBaselines: Array<{ path: string; baselineSnapshot: DirectorySnapshot }> = [];
-  for (const repository of projectRepositories) {
-    repositoryBaselines.push({
-      path: repository,
-      baselineSnapshot: await captureDirectorySnapshot(path.join(input.workspaceLocalDir, repository), {
-        exclude: [...GIT_ARCHIVE_EXCLUDES, ".proprio-runtime"],
-      }),
-    });
+  try {
+    baselineSnapshot = preparedWorkspace
+      ? await captureDirectorySnapshot(input.workspaceLocalDir, {
+          exclude: preparedWorkspace.gitBacked
+            ? [
+                ...GIT_ARCHIVE_EXCLUDES,
+                ".proprio-runtime",
+                ...(projectRepositories.length > 0 ? [PROJECT_REPOSITORIES_DIR] : preparedWorkspace.excludedPaths ?? []),
+              ]
+            : [".proprio-runtime", ...(preparedWorkspace.excludedPaths ?? []), ...(input.workspaceFileMode === "all" ? input.workspaceExclude ?? [] : [])],
+        })
+      : null;
+    for (const repository of projectRepositories) {
+      repositoryBaselines.push({
+        path: repository,
+        baselineSnapshot: await captureDirectorySnapshot(path.join(input.workspaceLocalDir, repository), {
+          exclude: [...GIT_ARCHIVE_EXCLUDES, ".proprio-runtime"],
+        }),
+      });
+    }
+    // A signal can fire while the local baseline is being captured. Do not
+    // enter remote asset staging or return a prepared runtime after that point.
+    input.signal?.throwIfAborted();
+  } catch (error) {
+    try {
+      await discardPartialRemoteStage();
+    } finally {
+      await cleanupPrivateRuntime();
+    }
+    throw error;
   }
 
-  const assetDirs: Record<string, string> = {};
   try {
     if (input.privateRuntime) {
       // Let the tiny allocation command finish even if staging is cancelled so
@@ -240,15 +270,9 @@ export async function prepareRemoteManagedRuntime(input: {
     }
   } catch (error) {
     try {
-      if (preparedWorkspace && baselineSnapshot) await restoreWorkspaceFromSshExecution({
-        spec: input.spec,
-        localDir: input.workspaceLocalDir,
-        remoteDir: workspaceRemoteDir,
-        baselineSnapshot,
-        restoreGitHistory: preparedWorkspace.gitBacked,
-        onProgress: input.onProgress,
-        repositories: repositoryBaselines,
-      });
+      // Asset staging has not launched the provider. Preserve the intact local
+      // workspace and discard only this run's partial remote staging tree.
+      await discardPartialRemoteStage();
     } finally { await cleanupPrivateRuntime(); }
     throw error;
   }
@@ -258,7 +282,6 @@ export async function prepareRemoteManagedRuntime(input: {
   // never get the anchor's git-history/overlay semantics. Per-project failure
   // isolation: one project's failure logs a warning and is skipped; the run and
   // the other projects continue (no workspace restore, unlike an asset failure).
-  const additionalSourceDirs: Record<string, string> = {};
   for (const source of input.additionalSources ?? []) {
     const { localPath, projectId, ignoreResolution } = source;
     try {
@@ -279,6 +302,7 @@ export async function prepareRemoteManagedRuntime(input: {
         throw new Error(`referenced project ignore resolution failed: ${ignoreResolution.reason}`);
       }
       const remoteDir = path.posix.join(runtimeRootDir, `project-${projectId}`);
+      partialAdditionalSourceDirs[projectId] = remoteDir;
       const exclude = mergeExcludes(
         REMOTE_ADDITIONAL_SOURCE_HEAVY_DIR_EXCLUDES,
         referencedSourceIgnoreExcludeEntries(ignoreResolution),
@@ -296,14 +320,7 @@ export async function prepareRemoteManagedRuntime(input: {
     } catch (error) {
       if (input.signal?.aborted) {
         try {
-          if (preparedWorkspace && baselineSnapshot) await restoreWorkspaceFromSshExecution({
-            spec: input.spec,
-            localDir: input.workspaceLocalDir,
-            remoteDir: workspaceRemoteDir,
-            baselineSnapshot,
-            restoreGitHistory: preparedWorkspace.gitBacked,
-            repositories: repositoryBaselines,
-          });
+          await discardPartialRemoteStage();
         } finally {
           await cleanupPrivateRuntime();
         }
@@ -313,6 +330,19 @@ export async function prepareRemoteManagedRuntime(input: {
         `[proprio] Failed to stage referenced project ${projectId}; skipping it. ${String(error)}`,
       );
     }
+  }
+
+  try {
+    // The final transfer can resolve just before cancellation. Check again so
+    // an aborted run never returns a prepared runtime to the provider.
+    input.signal?.throwIfAborted();
+  } catch (error) {
+    try {
+      await discardPartialRemoteStage();
+    } finally {
+      await cleanupPrivateRuntime();
+    }
+    throw error;
   }
 
   const restore = async (onProgress?: RuntimeProgressSink) => {

@@ -79,6 +79,76 @@ describe("remote managed runtime", () => {
     expect(await readFile(path.join(root, "intact.txt"), "utf8")).toBe("keep me");
   });
 
+  it("discards partial asset staging without restoring the intact local workspace", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "proprio-ssh-asset-failure-"));
+    cleanupDirs.push(root);
+    await writeFile(path.join(root, "intact.txt"), "keep me");
+    syncDirectoryToSsh.mockRejectedValueOnce(new Error("asset upload failed"));
+
+    await expect(prepareRemoteManagedRuntime({
+      spec: { host: "127.0.0.1", port: 2222, username: "fixture", remoteWorkspacePath: "/app", remoteCwd: "/app", privateKey: null, knownHosts: null, strictHostKeyChecking: true },
+      runId: "asset-failure", adapterKey: "test", workspaceLocalDir: root,
+      assets: [{ key: "home", localDir: root }],
+    })).rejects.toThrow("asset upload failed");
+    expect(restoreWorkspaceFromSshExecution).not.toHaveBeenCalled();
+    expect(runSshCommand).toHaveBeenCalledWith(
+      expect.anything(),
+      "rm -rf -- '/app/.proprio-runtime/runs/asset-failure/workspace'",
+      expect.objectContaining({ timeoutMs: 15_000 }),
+    );
+    expect(await readFile(path.join(root, "intact.txt"), "utf8")).toBe("keep me");
+  });
+
+  it("discards the remote stage when cancellation wins after baseline capture", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "proprio-ssh-baseline-abort-"));
+    cleanupDirs.push(root);
+    await writeFile(path.join(root, "intact.txt"), "keep me");
+    const controller = new AbortController();
+    const reason = new DOMException("baseline capture stopped", "AbortError");
+    prepareWorkspaceForSshExecution.mockImplementationOnce(async () => {
+      controller.abort(reason);
+      return { gitBacked: false };
+    });
+
+    await expect(prepareRemoteManagedRuntime({
+      spec: { host: "127.0.0.1", port: 2222, username: "fixture", remoteWorkspacePath: "/app", remoteCwd: "/app", privateKey: null, knownHosts: null, strictHostKeyChecking: true },
+      runId: "baseline-abort", adapterKey: "test", workspaceLocalDir: root,
+      assets: [{ key: "home", localDir: root }], signal: controller.signal,
+    })).rejects.toBe(reason);
+    expect(syncDirectoryToSsh).not.toHaveBeenCalled();
+    expect(restoreWorkspaceFromSshExecution).not.toHaveBeenCalled();
+    expect(runSshCommand).toHaveBeenCalledWith(
+      expect.anything(),
+      "rm -rf -- '/app/.proprio-runtime/runs/baseline-abort/workspace'",
+      expect.objectContaining({ timeoutMs: 15_000 }),
+    );
+    expect(await readFile(path.join(root, "intact.txt"), "utf8")).toBe("keep me");
+  });
+
+  it("discards the remote stage when cancellation wins after the final asset transfer", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "proprio-ssh-final-abort-"));
+    cleanupDirs.push(root);
+    await writeFile(path.join(root, "intact.txt"), "keep me");
+    const controller = new AbortController();
+    const reason = new DOMException("final transfer stopped", "AbortError");
+    syncDirectoryToSsh.mockImplementationOnce(async () => {
+      controller.abort(reason);
+    });
+
+    await expect(prepareRemoteManagedRuntime({
+      spec: { host: "127.0.0.1", port: 2222, username: "fixture", remoteWorkspacePath: "/app", remoteCwd: "/app", privateKey: null, knownHosts: null, strictHostKeyChecking: true },
+      runId: "final-abort", adapterKey: "test", workspaceLocalDir: root,
+      assets: [{ key: "home", localDir: root }], signal: controller.signal,
+    })).rejects.toBe(reason);
+    expect(restoreWorkspaceFromSshExecution).not.toHaveBeenCalled();
+    expect(runSshCommand).toHaveBeenCalledWith(
+      expect.anything(),
+      "rm -rf -- '/app/.proprio-runtime/runs/final-abort/workspace'",
+      expect.objectContaining({ timeoutMs: 15_000 }),
+    );
+    expect(await readFile(path.join(root, "intact.txt"), "utf8")).toBe("keep me");
+  });
+
   it("cleans a private runtime allocated just before staging aborts", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "proprio-ssh-runtime-abort-"));
     cleanupDirs.push(root);

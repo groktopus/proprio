@@ -133,11 +133,19 @@ describe("sandbox run site", () => {
     const firstPlacement = first.site.placeWorkspace(makeContext("same-session"));
     await new Promise(resolve => setTimeout(resolve, 0));
     const secondPlacement = second.site.placeWorkspace(makeContext("same-session"));
-    const third = makeSite({ stagingLocks: first.stagingLocks });
-    const thirdPlacement = third.site.placeWorkspace(makeContext("same-session"));
     const reason = new DOMException("staging cancelled", "AbortError");
     controller.abort(reason);
     await expect(secondPlacement).rejects.toBe(reason);
+    // The canceled waiter has no successor yet. A later waiter must still chain
+    // behind the owner, rather than bypassing the active staging lease.
+    const third = makeSite({ stagingLocks: first.stagingLocks });
+    let thirdAcquired = false;
+    const thirdPlacement = third.site.placeWorkspace(makeContext("same-session")).then(result => {
+      thirdAcquired = true;
+      return result;
+    });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(thirdAcquired).toBe(false);
     releaseStage();
     await firstPlacement;
     await first.site.syncBack(makeContext("same-session"));

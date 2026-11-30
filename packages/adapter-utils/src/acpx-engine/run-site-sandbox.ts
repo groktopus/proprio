@@ -467,12 +467,16 @@ async function withStagingLease<T>(
   });
   const mine: Promise<unknown> = prev.then(() => gate);
   locks.set(key, mine);
+  // Keep a canceled tail in the chain until its predecessor settles. Deleting
+  // it synchronously would let a new waiter bypass an active owner.
+  void mine.then(() => {
+    if (locks.get(key) === mine) locks.delete(key);
+  });
   let released = false;
   const release = () => {
     if (released) return;
     released = true;
     releaseGate();
-    if (locks.get(key) === mine) locks.delete(key);
   };
   if (signal?.aborted) {
     release();
