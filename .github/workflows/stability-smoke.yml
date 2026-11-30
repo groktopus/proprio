@@ -629,6 +629,7 @@ jobs:
 
   smoke:
     permissions:
+      actions: read
       checks: read
       contents: read
     if: ${{ always() && github.repository == 'groktopus/proprio' }}

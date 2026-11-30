@@ -8,6 +8,7 @@ export function latestPriorSmokeCheck(checkRuns, {
   headSha,
   baseSha,
   currentRunId,
+  workflowRuns,
 }) {
   if (!Number.isInteger(Number(pullRequestNumber)) || Number(pullRequestNumber) < 1) {
     return { ok: false, reason: "invalid pull request number" };
@@ -33,17 +34,18 @@ export function latestPriorSmokeCheck(checkRuns, {
 
   const priorRuns = matchingRunsWithIds
     .filter(entry => entry.workflowRunId !== String(currentRunId))
-    .map(entry => entry.run);
-  if (priorRuns.some(run => !Number.isFinite(Date.parse(run.created_at ?? "")))) {
-    return { ok: false, reason: "prior smoke check run has an invalid creation time" };
+    .map(entry => ({ ...entry, workflowRun: workflowRuns?.get(entry.workflowRunId) }));
+  if (priorRuns.some(entry => entry.workflowRun?.id !== Number(entry.workflowRunId) || !Number.isFinite(Date.parse(entry.workflowRun.created_at ?? "")))) {
+    return { ok: false, reason: "prior Actions workflow run has invalid ordering metadata" };
   }
-  priorRuns.sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
-  const latest = priorRuns[0];
-  if (!latest) return { ok: false, reason: "no prior smoke check run for this pull request" };
-  if (priorRuns[1] && Date.parse(priorRuns[1].created_at) === Date.parse(latest.created_at)) {
+  priorRuns.sort((a, b) => Date.parse(b.workflowRun.created_at) - Date.parse(a.workflowRun.created_at));
+  const latestEntry = priorRuns[0];
+  if (!latestEntry) return { ok: false, reason: "no prior smoke check run for this pull request" };
+  if (priorRuns[1] && Date.parse(priorRuns[1].workflowRun.created_at) === Date.parse(latestEntry.workflowRun.created_at)) {
     return { ok: false, reason: "latest prior smoke check runs have an ambiguous timestamp" };
   }
 
+  const latest = latestEntry.run;
   const pullRequest = latest.pull_requests.find(pr => pr.number === Number(pullRequestNumber));
   if (
     latest.head_sha !== headSha ||
@@ -96,6 +98,27 @@ export async function fetchSmokeCheckRuns({ apiUrl, repository, headSha, token, 
   }
 }
 
+export async function fetchWorkflowRuns({ apiUrl, repository, workflowRunIds, token, fetchImpl = fetch }) {
+  const apiRoot = apiUrl.endsWith("/") ? apiUrl : `${apiUrl}/`;
+  const repositoryPath = repository.split("/").map(encodeURIComponent).join("/");
+  const workflowRuns = new Map();
+  for (const workflowRunId of workflowRunIds) {
+    const url = new URL(`repos/${repositoryPath}/actions/runs/${encodeURIComponent(workflowRunId)}`, apiRoot);
+    const response = await fetchImpl(url, {
+      headers: {
+        Accept: "application/vnd.github+json",
+        Authorization: `Bearer ${token}`,
+        "X-GitHub-Api-Version": "2022-11-28",
+      },
+    });
+    if (!response.ok) throw new Error(`GitHub workflow runs API returned HTTP ${response.status}`);
+
+    const workflowRun = await response.json();
+    workflowRuns.set(String(workflowRunId), workflowRun);
+  }
+  return workflowRuns;
+}
+
 async function main() {
   const {
     GITHUB_API_URL: apiUrl,
@@ -112,11 +135,18 @@ async function main() {
   }
 
   const checkRuns = await fetchSmokeCheckRuns({ apiUrl, repository, headSha, token });
+  const matchingRunIds = new Set(checkRuns
+    .filter(run => run.name === "smoke" && run.app?.slug === "github-actions")
+    .filter(run => Array.isArray(run.pull_requests) && run.pull_requests.some(pr => pr.number === Number(pullRequestNumber)))
+    .map(run => workflowRunIdFromDetailsUrl(run.details_url))
+    .filter(id => id && id !== String(currentRunId)));
+  const workflowRuns = await fetchWorkflowRuns({ apiUrl, repository, workflowRunIds: matchingRunIds, token });
   const result = latestPriorSmokeCheck(checkRuns, {
     pullRequestNumber,
     headSha,
     baseSha,
     currentRunId,
+    workflowRuns,
   });
   if (!result.ok) throw new Error(`Refusing metadata-only smoke success: ${result.reason}`);
 
