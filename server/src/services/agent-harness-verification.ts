@@ -3,7 +3,7 @@ import { readAiConnectionConfigurationFailure } from "./ai-connection-configurat
 import { logger } from "../middleware/logger.js";
 import { createHash, createHmac } from "node:crypto";
 import { and, eq, inArray } from "drizzle-orm";
-import { agents, companies, companySecrets, environments, type Db } from "@groktopus/db";
+import { agents, companies, companySecrets, environments as environmentRows, type Db } from "@groktopus/db";
 import type { AdapterEnvironmentTestResult } from "@groktopus/adapter-utils";
 import { ADAPTER_AUTH_MISSING_CHECK_CODE, aiRuntimeConnectionBindingSchema } from "@groktopus/shared";
 import { isForbiddenConfigEnvKey, parseObject } from "@groktopus/adapter-utils/server-utils";
@@ -219,8 +219,8 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
         && probed.account?.grantId === selected.attribution.grantId);
       const [latestAgent] = await db.select().from(agents).where(and(eq(agents.id, agent.id), eq(agents.lifecycleVersion, snapshot.lifecycleVersion)));
       const [latestRunnerRevisionRow] = environmentId
-        ? await db.select({ updatedAt: environments.updatedAt }).from(environments)
-          .where(eq(environments.id, environmentId)).limit(1)
+        ? await db.select({ updatedAt: environmentRows.updatedAt }).from(environmentRows)
+          .where(eq(environmentRows.id, environmentId)).limit(1)
         : [];
       // A local execution environment has no immutable runner revision. Its
       // proof is still valid when the local environment row is present; only
