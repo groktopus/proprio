@@ -2599,7 +2599,7 @@ async function buildRuntime(input: {
           acpxAgent,
           inheritHostEnvironment: !useRemoteProcessSession,
         }).env;
-        return input.deps.skipProprioCallbackBridgeForRemoteProcessSession
+        return input.deps.skipProprioCallbackBridgeForRemoteProcessSession && useRemoteProcessSession
           ? removeProprioControlPlaneEnvironment(launchEnv)
           : launchEnv;
       },

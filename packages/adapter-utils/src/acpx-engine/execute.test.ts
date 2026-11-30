@@ -4605,7 +4605,7 @@ describe("ACPX engine remote sandbox staging seam (PR 1: workspace + cwd)", () =
       agentCommand: "node ./fake-acp.js",
       stateDir: path.join(root, "state"),
       cwd: localCwd,
-    });
+    }, { skipProprioCallbackBridgeForRemoteProcessSession: true });
 
     // A local (non-remote) run never crosses the staging seam or starts a
     // bridge, and session/new stays on the HOST cwd — byte-identical to today.
