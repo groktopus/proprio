@@ -129,10 +129,12 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
     config = (await secrets.resolveAdapterConfigForRuntime(agent.companyId, config, context, { adapterType: agent.adapterType })).config;
     let runner: Record<string, unknown> | null = providerApi ? { kind: "provider_api" } : { kind: "local", version: serverVersion };
     const environmentId = providerApi ? null : await tests.resolveAdapterTestEnvironmentId(agent.companyId, agent.defaultEnvironmentId, agent.adapterType === "proprio_runner" && config.provider === "acpx" && config.acpxAgent === "copilot");
+    let resolvedEnvironmentRevision: Date | null = null;
     if (environmentId) {
       await tests.assertAdapterTestEnvironmentForCompany(agent.companyId, environmentId, agent.adapterType);
       const environment = await environments.getById(environmentId);
       if (environment && environment.driver !== "local") {
+        resolvedEnvironmentRevision = environment.updatedAt;
         const image = environment.driver === "sandbox" ? await sandboxBinding(db, environment, agent.companyId).catch(() => null) : null;
         // Only an immutable image digest names the image a test ran in; a snapshot
         // name may be re-pointed without the allocation pinning it, so it never counts.
@@ -151,6 +153,8 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
       const resolved = await secrets.resolveEnvBindings(agent.companyId, env,
         { ...context, consumerType: "environment", consumerId: environmentId });
       config = { ...config, env: { ...resolved.env, ...parseObject(config.env) } };
+    } else {
+      resolvedEnvironmentRevision = null;
     }
     const selectAccount = () => aiConnectionService(db).select({
       companyId: agent.companyId, userId: responsibleUserId, agentId: agent.id,
@@ -179,11 +183,7 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
     // credentials (environment variables, a CLI login) that no saved
     // configuration names, so such a pass is never reused.
     if (runner?.kind === "local" && !binding) runner = null;
-    const [runnerRevisionRow] = environmentId
-      ? await db.select({ updatedAt: environments.updatedAt }).from(environments)
-        .where(eq(environments.id, environmentId)).limit(1)
-      : [];
-    const runnerRevision = runnerRevisionRow?.updatedAt?.toISOString() ?? null;
+    const runnerRevision = resolvedEnvironmentRevision?.toISOString() ?? null;
     const configurationRevision = agentConfigurationRevision(agent);
     const digest = harnessVerificationDigest({ adapterType: agent.adapterType, config, account: accountWith(credentialVersions), environmentId, runner, configurationRevision, runnerRevision });
     if (digest && agent.harnessVerifiedDigest === digest) return "complete";

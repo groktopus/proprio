@@ -248,7 +248,8 @@ export function createLifecycleStore(db: Db, effects: LifecycleEffects): Lifecyc
       if (!existing) return null;
       return effects.transaction(db, existing.companyId, async tx => {
         // Lifecycle commands and onboarding admission acquire readiness before the agent row.
-        await lockAgentOnboardingReadiness(tx, id);
+        const readinessLocked = await lockAgentOnboardingReadiness(tx, id, { skipLocked: command === "reconcile" });
+        if (!readinessLocked) return null;
         const [agent] = await tx.select().from(agents).where(eq(agents.id, id)).for("update", command === "reconcile" ? { skipLocked: true } : undefined);
         if (!agent) return null;
         return changeLockedAgent(tx, effects, agent, command, options);
