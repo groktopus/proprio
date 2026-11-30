@@ -292,6 +292,7 @@ async function spawnText(
     let stderr = "";
     let settled = false;
     let timedOut = false;
+    let aborting = false;
     let killEscalation: NodeJS.Timeout | null = null;
     let timeout: NodeJS.Timeout | null = null;
 
@@ -350,11 +351,13 @@ async function spawnText(
       : null;
 
     const onAbort = () => {
+      if (aborting || settled) return;
+      aborting = true;
       child.stdout?.destroy(); child.stderr?.destroy(); child.stdin?.destroy();
-      child.kill("SIGTERM");
-      finishReject(options.signal?.reason instanceof Error
+      const reason = options.signal?.reason instanceof Error
         ? options.signal.reason
-        : new DOMException("The operation was aborted", "AbortError"));
+        : new DOMException("The operation was aborted", "AbortError");
+      void terminateChild(child).then(() => finishReject(reason), error => finishReject(error instanceof Error ? error : new Error(String(error))));
     };
 
     child.stdout?.on("data", (chunk) => {
@@ -366,12 +369,13 @@ async function spawnText(
 
     child.on("error", (error) => {
       clearTimers();
+      if (aborting) return;
       finishReject(Object.assign(error, { code: null }));
     });
 
     child.on("close", (code, signal) => {
       clearTimers();
-      if (settled) return;
+      if (settled || aborting) return;
       settled = true;
       clearAbortListener();
       if (code === 0) {

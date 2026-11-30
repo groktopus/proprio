@@ -17,7 +17,7 @@ vi.mock("node:child_process", async (importOriginal) => {
   };
 });
 
-import { syncDirectoryFromSsh, syncDirectoryToSsh } from "./ssh.js";
+import { runSshCommand, syncDirectoryFromSsh, syncDirectoryToSsh } from "./ssh.js";
 
 const roots: string[] = [];
 const spec = {
@@ -64,5 +64,24 @@ describe("SSH staging cancellation", () => {
     controller.abort(reason);
     await expect(operation).rejects.toBe(reason);
     expect(children.every(child => child.killed && (child.exitCode !== null || child.signalCode !== null))).toBe(true);
+  });
+
+  it("waits for an SSH command child that ignores SIGTERM before rejecting", async () => {
+    const actual = await vi.importActual<typeof import("node:child_process")>("node:child_process");
+    vi.mocked(spawn).mockImplementationOnce((_file, _args, options) => {
+      const child = actual.spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 60000)"], options);
+      children.push(child);
+      return child;
+    });
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const reason = new DOMException("command stopped", "AbortError");
+    const operation = runSshCommand(spec, "true", { signal: controller.signal });
+    await vi.waitFor(() => expect(children).toHaveLength(1));
+    controller.abort(reason);
+    const rejected = expect(operation).rejects.toBe(reason);
+    await vi.advanceTimersByTimeAsync(5_000);
+    await rejected;
+    expect(children[0]?.signalCode).toBe("SIGKILL");
   });
 });
