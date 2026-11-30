@@ -50,6 +50,12 @@ a successful Linux qualification when routing selects it. A missing,
 skipped, failed, or superseded test run provides no merge evidence. A new head
 needs its own successful run.
 
+Title and body edits skip the expensive lanes. The aggregate keeps the required
+`smoke` check name and verifies that the latest prior `smoke` result passed for
+the same pull request, head SHA, and base SHA. It fails closed when that evidence
+is missing, pending, failed, canceled, or stale. A base retarget still runs the
+full lanes.
+
 The first fork qualification used [PR #144](https://github.com/groktopus/proprio/pull/144)
 at `1bffbc100ac85d0f0c48c5c4347de9cc72645f5a`. The
 [successful smoke job](https://github.com/groktopus/proprio/actions/runs/45195834705/job/137783508363)

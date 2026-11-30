@@ -1,0 +1,115 @@
+import { fileURLToPath } from "node:url";
+import path from "node:path";
+
+const CHECK_RUNS_PER_PAGE = 100;
+
+export function latestPriorSmokeCheck(checkRuns, {
+  pullRequestNumber,
+  headSha,
+  baseSha,
+  currentRunId,
+  currentRunStartedAt,
+}) {
+  const currentRunStartedMs = Date.parse(currentRunStartedAt);
+  if (!Number.isInteger(Number(pullRequestNumber)) || Number(pullRequestNumber) < 1) {
+    return { ok: false, reason: "invalid pull request number" };
+  }
+  if (!Array.isArray(checkRuns)) return { ok: false, reason: "check runs are unavailable" };
+  if (![headSha, baseSha].every(sha => /^[a-f0-9]{40}$/i.test(sha ?? ""))) {
+    return { ok: false, reason: "invalid head or base SHA" };
+  }
+  if (!/^\d+$/.test(String(currentRunId)) || !Number.isFinite(currentRunStartedMs)) {
+    return { ok: false, reason: "invalid current workflow run identity" };
+  }
+
+  const runMarker = `/actions/runs/${currentRunId}/`;
+  const priorRuns = checkRuns.filter(run => {
+    if (run.name !== "smoke" || run.app?.slug !== "github-actions") return false;
+    if (!Array.isArray(run.pull_requests) || !run.pull_requests.some(pr => pr.number === Number(pullRequestNumber))) return false;
+    if (typeof run.details_url === "string" && run.details_url.includes(runMarker)) return false;
+
+    const createdAt = Date.parse(run.created_at ?? "");
+    return Number.isFinite(createdAt) && createdAt < currentRunStartedMs;
+  });
+
+  priorRuns.sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+  const latest = priorRuns[0];
+  if (!latest) return { ok: false, reason: "no prior smoke check run for this pull request" };
+
+  const pullRequest = latest.pull_requests.find(pr => pr.number === Number(pullRequestNumber));
+  if (
+    latest.head_sha !== headSha ||
+    pullRequest?.head?.sha !== headSha ||
+    pullRequest?.base?.sha !== baseSha
+  ) {
+    return { ok: false, reason: "latest prior smoke check run used a different head or base" };
+  }
+  if (latest.status !== "completed" || latest.conclusion !== "success") {
+    return { ok: false, reason: `latest prior smoke check run is ${latest.status}/${latest.conclusion ?? "unknown"}` };
+  }
+
+  return { ok: true, checkRunId: latest.id };
+}
+
+export async function fetchSmokeCheckRuns({ apiUrl, repository, headSha, token, fetchImpl = fetch }) {
+  const allRuns = [];
+  const apiRoot = apiUrl.endsWith("/") ? apiUrl : `${apiUrl}/`;
+  const repositoryPath = repository.split("/").map(encodeURIComponent).join("/");
+  for (let page = 1; ; page += 1) {
+    const url = new URL(`repos/${repositoryPath}/commits/${encodeURIComponent(headSha)}/check-runs`, apiRoot);
+    url.searchParams.set("filter", "all");
+    url.searchParams.set("check_name", "smoke");
+    url.searchParams.set("per_page", String(CHECK_RUNS_PER_PAGE));
+    url.searchParams.set("page", String(page));
+
+    const response = await fetchImpl(url, {
+      headers: {
+        Accept: "application/vnd.github+json",
+        Authorization: `Bearer ${token}`,
+        "X-GitHub-Api-Version": "2022-11-28",
+      },
+    });
+    if (!response.ok) throw new Error(`GitHub checks API returned HTTP ${response.status}`);
+
+    const payload = await response.json();
+    if (!Array.isArray(payload.check_runs)) throw new Error("GitHub checks API returned an invalid response");
+    allRuns.push(...payload.check_runs);
+    if (payload.check_runs.length < CHECK_RUNS_PER_PAGE) return allRuns;
+  }
+}
+
+async function main() {
+  const {
+    GITHUB_API_URL: apiUrl,
+    GITHUB_REPOSITORY: repository,
+    GITHUB_TOKEN: token,
+    PR_NUMBER: pullRequestNumber,
+    HEAD_SHA: headSha,
+    BASE_SHA: baseSha,
+    CURRENT_RUN_ID: currentRunId,
+    CURRENT_RUN_STARTED_AT: currentRunStartedAt,
+  } = process.env;
+
+  if (!apiUrl || !/^[\w.-]+\/[\w.-]+$/.test(repository ?? "") || !token) {
+    throw new Error("GitHub checks API context is incomplete");
+  }
+
+  const checkRuns = await fetchSmokeCheckRuns({ apiUrl, repository, headSha, token });
+  const result = latestPriorSmokeCheck(checkRuns, {
+    pullRequestNumber,
+    headSha,
+    baseSha,
+    currentRunId,
+    currentRunStartedAt,
+  });
+  if (!result.ok) throw new Error(`Refusing metadata-only smoke success: ${result.reason}`);
+
+  console.log(`Prior smoke check ${result.checkRunId} passed for PR #${pullRequestNumber} at the unchanged head and base.`);
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch(error => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
+}

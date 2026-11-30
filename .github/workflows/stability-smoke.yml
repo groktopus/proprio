@@ -628,16 +628,21 @@ jobs:
           if-no-files-found: ignore
 
   smoke:
-    name: >-
-      ${{ github.event_name == 'pull_request' &&
-          github.event.action == 'edited' &&
-          github.event.changes.base == null &&
-          'stability-metadata-edit' || 'smoke' }}
+    permissions:
+      checks: read
+      contents: read
     if: ${{ always() && github.repository == 'groktopus/proprio' }}
     needs: [stability-checks, route-durable-work, durable-work, board-accessibility]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      - name: Check out trusted smoke-evidence verifier
+        if: ${{ github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base == null }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: trusted
+          persist-credentials: false
       - name: Require smoke tests and applicable qualification
         env:
           METADATA_ONLY: ${{ github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base == null }}
@@ -647,9 +652,19 @@ jobs:
           DURABLE_WORK_RESULT: ${{ needs.durable-work.result }}
           BOARD_ACCESSIBILITY_APPLICABLE: ${{ needs.route-durable-work.outputs.board-accessibility }}
           BOARD_ACCESSIBILITY_RESULT: ${{ needs.board-accessibility.result }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+          CURRENT_RUN_STARTED_AT: ${{ github.run_started_at }}
         run: |
           if [[ "$METADATA_ONLY" == true ]]; then
-            echo "Pull-request title/body edit only; the existing smoke result for $TESTED_SHA remains valid."
+            if ! node trusted/scripts/ci/stability-smoke-metadata.mjs; then
+              exit 1
+            fi
             exit 0
           fi
           test "$STABILITY_RESULT" = success
