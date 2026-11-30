@@ -4357,6 +4357,7 @@ registry.registerPath({
     200: r.ok(),
     400: r.badRequest,
     401: r.unauthorized,
+    403: r.forbidden,
     429: {
       description: "Adapter environment test rate limit exceeded",
       content: {

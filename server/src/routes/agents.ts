@@ -220,6 +220,7 @@ import {
 } from "../services/instance-settings.js";
 import { runClaudeLogin } from "@groktopus/adapter-claude-local/server";
 import { createInviteRateLimiter } from "../services/invite-rate-limit.js";
+import { ipKeyGenerator, rateLimit } from "express-rate-limit";
 import {
   SetupTokenSessionService,
   SetupTokenSessionError,
@@ -648,16 +649,50 @@ export function agentRoutes(
   // Rate-limit the start route: a small window per company and owner (SR-4).
   const setupTokenRateLimiter = createInviteRateLimiter({ windowMs: 60_000, maxRequests: 5 });
 
-  // Adapter environment tests can allocate a remote computer or make a
-  // provider request. Keep this limiter inside the route factory so separate
-  // server instances do not share mutable state, and so each app instance has
-  // one bounded budget for the expensive probe path.
-  const adapterTestRateLimiter = createInviteRateLimiter({ windowMs: 60_000, maxRequests: 10 });
-
   function adapterTestRateLimitKey(req: Request, companyId: string): string {
     if (req.actor.type === "board" && req.actor.userId) return `user:${companyId}:${req.actor.userId}`;
     if (req.actor.type === "agent" && req.actor.agentId) return `agent:${companyId}:${req.actor.agentId}`;
-    return `ip:${companyId}:${req.socket.remoteAddress ?? "unknown"}`;
+    return `ip:${companyId}:${ipKeyGenerator(req.ip ?? req.socket.remoteAddress ?? "0.0.0.0")}`;
+  }
+
+  // This route can allocate a remote computer or make a provider request. Use
+  // the standard Express limiter at the route boundary so every request is
+  // covered before authentication/configuration branches (and so CodeQL can
+  // verify the abuse guard). The limiter is intentionally per worker: the
+  // deployment model does not migrate local probe slots between workers.
+  const adapterTestRateLimiter = rateLimit({
+    windowMs: 60_000,
+    limit: 10,
+    keyGenerator: req => adapterTestRateLimitKey(req, String(req.params.companyId ?? "unknown")),
+    standardHeaders: "draft-7",
+    legacyHeaders: false,
+    handler: (_req, res, _next, options) => {
+      const retryAfterSeconds = Math.max(1, Math.ceil(options.windowMs / 1000));
+      res.setHeader("Retry-After", String(retryAfterSeconds));
+      res.status(options.statusCode).json({
+        error: "Too many adapter environment tests",
+        retryAfterSeconds,
+      });
+    },
+  });
+
+  // Rate limiting does not bound simultaneous slow probes. Keep a small
+  // per-caller in-flight cap in the same worker so a burst cannot allocate a
+  // remote computer ten times before the sliding window is exhausted.
+  const adapterTestInFlight = new Map<string, number>();
+  const ADAPTER_TEST_MAX_IN_FLIGHT = 2;
+  function acquireAdapterTestInFlight(key: string): (() => void) | null {
+    const current = adapterTestInFlight.get(key) ?? 0;
+    if (current >= ADAPTER_TEST_MAX_IN_FLIGHT) return null;
+    adapterTestInFlight.set(key, current + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const remaining = (adapterTestInFlight.get(key) ?? 1) - 1;
+      if (remaining > 0) adapterTestInFlight.set(key, remaining);
+      else adapterTestInFlight.delete(key);
+    };
   }
 
   // The deferred lease manager. It fails closed on acquire until a caller binds
@@ -1484,7 +1519,16 @@ export function agentRoutes(
     providerApiPlacement: unknown,
     executionTarget: AdapterExecutionTarget | null,
   ) {
-    if (req.actor.type !== "agent" || providerApiPlacement || executionTarget?.kind === "remote") return;
+    if (req.actor.type !== "agent") return;
+    // Agent host probes are only supported on the Linux control-plane host.
+    // Keep the denial before any adapter invocation on other platforms.
+    if (process.platform !== "linux") throw boardAccessRequired(req);
+    if (providerApiPlacement) return;
+    if (executionTarget?.kind === "remote" && (
+      executionTarget.transport === "ssh"
+      || typeof executionTarget.runner === "object" && typeof executionTarget.runner?.execute === "function"
+      || typeof executionTarget.runnerTask === "function"
+    )) return;
     throw boardAccessRequired(req);
   }
 
@@ -3339,6 +3383,7 @@ export function agentRoutes(
 
   router.post(
     "/companies/:companyId/adapters/:type/test-environment",
+    adapterTestRateLimiter,
     validate(testAdapterEnvironmentSchema),
     async (req, res) => {
       const companyId = req.params.companyId as string;
@@ -3480,27 +3525,26 @@ export function agentRoutes(
         res.json(pluginRunnerAiConnectionRequiredTestResult(type, preconfiguredTestHome));
         return;
       }
-      const adapterTestRate = adapterTestRateLimiter.consume(
-        adapterTestRateLimitKey(req, companyId),
-      );
-      if (!adapterTestRate.allowed) {
-        res.setHeader("Retry-After", String(adapterTestRate.retryAfterSeconds));
+      const releaseInFlight = acquireAdapterTestInFlight(adapterTestRateLimitKey(req, companyId));
+      if (!releaseInFlight) {
+        res.setHeader("Retry-After", "1");
         res.status(429).json({
-          error: "Too many adapter environment tests",
-          retryAfterSeconds: adapterTestRate.retryAfterSeconds,
+          error: "Too many adapter environment tests are already running",
+          retryAfterSeconds: 1,
         });
         return;
       }
-      const { executionTarget, environmentName, fallbackChecks, sandboxIdentityCheck, release } =
-        await resolveAdapterTestExecutionContext({
-          companyId,
-          agentId: savedAgentId ?? undefined,
-          adapterType: type,
-          environmentId: requestedEnvironmentId,
-        });
-
       let releaseStatus: "released" | "failed" = "released";
+      let releaseExecution: (status?: "released" | "failed") => Promise<void> = async () => {};
       try {
+        const { executionTarget, environmentName, fallbackChecks, sandboxIdentityCheck, release } =
+          await resolveAdapterTestExecutionContext({
+            companyId,
+            agentId: savedAgentId ?? undefined,
+            adapterType: type,
+            environmentId: requestedEnvironmentId,
+          });
+        releaseExecution = release;
         if (req.actor.type === "agent" && requestedEnvironmentId && requestedEnvironment?.driver !== "local" && !executionTarget) {
           const checks = fallbackChecks.length > 0 ? fallbackChecks : [{
             code: "environment_target_unavailable",
@@ -3653,7 +3697,8 @@ export function agentRoutes(
         releaseStatus = "failed";
         throw err;
       } finally {
-        await release(releaseStatus);
+        await releaseExecution(releaseStatus);
+        releaseInFlight();
       }
     },
   );

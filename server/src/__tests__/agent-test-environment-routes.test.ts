@@ -900,7 +900,10 @@ describe("agent test-environment route", () => {
       config: { provider: "fake-plugin" },
     };
     const localEnvironment = { id: localEnvironmentId, companyId: "company-1", name: "Control Plane", driver: "local", config: {} };
-    const sandboxExecutionTarget = { kind: "remote", transport: "sandbox", remoteCwd: "/home/user/proprio-workspace" };
+    const sandboxExecutionTarget = {
+      kind: "remote", transport: "sandbox", remoteCwd: "/home/user/proprio-workspace",
+      runner: { execute: vi.fn() },
+    };
     const { registerServerAdapter, getServerAdapter, unregisterServerAdapter } = await import("../adapters/index.js");
     const previous = getServerAdapter("codex_local");
     unregisterServerAdapter("codex_local");
@@ -991,6 +994,73 @@ describe("agent test-environment route", () => {
     } finally {
       unregisterServerAdapter("codex_local");
       if (previous) registerServerAdapter(previous);
+    }
+  });
+
+  it("denies an agent when a remote target has no executor instead of falling back to the host", async () => {
+    mockAgentService.getById.mockResolvedValue({
+      id: "agent-actor",
+      companyId: "company-1",
+      adapterType: "external_test",
+      adapterConfig: {},
+      runtimeConfig: {},
+    });
+    mockResolveEnvironmentExecutionTarget.mockResolvedValue({
+      kind: "remote",
+      transport: "sandbox",
+      remoteCwd: "/home/user/proprio-workspace",
+    });
+    const app = await createApp({
+      type: "agent",
+      agentId: "agent-actor",
+      companyId: "company-1",
+      source: "agent_jwt",
+      onBehalfOfUserId: "local-board",
+      onBehalfOfMemberships: [{ companyId: "company-1", membershipRole: "owner", status: "active" }],
+    });
+
+    const response = await request(app)
+      .post("/api/companies/company-1/adapters/external_test/test-environment")
+      .send({ environmentId: "11111111-1111-4111-8111-111111111111", adapterConfig: {} });
+
+    expect(response.status).toBe(403);
+    expect(response.body.error).toContain("Board access required");
+    expect(testEnvironmentSpy).not.toHaveBeenCalled();
+  });
+
+  it("fails closed for agent probes on non-Linux hosts", async () => {
+    const platform = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    try {
+      mockAgentService.getById.mockResolvedValue({
+        id: "agent-actor",
+        companyId: "company-1",
+        adapterType: "external_test",
+        adapterConfig: {},
+        runtimeConfig: {},
+      });
+      mockResolveEnvironmentExecutionTarget.mockResolvedValue({
+        kind: "remote",
+        transport: "sandbox",
+        remoteCwd: "/home/user/proprio-workspace",
+        runner: { execute: vi.fn() },
+      });
+      const app = await createApp({
+        type: "agent",
+        agentId: "agent-actor",
+        companyId: "company-1",
+        source: "agent_jwt",
+        onBehalfOfUserId: "local-board",
+        onBehalfOfMemberships: [{ companyId: "company-1", membershipRole: "owner", status: "active" }],
+      });
+
+      const response = await request(app)
+        .post("/api/companies/company-1/adapters/external_test/test-environment")
+        .send({ environmentId: "11111111-1111-4111-8111-111111111111", adapterConfig: {} });
+
+      expect(response.status).toBe(403);
+      expect(testEnvironmentSpy).not.toHaveBeenCalled();
+    } finally {
+      platform.mockRestore();
     }
   });
 
@@ -1798,6 +1868,36 @@ describe("agent test-environment route", () => {
     actor.userId = "user-2";
     await request(app).post(path).send(body).expect(200);
     expect(testEnvironmentSpy).toHaveBeenCalledTimes(11);
+  }, 20_000);
+
+  it("caps concurrent probes per caller and releases the slot after completion", async () => {
+    let unblock!: () => void;
+    const blocked = new Promise<void>(resolve => { unblock = resolve; });
+    testEnvironmentSpy.mockImplementation(async () => {
+      await blocked;
+      return {
+        adapterType: "external_test",
+        status: "pass",
+        checks: [],
+        testedAt: new Date(0).toISOString(),
+      };
+    });
+    const app = await createApp({ userId: "concurrent-user" });
+    const path = "/api/companies/company-1/adapters/external_test/test-environment";
+    const body = { adapterConfig: {} };
+    const first = request(app).post(path).send(body).then(response => response);
+    const second = request(app).post(path).send(body).then(response => response);
+    await vi.waitFor(() => expect(testEnvironmentSpy).toHaveBeenCalledTimes(2));
+    const limited = await request(app).post(path).send(body);
+    expect(limited.status).toBe(429);
+    expect(limited.body).toEqual({
+      error: "Too many adapter environment tests are already running",
+      retryAfterSeconds: 1,
+    });
+    unblock();
+    await Promise.all([first, second]);
+    await request(app).post(path).send(body).expect(200);
+    expect(testEnvironmentSpy).toHaveBeenCalledTimes(3);
   }, 20_000);
 
   it("isolates adapter probe budgets by company", async () => {
