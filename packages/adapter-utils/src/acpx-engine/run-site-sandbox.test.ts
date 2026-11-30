@@ -140,7 +140,7 @@ describe("sandbox run site", () => {
     await expect(secondPlacement).rejects.toBe(reason);
     releaseStage();
     await firstPlacement;
-    await first.site.syncBack();
+    await first.site.syncBack(makeContext("same-session"));
     await expect(thirdPlacement).resolves.toEqual({ referencedProjectStagingFailures: [] });
   });
 
