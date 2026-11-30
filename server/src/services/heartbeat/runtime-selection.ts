@@ -338,6 +338,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
     authorityCwd: sshAuthority?.location?.remoteCwd ?? null,
   });
   let nativeExecution: NativeExecutionInput | null = null;
+  let nativeModelFallback: { requestedModel: string | null; effectiveModel: string | null; codexCliVersion: string } | null = null;
   let toolRefreshOnResume: boolean | undefined;
   let getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   let nativeRunnerInstanceId: string | null = null;
@@ -820,11 +821,17 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             backend: nativeRuntimeResolution.profile.backend,
             adapterConfig: nativeProviderConfig, codexCliVersion, managedProfile, agentCoreProfile, dotBinding, museBinding,
           }) : requestedNativeProvider;
-      if (nativeProvider.model !== requestedNativeProvider.model) {
+      nativeModelFallback = nativeProvider.model !== requestedNativeProvider.model
+        ? {
+            requestedModel: requestedNativeProvider.model,
+            effectiveModel: nativeProvider.model,
+            codexCliVersion: codexCliVersion!,
+          }
+        : null;
+      if (nativeModelFallback) {
         await postNativeModelFallbackWarning({
           issuesSvc, onEvent: onAdapterEvent, issueId: issueRef.id, runId: run.id,
-          requestedModel: requestedNativeProvider.model, effectiveModel: nativeProvider.model,
-          codexCliVersion: codexCliVersion!,
+          ...nativeModelFallback,
         });
       }
       const workspaceMigration = persistedExecutionWorkspace?.metadata?.nativeWorkspaceMigration
@@ -1049,6 +1056,10 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           runnerProfileJson: {
             ...nativeRuntimeResolution.profile,
             ...lockedProfile,
+            // This server-owned record is written from the compatibility resolver's
+            // selected provider, separately from the native admission descriptor.
+            nativeModelFallback: nativeModelFallback ?? (lockedProfile.nativeExecutionInput
+              ? lockedProfile.nativeModelFallback ?? null : null),
             ...(runtimeSkillPreservation ? { nativeRuntimeSkillPreservation: runtimeSkillPreservation } : {}),
             ...(nativeExecution?.provider.kind === "cursor_cloud" ? { executionPlacement: resolveProviderApiPlacement({ agent, run }) } : {}),
             nativePreparationFencingVersion: !lockedRun.runnerInstanceId && !lockedRun.nativeSessionId

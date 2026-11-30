@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { createServer } from "node:http";
 import { and, eq, sql } from "drizzle-orm";
 import { beforeAll, afterAll, describe, expect, it, vi } from "vitest";
-import { createDb, authUsers, activityLog, agentApiKeys, companies, companySkills, companySkillVersions, companySkillSources, companySecrets, companySecretVersions, chatConversations, chatDeliveries, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, toolPolicies, toolRateLimitCounters, connectionGrants, connectionGrantMembers, connectionGrantDelegations, toolAccessAuditEvents, toolOauthStates, issueThreadInteractions, connectionIntentDeliveries, agents, companyMemberships, heartbeatRuns, issues, principalPermissionGrants, projects, toolApplications, toolConnections, toolConnectionInstalls, aiConnectionPools, toolMcpGateways, toolMcpGatewayTokens, toolActionRequests, toolCatalogEntries, toolInvocations, toolCallEvents, toolProfileEntries, toolProfiles, toolProfileBindings, plugins, adapterAuthSessions, environments, routines, chatGitHubReviews } from "@groktopus/db";
+import { createDb, authUsers, activityLog, agentApiKeys, companies, companySkills, companySkillVersions, companySkillSources, companySecrets, companySecretVersions, chatConversations, chatDeliveries, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, toolPolicies, toolRateLimitCounters, connectionGrants, connectionGrantMembers, connectionGrantDelegations, toolAccessAuditEvents, toolOauthStates, issueThreadInteractions, connectionIntentDeliveries, agents, companyMemberships, heartbeatRuns, heartbeatRunEvents, issues, principalPermissionGrants, projects, toolApplications, toolConnections, toolConnectionInstalls, aiConnectionPools, toolMcpGateways, toolMcpGatewayTokens, toolActionRequests, toolCatalogEntries, toolInvocations, toolCallEvents, toolProfileEntries, toolProfiles, toolProfileBindings, plugins, adapterAuthSessions, environments, routines, chatGitHubReviews } from "@groktopus/db";
 import { findSatisfiedToolConnection, satisfiedConnectionIntentService } from "../services/satisfied-connection-intents.js";
 import { connectionManagementService, continuingConnectionManagement } from "../services/connection-management.js";
 import { aiConnectionService } from "../services/ai-connections.js";
@@ -25,6 +25,7 @@ import { accessService } from "../services/access.js";
 import { secretService } from "../services/secrets.js";
 import { localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
+import { companySkillService } from "../services/company-skills.js";
 import { ProprioRunnerToolAuthority } from "../services/native-runtime/proprio-runner-tool-authority.js";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
@@ -1641,9 +1642,11 @@ describe("connection management with production default agents", () => {
       { companyId: f.companyId, key: "fixture/hidden", slug: "fixture-hidden", name: "Hidden", markdown: "hidden", accessSourceId: restrictedSource.id },
     ]).returning();
     const [visibleVersion, hiddenVersion] = await server.db.insert(companySkillVersions).values([
-      { companyId: f.companyId, companySkillId: visibleSkill.id, revisionNumber: 1 },
+      { companyId: f.companyId, companySkillId: visibleSkill.id, revisionNumber: 1,
+        fileInventory: [{ path: "SKILL.md", kind: "skill", content: "# Visible skill v1" }] },
       { companyId: f.companyId, companySkillId: hiddenSkill.id, revisionNumber: 1 },
     ]).returning();
+    await server.db.update(companySkills).set({ currentVersionId: visibleVersion.id }).where(eq(companySkills.id, visibleSkill.id));
     const skillBundle = { schema: NATIVE_RUNTIME_ASSET_SCHEMA, digest: "b".repeat(64), manifestDigest: "c".repeat(64),
       rootPath: "/must-not-leak", fileCount: 1, totalBytes: 1 };
     context.skills = [
@@ -1655,11 +1658,11 @@ describe("connection management with production default agents", () => {
       companyId: f.companyId, agentId: f.agentId, runId: companyRun.id,
       issue: { id: companyIssue.id, identifier: companyIssue.identifier, title: companyIssue.title,
         description: companyIssue.description, workMode: companyIssue.workMode },
-      taskPrompt: "Fixture task prompt that must not be returned", provider: "codex", runtimeContext: context,
+      taskPrompt: "Fixture task prompt that must not be returned", provider: "codex", model: "gpt-5.6-sol", runtimeContext: context,
       workspace: { id: companyRun.id, cwd: "/fixture/private", repoUrl: null, repoRef: null, branchName: null }, normalizedSessionId: null,
       completionContract: { id: "contract", sha256: "saved", schemaVersion: "proprio.run-result.v1",
         contract: { revision: "1", objective: "fixture", criteria: [{ id: "objective", requirement: "fixture" }] } },
-    }) } }).where(eq(heartbeatRuns.id, companyRun.id));
+    }), nativeModelFallback: { requestedModel: "gpt-6.1-sol", effectiveModel: "gpt-5.6-sol", codexCliVersion: "0.156.0" } } }).where(eq(heartbeatRuns.id, companyRun.id));
     const [companyCall, privateCall, callWithPrivateEvidence] = await server.db.insert(toolInvocations)
       .values([null, privateIssue.id, null].map(issueId => ({
         companyId: f.companyId, runId: companyRun.id, issueId, toolName: "fixture_read",
@@ -1671,12 +1674,48 @@ describe("connection management with production default agents", () => {
     const visible = await decisions(companyRun.id);
     expect(visible).toMatchObject({ status: 200, body: {
       decisions: [expect.objectContaining({ invocation: expect.objectContaining({ id: companyCall.id }) })],
-      runtimeProvenance: { source: "native_admission", provider: "codex", providerAgent: null, model: null,
+      runtimeProvenance: { source: "native_admission", provider: "codex", providerAgent: null, model: "gpt-5.6-sol", modelSource: "compatibility_fallback",
         driverKind: "codex_app_server", driverVersion: "fixture-driver", runtimeContextDigest: context.aggregateDigest,
         skills: [{ key: visibleSkill.key, versionId: visibleVersion.id, bundleDigest: skillBundle.digest }] },
     } });
     expect(JSON.stringify(visible.body.runtimeProvenance)).not.toMatch(/Fixture task prompt|credential|cwd|rootPath|fixture\/hidden|d{64}/);
+    const updatedVersion = await (async () => {
+      const priorPackageStorageSetting = process.env.PROPRIO_SKILL_PACKAGE_STORAGE_ENABLED;
+      vi.stubEnv("PROPRIO_SKILL_PACKAGE_STORAGE_ENABLED", "false");
+      try {
+        return await companySkillService(server.db).createVersion(f.companyId, visibleSkill.id,
+          { label: "Updated visible skill" }, { type: "user", userId: f.userId }, {
+            skipInventoryRefresh: true,
+            fileInventory: [{ path: "SKILL.md", kind: "skill", content: "# Updated visible skill" }],
+          });
+      } finally {
+        if (priorPackageStorageSetting === undefined) delete process.env.PROPRIO_SKILL_PACKAGE_STORAGE_ENABLED;
+        else process.env.PROPRIO_SKILL_PACKAGE_STORAGE_ENABLED = priorPackageStorageSetting;
+      }
+    })();
+    const [updatedSkill] = await server.db.select().from(companySkills).where(eq(companySkills.id, visibleSkill.id));
+    expect(updatedVersion.id).not.toBe(visibleVersion.id);
+    expect(updatedSkill!.currentVersionId).toBe(updatedVersion.id);
+    const historicalSkill = await companySkillService(server.db).getVersion(f.companyId, visibleSkill.id, visibleVersion.id);
+    expect(historicalSkill).toMatchObject({ id: visibleVersion.id, revisionNumber: 1 });
+    expect(historicalSkill?.fileInventory).toEqual([
+      { path: "SKILL.md", kind: "skill", content: "# Visible skill v1" },
+    ]);
+    const afterSkillUpdate = await decisions(companyRun.id);
+    expect(afterSkillUpdate.body.runtimeProvenance.skills).toEqual([
+      { key: visibleSkill.key, versionId: visibleVersion.id, bundleDigest: skillBundle.digest },
+    ]);
     const [admittedRun] = await server.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, companyRun.id));
+    // Generic adapter events are not trusted as server compatibility decisions.
+    await server.db.update(heartbeatRuns).set({ runnerProfileJson: { ...admittedRun.runnerProfileJson, nativeModelFallback: null } })
+      .where(eq(heartbeatRuns.id, companyRun.id));
+    await server.db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: companyRun.id, agentId: f.agentId,
+      seq: 1, eventType: "runner.model_fallback", stream: "system", payload: {
+        requestedModel: "gpt-5.6-sol", effectiveModel: "attacker-selected-model", codexCliVersion: "0.1.0",
+      } });
+    expect((await decisions(companyRun.id)).body.runtimeProvenance).toMatchObject({
+      model: "gpt-5.6-sol", modelSource: "admission",
+    });
     const admittedInput = admittedRun.runnerProfileJson!.nativeExecutionInput as { binding: Record<string, unknown> };
     await server.db.update(heartbeatRuns).set({ runnerProfileJson: { ...admittedRun.runnerProfileJson,
       nativeExecutionInput: { ...admittedInput, binding: { ...admittedInput.binding, agentId: randomUUID() } } } })

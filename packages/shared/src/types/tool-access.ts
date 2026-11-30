@@ -1563,6 +1563,8 @@ export type ToolRunRuntimeProvenance =
       /** Selected ACPX harness (for example `claude`); null for other providers. */
       providerAgent: string | null;
       model: string | null;
+      /** Whether model comes from the admitted execution descriptor or a server-resolved compatibility fallback. */
+      modelSource: "admission" | "compatibility_fallback";
       driverKind: string | null;
       driverVersion: string | null;
       runtimeContextDigest: string | null;

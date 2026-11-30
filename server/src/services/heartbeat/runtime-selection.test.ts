@@ -1079,6 +1079,29 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     });
   });
 
+  it("persists the server-resolved effective model when remote Codex compatibility fallback is selected", async () => {
+    const { input, run, agent } = await fixture();
+    await db.update(agents).set({ adapterConfig: { provider: "codex", model: "gpt-6.1-sol" } }).where(eq(agents.id, agent.id));
+    input.agent = (await db.select().from(agents).where(eq(agents.id, agent.id)))[0]!;
+    const execute = vi.fn(async ({ command }: { command: string }) => command === "sh"
+      ? { exitCode: 0, stdout: "/opt/proprio-runner/bin/codex\n", stderr: "", timedOut: false }
+      : { exitCode: 0, stdout: "codex-cli 0.157.0\n", stderr: "", timedOut: false });
+    input.workspace.executionTarget = { kind: "remote", transport: "sandbox", remoteCwd: "/workspace", runner: { execute } } as never;
+    const selectedEvents: Array<{ eventType: string; payload?: Record<string, unknown> }> = [];
+    input.onAdapterEvent = vi.fn(async event => { selectedEvents.push(event); });
+
+    const selected = await selectHeartbeatRuntime(db, input);
+    expect(execute).toHaveBeenCalled();
+    expect(selected).toMatchObject({ selected: true, nativeExecution: { provider: { kind: "codex", model: "gpt-6-sol" } } });
+    const persisted = await read(run.id);
+    expect(persisted.runnerProfileJson?.nativeModelFallback).toEqual({
+      requestedModel: "gpt-6.1-sol", effectiveModel: "gpt-6-sol", codexCliVersion: "0.157.0",
+    });
+    expect(selectedEvents).toContainEqual(expect.objectContaining({ eventType: "runner.model_fallback", payload: {
+      requestedModel: "gpt-6.1-sol", effectiveModel: "gpt-6-sol", codexCliVersion: "0.157.0",
+    } }));
+  });
+
   it("preserves only server-owned admission and dispatch evidence when recording legacy selection", async () => {
     const { input, run } = await fixture("process");
     const admission = { version: 1, kind: "fixture" }, dispatch = { entered: true };
