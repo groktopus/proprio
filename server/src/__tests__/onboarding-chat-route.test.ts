@@ -12,6 +12,7 @@ import { heartbeatService } from "../services/heartbeat.js";
 import { ONBOARDING_CHAT_GREETING_REASON } from "../services/onboarding-chat-prompt.js";
 import { lockAgentOnboardingReadiness } from "../lib/agent-onboarding-readiness-lock.js";
 import { agentConfigurationRevision } from "../lib/agent-configuration-revision.js";
+import { harnessRunnerRevisionHash } from "../services/agent-harness-verification.js";
 import { prepareConversationTurn, settleConversationTurn } from "../services/agent-conversations.js";
 import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
 import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
@@ -39,7 +40,7 @@ describeEmbeddedPostgres("onboarding chat", () => {
       createdAt: new Date(), updatedAt: new Date() });
     const [insertedAgent] = await ctx.db.insert(agents).values({ companyId: owner.companyId, name: "Ada", role: "ceo", status: "idle", adapterType: "process" }).returning();
     const [agent] = await ctx.db.update(agents).set({
-      harnessVerifiedDigest: `v3:hmac-sha256:${agentConfigurationRevision(insertedAgent)}:${"a".repeat(64)}`,
+      harnessVerifiedDigest: `v3:hmac-sha256:${agentConfigurationRevision(insertedAgent)}:${harnessRunnerRevisionHash(null)}:${"a".repeat(64)}`,
       harnessVerifiedAt: new Date(),
     }).where(eq(agents.id, insertedAgent.id)).returning();
     const wakeup = vi.fn(async (_agentId, options) => {
@@ -61,7 +62,7 @@ describeEmbeddedPostgres("onboarding chat", () => {
     }
     const [insertedColleague] = await ctx.db.insert(agents).values({ companyId, name: "Grace", role: "engineer", status: "idle", adapterType: "process" }).returning();
     const [colleague] = await ctx.db.update(agents).set({
-      harnessVerifiedDigest: `v3:hmac-sha256:${agentConfigurationRevision(insertedColleague)}:${"b".repeat(64)}`,
+      harnessVerifiedDigest: `v3:hmac-sha256:${agentConfigurationRevision(insertedColleague)}:${harnessRunnerRevisionHash(null)}:${"b".repeat(64)}`,
       harnessVerifiedAt: new Date(),
     }).where(eq(agents.id, insertedColleague.id)).returning();
     const secondChat = await request(app).post(`/api/companies/${companyId}/chats/${colleague.id}/onboarding`);
@@ -102,7 +103,8 @@ describeEmbeddedPostgres("onboarding chat", () => {
     { name: "lifecycle verification", patch: { lifecycleState: "verifying" as const, status: "paused" as const }, reason: "lifecycle_in_progress" },
     { name: "a held agent", patch: { lifecycleHolds: ["manual"] }, reason: "lifecycle_held" },
     { name: "an unverified agent", patch: { harnessVerifiedDigest: null }, reason: "harness_unverified" },
-    { name: "a stale harness proof", patch: { harnessVerifiedDigest: `v3:hmac-sha256:${"b".repeat(64)}:${"c".repeat(64)}` }, reason: "harness_unverified" },
+    { name: "a legacy v2 harness proof", patch: { harnessVerifiedDigest: `v2:hmac-sha256:${"c".repeat(64)}` }, reason: "harness_unverified" },
+    { name: "a stale harness proof", patch: { harnessVerifiedDigest: `v3:hmac-sha256:${"b".repeat(64)}:${harnessRunnerRevisionHash(null)}:${"c".repeat(64)}` }, reason: "harness_unverified" },
     { name: "a paused agent", patch: { status: "paused" as const }, reason: "agent_not_invokable" },
   ])("denies onboarding for $name without creating durable work", async ({ patch, reason }) => {
     const { companyId, app, path, wakeup } = await setup();
@@ -134,7 +136,7 @@ describeEmbeddedPostgres("onboarding chat", () => {
     const verifiedAt = new Date();
     const [current] = await ctx.db.select().from(agents).where(eq(agents.id, agent.id));
     await ctx.db.update(agents).set({
-      harnessVerifiedDigest: `v3:hmac-sha256:${agentConfigurationRevision(current)}:${"d".repeat(64)}`,
+      harnessVerifiedDigest: `v3:hmac-sha256:${agentConfigurationRevision(current)}:${harnessRunnerRevisionHash(null)}:${"d".repeat(64)}`,
       harnessVerifiedAt: verifiedAt,
     }).where(eq(agents.id, agent.id));
     await ctx.db.update(companySecrets).set({ updatedAt: new Date(verifiedAt.getTime() + 1000) }).where(eq(companySecrets.id, secret.id));
@@ -150,7 +152,7 @@ describeEmbeddedPostgres("onboarding chat", () => {
     const [current] = await ctx.db.select().from(agents).where(eq(agents.id, agent.id));
     const verifiedAt = new Date();
     await ctx.db.update(agents).set({
-      harnessVerifiedDigest: `v3:hmac-sha256:${agentConfigurationRevision(current)}:${"e".repeat(64)}`,
+      harnessVerifiedDigest: `v3:hmac-sha256:${agentConfigurationRevision(current)}:${harnessRunnerRevisionHash(environment.updatedAt.toISOString())}:${"e".repeat(64)}`,
       harnessVerifiedAt: verifiedAt,
     }).where(eq(agents.id, agent.id));
     await ctx.db.update(environments).set({ config: { image: "registry.example/runner@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, updatedAt: new Date(verifiedAt.getTime() + 1000) })

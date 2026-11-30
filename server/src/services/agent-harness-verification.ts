@@ -1,9 +1,9 @@
 import { connectionIntentService } from "./connection-intents.js";
 import { readAiConnectionConfigurationFailure } from "./ai-connection-configuration-failure.js";
 import { logger } from "../middleware/logger.js";
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { and, eq, inArray } from "drizzle-orm";
-import { agents, companies, companySecrets, type Db } from "@groktopus/db";
+import { agents, companies, companySecrets, environments, type Db } from "@groktopus/db";
 import type { AdapterEnvironmentTestResult } from "@groktopus/adapter-utils";
 import { ADAPTER_AUTH_MISSING_CHECK_CODE, aiRuntimeConnectionBindingSchema } from "@groktopus/shared";
 import { isForbiddenConfigEnvKey, parseObject } from "@groktopus/adapter-utils/server-utils";
@@ -40,28 +40,34 @@ import { agentConfigurationRevision } from "../lib/agent-configuration-revision.
  */
 export function harnessVerificationDigest(input: {
   adapterType: string; config: Record<string, unknown>; account: unknown; environmentId: string | null;
-  runner: Record<string, unknown> | null; configurationRevision: string;
+  runner: Record<string, unknown> | null; configurationRevision: string; runnerRevision: string | null;
 }): string | null {
   if (!input.runner) return null;
+  const runnerRevision = harnessRunnerRevisionHash(input.runnerRevision);
   const canonical = JSON.stringify({ v: 2, adapterType: input.adapterType, config: input.config, account: input.account ?? null,
-    environmentId: input.environmentId, runner: input.runner, configurationRevision: input.configurationRevision }, (_key, value: unknown) =>
+    environmentId: input.environmentId, runner: input.runner, configurationRevision: input.configurationRevision, runnerRevision }, (_key, value: unknown) =>
     value && typeof value === "object" && !Array.isArray(value) && !(value instanceof Date)
       ? Object.fromEntries(Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b))) : value);
   const proof = createHmac("sha256", resolveDecisionSigningSecret()).update("harness-verification-v3:").update(canonical).digest("hex");
-  return `v3:hmac-sha256:${input.configurationRevision}:${proof}`;
+  return `v3:hmac-sha256:${input.configurationRevision}:${runnerRevision}:${proof}`;
+}
+
+export function harnessRunnerRevisionHash(revision: string | null) {
+  return createHash("sha256").update(revision ?? "none").digest("hex");
 }
 
 /** A successful probe without an immutable runner cannot be reused, but it can
  * still authorize onboarding until the bound agent revision changes. */
-export function harnessVerificationAdmissionReceipt(configurationRevision: string) {
-  return `v3-admission-only:${configurationRevision}`;
+export function harnessVerificationAdmissionReceipt(configurationRevision: string, runnerRevision: string | null) {
+  return `v3-admission-only:${configurationRevision}:${harnessRunnerRevisionHash(runnerRevision)}`;
 }
 
-export function hasCurrentHarnessVerificationProof(agent: typeof agents.$inferSelect): boolean {
-  const match = /^v3:hmac-sha256:([a-f0-9]{64}):[a-f0-9]{64}$/.exec(agent.harnessVerifiedDigest ?? "");
-  const admissionOnly = /^v3-admission-only:([a-f0-9]{64})$/.exec(agent.harnessVerifiedDigest ?? "");
+export function hasCurrentHarnessVerificationProof(agent: typeof agents.$inferSelect, runnerRevisionHash?: string): boolean {
+  const match = /^v3:hmac-sha256:([a-f0-9]{64}):([a-f0-9]{64}):[a-f0-9]{64}$/.exec(agent.harnessVerifiedDigest ?? "");
+  const admissionOnly = /^v3-admission-only:([a-f0-9]{64}):([a-f0-9]{64})$/.exec(agent.harnessVerifiedDigest ?? "");
   const revision = agentConfigurationRevision(agent);
-  return match?.[1] === revision || admissionOnly?.[1] === revision;
+  const runnerMatches = runnerRevisionHash === undefined || match?.[2] === runnerRevisionHash || admissionOnly?.[2] === runnerRevisionHash;
+  return (match?.[1] === revision || admissionOnly?.[1] === revision) && runnerMatches;
 }
 
 export function assertHarnessTestPassed(result: AdapterEnvironmentTestResult) {
@@ -173,8 +179,13 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
     // credentials (environment variables, a CLI login) that no saved
     // configuration names, so such a pass is never reused.
     if (runner?.kind === "local" && !binding) runner = null;
+    const [runnerRevisionRow] = environmentId
+      ? await db.select({ updatedAt: environments.updatedAt }).from(environments)
+        .where(eq(environments.id, environmentId)).limit(1)
+      : [];
+    const runnerRevision = runnerRevisionRow?.updatedAt?.toISOString() ?? null;
     const configurationRevision = agentConfigurationRevision(agent);
-    const digest = harnessVerificationDigest({ adapterType: agent.adapterType, config, account: accountWith(credentialVersions), environmentId, runner, configurationRevision });
+    const digest = harnessVerificationDigest({ adapterType: agent.adapterType, config, account: accountWith(credentialVersions), environmentId, runner, configurationRevision, runnerRevision });
     if (digest && agent.harnessVerifiedDigest === digest) return "complete";
     const target = providerApi
       ? { executionTarget: null, environmentName: null, fallbackChecks: [], release: async (_status?: "released" | "failed") => {} }
@@ -206,10 +217,17 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
       // pass only for the account it actually tested.
       const sameAccount = !selected || (probed.account?.connectionId === selected.attribution.connectionId
         && probed.account?.grantId === selected.attribution.grantId);
-      const verifiedDigest = sameEpochs && sameAccount
+      const [latestAgent] = await db.select().from(agents).where(and(eq(agents.id, agent.id), eq(agents.lifecycleVersion, snapshot.lifecycleVersion)));
+      const [latestRunnerRevisionRow] = environmentId
+        ? await db.select({ updatedAt: environments.updatedAt }).from(environments)
+          .where(eq(environments.id, environmentId)).limit(1)
+        : [];
+      const runnerStable = (latestRunnerRevisionRow?.updatedAt?.toISOString() ?? null) === runnerRevision;
+      const configurationStable = latestAgent !== undefined && agentConfigurationRevision(latestAgent) === configurationRevision;
+      const verifiedDigest = sameEpochs && sameAccount && runnerStable && configurationStable
         ? digest
-          ? harnessVerificationDigest({ adapterType: agent.adapterType, config, account: accountWith(verifiedVersions), environmentId, runner, configurationRevision })
-          : harnessVerificationAdmissionReceipt(configurationRevision)
+          ? harnessVerificationDigest({ adapterType: agent.adapterType, config, account: accountWith(verifiedVersions), environmentId, runner, configurationRevision, runnerRevision })
+          : harnessVerificationAdmissionReceipt(configurationRevision, runnerRevision)
         : null;
       // Record the pass before the lifecycle step completes, so a restart in
       // between reuses it instead of testing again.

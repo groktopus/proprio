@@ -6,7 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { eq } from "drizzle-orm";
 import { agents, aiProviderDefaults, companies, companyMemberships, connectionGrants, createDb, environments, plugins } from "@groktopus/db";
 import type { AdapterEnvironmentTestResult } from "@groktopus/adapter-utils";
-import { agentHarnessVerificationService } from "../services/agent-harness-verification.js";
+import { agentHarnessVerificationService, harnessRunnerRevisionHash } from "../services/agent-harness-verification.js";
 import * as serverAdapters from "../adapters/index.js";
 import * as environmentTests from "../services/agent-environment-test.js";
 import { aiConnectionService } from "../services/ai-connections.js";
@@ -145,9 +145,10 @@ describePostgres("saved harness account preflight", () => {
       resolveAdapterTestExecutionContext: allocate,
       testManagedEnvironment: probe,
     }));
-    [agent] = await db.update(agents).set({ adapterType: "proprio_runner", runtimeConfig,
+    [agent] = await db.update(agents).set({ adapterType: "proprio_runner", runtimeConfig, defaultEnvironmentId: environment.id,
       adapterConfig: { provider: "opencode", model: "openrouter/anthropic/claude-sonnet-4.5", ...(homeMode ? { homeMode } : {}) } })
       .where(eq(agents.id, agent.id)).returning();
+    return environment;
   }
 
   it("refuses a plugin Runner-task agent without a managed AI connection before allocating a target", async () => {
@@ -171,11 +172,21 @@ describePostgres("saved harness account preflight", () => {
     expect(probe).toHaveBeenCalledOnce();
   });
 
+  it("does not save a proof when the runner revision changes during the probe", async () => {
+    const environment = await useRunnerTaskEnvironment({ aiConnection: binding });
+    probe.mockImplementationOnce(async () => {
+      await db.update(environments).set({ updatedAt: new Date(Date.now() + 60_000) }).where(eq(environments.id, environment.id));
+      return passed;
+    });
+    await expect(verify()).resolves.toBe("complete");
+    expect((await db.select().from(agents).where(eq(agents.id, agent.id)))[0]!.harnessVerifiedDigest).toBeNull();
+  });
+
   it("reuses a passed verification of the same configuration and tests again after a change", async () => {
     await expect(verify()).resolves.toBe("complete");
     expect(allocate).toHaveBeenCalledOnce();
     const [verified] = await db.select().from(agents).where(eq(agents.id, agent.id));
-    expect(verified!.harnessVerifiedDigest).toMatch(new RegExp(`^v3:hmac-sha256:${agentConfigurationRevision(verified!)}:[a-f0-9]{64}$`));
+    expect(verified!.harnessVerifiedDigest).toMatch(new RegExp(`^v3:hmac-sha256:${agentConfigurationRevision(verified!)}:${harnessRunnerRevisionHash(null)}:[a-f0-9]{64}$`));
     // A restart, or a return to verifying, never boots another test target.
     await expect(verify()).resolves.toBe("complete");
     expect(allocate).toHaveBeenCalledOnce();
@@ -260,7 +271,7 @@ describePostgres("saved harness account preflight", () => {
     await expect(verify()).resolves.toBe("complete");
     expect(localProbe).toHaveBeenCalledTimes(2);
     const [verified] = await db.select().from(agents).where(eq(agents.id, agent.id));
-    expect(verified!.harnessVerifiedDigest).toBe(`v3-admission-only:${agentConfigurationRevision(verified!)}`);
+    expect(verified!.harnessVerifiedDigest).toBe(`v3-admission-only:${agentConfigurationRevision(verified!)}:${harnessRunnerRevisionHash(null)}`);
   });
 
   it("does not record a failed verification", async () => {

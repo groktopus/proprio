@@ -5,7 +5,7 @@ import { conflict } from "../errors.js";
 import { evaluateAgentInvokabilityFromDb } from "./agent-invokability.js";
 import { issueService } from "./issues.js";
 import { logActivity } from "./activity-log.js";
-import { hasCurrentHarnessVerificationProof } from "./agent-harness-verification.js";
+import { harnessRunnerRevisionHash, hasCurrentHarnessVerificationProof } from "./agent-harness-verification.js";
 import { lockAgentOnboardingReadiness } from "../lib/agent-onboarding-readiness-lock.js";
 import type { heartbeatService } from "./heartbeat.js";
 import { ONBOARDING_CHAT_GREETING_REASON } from "./onboarding-chat-prompt.js";
@@ -37,7 +37,6 @@ export async function assertOnboardingAgentReady(db: Db, input: { companyId: str
 
   const invokability = await evaluateAgentInvokabilityFromDb(db, agent);
   if (!invokability.invokable) onboardingReadinessConflict("agent_not_invokable");
-  if (!hasCurrentHarnessVerificationProof(agent)) onboardingReadinessConflict("harness_unverified");
   if (!agent.harnessVerifiedAt) onboardingReadinessConflict("harness_unverified");
   const [secret, grant, connection, defaultAccount, environment] = await Promise.all([
     db.select({ updatedAt: companySecrets.updatedAt }).from(companySecrets).where(eq(companySecrets.companyId, agent.companyId)).for("share"),
@@ -48,6 +47,8 @@ export async function assertOnboardingAgentReady(db: Db, input: { companyId: str
       ? db.select({ updatedAt: environments.updatedAt }).from(environments).where(eq(environments.id, agent.defaultEnvironmentId)).limit(1).for("share")
       : Promise.resolve([] as Array<{ updatedAt: Date }>),
   ]);
+  const currentRunnerRevisionHash = harnessRunnerRevisionHash(environment[0]?.updatedAt?.toISOString() ?? null);
+  if (!hasCurrentHarnessVerificationProof(agent, currentRunnerRevisionHash)) onboardingReadinessConflict("harness_unverified");
   const latestDependencyChange = [...secret, ...grant, ...connection, ...defaultAccount, ...environment].map(row => row.updatedAt)
     .filter((value): value is Date => value instanceof Date)
     .reduce((latest, value) => value > latest ? value : latest, new Date(0));

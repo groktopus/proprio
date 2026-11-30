@@ -1,5 +1,5 @@
 import { agents, companies, heartbeatRuns, type Db } from "@groktopus/db";
-import { and, asc, eq, inArray, sql, type SQLWrapper } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, sql, type SQLWrapper } from "drizzle-orm";
 import { conflict } from "../../../errors.js";
 import type { LifecycleEffects } from "./effects.js";
 import { applyAgentPolicyHoldsInTransaction } from "./postgres.js";
@@ -34,13 +34,20 @@ export async function projectCompanyHolds(db: Db, effects: LifecycleEffects, com
     const [company] = await tx.select({ status: companies.status }).from(companies).where(eq(companies.id, candidate.companyId));
     if (!company) return 0;
     // Company is locked by the accounting boundary; select only stale projections.
-    const candidates = await tx.select({ id: agents.id }).from(agents).where(and(
-      eq(agents.companyId, candidate.companyId),
-      companyHoldMismatch(sql`${company.status}::text`),
-    )).orderBy(asc(agents.id)).limit(100);
     const lockedIds: string[] = [];
-    for (const row of candidates) {
-      if (await lockAgentOnboardingReadiness(tx, row.id, { skipLocked: true })) lockedIds.push(row.id);
+    let afterId: string | undefined;
+    while (lockedIds.length < 100) {
+      const candidates = await tx.select({ id: agents.id }).from(agents).where(and(
+        eq(agents.companyId, candidate.companyId),
+        companyHoldMismatch(sql`${company.status}::text`),
+        afterId ? gt(agents.id, afterId) : undefined,
+      )).orderBy(asc(agents.id)).limit(100);
+      if (!candidates.length) break;
+      afterId = candidates[candidates.length - 1]!.id;
+      for (const row of candidates) {
+        if (await lockAgentOnboardingReadiness(tx, row.id, { skipLocked: true })) lockedIds.push(row.id);
+        if (lockedIds.length === 100) break;
+      }
     }
     const rows = lockedIds.length ? await tx.select().from(agents).where(and(
       eq(agents.companyId, candidate.companyId),

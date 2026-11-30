@@ -1067,7 +1067,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     const lifecycle = createAgentLifecycle(db);
     const agent = await hire();
     await db.update(agents).set({ lifecycleState: "ready", status: "idle", lifecycleHolds: [],
-      harnessVerifiedDigest: "verified-before-retry", harnessVerifiedAt: new Date() }).where(eq(agents.id, agent.id));
+      harnessVerifiedDigest: `v2:hmac-sha256:${"a".repeat(64)}`, harnessVerifiedAt: new Date() }).where(eq(agents.id, agent.id));
     let release!: () => void;
     let acquired!: () => void;
     const held = new Promise<void>(resolve => { release = resolve; });
