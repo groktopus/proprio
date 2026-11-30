@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
 import { activityLog, agents, agentWakeupRequests, authUsers, companies, companyOnboardingSeeds, goals, heartbeatRuns, issues, projects } from "@groktopus/db";
 import { onboardingChatRoutes } from "../routes/onboarding-chat.js";
@@ -11,6 +11,7 @@ import { documentService } from "../services/documents.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { ONBOARDING_CHAT_GREETING_REASON } from "../services/onboarding-chat-prompt.js";
 import { lockAgentOnboardingReadiness } from "../lib/agent-onboarding-readiness-lock.js";
+import { agentConfigurationRevision } from "../lib/agent-configuration-revision.js";
 import { prepareConversationTurn, settleConversationTurn } from "../services/agent-conversations.js";
 import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
 import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
@@ -18,12 +19,28 @@ import { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbe
 
 describeEmbeddedPostgres("onboarding chat", () => {
   const ctx = useEmbeddedPostgres("onboarding-chat");
+  async function waitForAdvisoryWaiter() {
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const [row] = await ctx.db.execute<{ waiting: boolean }>(sql`
+        select exists(
+          select 1 from pg_locks
+          where locktype = 'advisory' and granted = false
+        ) as waiting
+      `);
+      if (row?.waiting === true) return;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    throw new Error("Timed out waiting for onboarding readiness lock contention");
+  }
+
   async function setup() {
     const owner = await seedCompanyWithBoardAccess(ctx.db, "New company");
     await ctx.db.insert(authUsers).values({ id: owner.userId, name: "Owner", email: `${owner.userId}@example.test`,
       createdAt: new Date(), updatedAt: new Date() });
-    const [agent] = await ctx.db.insert(agents).values({ companyId: owner.companyId, name: "Ada", role: "ceo", status: "idle", adapterType: "process",
-      harnessVerifiedDigest: "fixture-harness-proof" }).returning();
+    const [insertedAgent] = await ctx.db.insert(agents).values({ companyId: owner.companyId, name: "Ada", role: "ceo", status: "idle", adapterType: "process" }).returning();
+    const [agent] = await ctx.db.update(agents).set({
+      harnessVerifiedDigest: `v3:hmac-sha256:${agentConfigurationRevision(insertedAgent)}:${"a".repeat(64)}`,
+    }).where(eq(agents.id, insertedAgent.id)).returning();
     const wakeup = vi.fn(async (_agentId, options) => {
       await ctx.db.insert(agentWakeupRequests).values({ companyId: owner.companyId, agentId: agent.id,
         source: options.source, reason: options.reason, status: "pending", idempotencyKey: options.idempotencyKey });
@@ -41,8 +58,10 @@ describeEmbeddedPostgres("onboarding chat", () => {
       expect(response.status).toBe(200);
       expect(response.body).toMatchObject({ identifier: null, issueNumber: null });
     }
-    const [colleague] = await ctx.db.insert(agents).values({ companyId, name: "Grace", role: "engineer", status: "idle", adapterType: "process",
-      harnessVerifiedDigest: "fixture-harness-proof" }).returning();
+    const [insertedColleague] = await ctx.db.insert(agents).values({ companyId, name: "Grace", role: "engineer", status: "idle", adapterType: "process" }).returning();
+    const [colleague] = await ctx.db.update(agents).set({
+      harnessVerifiedDigest: `v3:hmac-sha256:${agentConfigurationRevision(insertedColleague)}:${"b".repeat(64)}`,
+    }).where(eq(agents.id, insertedColleague.id)).returning();
     const secondChat = await request(app).post(`/api/companies/${companyId}/chats/${colleague.id}/onboarding`);
     expect(secondChat.status).toBe(200);
     expect(secondChat.body).toMatchObject({ identifier: null, issueNumber: null });
@@ -81,6 +100,7 @@ describeEmbeddedPostgres("onboarding chat", () => {
     { name: "lifecycle verification", patch: { lifecycleState: "verifying" as const, status: "paused" as const }, reason: "lifecycle_in_progress" },
     { name: "a held agent", patch: { lifecycleHolds: ["manual"] }, reason: "lifecycle_held" },
     { name: "an unverified agent", patch: { harnessVerifiedDigest: null }, reason: "harness_unverified" },
+    { name: "a stale harness proof", patch: { harnessVerifiedDigest: `v3:hmac-sha256:${"b".repeat(64)}:${"c".repeat(64)}` }, reason: "harness_unverified" },
     { name: "a paused agent", patch: { status: "paused" as const }, reason: "agent_not_invokable" },
   ])("denies onboarding for $name without creating durable work", async ({ patch, reason }) => {
     const { companyId, app, path, wakeup } = await setup();
@@ -93,6 +113,17 @@ describeEmbeddedPostgres("onboarding chat", () => {
     expect(await ctx.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId))).toHaveLength(0);
     expect(await ctx.db.select().from(activityLog).where(eq(activityLog.companyId, companyId))).toHaveLength(0);
     expect(wakeup).not.toHaveBeenCalled();
+  });
+
+  it("rejects a nonempty proof after an agent configuration revision changes", async () => {
+    const { agent, app, path, companyId } = await setup();
+    await ctx.db.update(agents).set({
+      adapterConfig: { ...agent.adapterConfig, model: "changed-after-verification" },
+    }).where(eq(agents.id, agent.id));
+    const response = await request(app).post(path);
+    expect(response.status).toBe(409);
+    expect(response.body).toMatchObject({ details: { reason: "harness_unverified" } });
+    expect(await ctx.db.select().from(issues).where(eq(issues.companyId, companyId))).toHaveLength(0);
   });
 
   it("serializes conversation creation with a competing proof invalidation", async () => {
@@ -109,10 +140,13 @@ describeEmbeddedPostgres("onboarding chat", () => {
     });
     await lockAcquired;
     const opening = request(app).post(path);
-    await new Promise(resolve => setTimeout(resolve, 20));
-    expect(await ctx.db.select().from(issues).where(eq(issues.companyId, companyId))).toHaveLength(0);
-    release();
-    await competingUpdate;
+    try {
+      await waitForAdvisoryWaiter();
+      expect(await ctx.db.select().from(issues).where(eq(issues.companyId, companyId))).toHaveLength(0);
+    } finally {
+      release();
+      await competingUpdate;
+    }
     expect((await opening).status).toBe(409);
     expect(await ctx.db.select().from(issues).where(eq(issues.companyId, companyId))).toHaveLength(0);
     expect(await ctx.db.select().from(activityLog).where(eq(activityLog.companyId, companyId))).toHaveLength(0);
@@ -134,10 +168,13 @@ describeEmbeddedPostgres("onboarding chat", () => {
     });
     await lockAcquired;
     const greeting = request(app).post(`${path}/greeting`);
-    await new Promise(resolve => setTimeout(resolve, 20));
-    expect(wakeup).not.toHaveBeenCalled();
-    release();
-    await competingUpdate;
+    try {
+      await waitForAdvisoryWaiter();
+      expect(wakeup).not.toHaveBeenCalled();
+    } finally {
+      release();
+      await competingUpdate;
+    }
     expect((await greeting).status).toBe(409);
     expect(wakeup).not.toHaveBeenCalled();
     expect(await ctx.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agent.id))).toHaveLength(0);

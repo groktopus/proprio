@@ -37,10 +37,13 @@ export async function projectCompanyHolds(db: Db, effects: LifecycleEffects, com
       eq(agents.companyId, candidate.companyId),
       companyHoldMismatch(sql`${company.status}::text`),
     )).orderBy(asc(agents.id)).limit(100);
-    for (const row of candidates) await lockAgentOnboardingReadiness(tx, row.id);
-    const rows = candidates.length ? await tx.select().from(agents).where(and(
+    const lockedIds: string[] = [];
+    for (const row of candidates) {
+      if (await lockAgentOnboardingReadiness(tx, row.id, { skipLocked: true })) lockedIds.push(row.id);
+    }
+    const rows = lockedIds.length ? await tx.select().from(agents).where(and(
       eq(agents.companyId, candidate.companyId),
-      inArray(agents.id, candidates.map(row => row.id)),
+      inArray(agents.id, lockedIds),
       companyHoldMismatch(sql`${company.status}::text`),
     )).orderBy(asc(agents.id)).limit(100).for("update", { skipLocked: true }) : [];
     const stopping = company.status === "paused" || company.status === "archived";
@@ -70,9 +73,12 @@ export async function fenceActiveCompanyAgentStopsInTransaction(tx: Db, effects:
       inArray(agents.id, active.slice(offset, offset + 100).map(agent => agent.id)),
       inArray(agents.lifecycleState, inheritedHoldStates),
     )).orderBy(asc(agents.id));
-    for (const row of candidates) await lockAgentOnboardingReadiness(tx, row.id);
-    const rows = candidates.length ? await tx.select().from(agents).where(and(eq(agents.companyId, companyId),
-      inArray(agents.id, candidates.map(row => row.id)),
+    const lockedIds: string[] = [];
+    for (const row of candidates) {
+      if (await lockAgentOnboardingReadiness(tx, row.id, { skipLocked: true })) lockedIds.push(row.id);
+    }
+    const rows = lockedIds.length ? await tx.select().from(agents).where(and(eq(agents.companyId, companyId),
+      inArray(agents.id, lockedIds),
       inArray(agents.lifecycleState, inheritedHoldStates),
     )).orderBy(asc(agents.id)).for("update") : [];
     for (const row of rows) {

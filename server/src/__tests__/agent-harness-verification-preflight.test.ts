@@ -14,6 +14,7 @@ import { secretService } from "../services/secrets.js";
 import { readAiConnectionConfigurationFailure } from "../services/ai-connection-configuration-failure.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { agentConfigurationRevision } from "../lib/agent-configuration-revision.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const describePostgres = support.supported ? describe : describe.skip;
@@ -174,7 +175,7 @@ describePostgres("saved harness account preflight", () => {
     await expect(verify()).resolves.toBe("complete");
     expect(allocate).toHaveBeenCalledOnce();
     const [verified] = await db.select().from(agents).where(eq(agents.id, agent.id));
-    expect(verified!.harnessVerifiedDigest).toMatch(/^v2:hmac-sha256:[a-f0-9]{64}$/);
+    expect(verified!.harnessVerifiedDigest).toMatch(new RegExp(`^v3:hmac-sha256:${agentConfigurationRevision(verified!)}:[a-f0-9]{64}$`));
     // A restart, or a return to verifying, never boots another test target.
     await expect(verify()).resolves.toBe("complete");
     expect(allocate).toHaveBeenCalledOnce();

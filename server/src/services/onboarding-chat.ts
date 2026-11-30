@@ -5,6 +5,7 @@ import { conflict } from "../errors.js";
 import { evaluateAgentInvokabilityFromDb } from "./agent-invokability.js";
 import { issueService } from "./issues.js";
 import { logActivity } from "./activity-log.js";
+import { hasCurrentHarnessVerificationProof } from "./agent-harness-verification.js";
 import { lockAgentOnboardingReadiness } from "../lib/agent-onboarding-readiness-lock.js";
 import type { heartbeatService } from "./heartbeat.js";
 import { ONBOARDING_CHAT_GREETING_REASON } from "./onboarding-chat-prompt.js";
@@ -36,7 +37,7 @@ export async function assertOnboardingAgentReady(db: Db, input: { companyId: str
 
   const invokability = await evaluateAgentInvokabilityFromDb(db, agent);
   if (!invokability.invokable) onboardingReadinessConflict("agent_not_invokable");
-  if (!agent.harnessVerifiedDigest) onboardingReadinessConflict("harness_unverified");
+  if (!hasCurrentHarnessVerificationProof(agent)) onboardingReadinessConflict("harness_unverified");
   return agent;
 }
 

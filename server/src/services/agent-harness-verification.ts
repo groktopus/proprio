@@ -25,26 +25,35 @@ import type { LifecycleAgent } from "../modules/agent-lifecycle/index.js";
 import { resolveDecisionSigningSecret } from "./decision-signing.js";
 import { sandboxBinding } from "./environment-probe.js";
 import { serverVersion } from "../version.js";
+import { agentConfigurationRevision } from "../lib/agent-configuration-revision.js";
 
 /**
  * Digest of what a passed harness test proves: the agent's fully resolved
  * effective configuration (every value the test used, including cwd and
  * resolved credentials), the AI account and credential generation it selected,
- * its environment, and the runner image it ran in. Keyed with the instance's
+ * its environment, and the runner image it ran in. It also carries the
+ * authoritative agent configuration revision used for admission. Keyed with
+ * the instance's
  * signing secret, so the stored value never verifies a guessed credential
  * offline. Null when the runner image has no immutable identity: such a pass
  * is never reused.
  */
 export function harnessVerificationDigest(input: {
   adapterType: string; config: Record<string, unknown>; account: unknown; environmentId: string | null;
-  runner: Record<string, unknown> | null;
+  runner: Record<string, unknown> | null; configurationRevision: string;
 }): string | null {
   if (!input.runner) return null;
   const canonical = JSON.stringify({ v: 2, adapterType: input.adapterType, config: input.config, account: input.account ?? null,
-    environmentId: input.environmentId, runner: input.runner }, (_key, value: unknown) =>
+    environmentId: input.environmentId, runner: input.runner, configurationRevision: input.configurationRevision }, (_key, value: unknown) =>
     value && typeof value === "object" && !Array.isArray(value) && !(value instanceof Date)
       ? Object.fromEntries(Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b))) : value);
-  return `v2:hmac-sha256:${createHmac("sha256", resolveDecisionSigningSecret()).update("harness-verification-v2:").update(canonical).digest("hex")}`;
+  const proof = createHmac("sha256", resolveDecisionSigningSecret()).update("harness-verification-v3:").update(canonical).digest("hex");
+  return `v3:hmac-sha256:${input.configurationRevision}:${proof}`;
+}
+
+export function hasCurrentHarnessVerificationProof(agent: typeof agents.$inferSelect): boolean {
+  const match = /^v3:hmac-sha256:([a-f0-9]{64}):[a-f0-9]{64}$/.exec(agent.harnessVerifiedDigest ?? "");
+  return match?.[1] === agentConfigurationRevision(agent);
 }
 
 export function assertHarnessTestPassed(result: AdapterEnvironmentTestResult) {
@@ -156,7 +165,8 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
     // credentials (environment variables, a CLI login) that no saved
     // configuration names, so such a pass is never reused.
     if (runner?.kind === "local" && !binding) runner = null;
-    const digest = harnessVerificationDigest({ adapterType: agent.adapterType, config, account: accountWith(credentialVersions), environmentId, runner });
+    const configurationRevision = agentConfigurationRevision(agent);
+    const digest = harnessVerificationDigest({ adapterType: agent.adapterType, config, account: accountWith(credentialVersions), environmentId, runner, configurationRevision });
     if (digest && agent.harnessVerifiedDigest === digest) return "complete";
     const target = providerApi
       ? { executionTarget: null, environmentName: null, fallbackChecks: [], release: async (_status?: "released" | "failed") => {} }
@@ -189,7 +199,7 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
       const sameAccount = !selected || (probed.account?.connectionId === selected.attribution.connectionId
         && probed.account?.grantId === selected.attribution.grantId);
       const verifiedDigest = digest && sameEpochs && sameAccount
-        ? harnessVerificationDigest({ adapterType: agent.adapterType, config, account: accountWith(verifiedVersions), environmentId, runner })
+        ? harnessVerificationDigest({ adapterType: agent.adapterType, config, account: accountWith(verifiedVersions), environmentId, runner, configurationRevision })
         : null;
       // Record the pass before the lifecycle step completes, so a restart in
       // between reuses it instead of testing again.
