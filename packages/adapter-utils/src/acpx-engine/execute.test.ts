@@ -4351,7 +4351,8 @@ describe("ACPX engine remote sandbox staging seam (PR 1: workspace + cwd)", () =
     const { stateDir, localCwd, executionTarget } = await setupRemoteSandbox();
     let launchEnv: Record<string, string> | undefined;
     vi.mocked(startAdapterExecutionTargetProcessSessionBridge).mockImplementationOnce(async (input) => {
-      launchEnv = await input.env();
+      const launchEnvSource = input.env;
+      launchEnv = await (typeof launchEnvSource === "function" ? launchEnvSource() : launchEnvSource);
       return { agentCommand: "/fixture/agent-proxy.cjs", stop: async () => {} } as never;
     });
 
