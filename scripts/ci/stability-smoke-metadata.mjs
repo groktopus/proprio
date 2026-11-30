@@ -11,6 +11,7 @@ export function latestPriorSmokeCheck(checkRuns, {
   currentRunId,
   stabilityWorkflowId,
   workflowRuns,
+  workflowAttemptJobs,
 }) {
   if (!Number.isInteger(Number(pullRequestNumber)) || Number(pullRequestNumber) < 1) {
     return { ok: false, reason: "invalid pull request number" };
@@ -43,8 +44,12 @@ export function latestPriorSmokeCheck(checkRuns, {
   if (priorRuns.some(entry => !Number.isInteger(entry.workflowRun?.workflow_id) || entry.workflowRun.workflow_id < 1)) {
     return { ok: false, reason: "prior Actions workflow run has invalid workflow identity metadata" };
   }
-  const smokeWorkflowRuns = priorRuns.filter(entry => entry.workflowRun.workflow_id === stabilityWorkflowId);
-  if (smokeWorkflowRuns.some(entry => entry.workflowRun.id !== Number(entry.workflowRunId) || !Number.isFinite(Date.parse(entry.workflowRun.created_at ?? "")))) {
+  const smokeWorkflowRuns = [...new Map(priorRuns
+    .filter(entry => entry.workflowRun.workflow_id === stabilityWorkflowId)
+    .map(entry => [entry.workflowRunId, entry])).values()];
+  if (smokeWorkflowRuns.some(entry => entry.workflowRun.id !== Number(entry.workflowRunId) ||
+      !Number.isFinite(Date.parse(entry.workflowRun.created_at ?? "")) ||
+      !Number.isInteger(entry.workflowRun.run_attempt) || entry.workflowRun.run_attempt < 1)) {
     return { ok: false, reason: "prior Actions workflow run has invalid ordering metadata" };
   }
   smokeWorkflowRuns.sort((a, b) => Date.parse(b.workflowRun.created_at) - Date.parse(a.workflowRun.created_at));
@@ -54,7 +59,22 @@ export function latestPriorSmokeCheck(checkRuns, {
     return { ok: false, reason: "latest prior smoke check runs have an ambiguous timestamp" };
   }
 
-  const latest = latestEntry.run;
+  const latestWorkflowRunId = latestEntry.workflowRunId;
+  const latestAttemptJobs = workflowAttemptJobs?.get(latestWorkflowRunId);
+  if (!Array.isArray(latestAttemptJobs)) {
+    return { ok: false, reason: "latest prior Actions workflow attempt has invalid job metadata" };
+  }
+  const smokeJobs = latestAttemptJobs.filter(job => job.name === "smoke" && job.run_attempt === latestEntry.workflowRun.run_attempt);
+  if (smokeJobs.length !== 1 || !Number.isInteger(smokeJobs[0]?.id) || smokeJobs[0].id < 1) {
+    return { ok: false, reason: "latest prior Actions workflow attempt has missing or ambiguous smoke job identity" };
+  }
+  const checkRunsForSmokeJob = matchingRunsWithIds.filter(entry =>
+    entry.workflowRunId === latestWorkflowRunId && Number(entry.run.id) === smokeJobs[0].id);
+  if (checkRunsForSmokeJob.length !== 1) {
+    return { ok: false, reason: "latest prior Actions workflow attempt has no unique smoke check run" };
+  }
+
+  const latest = checkRunsForSmokeJob[0].run;
   const pullRequest = latest.pull_requests.find(pr => pr.number === Number(pullRequestNumber));
   if (
     latest.head_sha !== headSha ||
@@ -128,6 +148,39 @@ export async function fetchWorkflowRuns({ apiUrl, repository, workflowRunIds, to
   return workflowRuns;
 }
 
+export async function fetchWorkflowAttemptJobs({ apiUrl, repository, workflowRuns, workflowRunIds, token, fetchImpl = fetch }) {
+  const apiRoot = apiUrl.endsWith("/") ? apiUrl : `${apiUrl}/`;
+  const repositoryPath = repository.split("/").map(encodeURIComponent).join("/");
+  const workflowAttemptJobs = new Map();
+  for (const workflowRunId of workflowRunIds) {
+    const workflowRun = workflowRuns.get(String(workflowRunId));
+    if (!Number.isInteger(workflowRun?.run_attempt) || workflowRun.run_attempt < 1) {
+      throw new Error(`GitHub workflow run ${workflowRunId} has an invalid run attempt`);
+    }
+    const jobs = [];
+    for (let page = 1; ; page += 1) {
+      const url = new URL(`repos/${repositoryPath}/actions/runs/${encodeURIComponent(workflowRunId)}/attempts/${workflowRun.run_attempt}/jobs`, apiRoot);
+      url.searchParams.set("per_page", String(CHECK_RUNS_PER_PAGE));
+      url.searchParams.set("page", String(page));
+      const response = await fetchImpl(url, {
+        headers: {
+          Accept: "application/vnd.github+json",
+          Authorization: `Bearer ${token}`,
+          "X-GitHub-Api-Version": "2022-11-28",
+        },
+      });
+      if (!response.ok) throw new Error(`GitHub workflow jobs API returned HTTP ${response.status}`);
+
+      const payload = await response.json();
+      if (!Array.isArray(payload.jobs)) throw new Error("GitHub workflow jobs API returned an invalid response");
+      jobs.push(...payload.jobs);
+      if (payload.jobs.length < CHECK_RUNS_PER_PAGE) break;
+    }
+    workflowAttemptJobs.set(String(workflowRunId), jobs);
+  }
+  return workflowAttemptJobs;
+}
+
 export async function fetchStabilityWorkflowId({ apiUrl, repository, token, fetchImpl = fetch }) {
   const apiRoot = apiUrl.endsWith("/") ? apiUrl : `${apiUrl}/`;
   const repositoryPath = repository.split("/").map(encodeURIComponent).join("/");
@@ -180,6 +233,16 @@ async function main() {
     .map(run => workflowRunIdFromDetailsUrl(run.details_url))
     .filter(id => id && id !== String(currentRunId)));
   const workflowRuns = await fetchWorkflowRuns({ apiUrl, repository, workflowRunIds: matchingRunIds, token });
+  const canonicalWorkflowRunIds = [...new Set([...workflowRuns]
+    .filter(([, workflowRun]) => workflowRun.workflow_id === stabilityWorkflowId)
+    .map(([workflowRunId]) => workflowRunId))];
+  const workflowAttemptJobs = await fetchWorkflowAttemptJobs({
+    apiUrl,
+    repository,
+    workflowRuns,
+    workflowRunIds: canonicalWorkflowRunIds,
+    token,
+  });
   const result = latestPriorSmokeCheck(checkRuns, {
     pullRequestNumber,
     headSha,
@@ -187,6 +250,7 @@ async function main() {
     currentRunId,
     stabilityWorkflowId,
     workflowRuns,
+    workflowAttemptJobs,
   });
   if (!result.ok) throw new Error(`Refusing metadata-only smoke success: ${result.reason}`);
 

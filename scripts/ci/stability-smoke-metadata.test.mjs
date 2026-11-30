@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { parse } from "yaml";
-import { fetchStabilityWorkflowId, latestPriorSmokeCheck } from "./stability-smoke-metadata.mjs";
+import { fetchStabilityWorkflowId, fetchWorkflowAttemptJobs, latestPriorSmokeCheck } from "./stability-smoke-metadata.mjs";
 
 const workflow = readFileSync(new URL("../../.github/workflows/stability-smoke.yml", import.meta.url), "utf8");
 const workflowConfig = parse(workflow);
@@ -37,9 +37,32 @@ const latestPrior = (checkRuns, overrides = currentRun) => {
       created_at: run.created_at,
       path: workflowPath,
       workflow_id: run.workflowId ?? (workflowPath === smokeWorkflowPath || workflowPath.startsWith(`${smokeWorkflowPath}@`) ? stabilityWorkflowId : stabilityWorkflowId + 1),
+      run_attempt: run.workflowRunAttempt ?? 1,
     }];
   }).filter(([id]) => id));
-  return latestPriorSmokeCheck(checkRuns, { ...currentRun, stabilityWorkflowId, ...overrides, workflowRuns: overrides.workflowRuns ?? workflowRuns });
+  const workflowAttemptJobs = new Map();
+  for (const run of checkRuns) {
+    const workflowRunId = run.details_url?.match(/\/actions\/runs\/(\d+)(?:\/|$)/)?.[1];
+    if (!workflowRunId) continue;
+    const attempt = run.workflowRunAttempt ?? 1;
+    const current = workflowAttemptJobs.get(workflowRunId);
+    if (!current || attempt >= current[0]?.run_attempt) {
+      workflowAttemptJobs.set(workflowRunId, [{
+        id: run.id,
+        name: "smoke",
+        run_attempt: attempt,
+        status: run.status,
+        conclusion: run.conclusion,
+      }]);
+    }
+  }
+  return latestPriorSmokeCheck(checkRuns, {
+    ...currentRun,
+    stabilityWorkflowId,
+    ...overrides,
+    workflowRuns: overrides.workflowRuns ?? workflowRuns,
+    workflowAttemptJobs: overrides.workflowAttemptJobs ?? workflowAttemptJobs,
+  });
 };
 
 const smokeCheckRun = (overrides = {}) => ({
@@ -180,7 +203,7 @@ test("resolves the unique canonical stability workflow ID by exact path", async 
 
 test("orders evidence by the Actions workflow run when CheckRun created_at is null", () => {
   const checkRun = smokeCheckRun({ created_at: null, workflowRunId: 4321 });
-  const workflowRuns = new Map([["4321", { id: 4321, created_at: "2026-11-30T00:03:00Z", path: smokeWorkflowPath, workflow_id: stabilityWorkflowId }]]);
+  const workflowRuns = new Map([["4321", { id: 4321, created_at: "2026-11-30T00:03:00Z", path: smokeWorkflowPath, workflow_id: stabilityWorkflowId, run_attempt: 1 }]]);
   assert.deepEqual(latestPrior([checkRun], { workflowRuns }), { ok: true, checkRunId: 111 });
 });
 
@@ -188,13 +211,109 @@ test("rejects the latest failed smoke result instead of falling back to an older
   const olderSuccess = smokeCheckRun({ id: 1, created_at: "2026-11-30T00:02:00Z" });
   const latestFailure = smokeCheckRun({ id: 2, created_at: null, conclusion: "failure" });
   const workflowRuns = new Map([
-    ["1", { id: 1, created_at: "2026-11-30T00:00:00Z", path: smokeWorkflowPath, workflow_id: stabilityWorkflowId }],
-    ["2", { id: 2, created_at: "2026-11-30T00:01:00Z", path: smokeWorkflowPath, workflow_id: stabilityWorkflowId }],
+    ["1", { id: 1, created_at: "2026-11-30T00:00:00Z", path: smokeWorkflowPath, workflow_id: stabilityWorkflowId, run_attempt: 1 }],
+    ["2", { id: 2, created_at: "2026-11-30T00:01:00Z", path: smokeWorkflowPath, workflow_id: stabilityWorkflowId, run_attempt: 1 }],
   ]);
   assert.deepEqual(latestPrior([olderSuccess, latestFailure], { workflowRuns }), {
     ok: false,
     reason: "latest prior smoke check run is completed/failure",
   });
+});
+
+test("selects the failed smoke check from the latest attempt of a rerun", () => {
+  const firstAttemptSuccess = smokeCheckRun({ id: 1001, workflowRunId: 7654, workflowRunAttempt: 1 });
+  const secondAttemptFailure = smokeCheckRun({
+    id: 1002,
+    workflowRunId: 7654,
+    workflowRunAttempt: 2,
+    conclusion: "failure",
+  });
+  const workflowRuns = new Map([["7654", {
+    id: 7654,
+    workflow_id: stabilityWorkflowId,
+    run_attempt: 2,
+    created_at: "2026-11-30T00:05:00Z",
+  }]]);
+  const workflowAttemptJobs = new Map([["7654", [{
+    id: 1002,
+    name: "smoke",
+    run_attempt: 2,
+    status: "completed",
+    conclusion: "failure",
+  }]]]);
+
+  assert.deepEqual(latestPrior([firstAttemptSuccess, secondAttemptFailure], { workflowRuns, workflowAttemptJobs }), {
+    ok: false,
+    reason: "latest prior smoke check run is completed/failure",
+  });
+});
+
+test("accepts the smoke check from the latest successful rerun attempt", () => {
+  const firstAttemptFailure = smokeCheckRun({ id: 1001, workflowRunId: 7655, workflowRunAttempt: 1, conclusion: "failure" });
+  const secondAttemptSuccess = smokeCheckRun({ id: 1002, workflowRunId: 7655, workflowRunAttempt: 2 });
+  const workflowRuns = new Map([["7655", {
+    id: 7655,
+    workflow_id: stabilityWorkflowId,
+    run_attempt: 2,
+    created_at: "2026-11-30T00:06:00Z",
+  }]]);
+  const workflowAttemptJobs = new Map([["7655", [{
+    id: 1002,
+    name: "smoke",
+    run_attempt: 2,
+    status: "completed",
+    conclusion: "success",
+  }]]]);
+
+  assert.deepEqual(latestPrior([firstAttemptFailure, secondAttemptSuccess], { workflowRuns, workflowAttemptJobs }), {
+    ok: true,
+    checkRunId: 1002,
+  });
+});
+
+test("fails closed when latest-attempt smoke job identity is absent or ambiguous", () => {
+  const checkRun = smokeCheckRun({ id: 1002, workflowRunId: 7656, workflowRunAttempt: 2 });
+  const workflowRuns = new Map([["7656", {
+    id: 7656,
+    workflow_id: stabilityWorkflowId,
+    run_attempt: 2,
+    created_at: "2026-11-30T00:07:00Z",
+  }]]);
+  const missingJob = new Map([["7656", [{ id: 1001, name: "smoke", run_attempt: 1 }]]]);
+  const duplicateJobs = new Map([["7656", [
+    { id: 1002, name: "smoke", run_attempt: 2 },
+    { id: 1003, name: "smoke", run_attempt: 2 },
+  ]]]);
+  const expected = {
+    ok: false,
+    reason: "latest prior Actions workflow attempt has missing or ambiguous smoke job identity",
+  };
+
+  assert.deepEqual(latestPrior([checkRun], { workflowRuns, workflowAttemptJobs: missingJob }), expected);
+  assert.deepEqual(latestPrior([checkRun], { workflowRuns, workflowAttemptJobs: duplicateJobs }), expected);
+});
+
+test("fetches all pages of jobs for the latest workflow attempt", async () => {
+  const pages = [];
+  const workflowRuns = new Map([["321", { run_attempt: 4 }]]);
+  const fetchImpl = async url => {
+    pages.push(Number(url.searchParams.get("page")));
+    const page = Number(url.searchParams.get("page"));
+    const jobs = page === 1
+      ? Array.from({ length: 100 }, (_, index) => ({ id: index + 1 }))
+      : [{ id: 101, name: "smoke", run_attempt: 4 }];
+    return { ok: true, json: async () => ({ jobs }) };
+  };
+  const jobs = await fetchWorkflowAttemptJobs({
+    apiUrl: "https://api.github.com",
+    repository: "groktopus/proprio",
+    workflowRuns,
+    workflowRunIds: ["321"],
+    token: "test-token",
+    fetchImpl,
+  });
+  assert.deepEqual(pages, [1, 2]);
+  assert.equal(jobs.get("321").length, 101);
 });
 
 test("rejects missing prior smoke evidence", () => {
