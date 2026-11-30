@@ -26,12 +26,10 @@ interrupted action retains its dispatch intent and stays unresolved.
 - The approved request calls the target once.
 - The declined request has zero target effects.
 - The interrupted request writes to the independent ledger and drops its HTTP
-  response. A per-case attempt-file guard only prevents a fresh invocation of
-  the fixture script from making another gateway call; the interrupted dispatch
-  itself is executed by the server's approval path. This fixture submits no
-  post-loss retry and does not prove retry fencing; the test also asserts that
-  no pending second action request exists. The reviewer reconciles the target
-  ledger before any retry.
+  response. The fixture counts target HTTP attempts separately from successful
+  ledger effects and does not use a one-shot guard to suppress a repeat call.
+  The fixture submits no post-loss retry, so it does not prove that a retry would
+  be fenced. The reviewer reconciles the target ledger before any retry.
 
 When the environment variable is set, the test writes a mode-0600 JSON evidence
 file outside the disposable test home. It includes the tested revision, Node
@@ -40,15 +38,18 @@ policy fingerprints/priorities, and outcomes. Store that file with the test and
 CI result for the release; retain correlation IDs only when deployment policy
 allows it.
 
-The restart here closes and recreates the Express test server in the same
-Vitest process against the same PostgreSQL database. It does not exercise
-`server/src/index.ts` startup/recovery jobs, process restart, database restore,
-or an independent target-ledger restore. PostgreSQL holds Proprio's audit,
-invocation, approval and policy provenance; the synthetic target's JSONL file
-is the independent evidence of the external effect. Missing or unknown
-provenance is not treated as proof of absence: the reviewer must report the
-API's missing request, empty event set, or `captureStatus: unknown` and obtain
-external evidence. A late or interrupted effect is reconciled against the
-target ledger before any retry; this fixture does not authorize automatic
-resubmission. Provider-native tool execution, other adapters, and evidence
-survival across independent restore remain unqualified.
+The restart here launches a source-based child controller through
+`server/src/index.ts`'s `startServer()`, hard-stops it while a real process
+adapter run is active, and launches a second child against the same PostgreSQL
+database. It exercises the application startup/recovery path in that source
+entry point, but not a production supervisor, deployment image, or external
+deployment startup. It does not exercise database restore or an independent
+target-ledger restore. PostgreSQL holds Proprio's audit, invocation, approval
+and policy provenance; the synthetic target's JSONL file is the independent
+evidence of the external effect. Missing or unknown provenance is not treated
+as proof of absence: the reviewer must report the API's missing request, empty
+event set, or `captureStatus: unknown` and obtain external evidence. A late or
+interrupted effect is reconciled against the target ledger before any retry;
+this fixture does not authorize automatic resubmission. Provider-native tool
+execution, other adapters, and evidence survival across independent restore
+remain unqualified.
