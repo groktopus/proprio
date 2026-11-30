@@ -18,6 +18,14 @@ to the full preceding tag SHA. Record the run attempt and retain the
 run for those exact revisions. Publication requires that evidence even for a
 docs-only diff.
 
+For a Linux image paired with this source release, dispatch the image
+qualification workflow from `main` after selecting the candidate and record
+the workflow run's exact `head_sha`, candidate digest, run ID, and attempt.
+If another commit reaches `main` before promotion, do not dispatch from the
+source tag or silently substitute the new tip: publish the source release at
+the recorded candidate SHA and pass that SHA and the retained qualification
+evidence to the image promotion dispatch.
+
 Review the [release checklist](RELEASE-CHECKLIST.md) with the CI and Linux
 deployment owners. Record the exact candidate and predecessor SHAs, passing
 run and artifact links, verified architecture and database topology, and

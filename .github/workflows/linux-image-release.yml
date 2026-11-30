@@ -11,6 +11,18 @@ on:
       release_tag:
         description: Published tag of the form linux-0.0.x (omit to qualify a candidate only)
         type: string
+      source_sha:
+        description: Exact source SHA from the successful candidate qualification (promotion only)
+        type: string
+      candidate_digest:
+        description: Immutable candidate digest from the successful qualification (promotion only)
+        type: string
+      qualification_run_id:
+        description: Actions run ID of the successful candidate qualification (promotion only)
+        type: string
+      qualification_attempt:
+        description: Attempt number of the successful candidate qualification (promotion only)
+        type: string
 
 permissions:
   contents: read
@@ -24,6 +36,7 @@ env:
 
 jobs:
   build:
+    if: inputs.release_tag == ''
     name: Build and sign one Linux image
     runs-on: ubuntu-24.04
     timeout-minutes: 75
@@ -109,6 +122,7 @@ jobs:
           retention-days: 90
 
   qualify:
+    if: inputs.release_tag == ''
     name: Qualify the candidate digest in Compose
     needs: build
     runs-on: ubuntu-24.04
@@ -213,16 +227,30 @@ jobs:
             trap - EXIT
           fi
           scripts/compose-state-smoke.sh "$reference"
+          [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+          qualification_dir="$RUNNER_TEMP/linux-image-qualification"
+          mkdir -p "$qualification_dir"
+          printf '{"source_sha":"%s","run_id":%s,"attempt":%s,"digest":"%s"}\n' \
+            "$CANDIDATE_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$CANDIDATE_DIGEST" \
+            > "$qualification_dir/qualification.json"
           printf 'digest=%s\n' "$CANDIDATE_DIGEST" >> "$GITHUB_OUTPUT"
           printf 'Compose state smoke passed on Linux amd64 for `%s` from `%s`.\n' "$reference" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain the candidate qualification record
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linux-image-qualification-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/linux-image-qualification/qualification.json
+          if-no-files-found: error
+          retention-days: 90
 
   promote:
     name: Promote the qualified digest without rebuilding
     if: inputs.release_tag != ''
-    needs: [build, qualify]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
+      actions: read
       contents: read
       packages: write
       attestations: read
@@ -232,12 +260,74 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Verify the exact prior qualification
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          CANDIDATE_DIGEST: ${{ inputs.candidate_digest }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          QUALIFICATION_RUN_ID: ${{ inputs.qualification_run_id }}
+          QUALIFICATION_ATTEMPT: ${{ inputs.qualification_attempt }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = groktopus/proprio
+          test "$GITHUB_REF" = refs/heads/main
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$CANDIDATE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$RELEASE_TAG" =~ ^linux-0\.0\.[1-9][0-9]*$ ]]
+          [[ "$QUALIFICATION_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$QUALIFICATION_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+
+          evidence="$RUNNER_TEMP/linux-image-qualification"
+          mkdir -p "$evidence"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$QUALIFICATION_RUN_ID/attempts/$QUALIFICATION_ATTEMPT" > "$evidence/run.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$QUALIFICATION_RUN_ID/attempts/$QUALIFICATION_ATTEMPT/jobs?per_page=100" \
+            --jq '[.jobs[] | {name, status, conclusion}]' > "$evidence/jobs.json"
+          QUALIFICATION_RUN_ID="$QUALIFICATION_RUN_ID" \
+          QUALIFICATION_ATTEMPT="$QUALIFICATION_ATTEMPT" \
+          SOURCE_SHA="$SOURCE_SHA" \
+          CANDIDATE_DIGEST="$CANDIDATE_DIGEST" \
+            node scripts/ci/verify-linux-image-qualification.mjs --validate-run \
+              "$evidence/run.json" "$evidence/jobs.json"
+
+          artifact_name="linux-image-qualification-$QUALIFICATION_ATTEMPT"
+          artifact_metadata="$(
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$QUALIFICATION_RUN_ID/artifacts?per_page=100" \
+              --jq ".artifacts | map(select(.name == \"$artifact_name\" and .expired == false)) | if length == 1 then .[0] else empty end"
+          )"
+          test -n "$artifact_metadata"
+          artifact_id="$(jq -er '.id' <<<"$artifact_metadata")"
+          artifact_size="$(jq -er '.size_in_bytes' <<<"$artifact_metadata")"
+          [[ "$artifact_size" =~ ^[1-9][0-9]*$ && "$artifact_size" -le 65536 ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id/zip" > "$evidence/qualification.zip"
+          zip_size="$(stat -c '%s' "$evidence/qualification.zip")"
+          [[ "$zip_size" =~ ^[1-9][0-9]*$ && "$zip_size" -le 65536 ]]
+          mapfile -t entries < <(unzip -Z1 "$evidence/qualification.zip")
+          test "${#entries[@]}" -eq 1
+          test "${entries[0]}" = qualification.json
+          unzip -p "$evidence/qualification.zip" qualification.json > "$evidence/qualification.json"
+          record_size="$(stat -c '%s' "$evidence/qualification.json")"
+          [[ "$record_size" =~ ^[1-9][0-9]*$ && "$record_size" -le 4096 ]]
+          qualified_digest="$(jq -er '.digest' "$evidence/qualification.json")"
+          [[ "$qualified_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+
+          QUALIFICATION_RUN_ID="$QUALIFICATION_RUN_ID" \
+          QUALIFICATION_ATTEMPT="$QUALIFICATION_ATTEMPT" \
+          SOURCE_SHA="$SOURCE_SHA" \
+          CANDIDATE_DIGEST="$CANDIDATE_DIGEST" \
+            node scripts/ci/verify-linux-image-qualification.mjs \
+              "$evidence/run.json" "$evidence/jobs.json" "$evidence/qualification.json"
       - name: Promote only the matching signed digest
         env:
           GH_TOKEN: ${{ github.token }}
-          BUILT_DIGEST: ${{ needs.build.outputs.digest }}
-          QUALIFIED_DIGEST: ${{ needs.qualify.outputs.digest }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          CANDIDATE_DIGEST: ${{ inputs.candidate_digest }}
           RELEASE_TAG: ${{ inputs.release_tag }}
+        shell: bash
         run: |
+          set -euo pipefail
           printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          scripts/ci/promote-linux-image.sh "$GITHUB_SHA" "$BUILT_DIGEST" "$QUALIFIED_DIGEST" "$RELEASE_TAG" | tee -a "$GITHUB_STEP_SUMMARY"
+          qualified_digest="$(jq -er '.digest' "$RUNNER_TEMP/linux-image-qualification/qualification.json")"
+          [[ "$qualified_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          scripts/ci/promote-linux-image.sh "$SOURCE_SHA" "$CANDIDATE_DIGEST" "$qualified_digest" "$RELEASE_TAG" | tee -a "$GITHUB_STEP_SUMMARY"
