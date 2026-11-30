@@ -1082,6 +1082,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     const agent = await hire();
     await db.update(agents).set({ lifecycleState: "ready", status: "idle", lifecycleHolds: [],
       harnessVerifiedDigest: `v2:hmac-sha256:${"a".repeat(64)}`, harnessVerifiedAt: new Date() }).where(eq(agents.id, agent.id));
+    await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, status: "queued" });
     let release!: () => void;
     let acquired!: () => void;
     const held = new Promise<void>(resolve => { release = resolve; });
