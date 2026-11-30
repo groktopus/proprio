@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 const command = fileURLToPath(new URL("./verify-linux-image-qualification.mjs", import.meta.url));
+const workflow = fileURLToPath(new URL("../../.github/workflows/linux-image-release.yml", import.meta.url));
 const sourceSha = "c".repeat(40);
 const digest = `sha256:${"a".repeat(64)}`;
 const run = () => ({
@@ -22,12 +23,12 @@ const run = () => ({
   head_repository: { full_name: "groktopus/proprio" },
 });
 const jobs = () => [{ name: "Qualify the candidate digest in Compose", status: "completed", conclusion: "success" }];
-const metadata = () => ({ "containerimage.digest": digest });
+const metadata = () => ({ source_sha: sourceSha, run_id: 123456, attempt: 2, digest });
 
 function verify(t, { runValue = run(), jobsValue = jobs(), metadataValue = metadata(), env = {} } = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), "proprio-image-qualification-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const paths = ["run.json", "jobs.json", "build.json"].map(name => path.join(dir, name));
+  const paths = ["run.json", "jobs.json", "qualification.json"].map(name => path.join(dir, name));
   for (const [index, value] of [runValue, jobsValue, metadataValue].entries()) {
     writeFileSync(paths[index], JSON.stringify(value));
   }
@@ -44,7 +45,7 @@ function verify(t, { runValue = run(), jobsValue = jobs(), metadataValue = metad
   });
 }
 
-test("accepts only a successful exact main qualification attempt and its candidate digest", t => {
+test("accepts only a successful exact main qualification attempt and its tested digest", t => {
   const result = verify(t);
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.match(result.stdout, /123456 attempt 2/);
@@ -70,8 +71,52 @@ test("requires a successful Compose qualification job", t => {
   assert.notEqual(verify(t, { jobsValue: [{ ...jobs()[0], conclusion: "failure" }] }).status, 0);
 });
 
-test("requires the artifact digest to match the selected candidate", t => {
-  assert.notEqual(verify(t, { metadataValue: { "containerimage.digest": `sha256:${"b".repeat(64)}` } }).status, 0);
+test("requires the qualification record digest to match the selected candidate", t => {
+  assert.notEqual(verify(t, { metadataValue: { ...metadata(), digest: `sha256:${"b".repeat(64)}` } }).status, 0);
+});
+
+test("requires every qualification record identity field to match", t => {
+  for (const field of ["source_sha", "run_id", "attempt"]) {
+    const value = { ...metadata(), [field]: field === "source_sha" ? "d".repeat(40) : 999999 };
+    assert.notEqual(verify(t, { metadataValue: value }).status, 0, field);
+  }
+});
+
+test("validates run metadata without reading a qualification artifact", t => {
+  const dir = mkdtempSync(path.join(tmpdir(), "proprio-image-qualification-metadata-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const runPath = path.join(dir, "run.json");
+  const jobsPath = path.join(dir, "jobs.json");
+  writeFileSync(runPath, JSON.stringify({ ...run(), head_sha: "d".repeat(40) }));
+  writeFileSync(jobsPath, JSON.stringify(jobs()));
+  const result = spawnSync(process.execPath, [command, "--validate-run", runPath, jobsPath], {
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      QUALIFICATION_RUN_ID: "123456",
+      QUALIFICATION_ATTEMPT: "2",
+      SOURCE_SHA: sourceSha,
+      CANDIDATE_DIGEST: digest,
+    },
+  });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /exact source SHA/);
+});
+
+test("checks run metadata before requesting the qualification artifact", () => {
+  const source = readFileSync(workflow, "utf8");
+  const promotionStep = source.match(/- name: Verify the exact prior qualification[\s\S]*?(?=\n      - name:|\n  [a-z_]+:|$)/)?.[0];
+  assert.ok(promotionStep, "promotion verification step exists");
+  const validateRun = promotionStep.indexOf("verify-linux-image-qualification.mjs --validate-run");
+  const artifactLookup = promotionStep.indexOf("/artifacts?per_page=100");
+  assert.ok(validateRun >= 0, "metadata-only verifier call exists");
+  assert.ok(artifactLookup > validateRun, "artifact lookup follows metadata validation");
+  assert.match(promotionStep, /artifact_name="linux-image-qualification-\$QUALIFICATION_ATTEMPT"/);
+  assert.match(promotionStep, /size_in_bytes/);
+  assert.match(promotionStep, /-le 65536/);
+  assert.match(promotionStep, /qualification\.json/);
+  assert.doesNotMatch(promotionStep, /linux-image-build-/);
+  assert.doesNotMatch(promotionStep, /unzip -q .* -d/);
 });
 
 test("rejects malformed exact-candidate inputs", t => {

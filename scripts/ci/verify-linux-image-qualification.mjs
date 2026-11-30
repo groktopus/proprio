@@ -6,8 +6,12 @@ function fail(message) {
   process.exit(1);
 }
 
-const [runPath, jobsPath, buildPath] = process.argv.slice(2);
-if (!runPath || !jobsPath || !buildPath) fail("expected run, jobs, and build metadata JSON paths");
+const args = process.argv.slice(2);
+const metadataOnly = args[0] === "--validate-run";
+const [runPath, jobsPath, qualificationPath] = metadataOnly ? args.slice(1) : args;
+if (!runPath || !jobsPath || (!metadataOnly && !qualificationPath)) {
+  fail(`expected run, jobs, and ${metadataOnly ? "no additional" : "qualification record"} JSON paths`);
+}
 
 const expectedRunId = process.env.QUALIFICATION_RUN_ID ?? "";
 const expectedAttempt = process.env.QUALIFICATION_ATTEMPT ?? "";
@@ -21,11 +25,10 @@ if (!/^sha256:[0-9a-f]{64}$/.test(expectedDigest)) fail("candidate digest must b
 
 let run;
 let jobs;
-let build;
+let qualification;
 try {
   run = JSON.parse(readFileSync(runPath, "utf8"));
   jobs = JSON.parse(readFileSync(jobsPath, "utf8"));
-  build = JSON.parse(readFileSync(buildPath, "utf8"));
 } catch (error) {
   fail(`qualification evidence is unreadable JSON: ${error instanceof Error ? error.message : String(error)}`);
 }
@@ -48,8 +51,32 @@ if (!Array.isArray(jobs) || !jobs.some(job => job.name === "Qualify the candidat
   && job.status === "completed" && job.conclusion === "success")) {
   fail("the run has no successful Compose candidate qualification job");
 }
-if (build["containerimage.digest"] !== expectedDigest) {
-  fail("the selected digest does not match this run attempt's build metadata");
+if (metadataOnly) {
+  console.log(`Verified qualification run metadata ${runId} attempt ${attempt}: ${expectedSourceSha}`);
+  process.exit(0);
 }
 
-console.log(`Verified qualification run ${runId} attempt ${attempt}: ${expectedSourceSha} ${expectedDigest}`);
+try {
+  qualification = JSON.parse(readFileSync(qualificationPath, "utf8"));
+} catch (error) {
+  fail(`qualification record is unreadable JSON: ${error instanceof Error ? error.message : String(error)}`);
+}
+
+if (!qualification || typeof qualification !== "object" || Array.isArray(qualification)
+  || Object.keys(qualification).sort().join(",") !== "attempt,digest,run_id,source_sha") {
+  fail("qualification record has an unexpected shape");
+}
+if (!/^[0-9a-f]{40}$/.test(qualification.source_sha)
+  || !Number.isSafeInteger(qualification.run_id) || qualification.run_id < 1
+  || !Number.isSafeInteger(qualification.attempt) || qualification.attempt < 1
+  || !/^sha256:[0-9a-f]{64}$/.test(qualification.digest)) {
+  fail("qualification record has invalid source, run, attempt, or digest fields");
+}
+if (qualification.source_sha !== expectedSourceSha
+  || qualification.run_id !== runId
+  || qualification.attempt !== attempt
+  || qualification.digest !== expectedDigest) {
+  fail("qualification record does not match the requested source, run, attempt, and digest");
+}
+
+console.log(`Verified qualification run ${runId} attempt ${attempt}: ${expectedSourceSha} ${qualification.digest}`);
