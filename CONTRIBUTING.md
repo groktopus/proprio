@@ -28,6 +28,12 @@ change. Self-review does not override a failed check, required platform rules,
 or the design discussion required above. Merge does not authorize a release or
 deployment.
 
+After that self-review and all required exact-head checks pass, Codex must use
+the configured merge queue or enable auto-merge. Do not ask the account holder
+to review, approve, choose who merges, or authorize this routine merge. Pause
+only for a genuine product or security decision, or when GitHub requires
+approval to execute a workflow.
+
 External/fork workflow execution approval remains a separate GitHub control.
 Changes to privileged workflows still require security review of their
 permissions, event context, secrets, and trust boundaries; this process change
