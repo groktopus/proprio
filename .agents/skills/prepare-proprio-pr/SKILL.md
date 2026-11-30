@@ -58,13 +58,18 @@ each one).
 
 ## 5. Review loops
 
-* Review the exact current head under `CONTRIBUTING.md`. A maintainer may record
-  a self-review. Address all actionable reviewer findings.
+* Review the exact current head under `CONTRIBUTING.md`. Codex must self-review
+  its diff and acceptance evidence. Do not ask the account holder for a review,
+  approval, or merge decision. Address all actionable reviewer findings.
 * Automated review, including Greptile, is optional. Do not require a provider,
   check-run, or score. Record unavailable review as missing evidence, not approval.
 * Run **/prcheckloop** and address applicable CI failures. Required platform rules,
   passing current-head typecheck/build/test checks, and conflict-free mergeability
   remain required.
+* Once all required checks pass on the exact head, use the configured merge
+  queue or enable auto-merge without another prompt. Pause only for a genuine
+  product or security decision, or when GitHub requires approval to execute a
+  workflow.
 
 ## 6. Report back and hand off
 
