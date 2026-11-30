@@ -61,6 +61,10 @@ export async function ensureOnboardingChat(db: Db, input: {
   companyId: string; agentId: string; agentName: string; userId: string;
 }) {
   return withDedicatedDbConnection(db, lockDb => lockDb.transaction(async lock => {
+    // Match the accounting/lifecycle order: company row, then readiness
+    // advisory lock. This keeps issue creation from deadlocking a company
+    // transition that must fence the same agent before it commits.
+    await lock.select({ id: companies.id }).from(companies).where(eq(companies.id, input.companyId)).for("no key update");
     // Hold the same admission lock through the check and conversation create;
     // lifecycle invalidation cannot commit between those two operations.
     await lockAgentOnboardingReadiness(lock, input.agentId);
@@ -106,6 +110,9 @@ export async function startOnboardingGreeting(db: Db, issue: Parameters<typeof o
   conversationAgentId: string | null;
 }, userId: string, wakeup: ReturnType<typeof heartbeatService>["wakeup"]) {
   return withDedicatedDbConnection(db, lockDb => lockDb.transaction(async lock => {
+    // Wakeup and lifecycle accounting both take the company row before the
+    // readiness lock; preserve that order at the admission boundary.
+    await lock.select({ id: companies.id }).from(companies).where(eq(companies.id, issue.companyId)).for("no key update");
     await lock.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`onboarding-greeting:${issue.id}`}, 0))`);
     if (!issue.conversationAgentId || !(await onboardingGreetingNeeded(lock as unknown as Db, issue))) return false;
     await lockAgentOnboardingReadiness(lock, issue.conversationAgentId);
