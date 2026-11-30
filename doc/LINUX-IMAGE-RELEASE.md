@@ -7,6 +7,10 @@ The default local harness CLIs are present. The optional remote provider pack,
 Cloud target, other architectures, and live model-provider journeys have
 separate qualification.
 
+A source-only release is allowed when no Linux image is advertised. Keep that
+scope explicit in the release notes and do not publish an image tag until the
+candidate qualification and promotion evidence below is complete.
+
 ## Build, qualify, and promote
 
 Use the workflow's two dispatch modes from `main`. First leave `release_tag`
@@ -39,19 +43,29 @@ gh workflow run linux-image-release.yml --ref main \
 The promotion job requires that exact prior run to be a successful
 `workflow_dispatch` from `main` for the same SHA and attempt; it also requires
 its Compose qualification job to have succeeded and its retained build
-artifact to contain the selected digest. It verifies the published source
-release and lightweight or annotated tag, both attestations, and anonymous
-candidate access before tagging the same digest. Promotion does not build or
-substitute an image. Main may advance between the two dispatches because the
-promotion inputs and retained evidence preserve the qualified source and
-immutable digest; never replace those inputs with the current `main` SHA.
+qualification record artifact (`qualification.json`) to contain the selected
+digest. It verifies the published source release and lightweight or annotated
+tag, both attestations, and anonymous candidate access before tagging the same
+digest. Promotion does not build or substitute an image. Main may advance
+between the two dispatches because the promotion inputs and retained evidence
+preserve the qualified source and immutable digest; never replace those inputs
+with the current `main` SHA.
 
 The build publishes one candidate digest. It records the source revision in an
 OCI label and signs build provenance and the SPDX SBOM for the digest with
 GitHub artifact attestations. A separate GitHub-hosted Linux runner verifies
 both attestations, pulls the immutable digest, checks the installed CLIs,
 and runs the Compose state smoke against both storage layouts. The candidate
-artifact is retained for 90 days so promotion can verify the exact run attempt.
+qualification job uploads only a small `qualification.json` record, retained
+for 90 days, so promotion can verify the exact run attempt and digest. The
+image itself remains available through the candidate digest/tag used by the
+release workflow.
+
+If any Compose qualification check fails, the candidate is not qualified. Start
+a new full candidate qualification run as a new attempt, recording its new
+source SHA, digest, run ID, and attempt. Never rerun only promotion, reuse an
+older qualification record, or substitute an older candidate for a failed
+Compose attempt.
 
 The first GHCR package may start private. After qualification, a package
 administrator sets its visibility to public in Package settings. If the
@@ -73,10 +87,11 @@ Before promotion:
 
 1. Require successful build and both Compose state-restore checks from one
    candidate qualification run. Record its exact source SHA, digest, run ID,
-   and attempt.
+   and attempt from the retained `qualification.json` record.
 2. On a clean Linux amd64 host, anonymously pull the candidate by digest,
-   verify provenance and SPDX SBOM, and exercise the advertised authenticated
-   Compose topology with persisted state.
+   verify its public tag, provenance, and SPDX SBOM, and exercise the
+   advertised authenticated Compose topology with persisted state. Keep the
+   exact host, Compose version/configuration, source SHA, and digest evidence.
 3. Qualify an upgrade from the previous known-good image, or rehearse the
    documented rollback/restore procedure using its retained digest,
    configuration, and backup. Record which path passed and the resulting
@@ -87,7 +102,9 @@ Before promotion:
    bootstrap check passes. Do not change private browser-claim behavior.
 5. Publish the matching GitHub source release `v0.0.x` at the exact qualified
    source SHA, then run `promote` with the same source SHA, candidate digest,
-   qualification run ID, and attempt.
+   qualification run ID, and attempt. Verify that the public version tag,
+   provenance, and SBOM all resolve to that same digest; promotion must not
+   rebuild or substitute an image.
 
 After promotion, on a clean Linux amd64 host verify the public version tag and
 include this pull-by-tag example, its immutable digest, compatible Compose
@@ -129,7 +146,7 @@ when pulling with `--platform linux/amd64`. Attempt 1 of the
 tested that child from the signed index.
 The runner verified both signatures and the source revision label before
 checking the five installed harness versions and both Compose layouts.
-The [retained build record and SPDX SBOM](https://github.com/groktopus/proprio/actions/runs/45350841926/artifacts/14900667594)
+The [retained qualification record and SPDX SBOM](https://github.com/groktopus/proprio/actions/runs/45350841926/artifacts/14900667594)
 identify the same digest.
 
 An independent reference install pulled the manifest anonymously on Linux
