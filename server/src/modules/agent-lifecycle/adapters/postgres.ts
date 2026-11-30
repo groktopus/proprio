@@ -5,6 +5,7 @@ import type { AgentLifecycleOperation } from "@groktopus/shared";
 import { AgentLifecycleConflict, canConfigureAgentConnection, compatibilityStatus, isLifecycleWorkPending, transition, type LifecycleCommand } from "../domain/policy.js";
 import type { LifecycleEffects } from "./effects.js";
 import type { LifecycleStore } from "../application/ports.js";
+import { lockAgentOnboardingReadiness } from "../../../lib/agent-onboarding-readiness-lock.js";
 
 export function assertRootDatabase(db: Db) {
   if ("nestedIndex" in db) throw new AgentLifecycleConflict("Lifecycle commands require the root database connection");
@@ -220,6 +221,7 @@ async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: Lifec
 export async function applyAgentPolicyHoldsInTransaction(tx: Db, effects: LifecycleEffects,
   companyId: string, agentId: string, patch: { budget?: boolean; companyStatus?: string; restartPause?: boolean }, lockedAgent?: LifecycleRow) {
   if (!("nestedIndex" in tx)) throw new AgentLifecycleConflict("Policy holds require the caller's accounting transaction");
+  if (!lockedAgent) await lockAgentOnboardingReadiness(tx, agentId);
   const agent = lockedAgent ?? (await tx.select().from(agents).where(and(
     eq(agents.id, agentId), eq(agents.companyId, companyId),
   )).for("update"))[0];
@@ -245,6 +247,8 @@ export function createLifecycleStore(db: Db, effects: LifecycleEffects): Lifecyc
       const existing = await get(id);
       if (!existing) return null;
       return effects.transaction(db, existing.companyId, async tx => {
+        // Lifecycle commands and onboarding admission acquire readiness before the agent row.
+        await lockAgentOnboardingReadiness(tx, id);
         const [agent] = await tx.select().from(agents).where(eq(agents.id, id)).for("update", command === "reconcile" ? { skipLocked: true } : undefined);
         if (!agent) return null;
         return changeLockedAgent(tx, effects, agent, command, options);

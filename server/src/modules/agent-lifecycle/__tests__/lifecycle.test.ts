@@ -29,6 +29,7 @@ import { transition } from "../domain/policy.js";
 import type { LifecycleAgent, LifecycleDriver } from "../application/ports.js";
 import { budgetService } from "../../../services/budgets.js";
 import { agentConfigurationRevision } from "../../../lib/agent-configuration-revision.js";
+import { lockAgentOnboardingReadiness } from "../../../lib/agent-onboarding-readiness-lock.js";
 
 const createLifecycleStore = (db: Db) => createStore(db, createAgentLifecycleEffects());
 
@@ -1060,6 +1061,32 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(await current(agent.id)).toMatchObject({ lifecycleState: "verifying", status: "paused", harnessVerifiedDigest: null });
     await work.process(agent.id);
     expect(await current(agent.id)).toMatchObject({ lifecycleState: "ready", status: "idle" });
+  });
+
+  it("serializes a ready retry behind onboarding readiness admission", async () => {
+    const lifecycle = createAgentLifecycle(db);
+    const agent = await hire();
+    await db.update(agents).set({ lifecycleState: "ready", status: "idle", lifecycleHolds: [],
+      harnessVerifiedDigest: "verified-before-retry", harnessVerifiedAt: new Date() }).where(eq(agents.id, agent.id));
+    let release!: () => void;
+    let acquired!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const lockAcquired = new Promise<void>(resolve => { acquired = resolve; });
+    const blocker = db.transaction(async tx => {
+      await lockAgentOnboardingReadiness(tx, agent.id);
+      acquired();
+      await held;
+    });
+    await lockAcquired;
+    const retry = lifecycle.retry(agent.id);
+    let retrySettled = false;
+    void retry.then(() => { retrySettled = true; }, () => { retrySettled = true; });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(retrySettled).toBe(false);
+    release();
+    await blocker;
+    await retry;
+    expect(await current(agent.id)).toMatchObject({ lifecycleState: "verifying", status: "paused", harnessVerifiedDigest: null, harnessVerifiedAt: null });
   });
 
   it("rejects identity, accounting, and unknown fields through every configuration entry point", async () => {
