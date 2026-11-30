@@ -49,14 +49,13 @@ export async function ensureOnboardingChat(db: Db, input: {
     // lifecycle invalidation cannot commit between those two operations.
     await lockAgentOnboardingReadiness(lock, input.agentId);
     await assertOnboardingAgentReady(lock, input);
-    const svc = issueService(db);
     const existing = await issueService(lock).getConversation(input.companyId, input.agentId, input.userId);
     if (existing) return existing;
     const [company] = await lock.select({ name: companies.name }).from(companies).where(eq(companies.id, input.companyId));
     const [seed] = await lock.select().from(companyOnboardingSeeds).where(eq(companyOnboardingSeeds.companyId, input.companyId));
     const companyGoals = await lock.select({ title: goals.title, description: goals.description }).from(goals)
       .where(and(eq(goals.companyId, input.companyId), eq(goals.level, "company")));
-    const issue = await svc.create(input.companyId, {
+    const issue = await issueService(lock).create(input.companyId, {
       title: `Chat with ${input.agentName}`,
       description: JSON.stringify({ organization: company?.name, goals: companyGoals,
         initialIdea: seed?.firstTaskTitle, initialDetails: seed?.firstTaskDetails }),
