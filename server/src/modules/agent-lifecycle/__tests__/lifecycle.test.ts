@@ -1053,14 +1053,28 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(ready.lifecycleState).toBe("ready");
     await db.update(agents).set({ harnessVerifiedDigest: "verified-before-change", harnessVerifiedAt: new Date() }).where(eq(agents.id, agent.id));
     await lifecycle.updateConfiguration(agent.id, { adapterConfig: { command: "echo" } });
-    expect(await current(agent.id)).toMatchObject({ lifecycleState: "verifying", status: "paused", lifecycleVersion: ready.lifecycleVersion + 1,
+    expect(await current(agent.id)).toMatchObject({ lifecycleState: "pausing", status: "paused", lifecycleVersion: ready.lifecycleVersion + 1,
       harnessVerifiedDigest: null, harnessVerifiedAt: null });
     await work.process(agent.id);
     expect(await current(agent.id)).toMatchObject({ lifecycleState: "ready", status: "idle" });
     await lifecycle.retry(agent.id);
-    expect(await current(agent.id)).toMatchObject({ lifecycleState: "verifying", status: "paused", harnessVerifiedDigest: null });
+    expect(await current(agent.id)).toMatchObject({ lifecycleState: "pausing", status: "paused", harnessVerifiedDigest: null });
     await work.process(agent.id);
     expect(await current(agent.id)).toMatchObject({ lifecycleState: "ready", status: "idle" });
+  });
+
+  it("fences a running heartbeat before ready re-verification", async () => {
+    const lifecycle = createAgentLifecycle(db);
+    const agent = await hire();
+    const work = worker();
+    await work.process(agent.id);
+    const ready = await current(agent.id);
+    expect(ready.lifecycleState).toBe("ready");
+    await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, status: "queued" });
+    await lifecycle.updateConfiguration(agent.id, { adapterConfig: { command: "echo" } });
+    expect(await current(agent.id)).toMatchObject({ lifecycleState: "pausing", status: "paused", harnessVerifiedDigest: null });
+    await work.process(agent.id);
+    expect((await current(agent.id)).lifecycleState).toBe("ready");
   });
 
   it("serializes a ready retry behind onboarding readiness admission", async () => {
@@ -1086,7 +1100,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     release();
     await blocker;
     await retry;
-    expect(await current(agent.id)).toMatchObject({ lifecycleState: "verifying", status: "paused", harnessVerifiedDigest: null, harnessVerifiedAt: null });
+    expect(await current(agent.id)).toMatchObject({ lifecycleState: "pausing", status: "paused", harnessVerifiedDigest: null, harnessVerifiedAt: null });
   });
 
   it("rejects identity, accounting, and unknown fields through every configuration entry point", async () => {

@@ -52,7 +52,7 @@ export async function updateAgentConfiguration(tx: Db, effects: LifecycleEffects
     lifecycleVersion: current.lifecycleVersion + 1, lifecycleError: null,
     ...(prepareSetup || prepareEnvironment ? { lifecycleState: "preparing" as const } : {}),
     ...(pauseForEnvironment ? { lifecycleState: "pausing" as const, status: "paused", pausedAt: new Date() } : {}),
-    ...(reverifyReady ? { lifecycleState: "verifying" as const, status: "paused", pausedAt: new Date() } : {}),
+    ...(reverifyReady ? { lifecycleState: "pausing" as const, status: "paused", pausedAt: new Date() } : {}),
     ...(!prepareSetup && current.lifecycleHolds.includes("setup") && ["preparing", "verifying"].includes(current.lifecycleState)
       ? { lifecycleState: "pausing" as const } : {}),
     lifecycleOperation: { ...current.lifecycleOperation!, id: randomUUID(), hostComplete: false,
@@ -60,7 +60,7 @@ export async function updateAgentConfiguration(tx: Db, effects: LifecycleEffects
       retryAt: undefined, retryRequired: undefined, verificationFailures: undefined,
       waitingForSignal: undefined, recheckRequested: undefined,
       // With no new hold, completed pause work resumes automatically, then verifies the new environment.
-      ...(pauseForEnvironment ? { resumeState: "verifying" as const,
+      ...(pauseForEnvironment || reverifyReady ? { resumeState: "verifying" as const,
         pauseCause: { holds: current.lifecycleHolds, companyPauseReason: null } } : {}) },
   } : {}) }).where(eq(agents.id, id)).returning();
   if (pauseForEnvironment || reverifyReady) await effects.recordStatus(tx, current.companyId, id, current.status, "paused");
