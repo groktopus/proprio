@@ -124,6 +124,8 @@ export interface SandboxRunSiteOptions {
    * compatible resume may reuse the already-staged runtime.
    */
   readonly isCompatibleResume: boolean;
+  /** Run-scoped cancellation for the initial stage/lease acquisition only. */
+  readonly signal?: AbortSignal;
   /** Process configuration compatibility; deliberately separate from conversation identity. */
   readonly observabilityCompatibilityKey?: string;
   /** Ship the workspace (and, via the seam, the managed home) into the sandbox. */
@@ -309,7 +311,7 @@ export function createSandboxRunSite(options: SandboxRunSiteOptions): SandboxRun
           envDelta,
           reused: false,
         };
-      });
+      }, options.signal);
       leaseRelease = lease.release;
       staged = lease.value;
       // Publish the referenced-project workspace hints (known only after staging).
@@ -456,6 +458,7 @@ async function withStagingLease<T>(
   locks: Map<string, Promise<unknown>>,
   key: string,
   fn: () => Promise<T>,
+  signal?: AbortSignal,
 ): Promise<{ value: T; release: () => void }> {
   const prev = locks.get(key) ?? Promise.resolve();
   let releaseGate!: () => void;
@@ -464,7 +467,23 @@ async function withStagingLease<T>(
   });
   const mine: Promise<unknown> = prev.then(() => gate);
   locks.set(key, mine);
-  await prev.catch(() => {});
+  if (signal?.aborted) {
+    releaseGate();
+    if (locks.get(key) === mine) locks.delete(key);
+    signal.throwIfAborted();
+  }
+  if (signal) {
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = () => reject(signal.reason ?? new DOMException("The operation was aborted", "AbortError"));
+      signal.addEventListener("abort", onAbort, { once: true });
+      prev.catch(() => {}).then(() => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, reject);
+    });
+  } else {
+    await prev.catch(() => {});
+  }
   let released = false;
   const release = () => {
     if (released) return;

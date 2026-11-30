@@ -140,9 +140,12 @@ export async function prepareRemoteManagedRuntime(input: {
   // Upload progress sink. Threaded for the byte-counting transport rewrite; the
   // child task wires it into the workspace/asset transfers.
   onProgress?: RuntimeProgressSink;
+  /** Cancellation for staging; rollback and disposal intentionally ignore it. */
+  signal?: AbortSignal;
 }): Promise<PreparedRemoteManagedRuntime> {
   const baseWorkspaceRemoteDir = input.workspaceRemoteDir ?? input.spec.remoteCwd;
   const syncWorkspace = input.syncWorkspace !== false;
+  input.signal?.throwIfAborted();
   const workspaceRemoteDir = syncWorkspace
     ? path.posix.join(
         baseWorkspaceRemoteDir,
@@ -160,16 +163,43 @@ export async function prepareRemoteManagedRuntime(input: {
     privateRuntimeDir = null;
   };
 
-  const preparedWorkspace = syncWorkspace
-    ? await prepareWorkspaceForSshExecution({
+  const preStageBaseline = syncWorkspace
+    ? await captureDirectorySnapshot(input.workspaceLocalDir, {
+        exclude: [
+          ...GIT_ARCHIVE_EXCLUDES,
+          ".proprio-runtime",
+          PROJECT_REPOSITORIES_DIR,
+          ...(input.workspaceFileMode === "all" ? input.workspaceExclude ?? [] : []),
+        ],
+      })
+    : null;
+  let preparedWorkspace: Awaited<ReturnType<typeof prepareWorkspaceForSshExecution>> | null = null;
+  try {
+    preparedWorkspace = syncWorkspace
+      ? await prepareWorkspaceForSshExecution({
         spec: input.spec,
         localDir: input.workspaceLocalDir,
         remoteDir: workspaceRemoteDir,
         onProgress: input.onProgress,
         workspaceFileMode: input.workspaceFileMode,
         workspaceExclude: input.workspaceExclude,
+        signal: input.signal,
       })
-    : null;
+      : null;
+  } catch (error) {
+    try {
+      if (preStageBaseline) await restoreWorkspaceFromSshExecution({
+        spec: input.spec,
+        localDir: input.workspaceLocalDir,
+        remoteDir: workspaceRemoteDir,
+        baselineSnapshot: preStageBaseline,
+        restoreGitHistory: false,
+      });
+    } finally {
+      await cleanupPrivateRuntime();
+    }
+    throw error;
+  }
   const projectRepositories = preparedWorkspace?.repositories ?? [];
   const baselineSnapshot = preparedWorkspace
     ? await captureDirectorySnapshot(input.workspaceLocalDir, {
@@ -195,10 +225,16 @@ export async function prepareRemoteManagedRuntime(input: {
   const assetDirs: Record<string, string> = {};
   try {
     if (input.privateRuntime) {
+      // Let the tiny allocation command finish even if staging is cancelled so
+      // a directory created remotely is observable and can be removed below.
       const result = await runSshCommand(input.spec, "umask 077; mktemp -d /tmp/proprio-ssh-runtime.XXXXXXXXXX", { timeoutMs: 15_000 });
       const directory = result.stdout.trim();
       if (!/^\/tmp\/proprio-ssh-runtime\.[A-Za-z0-9]+$/.test(directory)) throw new Error("SSH private runtime directory unavailable");
       runtimeRootDir = privateRuntimeDir = directory;
+      if (input.signal?.aborted) {
+        await cleanupPrivateRuntime();
+        input.signal.throwIfAborted();
+      }
     }
     for (const asset of input.assets ?? []) {
       if (input.privateRuntime && !/^[A-Za-z0-9_-]+$/.test(asset.key)) throw new Error("Invalid SSH runtime asset key");
@@ -212,6 +248,7 @@ export async function prepareRemoteManagedRuntime(input: {
         exclude: asset.exclude,
         onProgress: input.onProgress,
         progressLabel: asset.key,
+        signal: input.signal,
       });
     }
   } catch (error) {
@@ -266,9 +303,25 @@ export async function prepareRemoteManagedRuntime(input: {
         exclude,
         onProgress: input.onProgress,
         progressLabel: `project-${projectId}`,
+        signal: input.signal,
       });
       additionalSourceDirs[projectId] = remoteDir;
     } catch (error) {
+      if (input.signal?.aborted) {
+        try {
+          if (preparedWorkspace && baselineSnapshot) await restoreWorkspaceFromSshExecution({
+            spec: input.spec,
+            localDir: input.workspaceLocalDir,
+            remoteDir: workspaceRemoteDir,
+            baselineSnapshot,
+            restoreGitHistory: preparedWorkspace.gitBacked,
+            repositories: repositoryBaselines,
+          });
+        } finally {
+          await cleanupPrivateRuntime();
+        }
+        throw error;
+      }
       console.warn(
         `[proprio] Failed to stage referenced project ${projectId}; skipping it. ${String(error)}`,
       );

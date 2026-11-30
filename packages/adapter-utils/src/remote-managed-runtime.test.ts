@@ -17,7 +17,7 @@ const {
     stdout: Buffer.from('{"token":"remote"}\n').toString("base64"),
     stderr: "",
   })),
-  syncDirectoryToSsh: vi.fn(async (_input: { localDir: string }) => undefined),
+  syncDirectoryToSsh: vi.fn(async (_input: { localDir: string; signal?: AbortSignal }) => undefined),
 }));
 
 vi.mock("./ssh.js", () => ({
@@ -58,6 +58,41 @@ describe("remote managed runtime", () => {
     }));
     const args = vi.mocked(restoreWorkspaceFromSshExecution).mock.calls[0] as unknown as [{ baselineSnapshot: { entries: Map<string, unknown> } }];
     expect(args[0].baselineSnapshot.entries.has("node_modules/personal.bin")).toBe(true);
+  });
+
+  it("restores the pre-stage workspace when workspace preparation is aborted", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "proprio-ssh-workspace-abort-"));
+    cleanupDirs.push(root);
+    const controller = new AbortController();
+    const reason = new DOMException("workspace stage stopped", "AbortError");
+    prepareWorkspaceForSshExecution.mockImplementationOnce(async () => {
+      controller.abort(reason);
+      throw reason;
+    });
+    await expect(prepareRemoteManagedRuntime({
+      spec: { host: "127.0.0.1", port: 2222, username: "fixture", remoteWorkspacePath: "/app", remoteCwd: "/app", privateKey: null, knownHosts: null, strictHostKeyChecking: true },
+      runId: "workspace-abort", adapterKey: "test", workspaceLocalDir: root, signal: controller.signal,
+    })).rejects.toBe(reason);
+    expect(restoreWorkspaceFromSshExecution).toHaveBeenCalledWith(expect.objectContaining({
+      localDir: root, restoreGitHistory: false, baselineSnapshot: expect.objectContaining({ entries: expect.any(Map) }),
+    }));
+  });
+
+  it("cleans a private runtime allocated just before staging aborts", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "proprio-ssh-runtime-abort-"));
+    cleanupDirs.push(root);
+    const controller = new AbortController();
+    const reason = new DOMException("runtime stage stopped", "AbortError");
+    runSshCommand.mockImplementationOnce(async () => {
+      controller.abort(reason);
+      return { stdout: "/tmp/proprio-ssh-runtime.justcreated\n", stderr: "" };
+    });
+    await expect(prepareRemoteManagedRuntime({
+      spec: { host: "127.0.0.1", port: 2222, username: "fixture", remoteWorkspacePath: "/app", remoteCwd: "/app", privateKey: null, knownHosts: null, strictHostKeyChecking: true },
+      runId: "runtime-abort", adapterKey: "test", workspaceLocalDir: root, syncWorkspace: false,
+      privateRuntime: true, signal: controller.signal,
+    })).rejects.toBe(reason);
+    expect(runSshCommand).toHaveBeenCalledWith(expect.anything(), "rm -rf -- '/tmp/proprio-ssh-runtime.justcreated'", expect.objectContaining({ timeoutMs: 15_000 }));
   });
 
 

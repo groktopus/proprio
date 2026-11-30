@@ -376,6 +376,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           detectCommand: command,
           onProgress: (line) => onLog("stdout", line),
           onRuntimeProgress: ctx.onRuntimeProgress,
+          signal: ctx.signal,
           assets: [{
             key: "skills",
             localDir: localSkillsDir,

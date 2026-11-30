@@ -124,6 +124,22 @@ function makeReady(stagedRuntime: PreparedAdapterExecutionTargetRuntime): ReadyR
 }
 
 describe("sandbox run site", () => {
+  it("aborts while waiting for a staging lease and releases its waiter slot", async () => {
+    let releaseStage!: () => void;
+    const stageGate = new Promise<void>(resolve => { releaseStage = resolve; });
+    const first = makeSite({ stage: async () => { await stageGate; return makeStagedRuntime("first"); } });
+    const controller = new AbortController();
+    const second = makeSite({ stagingLocks: first.stagingLocks, signal: controller.signal });
+    const firstPlacement = first.site.placeWorkspace(makeContext("same-session"));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const secondPlacement = second.site.placeWorkspace(makeContext("same-session"));
+    const reason = new DOMException("staging cancelled", "AbortError");
+    controller.abort(reason);
+    await expect(secondPlacement).rejects.toBe(reason);
+    releaseStage();
+    await firstPlacement;
+  });
+
   it("test_sandbox_site_registers_staging_bridges_and_lease_in_ledger", async () => {
     const { site, registered } = makeSite();
     await site.placeWorkspace(makeContext("proprio:c:a:t:fp"));
