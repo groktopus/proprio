@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -60,9 +60,10 @@ describe("remote managed runtime", () => {
     expect(args[0].baselineSnapshot.entries.has("node_modules/personal.bin")).toBe(true);
   });
 
-  it("restores the pre-stage workspace when workspace preparation is aborted", async () => {
+  it("discards partial remote workspace staging without touching intact local files", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "proprio-ssh-workspace-abort-"));
     cleanupDirs.push(root);
+    await writeFile(path.join(root, "intact.txt"), "keep me");
     const controller = new AbortController();
     const reason = new DOMException("workspace stage stopped", "AbortError");
     prepareWorkspaceForSshExecution.mockImplementationOnce(async () => {
@@ -73,9 +74,9 @@ describe("remote managed runtime", () => {
       spec: { host: "127.0.0.1", port: 2222, username: "fixture", remoteWorkspacePath: "/app", remoteCwd: "/app", privateKey: null, knownHosts: null, strictHostKeyChecking: true },
       runId: "workspace-abort", adapterKey: "test", workspaceLocalDir: root, signal: controller.signal,
     })).rejects.toBe(reason);
-    expect(restoreWorkspaceFromSshExecution).toHaveBeenCalledWith(expect.objectContaining({
-      localDir: root, restoreGitHistory: false, baselineSnapshot: expect.objectContaining({ entries: expect.any(Map) }),
-    }));
+    expect(restoreWorkspaceFromSshExecution).not.toHaveBeenCalled();
+    expect(runSshCommand).toHaveBeenCalledWith(expect.anything(), "rm -rf -- '/app/.proprio-runtime/runs/workspace-abort/workspace'", expect.objectContaining({ timeoutMs: 15_000 }));
+    expect(await readFile(path.join(root, "intact.txt"), "utf8")).toBe("keep me");
   });
 
   it("cleans a private runtime allocated just before staging aborts", async () => {

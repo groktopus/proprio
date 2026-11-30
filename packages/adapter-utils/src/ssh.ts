@@ -508,6 +508,23 @@ function waitForChildExit(child: ChildProcess): Promise<void> {
   return new Promise(resolve => child.once("close", () => resolve()));
 }
 
+const SSH_CHILD_ABORT_GRACE_MS = 5_000;
+
+async function terminateChild(child: ChildProcess): Promise<void> {
+  child.kill("SIGTERM");
+  let graceTimer: NodeJS.Timeout | undefined;
+  await Promise.race([
+    waitForChildExit(child),
+    new Promise<void>(resolve => {
+      graceTimer = setTimeout(resolve, SSH_CHILD_ABORT_GRACE_MS);
+      graceTimer.unref?.();
+    }),
+  ]);
+  if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  if (graceTimer) clearTimeout(graceTimer);
+  await waitForChildExit(child);
+}
+
 // Converts a tar `--exclude` pattern into a regexp for the local-size estimate.
 // We only need approximate fidelity here (the estimate feeds a clamped percent),
 // so we support the literal names and `*`/`?` globs used in practice.
@@ -771,8 +788,7 @@ async function streamLocalFileToSsh(input: {
       source.destroy();
       input.progress?.counter.destroy();
       ssh.stdin?.destroy();
-      ssh.kill("SIGTERM");
-      await waitForChildExit(ssh);
+      await terminateChild(ssh);
       reject(error);
     };
     const onAbort = () => { void fail(input.signal?.reason instanceof Error ? input.signal.reason : new DOMException("The operation was aborted", "AbortError")); };
@@ -850,7 +866,7 @@ async function streamSshToLocalFile(input: {
       ssh.stdout.destroy();
       input.progress?.counter.destroy();
       sink.destroy();
-      await waitForChildExit(ssh);
+      await terminateChild(ssh);
       reject(error);
     };
     const onAbort = () => { void fail(input.signal?.reason instanceof Error ? input.signal.reason : new DOMException("The operation was aborted", "AbortError")); };
@@ -1631,9 +1647,7 @@ export async function syncDirectoryToSsh(input: {
       tar.stdout?.destroy();
       ssh.stdin?.destroy();
       progress?.counter.destroy();
-      tar.kill("SIGTERM");
-      ssh.kill("SIGTERM");
-      await Promise.all([waitForChildExit(tar), waitForChildExit(ssh)]);
+      await Promise.all([terminateChild(tar), terminateChild(ssh)]);
       reject(error);
     };
     const onAbort = () => { void fail(input.signal?.reason instanceof Error ? input.signal.reason : new DOMException("The operation was aborted", "AbortError")); };
@@ -1753,9 +1767,7 @@ export async function syncDirectoryFromSsh(input: {
         ssh.stdout?.destroy();
         tar.stdin?.destroy();
         progress?.counter.destroy();
-        ssh.kill("SIGTERM");
-        tar.kill("SIGTERM");
-        await Promise.all([waitForChildExit(ssh), waitForChildExit(tar)]);
+        await Promise.all([terminateChild(ssh), terminateChild(tar)]);
         reject(error);
       };
       const onAbort = () => { void fail(input.signal?.reason instanceof Error ? input.signal.reason : new DOMException("The operation was aborted", "AbortError")); };

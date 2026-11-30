@@ -133,11 +133,15 @@ describe("sandbox run site", () => {
     const firstPlacement = first.site.placeWorkspace(makeContext("same-session"));
     await new Promise(resolve => setTimeout(resolve, 0));
     const secondPlacement = second.site.placeWorkspace(makeContext("same-session"));
+    const third = makeSite({ stagingLocks: first.stagingLocks });
+    const thirdPlacement = third.site.placeWorkspace(makeContext("same-session"));
     const reason = new DOMException("staging cancelled", "AbortError");
     controller.abort(reason);
     await expect(secondPlacement).rejects.toBe(reason);
     releaseStage();
     await firstPlacement;
+    await first.site.syncBack();
+    await expect(thirdPlacement).resolves.toEqual({ referencedProjectStagingFailures: [] });
   });
 
   it("test_sandbox_site_registers_staging_bridges_and_lease_in_ledger", async () => {

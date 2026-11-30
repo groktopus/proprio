@@ -163,16 +163,6 @@ export async function prepareRemoteManagedRuntime(input: {
     privateRuntimeDir = null;
   };
 
-  const preStageBaseline = syncWorkspace
-    ? await captureDirectorySnapshot(input.workspaceLocalDir, {
-        exclude: [
-          ...GIT_ARCHIVE_EXCLUDES,
-          ".proprio-runtime",
-          PROJECT_REPOSITORIES_DIR,
-          ...(input.workspaceFileMode === "all" ? input.workspaceExclude ?? [] : []),
-        ],
-      })
-    : null;
   let preparedWorkspace: Awaited<ReturnType<typeof prepareWorkspaceForSshExecution>> | null = null;
   try {
     preparedWorkspace = syncWorkspace
@@ -188,13 +178,10 @@ export async function prepareRemoteManagedRuntime(input: {
       : null;
   } catch (error) {
     try {
-      if (preStageBaseline) await restoreWorkspaceFromSshExecution({
-        spec: input.spec,
-        localDir: input.workspaceLocalDir,
-        remoteDir: workspaceRemoteDir,
-        baselineSnapshot: preStageBaseline,
-        restoreGitHistory: false,
-      });
+      // Workspace preparation can fail after it has created a partial remote
+      // tree. Never merge that partial/empty tree back onto the intact host
+      // workspace; discard only the deterministic staging directory instead.
+      await runSshCommand(input.spec, `rm -rf -- ${shellQuote(workspaceRemoteDir)}`, { timeoutMs: 15_000 });
     } finally {
       await cleanupPrivateRuntime();
     }

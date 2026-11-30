@@ -467,23 +467,6 @@ async function withStagingLease<T>(
   });
   const mine: Promise<unknown> = prev.then(() => gate);
   locks.set(key, mine);
-  if (signal?.aborted) {
-    releaseGate();
-    if (locks.get(key) === mine) locks.delete(key);
-    signal.throwIfAborted();
-  }
-  if (signal) {
-    await new Promise<void>((resolve, reject) => {
-      const onAbort = () => reject(signal.reason ?? new DOMException("The operation was aborted", "AbortError"));
-      signal.addEventListener("abort", onAbort, { once: true });
-      prev.catch(() => {}).then(() => {
-        signal.removeEventListener("abort", onAbort);
-        resolve();
-      }, reject);
-    });
-  } else {
-    await prev.catch(() => {});
-  }
   let released = false;
   const release = () => {
     if (released) return;
@@ -491,10 +474,32 @@ async function withStagingLease<T>(
     releaseGate();
     if (locks.get(key) === mine) locks.delete(key);
   };
+  if (signal?.aborted) {
+    release();
+    signal.throwIfAborted();
+  }
   try {
+    if (signal) {
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = () => reject(signal.reason ?? new DOMException("The operation was aborted", "AbortError"));
+        signal.addEventListener("abort", onAbort, { once: true });
+        prev.catch(() => {}).then(() => {
+          signal.removeEventListener("abort", onAbort);
+          resolve();
+        }, reject);
+      });
+    } else {
+      await prev.catch(() => {});
+    }
+    // The signal may have fired after `prev` settled but before the caller's
+    // staging function was entered. Release this gate before propagating it.
+    if (signal?.aborted) {
+      release();
+      signal.throwIfAborted();
+    }
     return { value: await fn(), release };
   } catch (error) {
-    if (!released) release();
+    release();
     throw error;
   }
 }
