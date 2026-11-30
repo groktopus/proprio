@@ -1,4 +1,4 @@
-import { and, eq, isNull, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { agentWakeupRequests, agents, aiProviderDefaults, companies, companyOnboardingSeeds, companySecrets, connectionGrants, environments, goals, heartbeatRuns, issueComments, issues, toolConnections, withDedicatedDbConnection, type Db } from "@groktopus/db";
 import { ONBOARDING_CHAT_ORIGIN_KIND } from "@groktopus/shared";
 import { conflict } from "../errors.js";
@@ -38,15 +38,29 @@ export async function assertOnboardingAgentReady(db: Db, input: { companyId: str
   const invokability = await evaluateAgentInvokabilityFromDb(db, agent);
   if (!invokability.invokable) onboardingReadinessConflict("agent_not_invokable");
   if (!agent.harnessVerifiedAt) onboardingReadinessConflict("harness_unverified");
-  const [secret, grant, connection, defaultAccount, environment] = await Promise.all([
-    db.select({ updatedAt: companySecrets.updatedAt }).from(companySecrets).where(eq(companySecrets.companyId, agent.companyId)).for("share"),
-    db.select({ updatedAt: connectionGrants.updatedAt }).from(connectionGrants).where(eq(connectionGrants.companyId, agent.companyId)).for("share"),
-    db.select({ updatedAt: toolConnections.updatedAt }).from(toolConnections).where(eq(toolConnections.companyId, agent.companyId)).for("share"),
-    db.select({ updatedAt: aiProviderDefaults.updatedAt }).from(aiProviderDefaults).where(eq(aiProviderDefaults.companyId, agent.companyId)).for("share"),
+  const rawBinding = agent.runtimeConfig?.aiConnection;
+  const binding = rawBinding && typeof rawBinding === "object" && !Array.isArray(rawBinding)
+    ? rawBinding as Record<string, unknown> : null;
+  const [grantRows, connectionRows] = await Promise.all([
+    db.select({ id: connectionGrants.id, updatedAt: connectionGrants.updatedAt, refs: connectionGrants.credentialSecretRefs })
+      .from(connectionGrants).where(binding?.grantId ? and(eq(connectionGrants.companyId, agent.companyId), eq(connectionGrants.id, String(binding.grantId))) : eq(connectionGrants.companyId, agent.companyId)).for("share"),
+    db.select({ id: toolConnections.id, updatedAt: toolConnections.updatedAt, refs: toolConnections.credentialSecretRefs })
+      .from(toolConnections).where(binding?.connectionId ? and(eq(toolConnections.companyId, agent.companyId), eq(toolConnections.id, String(binding.connectionId))) : eq(toolConnections.companyId, agent.companyId)).for("share"),
+  ]);
+  const secretIds = [...new Set([...grantRows, ...connectionRows].flatMap(row => row.refs.map(ref => ref.secretId)))];
+  const [secret, defaultAccount, environment] = await Promise.all([
+    secretIds.length
+      ? db.select({ updatedAt: companySecrets.updatedAt }).from(companySecrets).where(and(eq(companySecrets.companyId, agent.companyId), inArray(companySecrets.id, secretIds))).for("share")
+      : Promise.resolve([] as Array<{ updatedAt: Date }>),
+    binding?.grantId
+      ? Promise.resolve([] as Array<{ updatedAt: Date }>)
+      : db.select({ updatedAt: aiProviderDefaults.updatedAt }).from(aiProviderDefaults).where(eq(aiProviderDefaults.companyId, agent.companyId)).for("share"),
     agent.defaultEnvironmentId
       ? db.select({ updatedAt: environments.updatedAt }).from(environments).where(eq(environments.id, agent.defaultEnvironmentId)).limit(1).for("share")
       : Promise.resolve([] as Array<{ updatedAt: Date }>),
   ]);
+  const grant = grantRows.map(({ updatedAt }) => ({ updatedAt }));
+  const connection = connectionRows.map(({ updatedAt }) => ({ updatedAt }));
   const currentRunnerRevisionHash = harnessRunnerRevisionHash(environment[0]?.updatedAt?.toISOString() ?? null);
   if (!hasCurrentHarnessVerificationProof(agent, currentRunnerRevisionHash)) onboardingReadinessConflict("harness_unverified");
   const latestDependencyChange = [...secret, ...grant, ...connection, ...defaultAccount, ...environment].map(row => row.updatedAt)

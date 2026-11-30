@@ -3,9 +3,11 @@ import express from "express";
 import request from "supertest";
 import { eq, sql } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
-import { activityLog, agents, agentWakeupRequests, authUsers, companies, companyOnboardingSeeds, companySecrets, environments, goals, heartbeatRuns, issues, projects } from "@groktopus/db";
+import { activityLog, agents, agentWakeupRequests, authUsers, companies, companyOnboardingSeeds, companySecrets, connectionGrants, environments, goals, heartbeatRuns, issues, projects } from "@groktopus/db";
 import { onboardingChatRoutes } from "../routes/onboarding-chat.js";
 import { issueService } from "../services/issues.js";
+import { aiConnectionService } from "../services/ai-connections.js";
+import { secretService } from "../services/secrets.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { documentService } from "../services/documents.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -131,18 +133,37 @@ describeEmbeddedPostgres("onboarding chat", () => {
   });
 
   it("rejects a proof after a credential dependency rotates", async () => {
-    const { agent, app, path, companyId } = await setup();
-    const [secret] = await ctx.db.insert(companySecrets).values({ companyId, key: "harness-fixture", name: "Harness fixture" }).returning();
+    const { agent, app, path, companyId, userId } = await setup();
+    const account = await aiConnectionService(ctx.db).save(companyId, userId, {
+      provider: "openrouter", method: "api_key", ownership: "personal", name: "Harness fixture",
+      apiKey: "fixture-harness-key", allAgents: true, agentIds: [],
+    }, "fixture-harness-key");
+    await ctx.db.update(agents).set({ adapterType: "opencode_local", runtimeConfig: {
+      aiConnection: { provider: "openrouter", method: "api_key", mode: "responsible_user", connectionId: account.connectionId, grantId: account.grantId },
+    } }).where(eq(agents.id, agent.id));
+    const [grant] = await ctx.db.select({ refs: connectionGrants.credentialSecretRefs }).from(connectionGrants).where(eq(connectionGrants.id, account.grantId));
+    const secretId = grant!.refs[0]!.secretId;
     const verifiedAt = new Date();
     const [current] = await ctx.db.select().from(agents).where(eq(agents.id, agent.id));
     await ctx.db.update(agents).set({
       harnessVerifiedDigest: `v3:hmac-sha256:${agentConfigurationRevision(current)}:${harnessRunnerRevisionHash(null)}:${"d".repeat(64)}`,
       harnessVerifiedAt: verifiedAt,
     }).where(eq(agents.id, agent.id));
-    await ctx.db.update(companySecrets).set({ updatedAt: new Date(verifiedAt.getTime() + 1000) }).where(eq(companySecrets.id, secret.id));
+    await secretService(ctx.db).rotate(secretId, { value: "rotated-harness-key" }, { userId });
     const response = await request(app).post(path);
     expect(response.status).toBe(409);
     expect(response.body).toMatchObject({ details: { reason: "harness_unverified" } });
+    // A secret not referenced by the selected connection is not a harness
+    // dependency and must not deny an otherwise matching receipt.
+    const [unrelated] = await ctx.db.insert(companySecrets).values({ companyId, key: "unrelated-fixture", name: "Unrelated fixture" }).returning();
+    const refreshedAt = new Date();
+    const [refreshed] = await ctx.db.select().from(agents).where(eq(agents.id, agent.id));
+    await ctx.db.update(agents).set({
+      harnessVerifiedDigest: `v3:hmac-sha256:${agentConfigurationRevision(refreshed)}:${harnessRunnerRevisionHash(null)}:${"f".repeat(64)}`,
+      harnessVerifiedAt: refreshedAt,
+    }).where(eq(agents.id, agent.id));
+    await ctx.db.update(companySecrets).set({ updatedAt: new Date(refreshedAt.getTime() + 1000) }).where(eq(companySecrets.id, unrelated.id));
+    expect((await request(app).post(path)).status).toBe(200);
   });
 
   it("rejects a proof after the selected runner environment changes", async () => {

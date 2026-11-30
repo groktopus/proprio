@@ -6,6 +6,11 @@ import { applyAgentPolicyHoldsInTransaction } from "./postgres.js";
 import { lockAgentOnboardingReadiness } from "../../../lib/agent-onboarding-readiness-lock.js";
 
 const inheritedHoldStates = ["preparing", "verifying", "ready", "pausing", "paused", "resuming"] as const;
+// A sweep may be interrupted by readiness contention. Keep its per-company
+// keyset position across sweeps so a perpetually busy first page cannot starve
+// later agents. The accounting transaction remains the durable authority; the
+// cursor is only scheduling state and is safely rebuilt after a process restart.
+const companyHoldProjectionCursors = new WeakMap<object, Map<string, string>>();
 
 /** Durable mismatch, also recoverable after a lost notification or a restart. */
 export function companyHoldMismatch(companyStatus: SQLWrapper = companies.status) {
@@ -37,14 +42,22 @@ export async function projectCompanyHolds(db: Db, effects: LifecycleEffects, com
     const lockedIds: string[] = [];
     const maxCandidatesExamined = 1_000;
     let candidatesExamined = 0;
+    const cursors = companyHoldProjectionCursors.get(db as object) ?? new Map<string, string>();
+    companyHoldProjectionCursors.set(db as object, cursors);
+    let startAfter = cursors.get(candidate.companyId);
+    let exhausted = false;
     let afterId: string | undefined;
     while (lockedIds.length < 100 && candidatesExamined < maxCandidatesExamined) {
       const candidates = await tx.select({ id: agents.id }).from(agents).where(and(
         eq(agents.companyId, candidate.companyId),
         companyHoldMismatch(sql`${company.status}::text`),
-        afterId ? gt(agents.id, afterId) : undefined,
+        (afterId ?? startAfter) ? gt(agents.id, afterId ?? startAfter!) : undefined,
       )).orderBy(asc(agents.id)).limit(Math.min(100, maxCandidatesExamined - candidatesExamined));
-      if (!candidates.length) break;
+      if (!candidates.length) {
+        if (startAfter && !afterId) { startAfter = undefined; continue; }
+        exhausted = true;
+        break;
+      }
       candidatesExamined += candidates.length;
       afterId = candidates[candidates.length - 1]!.id;
       for (const row of candidates) {
@@ -52,6 +65,8 @@ export async function projectCompanyHolds(db: Db, effects: LifecycleEffects, com
         if (lockedIds.length === 100) break;
       }
     }
+    if (exhausted || !afterId) cursors.delete(candidate.companyId);
+    else cursors.set(candidate.companyId, afterId);
     const rows = lockedIds.length ? await tx.select().from(agents).where(and(
       eq(agents.companyId, candidate.companyId),
       inArray(agents.id, lockedIds),
