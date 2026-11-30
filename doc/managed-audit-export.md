@@ -215,3 +215,19 @@ delivery. The independent archive owner applies a separate erasure policy.
 Before reopening export after an older restore, reconcile individual deletion
 obligations from separately retained records. Rotating the source epoch fences
 old checkpoints. It cannot identify an individual record restored from backup.
+
+## Controller-restart qualification and limits
+
+The accompanying reconstruction qualification in
+`doc/governance-audit-qualification.md` starts source-based controller child
+processes through `server/src/index.ts`'s `startServer()`. It exercises an active
+process-adapter run across a hard controller restart and reads its evidence
+after the second controller starts against the same PostgreSQL database. This
+qualifies application startup and recovery through that source entry point only;
+it does not qualify a deployment image, production supervisor, or external
+deployment startup.
+
+The fixture does not restore PostgreSQL or independently restore its synthetic
+target ledger. The ledger is separately retained as test evidence, so it can
+show an external effect that Proprio cannot infer from the database alone.
+Provider-native tool execution and other adapters remain unqualified.
