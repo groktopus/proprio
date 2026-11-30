@@ -1203,6 +1203,40 @@ describe("agent test-environment route", () => {
     }
   });
 
+  it("denies a Grok Bot agent before the real Proprio Runner fallback can probe the host", async () => {
+    const platform = stubLinuxPlatform();
+    const { getServerAdapter } = await import("../adapters/index.js");
+    const realAdapter = getServerAdapter("proprio_runner");
+    const realProbe = vi.spyOn(realAdapter, "testEnvironment");
+    mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableManagedSandboxOnly: false, enableNativeRunner: true, enableGrokBot: true });
+
+    try {
+      const app = await createApp({
+        type: "agent",
+        agentId: "agent-actor",
+        companyId: "company-1",
+        source: "agent_jwt",
+        onBehalfOfUserId: "local-board",
+        onBehalfOfMemberships: [{ companyId: "company-1", membershipRole: "owner", status: "active" }],
+      });
+      const response = await request(app)
+        .post("/api/companies/company-1/adapters/proprio_runner/test-environment")
+        .send({ adapterConfig: {
+          provider: "grok_bot",
+          externalBindingId: "11111111-1111-4111-8111-111111111111",
+          command: "__proprio_forbidden_grok_probe__",
+        } });
+
+      expect(response.status).toBe(403);
+      expect(response.body.error).toContain("Board access required");
+      expect(realProbe).not.toHaveBeenCalled();
+      expect(mockSecretService.resolveAdapterConfigForRuntime).not.toHaveBeenCalled();
+    } finally {
+      realProbe.mockRestore();
+      platform.mockRestore();
+    }
+  });
+
   it("allows a proven remote agent probe on non-Linux without launching on the host", async () => {
     const platform = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
     try {

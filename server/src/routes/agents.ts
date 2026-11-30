@@ -1537,7 +1537,7 @@ export function agentRoutes(
     if (adapterType === "proprio_runner") {
       try {
         const profile = resolveProprioRunnerProviderProfile(adapterConfig, { companyId });
-        if (["cursor_cloud", "muse", "grok_bot", "openai_dot", "claude_managed", "aws_agentcore"].includes(profile.provider)) {
+        if (["cursor_cloud", "muse", "openai_dot", "claude_managed", "aws_agentcore"].includes(profile.provider)) {
           return "provider_api";
         }
       } catch {
