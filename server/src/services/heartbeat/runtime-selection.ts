@@ -1058,8 +1058,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             ...lockedProfile,
             // This server-owned record is written from the compatibility resolver's
             // selected provider, separately from the native admission descriptor.
-            nativeModelFallback: nativeModelFallback ?? (lockedProfile.nativeExecutionInput
-              ? lockedProfile.nativeModelFallback ?? null : null),
+            nativeModelFallback: nativeModelFallback ?? (persistedNativeExecutionInput
+              ? persistedRunnerProfile.nativeModelFallback ?? null : null),
             ...(runtimeSkillPreservation ? { nativeRuntimeSkillPreservation: runtimeSkillPreservation } : {}),
             ...(nativeExecution?.provider.kind === "cursor_cloud" ? { executionPlacement: resolveProviderApiPlacement({ agent, run }) } : {}),
             nativePreparationFencingVersion: !lockedRun.runnerInstanceId && !lockedRun.nativeSessionId

@@ -1711,8 +1711,14 @@ describe("connection management with production default agents", () => {
       .where(eq(heartbeatRuns.id, companyRun.id));
     await server.db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: companyRun.id, agentId: f.agentId,
       seq: 1, eventType: "runner.model_fallback", stream: "system", payload: {
-        requestedModel: "gpt-5.6-sol", effectiveModel: "attacker-selected-model", codexCliVersion: "0.1.0",
+        requestedModel: "gpt-6.1-sol", effectiveModel: "gpt-5.6-sol", codexCliVersion: "0.157.0",
       } });
+    expect((await decisions(companyRun.id)).body.runtimeProvenance).toMatchObject({
+      model: "gpt-5.6-sol", modelSource: "admission",
+    });
+    await server.db.update(heartbeatRuns).set({ runnerProfileJson: { ...admittedRun.runnerProfileJson,
+      nativeModelFallback: { requestedModel: "gpt-6.1-sol", effectiveModel: "gpt-6-sol", codexCliVersion: "0.157.0" } } })
+      .where(eq(heartbeatRuns.id, companyRun.id));
     expect((await decisions(companyRun.id)).body.runtimeProvenance).toMatchObject({
       model: "gpt-5.6-sol", modelSource: "admission",
     });

@@ -1080,7 +1080,7 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
   });
 
   it("persists the server-resolved effective model when remote Codex compatibility fallback is selected", async () => {
-    const { input, run, agent } = await fixture();
+    const { input, run, agent, issue } = await fixture();
     await db.update(agents).set({ adapterConfig: { provider: "codex", model: "gpt-6.1-sol" } }).where(eq(agents.id, agent.id));
     input.agent = (await db.select().from(agents).where(eq(agents.id, agent.id)))[0]!;
     const execute = vi.fn(async ({ command }: { command: string }) => command === "sh"
@@ -1102,6 +1102,30 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     expect(selectedEvents).toContainEqual(expect.objectContaining({ eventType: "runner.model_fallback", payload: {
       requestedModel: "gpt-6.1-sol", effectiveModel: "gpt-6-sol", codexCliVersion: "0.157.0",
     } }));
+
+    // A fresh run can directly admit the same effective model; stale fallback
+    // provenance carried in its profile must not be attributed to this admission.
+    const [directRun] = await db.insert(heartbeatRuns).values({
+      companyId: agent.companyId, agentId: agent.id, issueId: run.issueId!,
+      scopeKind: "issue", status: "running",
+    }).returning();
+    const direct = { ...input, run: directRun };
+    await db.update(agents).set({ adapterConfig: { provider: "codex", model: "gpt-6-sol" } })
+      .where(eq(agents.id, agent.id));
+    direct.agent = (await db.select().from(agents).where(eq(agents.id, agent.id)))[0]!;
+    direct.nativeRuntimeResolution = resolveHeartbeatNativeRuntimeMode({
+      persisted: directRun, enabled: true, runtimeConfig: {}, adapterConfig: direct.agent.adapterConfig,
+      agent: direct.agent, issue,
+      target: null, workspaceId: null,
+    });
+    direct.workspace.executionTarget = { kind: "remote", transport: "sandbox", remoteCwd: "/workspace", runner: { execute } } as never;
+    await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeModelFallback: {
+      requestedModel: "gpt-6.1-sol", effectiveModel: "gpt-6-sol", codexCliVersion: "0.157.0",
+    } } }).where(eq(heartbeatRuns.id, directRun.id));
+    const directAdmission = await selectHeartbeatRuntime(db, direct);
+    expect(directAdmission).toMatchObject({ selected: true, nativeExecution: { provider: { kind: "codex", model: "gpt-6-sol" } } });
+    const directRunAfterAdmission = await read(directRun.id);
+    expect(directRunAfterAdmission.runnerProfileJson?.nativeModelFallback).toBeNull();
   });
 
   it("preserves only server-owned admission and dispatch evidence when recording legacy selection", async () => {
