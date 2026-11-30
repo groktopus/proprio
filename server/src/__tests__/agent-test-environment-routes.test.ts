@@ -1065,6 +1065,8 @@ describe("agent test-environment route", () => {
 
       expect(response.status).toBe(403);
       expect(testEnvironmentSpy).not.toHaveBeenCalled();
+      expect(mockEnvironmentRuntime.acquireRunLease).not.toHaveBeenCalled();
+      expect(mockResolveEnvironmentExecutionTarget).not.toHaveBeenCalled();
     } finally {
       platform.mockRestore();
     }
@@ -1879,6 +1881,23 @@ describe("agent test-environment route", () => {
     expect(testEnvironmentSpy).toHaveBeenCalledTimes(11);
   }, 20_000);
 
+  it("reports the remaining limiter reset time after a mid-window rejection", async () => {
+    const app = await createApp({ userId: "mid-window-user" });
+    const path = "/api/companies/company-1/adapters/external_test/test-environment";
+    const body = { adapterConfig: {} };
+
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      await request(app).post(path).send(body).expect(200);
+    }
+    await new Promise(resolve => setTimeout(resolve, 1_100));
+    const limited = await request(app).post(path).send(body);
+
+    expect(limited.status).toBe(429);
+    expect(limited.body.retryAfterSeconds).toBeGreaterThanOrEqual(1);
+    expect(limited.body.retryAfterSeconds).toBeLessThan(60);
+    expect(limited.headers["retry-after"]).toBe(String(limited.body.retryAfterSeconds));
+  }, 20_000);
+
   it("caps concurrent probes per caller and releases the slot after completion", async () => {
     let unblock!: () => void;
     const blocked = new Promise<void>(resolve => { unblock = resolve; });
@@ -1917,6 +1936,19 @@ describe("agent test-environment route", () => {
       providerKey: "daytona",
       runner: { execute: vi.fn() },
     });
+    let unblock!: () => void;
+    const blocked = new Promise<void>(resolve => { unblock = resolve; });
+    let probeCount = 0;
+    testEnvironmentSpy.mockImplementation(async () => {
+      probeCount += 1;
+      if (probeCount > 1) await blocked;
+      return {
+        adapterType: "external_test",
+        status: "pass",
+        checks: [],
+        testedAt: new Date(0).toISOString(),
+      };
+    });
     mockReleaseRunLease.mockRejectedValueOnce(new Error("target cleanup failed"));
     const app = await createApp({ userId: "cleanup-user" });
     const path = "/api/companies/company-1/adapters/external_test/test-environment";
@@ -1924,8 +1956,14 @@ describe("agent test-environment route", () => {
 
     await request(app).post(path).send(body).expect(200);
     expect(mockReleaseRunLease).toHaveBeenCalledOnce();
-    await request(app).post(path).send(body).expect(200);
-    expect(testEnvironmentSpy).toHaveBeenCalledTimes(2);
+    const second = request(app).post(path).send(body).then(response => response);
+    const third = request(app).post(path).send(body).then(response => response);
+    await vi.waitFor(() => expect(testEnvironmentSpy).toHaveBeenCalledTimes(3));
+    // Both reusable slots are occupied by the retries before either probe
+    // completes; this proves cleanup failure did not retain the first slot.
+    expect(mockReleaseRunLease).toHaveBeenCalledOnce();
+    unblock();
+    await Promise.all([second, third]);
   });
 
   it("isolates adapter probe budgets by company", async () => {

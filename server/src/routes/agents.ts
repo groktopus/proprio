@@ -666,8 +666,12 @@ export function agentRoutes(
     keyGenerator: req => adapterTestRateLimitKey(req, String(req.params.companyId ?? "unknown")),
     standardHeaders: "draft-7",
     legacyHeaders: false,
-    handler: (_req, res, _next, options) => {
-      const retryAfterSeconds = Math.max(1, Math.ceil(options.windowMs / 1000));
+    handler: (req, res, _next, options) => {
+      const resetTime = (req as Request & { rateLimit?: { resetTime?: Date } }).rateLimit?.resetTime;
+      const retryAfterSeconds = Math.max(
+        1,
+        resetTime ? Math.ceil((resetTime.getTime() - Date.now()) / 1000) : Math.ceil(options.windowMs / 1000),
+      );
       res.setHeader("Retry-After", String(retryAfterSeconds));
       res.status(options.statusCode).json({
         error: "Too many adapter environment tests",
@@ -3389,6 +3393,9 @@ export function agentRoutes(
       const companyId = req.params.companyId as string;
       let type = assertKnownAdapterType(req.params.type as string);
       await assertCanCreateAgentsForCompany(req, companyId);
+      // Do not resolve an environment or acquire a remote lease for an agent
+      // probe that this host cannot safely serve.
+      if (req.actor.type === "agent" && process.platform !== "linux") throw boardAccessRequired(req);
 
       const requestedBinding = req.body.aiConnection ? aiRuntimeConnectionBindingSchema.parse(req.body.aiConnection) : undefined;
       let aiBinding = requestedBinding?.mode === "router" ? undefined : requestedBinding;
