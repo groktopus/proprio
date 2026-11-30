@@ -62,7 +62,9 @@ const mockInstanceSettingsService = vi.hoisted(() => ({
   getGeneral: vi.fn(async () => ({ censorUsernameInLogs: false, executionMode: "local" })),
   getExperimental: vi.fn(async (): Promise<{
     enableManagedSandboxOnly: boolean;
+    enableNativeRunner?: boolean;
     enableOpenAiDot?: boolean;
+    enableGrokBot?: boolean;
   }> => ({ enableManagedSandboxOnly: false })),
 }));
 
