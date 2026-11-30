@@ -129549,7 +129549,7 @@
           "tool-access"
         ],
         "summary": "Get governed tool decisions for a run transcript",
-        "description": "Requires connection audit authority and visibility of the run's task. An unreadable run returns the same 404 as a missing run. Decisions linked to unreadable tasks are excluded. Each decision includes minimized historical policy provenance when the evaluation captured it; older or incomplete records report unknown. runtimeProvenance is either native_admission (validated native descriptor fields, including the selected ACPX harness when applicable, and only skill versions visible to the requesting actor) or unknown. unknown covers unsupported/missing descriptors and runs with no visible decisions; it does not distinguish those cases.",
+        "description": "Requires connection audit authority and visibility of the run's task. An unreadable run returns the same 404 as a missing run. Decisions linked to unreadable tasks are excluded. Each decision includes minimized historical policy provenance when the evaluation captured it; older or incomplete records report unknown. runtimeProvenance is either native_admission (validated native descriptor fields, including the selected ACPX harness when applicable, server-recorded Codex compatibility fallback when present, and only skill versions visible to the requesting actor) or unknown. A fallback is projected only when its server-owned selection record matches the admitted effective model; otherwise modelSource is admission. unknown covers unsupported/missing descriptors and runs with no visible decisions; it does not distinguish those cases.",
         "responses": {
           "200": {
             "description": "Success",

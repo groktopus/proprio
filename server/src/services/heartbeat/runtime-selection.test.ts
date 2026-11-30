@@ -1079,6 +1079,93 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     });
   });
 
+  it("persists the server-resolved effective model when remote Codex compatibility fallback is selected", async () => {
+    const { input, run, agent, issue } = await fixture();
+    await db.update(agents).set({ adapterConfig: { provider: "codex", model: "gpt-6.1-sol" } }).where(eq(agents.id, agent.id));
+    input.agent = (await db.select().from(agents).where(eq(agents.id, agent.id)))[0]!;
+    const execute = vi.fn(async ({ command }: { command: string }) => command === "sh"
+      ? { exitCode: 0, stdout: "/opt/proprio-runner/bin/codex\n", stderr: "", timedOut: false }
+      : { exitCode: 0, stdout: "codex-cli 0.157.0\n", stderr: "", timedOut: false });
+    input.workspace.executionTarget = { kind: "remote", transport: "sandbox", remoteCwd: "/workspace", runner: { execute } } as never;
+    const selectedEvents: Array<{ eventType: string; payload?: Record<string, unknown> }> = [];
+    input.onAdapterEvent = vi.fn(async event => { selectedEvents.push(event); });
+
+    const selected = await selectHeartbeatRuntime(db, input);
+    expect(execute).toHaveBeenCalled();
+    expect(selected).toMatchObject({ selected: true, nativeExecution: { provider: { kind: "codex", model: "gpt-6-sol" } } });
+    const persisted = await read(run.id);
+    expect((persisted.runnerProfileJson?.nativeExecutionInput as { provider: { model: string } }).provider.model)
+      .toBe("gpt-6-sol");
+    expect(persisted.runnerProfileJson?.nativeModelFallback).toEqual({
+      requestedModel: "gpt-6.1-sol", effectiveModel: "gpt-6-sol", codexCliVersion: "0.157.0",
+    });
+    expect(selectedEvents).toContainEqual(expect.objectContaining({ eventType: "runner.model_fallback", payload: {
+      requestedModel: "gpt-6.1-sol", effectiveModel: "gpt-6-sol", codexCliVersion: "0.157.0",
+    } }));
+
+    // A fresh run can directly admit the same effective model; stale fallback
+    // provenance carried in its profile must not be attributed to this admission.
+    const [directRun] = await db.insert(heartbeatRuns).values({
+      companyId: agent.companyId, agentId: agent.id, issueId: run.issueId!,
+      scopeKind: "issue", status: "running",
+    }).returning();
+    const direct = { ...input, run: directRun };
+    await db.update(agents).set({ adapterConfig: { provider: "codex", model: "gpt-6-sol" } })
+      .where(eq(agents.id, agent.id));
+    direct.agent = (await db.select().from(agents).where(eq(agents.id, agent.id)))[0]!;
+    direct.nativeRuntimeResolution = resolveHeartbeatNativeRuntimeMode({
+      persisted: directRun, enabled: true, runtimeConfig: {}, adapterConfig: direct.agent.adapterConfig,
+      agent: direct.agent, issue,
+      target: null, workspaceId: null,
+    });
+    direct.workspace.executionTarget = { kind: "remote", transport: "sandbox", remoteCwd: "/workspace", runner: { execute } } as never;
+    await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: null, nativeModelFallback: {
+      requestedModel: "gpt-6.1-sol", effectiveModel: "gpt-6-sol", codexCliVersion: "0.157.0",
+    } } }).where(eq(heartbeatRuns.id, directRun.id));
+    const directAdmission = await selectHeartbeatRuntime(db, direct);
+    expect(directAdmission).toMatchObject({ selected: true, nativeExecution: { provider: { kind: "codex", model: "gpt-6-sol" } } });
+    const directRunAfterAdmission = await read(directRun.id);
+    expect(directRunAfterAdmission.runnerProfileJson?.nativeModelFallback).toBeNull();
+  });
+
+  it("keeps a competing selector's stale profile snapshot from replacing the locked fallback record", async () => {
+    const { input, run, agent } = await fixture();
+    const nativeSessionId = randomUUID();
+    await db.update(heartbeatRuns).set({ nativeSessionId }).where(eq(heartbeatRuns.id, run.id));
+    input.run = await read(run.id);
+    await db.update(agents).set({ adapterConfig: { provider: "codex", model: "gpt-6.1-sol" } })
+      .where(eq(agents.id, agent.id));
+    input.agent = (await db.select().from(agents).where(eq(agents.id, agent.id)))[0]!;
+    const execute = vi.fn(async ({ command }: { command: string }) => command === "sh"
+      ? { exitCode: 0, stdout: "/opt/proprio-runner/bin/codex\n", stderr: "", timedOut: false }
+      : { exitCode: 0, stdout: "codex-cli 0.157.0\n", stderr: "", timedOut: false });
+    input.workspace.executionTarget = { kind: "remote", transport: "sandbox", remoteCwd: "/workspace", runner: { execute } } as never;
+    const winningSelection = await selectHeartbeatRuntime(db, input);
+    expect(winningSelection).toMatchObject({ selected: true, nativeExecution: { provider: { kind: "codex", model: "gpt-6-sol" } } });
+    if (!winningSelection.selected || !winningSelection.nativeExecution) throw new Error("Expected native selection");
+    const admitted = await read(run.id);
+    const staleSelectorInput = {
+      ...input,
+      run: admitted,
+      session: {
+        ...input.session,
+        persistedNativeExecutionInput: winningSelection.nativeExecution,
+        persistedRunnerProfile: {
+          ...admitted.runnerProfileJson,
+          nativeModelFallback: { requestedModel: "gpt-6.1-sol", effectiveModel: "gpt-6-sol", codexCliVersion: "0.158.0" },
+        },
+      },
+    };
+    const competingSelection = await selectHeartbeatRuntime(db, staleSelectorInput);
+    expect(competingSelection).toMatchObject({ selected: true, nativeExecution: { provider: { kind: "codex", model: "gpt-6-sol" } } });
+
+    const persisted = await read(run.id);
+    expect(persisted.runnerProfileJson?.nativeExecutionInput).toMatchObject({ provider: { kind: "codex", model: "gpt-6-sol" } });
+    expect(persisted.runnerProfileJson?.nativeModelFallback).toEqual({
+      requestedModel: "gpt-6.1-sol", effectiveModel: "gpt-6-sol", codexCliVersion: "0.157.0",
+    });
+  });
+
   it("preserves only server-owned admission and dispatch evidence when recording legacy selection", async () => {
     const { input, run } = await fixture("process");
     const admission = { version: 1, kind: "fixture" }, dispatch = { entered: true };

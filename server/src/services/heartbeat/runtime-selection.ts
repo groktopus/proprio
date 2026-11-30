@@ -338,6 +338,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
     authorityCwd: sshAuthority?.location?.remoteCwd ?? null,
   });
   let nativeExecution: NativeExecutionInput | null = null;
+  let nativeModelFallback: { requestedModel: string | null; effectiveModel: string | null; codexCliVersion: string } | null = null;
   let toolRefreshOnResume: boolean | undefined;
   let getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   let nativeRunnerInstanceId: string | null = null;
@@ -820,11 +821,17 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             backend: nativeRuntimeResolution.profile.backend,
             adapterConfig: nativeProviderConfig, codexCliVersion, managedProfile, agentCoreProfile, dotBinding, museBinding,
           }) : requestedNativeProvider;
-      if (nativeProvider.model !== requestedNativeProvider.model) {
+      nativeModelFallback = nativeProvider.model !== requestedNativeProvider.model
+        ? {
+            requestedModel: requestedNativeProvider.model,
+            effectiveModel: nativeProvider.model,
+            codexCliVersion: codexCliVersion!,
+          }
+        : null;
+      if (nativeModelFallback) {
         await postNativeModelFallbackWarning({
           issuesSvc, onEvent: onAdapterEvent, issueId: issueRef.id, runId: run.id,
-          requestedModel: requestedNativeProvider.model, effectiveModel: nativeProvider.model,
-          codexCliVersion: codexCliVersion!,
+          ...nativeModelFallback,
         });
       }
       const workspaceMigration = persistedExecutionWorkspace?.metadata?.nativeWorkspaceMigration
@@ -1020,9 +1027,16 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         throw new Error("native_runtime_mode_conflict");
       }
       const lockedProfile = parseObject(lockedRun.runnerProfileJson);
+      const admissionReusedAtLock = lockedProfile.nativeExecutionInput != null;
+      const committedNativeExecutionInput = admissionReusedAtLock
+        ? lockedProfile.nativeExecutionInput
+        : nativeExecution;
+      const committedNativeModelFallback = admissionReusedAtLock
+        ? lockedProfile.nativeModelFallback ?? null
+        : nativeModelFallback;
       const runtimeSkillPreservation = await bindStagedNativeRuntimeSkillAssets(tx as unknown as Db, {
         companyId: lockedRun.companyId, agentId: lockedRun.agentId, runId: lockedRun.id, issueId: issueRef.id,
-        execution: (lockedProfile.nativeExecutionInput ?? nativeExecution) as NativeExecutionInput, staged: stagedRuntimeSkills,
+        execution: committedNativeExecutionInput as NativeExecutionInput, staged: stagedRuntimeSkills,
       });
       const persistedNativeSessionId =
         await measureRunPhase("runtime_selection.bootstrap", () => prepareNativeSessionBootstrapPersistence(tx, {
@@ -1049,6 +1063,9 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           runnerProfileJson: {
             ...nativeRuntimeResolution.profile,
             ...lockedProfile,
+            // The descriptor and fallback record form one admission. If another
+            // selector committed first, retain both values from its locked row.
+            nativeModelFallback: committedNativeModelFallback,
             ...(runtimeSkillPreservation ? { nativeRuntimeSkillPreservation: runtimeSkillPreservation } : {}),
             ...(nativeExecution?.provider.kind === "cursor_cloud" ? { executionPlacement: resolveProviderApiPlacement({ agent, run }) } : {}),
             nativePreparationFencingVersion: !lockedRun.runnerInstanceId && !lockedRun.nativeSessionId
@@ -1067,7 +1084,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
                 }
               : {}),
             nativeExecutionInput:
-              lockedProfile.nativeExecutionInput ?? nativeExecution,
+              committedNativeExecutionInput,
             nativeToolRefreshOnResume: lockedProfile.nativeExecutionInput
               ? lockedProfile.nativeToolRefreshOnResume === true : toolRefreshOnResume === true,
             ...(typeof lockedProfile.inheritedProcessIdentityRunId === "string"
