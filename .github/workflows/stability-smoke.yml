@@ -659,7 +659,6 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           CURRENT_RUN_ID: ${{ github.run_id }}
-          CURRENT_RUN_STARTED_AT: ${{ github.run_started_at }}
         run: |
           if [[ "$METADATA_ONLY" == true ]]; then
             if ! node trusted/scripts/ci/stability-smoke-metadata.mjs; then
