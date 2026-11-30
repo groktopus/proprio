@@ -1224,7 +1224,7 @@ describe("agent test-environment route", () => {
         .send({ adapterConfig: {
           provider: "grok_bot",
           externalBindingId: "11111111-1111-4111-8111-111111111111",
-          command: "__proprio_forbidden_grok_probe__",
+          allowUnmeteredProvider: true,
         } });
 
       expect(response.status).toBe(403);
