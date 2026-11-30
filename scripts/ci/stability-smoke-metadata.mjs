@@ -42,7 +42,7 @@ export function latestPriorSmokeCheck(checkRuns, {
   if (priorRuns.some(entry => typeof entry.workflowRun.path !== "string")) {
     return { ok: false, reason: "prior Actions workflow run has invalid workflow identity metadata" };
   }
-  const smokeWorkflowRuns = priorRuns.filter(entry => entry.workflowRun.path === STABILITY_SMOKE_WORKFLOW_PATH);
+  const smokeWorkflowRuns = priorRuns.filter(entry => normalizeWorkflowPath(entry.workflowRun.path) === STABILITY_SMOKE_WORKFLOW_PATH);
   smokeWorkflowRuns.sort((a, b) => Date.parse(b.workflowRun.created_at) - Date.parse(a.workflowRun.created_at));
   const latestEntry = smokeWorkflowRuns[0];
   if (!latestEntry) return { ok: false, reason: "no prior smoke check run for this pull request" };
@@ -64,6 +64,10 @@ export function latestPriorSmokeCheck(checkRuns, {
   }
 
   return { ok: true, checkRunId: latest.id };
+}
+
+function normalizeWorkflowPath(workflowPath) {
+  return workflowPath.replace(/@[^@]*$/, "");
 }
 
 function workflowRunIdFromDetailsUrl(detailsUrl) {

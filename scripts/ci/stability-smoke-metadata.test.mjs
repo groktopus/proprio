@@ -97,8 +97,21 @@ test("accepts successful prior smoke evidence for the exact PR, head, and base",
   assert.deepEqual(latestPrior([smokeCheckRun()], currentRun), { ok: true, checkRunId: 111 });
 });
 
+test("accepts a ref-qualified stability workflow path", () => {
+  const refQualifiedSmoke = smokeCheckRun({ workflowRunPath: `${smokeWorkflowPath}@main` });
+  assert.deepEqual(latestPrior([refQualifiedSmoke], currentRun), { ok: true, checkRunId: 111 });
+});
+
 test("does not accept a smoke check from an unrelated workflow", () => {
   const unrelatedSmoke = smokeCheckRun({ workflowRunPath: ".github/workflows/other.yml" });
+  assert.deepEqual(latestPrior([unrelatedSmoke], currentRun), {
+    ok: false,
+    reason: "no prior smoke check run for this pull request",
+  });
+});
+
+test("does not accept a ref-qualified unrelated workflow", () => {
+  const unrelatedSmoke = smokeCheckRun({ workflowRunPath: ".github/workflows/other.yml@main" });
   assert.deepEqual(latestPrior([unrelatedSmoke], currentRun), {
     ok: false,
     reason: "no prior smoke check run for this pull request",
