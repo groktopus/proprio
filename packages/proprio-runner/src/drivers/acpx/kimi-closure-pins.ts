@@ -7,6 +7,6 @@ export const KIMI_NODE_DISTRIBUTIONS = Object.freeze({
 });
 
 export const KIMI_DISTRIBUTION_CLOSURE_SHA256 = Object.freeze({
-  "darwin-arm64": "6038325abd0431c30097ff1f572a9b29816e1b4da372d8cb86b2ca5d18ea34e7",
-  "linux-x64": "105d8394adbbc76a953a12cc51b5288eb940ad693291e584f6cdc6407213164d",
+  "darwin-arm64": "ca84dca13ae29a3f602d29bcb3a023280ab377b7fae792959c4a74abc707f9c3",
+  "linux-x64": "9d3f079938f3899b6f586efd57dd6a55e2588c6f23d37030936b3f03b1c9d347",
 });

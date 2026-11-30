@@ -106,7 +106,7 @@ export const QUALIFIED_ACPX_PROFILE_DATA = {
     "agentServerVersion": "2.3.3",
     "agentRuntimePackage": null,
     "agentRuntimeVersion": null,
-    "commandDigest": "sha256:4b62c46e21b691860895ccc38e429503f320be7d273757a4169884e65fab1a11",
+    "commandDigest": "sha256:63ad197f49222cc6b8cdcdf9d65919b21e5405d5e9b68fcff1224d9b31afa925",
     "permissionPolicy": "interactive"
   }
 } as const;
