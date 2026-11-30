@@ -222,7 +222,10 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
         ? await db.select({ updatedAt: environments.updatedAt }).from(environments)
           .where(eq(environments.id, environmentId)).limit(1)
         : [];
-      const runnerStable = (latestRunnerRevisionRow?.updatedAt?.toISOString() ?? null) === runnerRevision;
+      // A local execution environment has no immutable runner revision. Its
+      // proof is still valid when the local environment row is present; only
+      // an identified runner image participates in this freshness check.
+      const runnerStable = runnerRevision === null || (latestRunnerRevisionRow?.updatedAt?.toISOString() ?? null) === runnerRevision;
       const configurationStable = latestAgent !== undefined && agentConfigurationRevision(latestAgent) === configurationRevision;
       const verifiedDigest = sameEpochs && sameAccount && runnerStable && configurationStable
         ? digest

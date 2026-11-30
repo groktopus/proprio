@@ -1,7 +1,7 @@
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import {
   applyPendingMigrations,
   activityLog,
@@ -408,6 +408,45 @@ describeEmbeddedPostgres("companyService", () => {
     }
     expect((await db.select({ status: companies.status }).from(companies).where(eq(companies.id, companyId)))[0]?.status).toBe("active");
     expect((await db.select({ status: agents.status }).from(agents).where(eq(agents.id, agentId)))[0]?.status).toBe("running");
+  });
+
+  it("fences a heartbeat enqueued while company stop waits on the agent row", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Enqueue race", issuePrefix: `E${companyId.slice(0, 6)}` });
+    await insertAgents({ id: agentId, companyId, name: "Enqueue target", adapterType: "process", status: "running" });
+
+    let release!: () => void;
+    let acquired!: (pid: number) => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const rowLockAcquired = new Promise<number>(resolve => { acquired = resolve; });
+    const blocker = db.transaction(async tx => {
+      await tx.execute(sql`select id from agents where id = ${agentId} for update`);
+      const [owner] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+      acquired(Number(owner!.pid));
+      await held;
+      await tx.insert(heartbeatRuns).values({ companyId, agentId, status: "queued", invocationSource: "on_demand" });
+    });
+    const blockerPid = await rowLockAcquired;
+    const pause = companyService(db).update(companyId, { status: "paused" });
+    try {
+      await vi.waitFor(async () => {
+        const waiting = await db.execute(sql`select pid from pg_stat_activity
+          where datname = current_database() and query like '%from "agents"%' and query like '%for update%'
+            and ${blockerPid} = any(pg_blocking_pids(pid))`);
+        expect(waiting).toHaveLength(1);
+      }, { timeout: 5_000, interval: 20 });
+      release();
+      await expect(pause).resolves.toMatchObject({ status: "paused" });
+      await blocker;
+    } finally {
+      release();
+      await blocker.catch(() => {});
+      await pause.catch(() => {});
+    }
+
+    expect((await db.select({ lifecycleState: agents.lifecycleState }).from(agents).where(eq(agents.id, agentId)))[0]?.lifecycleState).toBe("pausing");
+    expect((await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId)))[0]?.status).toBe("queued");
   });
 
   it("reactivates only agents paused because the company was archived", async () => {

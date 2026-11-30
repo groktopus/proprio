@@ -90,17 +90,18 @@ export async function projectCompanyHolds(db: Db, effects: LifecycleEffects, com
  * Later reactivation may remove the inherited hold, but cannot erase pausing. */
 export async function fenceActiveCompanyAgentStopsInTransaction(tx: Db, effects: LifecycleEffects,
   companyId: string, status: "paused" | "archived") {
-  const active = await tx.selectDistinct({ id: heartbeatRuns.agentId }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
-  )).orderBy(asc(heartbeatRuns.agentId));
+  // Lock every eligible agent before reading heartbeat rows. Wakeup admission
+  // locks the same agent row before inserting a run, so a wake that races this
+  // fence waits and is observed after the row lock is held; no pre-snapshot
+  // active-run list can escape the company stop.
+  const candidates = await tx.select({ id: agents.id }).from(agents).where(and(
+    eq(agents.companyId, companyId), inArray(agents.lifecycleState, inheritedHoldStates),
+  )).orderBy(asc(agents.id));
   let fenced = 0;
-  for (let offset = 0; offset < active.length; offset += 100) {
-    const candidates = await tx.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId),
-      inArray(agents.id, active.slice(offset, offset + 100).map(agent => agent.id)),
-      inArray(agents.lifecycleState, inheritedHoldStates),
-    )).orderBy(asc(agents.id));
+  for (let offset = 0; offset < candidates.length; offset += 100) {
+    const batch = candidates.slice(offset, offset + 100);
     const lockedIds: string[] = [];
-    for (const row of candidates) {
+    for (const row of batch) {
       if (!await lockAgentOnboardingReadiness(tx, row.id, { skipLocked: true })) {
         throw conflict("Company lifecycle is busy. Retry the company transition.", {
           code: "company_lifecycle_busy", retryable: true,
@@ -112,9 +113,14 @@ export async function fenceActiveCompanyAgentStopsInTransaction(tx: Db, effects:
       inArray(agents.id, lockedIds),
       inArray(agents.lifecycleState, inheritedHoldStates),
     )).orderBy(asc(agents.id)).for("update") : [];
+    const active = rows.length ? await tx.selectDistinct({ id: heartbeatRuns.agentId }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.agentId, rows.map(row => row.id)),
+      inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
+    )).orderBy(asc(heartbeatRuns.agentId)) : [];
+    const activeIds = new Set(active.map(row => row.id));
     for (const row of rows) {
       await applyAgentPolicyHoldsInTransaction(tx, effects, companyId, row.id,
-        { companyStatus: status, restartPause: true }, row);
+        { companyStatus: status, restartPause: activeIds.has(row.id) }, row);
       fenced += 1;
     }
   }

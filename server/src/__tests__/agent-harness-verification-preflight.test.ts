@@ -112,6 +112,27 @@ describePostgres("saved harness account preflight", () => {
     expect(globalThis.fetch).not.toHaveBeenCalled();
   });
 
+  it("records reusable proof when a local environment row has no runner revision", async () => {
+    const [environment] = await db.insert(environments).values({
+      name: "Local harness environment", driver: "local", status: "active", config: {},
+    }).returning();
+    vi.mocked(environmentTests.agentEnvironmentTestService).mockImplementation((database, manager) => ({
+      ...realEnvironmentTests(database, manager),
+      resolveAdapterTestEnvironmentId: vi.fn().mockResolvedValue(environment!.id),
+      assertAdapterTestEnvironmentForCompany: vi.fn().mockResolvedValue(undefined),
+      resolveAdapterTestExecutionContext: allocate,
+      testManagedEnvironment: probe,
+    }));
+    [agent] = await db.update(agents).set({ defaultEnvironmentId: environment!.id }).where(eq(agents.id, agent.id)).returning();
+
+    await expect(verify()).resolves.toBe("complete");
+
+    const [verified] = await db.select().from(agents).where(eq(agents.id, agent.id));
+    expect(verified!.harnessVerifiedDigest).toMatch(
+      new RegExp(`^v3:hmac-sha256:${agentConfigurationRevision(verified!)}:${harnessRunnerRevisionHash(null)}:[a-f0-9]{64}$`),
+    );
+  });
+
   it("checks account access again after allocation and releases on revocation", async () => {
     allocate.mockImplementationOnce(async () => {
       await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, account.grantId));
