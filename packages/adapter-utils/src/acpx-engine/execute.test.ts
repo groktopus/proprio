@@ -3573,6 +3573,40 @@ describe("gemini ACP flag selection", () => {
     expect(result.resultJson).toMatchObject({ acpObservedEventCount: 0, acpPendingToolCount: 0, acpToolInventoryComplete: true });
     expect(result.resultJson).not.toHaveProperty("acpLastEventAgeMs");
   }, 15_000);
+
+  it("arms stop cleanup from the effective turn signal", async () => {
+    const root = await makeTempRoot();
+    const stateDir = path.join(root, "state");
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    let releaseTurn: (() => void) | null = null;
+    const turnWaiting = new Promise<void>(resolve => { releaseTurn = resolve; });
+    let closeCalls = 0;
+    const execute = createAcpxEngineExecutor({
+      createRuntime: () => ({
+        ensureSession: async () => ({ backendSessionId: "backend-session", agentSessionId: "agent-session", runtimeSessionName: "runtime-session" }),
+        startTurn: () => ({
+          events: (async function* () { await turnWaiting; })(),
+          result: turnWaiting.then(() => ({ status: "cancelled", stopReason: "cancelled" })),
+          // The provider ignores the cooperative cancellation. The effective
+          // turn signal must still arm the stop deadline and close the runtime.
+          cancel: async () => {},
+        }),
+        close: async () => { closeCalls += 1; releaseTurn?.(); },
+      }) as never,
+    });
+
+    const result = await execute({
+      runId: "run-effective-turn-signal",
+      agent: { id: "agent-1", companyId: "company-1" },
+      runtime: {},
+      config: { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir, cwd, timeoutSec: 1, graceSec: 1 },
+      context: {}, onLog: async () => {}, onMeta: async () => {},
+    } as never);
+
+    expect(result.timedOut).toBe(true);
+    expect(closeCalls).toBeGreaterThan(0);
+  }, 10_000);
 });
 
 describe("ACP activity diagnostics", () => {
