@@ -102,6 +102,11 @@ test("accepts a ref-qualified stability workflow path", () => {
   assert.deepEqual(latestPrior([refQualifiedSmoke], currentRun), { ok: true, checkRunId: 111 });
 });
 
+test("accepts a ref-qualified stability workflow path whose ref contains @", () => {
+  const refQualifiedSmoke = smokeCheckRun({ workflowRunPath: `${smokeWorkflowPath}@refs/heads/release@candidate` });
+  assert.deepEqual(latestPrior([refQualifiedSmoke], currentRun), { ok: true, checkRunId: 111 });
+});
+
 test("does not accept a smoke check from an unrelated workflow", () => {
   const unrelatedSmoke = smokeCheckRun({ workflowRunPath: ".github/workflows/other.yml" });
   assert.deepEqual(latestPrior([unrelatedSmoke], currentRun), {
