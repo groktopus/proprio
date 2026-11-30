@@ -40,6 +40,9 @@ export function latestPriorSmokeCheck(checkRuns, {
   priorRuns.sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
   const latest = priorRuns[0];
   if (!latest) return { ok: false, reason: "no prior smoke check run for this pull request" };
+  if (priorRuns[1] && Date.parse(priorRuns[1].created_at) === Date.parse(latest.created_at)) {
+    return { ok: false, reason: "latest prior smoke check runs have an ambiguous timestamp" };
+  }
 
   const pullRequest = latest.pull_requests.find(pr => pr.number === Number(pullRequestNumber));
   if (

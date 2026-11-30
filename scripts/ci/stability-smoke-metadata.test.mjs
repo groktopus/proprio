@@ -135,6 +135,22 @@ test("rejects pending and cancelled latest smoke results", () => {
   assert.equal(latestPriorSmokeCheck([olderSuccess, cancelled], currentRun).ok, false);
 });
 
+test("rejects ambiguous latest runs that share a second-resolution timestamp", () => {
+  const sameSecond = "2026-11-30T00:01:00Z";
+  const success = smokeCheckRun({ id: 2, created_at: sameSecond });
+  const failure = smokeCheckRun({ id: 3, created_at: sameSecond, conclusion: "failure" });
+  const pending = smokeCheckRun({ id: 4, created_at: sameSecond, status: "in_progress", conclusion: null });
+  const ambiguous = {
+    ok: false,
+    reason: "latest prior smoke check runs have an ambiguous timestamp",
+  };
+
+  assert.deepEqual(latestPriorSmokeCheck([success, failure], currentRun), ambiguous);
+  assert.deepEqual(latestPriorSmokeCheck([failure, success], currentRun), ambiguous);
+  assert.deepEqual(latestPriorSmokeCheck([success, pending], currentRun), ambiguous);
+  assert.deepEqual(latestPriorSmokeCheck([pending, success], currentRun), ambiguous);
+});
+
 test("excludes the current workflow run even if its check run appears in the API response", () => {
   const olderSuccess = smokeCheckRun({ id: 111, created_at: "2026-11-30T00:00:00Z" });
   const currentPending = smokeCheckRun({
