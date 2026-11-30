@@ -3574,6 +3574,63 @@ describe("gemini ACP flag selection", () => {
     expect(result.resultJson).not.toHaveProperty("acpLastEventAgeMs");
   }, 15_000);
 
+  it("bounds a timeout relay when the provider ignores cooperative cancellation", async () => {
+    const root = await makeTempRoot();
+    const stateDir = path.join(root, "state");
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+
+    const cancelReasons: string[] = [];
+    const closeStreamReasons: string[] = [];
+    let releaseEvents: (() => void) | null = null;
+    const eventsEnded = new Promise<void>((resolve) => { releaseEvents = resolve; });
+    const execute = createAcpxEngineExecutor({
+      duplexLossCancelDeadlineMs: 25,
+      createRuntime: () => ({
+        ensureSession: async () => ({
+          backendSessionId: "backend-session",
+          agentSessionId: "agent-session",
+          runtimeSessionName: "runtime-session",
+        }),
+        startTurn: () => ({
+          events: (async function* () {
+            await eventsEnded;
+          })(),
+          result: new Promise<never>(() => {}),
+          cancel: async ({ reason }: { reason: string }) => {
+            cancelReasons.push(reason);
+          },
+          closeStream: async ({ reason }: { reason?: string }) => {
+            closeStreamReasons.push(reason ?? "");
+            releaseEvents?.();
+          },
+        }),
+        close: async () => {},
+      }) as never,
+    });
+
+    const result = await execute({
+      runId: "run-timeout-unresponsive-provider",
+      agent: { id: "agent-1", companyId: "company-1" },
+      runtime: {},
+      config: {
+        agent: "custom",
+        agentCommand: "node ./fake-acp.js",
+        stateDir,
+        cwd,
+        timeoutSec: 1,
+      },
+      context: {},
+      onLog: async () => {},
+      onMeta: async () => {},
+    } as never);
+
+    expect(cancelReasons).toHaveLength(1);
+    expect(closeStreamReasons).toEqual(["proprio turn cancel deadline"]);
+    expect(result.timedOut).toBe(true);
+    expect(result.errorCode).toBe("acpx_timeout");
+  }, 5_000);
+
   it("arms stop cleanup from the effective turn signal", async () => {
     const root = await makeTempRoot();
     const stateDir = path.join(root, "state");

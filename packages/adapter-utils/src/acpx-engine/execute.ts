@@ -5369,6 +5369,9 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
           cancel: async (reason: string) => {
             await withAdapterExecutionPhase(ctx, "cancel_turn", () => turn.cancel({ reason }));
           },
+          closeStream: async (reason: string) => {
+            await turn.closeStream({ reason });
+          },
         };
       };
       // The host-built terminal `stepEventRelay` hands to `turnFinalize` once
@@ -5381,7 +5384,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         status: "cancelled",
         stopReason: stalledTool ? "proprio_stalled_tool_deadline" : "proprio_duplex_loss_deadline",
       });
-      const stepEventRelay = async (): Promise<AcpRuntimeTurnResult> => {
+      const stepEventRelay = async (_turn: StartedTurn, cancelDeadline: Promise<void>): Promise<AcpRuntimeTurnResult> => {
         const turn = activeTurn as AcpRuntimeTurn;
         const toolTitles = new Map<string, string>();
         const drainEvents = (async (): Promise<void> => {
@@ -5430,19 +5433,27 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         // `turn.result` by itself. Race the event drain against the fail-fast
         // deadline so a silent agent cannot hold this wait open.
         const eventsEnded = await Promise.race([
-          drainEvents.then(() => true as const),
-          lossDeadline.then(() => false as const),
+          drainEvents.then(() => "events" as const),
+          lossDeadline.then(() => "loss" as const),
+          cancelDeadline.then(() => "cancel" as const),
         ]);
-        if (!eventsEnded) {
+        if (eventsEnded !== "events") {
           // The deadline won: stop waiting on the agent. `closeStream` ends
           // the event drain locally, with no agent cooperation required. Await
           // both the close call and the drain it unblocks before this step
           // returns, so no late runtime event can still mutate shared state
           // (output segments, tool inventory) after finalization reads it.
-          await turn.closeStream({ reason: stalledTool ? "proprio stalled tool cancel deadline" : "proprio duplex loss cancel deadline" }).catch(() => {});
+          const reason = eventsEnded === "cancel"
+            ? "proprio turn cancel deadline"
+            : stalledTool
+              ? "proprio stalled tool cancel deadline"
+              : "proprio duplex loss cancel deadline";
+          await turn.closeStream({ reason }).catch(() => {});
           await drainEvents.catch(() => {});
           flushOutputSegment();
-          return cancelDeadlineTerminal();
+          return eventsEnded === "cancel"
+            ? { status: "cancelled", stopReason: "proprio_turn_cancel_deadline" }
+            : cancelDeadlineTerminal();
         }
         flushOutputSegment();
         // `turn.result` settles only when the agent's provider process
@@ -5798,6 +5809,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
           preTurnUsage: stepPreTurnUsage,
           turnStart: stepTurnStart,
           eventRelay: stepEventRelay,
+          cancelDeadlineMs: duplexLossCancelDeadlineMs,
           turnFinalize: stepTurnFinalize,
         });
       } finally {

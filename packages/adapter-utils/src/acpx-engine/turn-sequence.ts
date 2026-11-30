@@ -20,6 +20,8 @@ import type { TurnCompletion } from "./run-contracts.js";
  */
 export interface StartedTurn {
   cancel(reason: string): Promise<void>;
+  /** End the local event stream after cooperative cancellation has had its chance. */
+  closeStream(reason: string): Promise<void>;
 }
 
 /**
@@ -48,6 +50,8 @@ export interface TurnSteps<TTerminal> {
   readonly timeoutMs: number | undefined;
   /** The message the timeout cancel carries. */
   readonly timeoutMessage: string;
+  /** The local bound after cancellation is requested but the provider stays silent. */
+  readonly cancelDeadlineMs?: number;
   /** Build the prompt and emit the run metadata. A failure here is `prepare_turn`. */
   promptBuild(signal: AbortSignal): Promise<void>;
   /** Snapshot the pre-turn usage, so this run's cost excludes earlier runs. */
@@ -55,7 +59,7 @@ export interface TurnSteps<TTerminal> {
   /** Start the turn with the run's six inputs. The sequence adds the signal and the timeout. */
   turnStart(signal: AbortSignal, timeoutMs: number | undefined): StartedTurn;
   /** Relay the turn events and return the terminal result. */
-  eventRelay(turn: StartedTurn): Promise<TTerminal>;
+  eventRelay(turn: StartedTurn, cancelDeadline: Promise<void>): Promise<TTerminal>;
   /** Map a terminal result or a step error to a `TurnCompletion`. Must not reject. */
   turnFinalize(input: TurnFinalizeInput<TTerminal>): Promise<TurnCompletion>;
 }
@@ -74,6 +78,15 @@ export async function runTurn<TTerminal>(steps: TurnSteps<TTerminal>): Promise<T
   // failure, so `turnFinalize` reports the right phase.
   let turnStarted = false;
   let cancellation: Promise<void> | null = null;
+  let cancelDeadlineTimer: ReturnType<typeof setTimeout> | null = null;
+  let resolveCancelDeadline: (() => void) | undefined;
+  const cancelDeadline = new Promise<void>((resolve) => {
+    resolveCancelDeadline = resolve;
+  });
+  const armCancelDeadline = () => {
+    if (cancelDeadlineTimer || steps.cancelDeadlineMs === undefined || !started) return;
+    cancelDeadlineTimer = setTimeout(() => resolveCancelDeadline?.(), steps.cancelDeadlineMs);
+  };
   const cancel = () => {
     controller.abort(steps.signal?.reason);
     if (started && !cancellation) {
@@ -82,6 +95,7 @@ export async function runTurn<TTerminal>(steps: TurnSteps<TTerminal>): Promise<T
       // while the runtime drains its event stream.
       void cancellation.catch(() => {});
     }
+    armCancelDeadline();
   };
   steps.signal?.addEventListener("abort", cancel, { once: true });
   try {
@@ -99,17 +113,23 @@ export async function runTurn<TTerminal>(steps: TurnSteps<TTerminal>): Promise<T
         timedOut = true;
         controller.abort();
         void started?.cancel(steps.timeoutMessage).catch(() => {});
+        armCancelDeadline();
       }, steps.timeoutMs);
     }
     started = steps.turnStart(controller.signal, steps.timeoutMs);
     if (steps.signal?.aborted) cancel();
     turnStarted = true;
-    const terminal = await steps.eventRelay(started);
-    if (cancellation) await cancellation;
+    const terminal = await steps.eventRelay(started, cancelDeadline);
+    // A provider may acknowledge operator stop only by returning a promise that
+    // never settles while its event/result relay is already locally bounded.
+    // Do not let that late acknowledgement bypass the same cancellation bound.
+    if (cancellation) await Promise.race([cancellation, cancelDeadline]);
     if (timeout) clearTimeout(timeout);
+    if (cancelDeadlineTimer) clearTimeout(cancelDeadlineTimer);
     return await steps.turnFinalize({ kind: "terminal", terminal, timedOut });
   } catch (error) {
     if (timeout) clearTimeout(timeout);
+    if (cancelDeadlineTimer) clearTimeout(cancelDeadlineTimer);
     const phase: "prepare_turn" | "turn" = turnStarted ? "turn" : "prepare_turn";
     return await steps.turnFinalize({ kind: "error", error, phase, timedOut });
   } finally {

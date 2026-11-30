@@ -21,15 +21,17 @@ function failedTurn(error: unknown): TurnCompletion {
 }
 
 function noopStarted(): StartedTurn {
-  return { cancel: async () => {} };
+  return { cancel: async () => {}, closeStream: async () => {} };
 }
 
 // A base set of steps whose bodies do nothing. Each test overrides the steps it
 // drives and records the calls it cares about.
 function baseSteps(order: string[], overrides: Partial<TurnSteps<string>> = {}): TurnSteps<string> {
   return {
+    signal: overrides.signal,
     timeoutMs: overrides.timeoutMs,
     timeoutMessage: overrides.timeoutMessage ?? "timed out",
+    cancelDeadlineMs: overrides.cancelDeadlineMs,
     promptBuild: overrides.promptBuild ?? (async () => {
       order.push("promptBuild");
     }),
@@ -97,6 +99,7 @@ describe("ACPX turn sequence", () => {
             cancel: async (reason) => {
               captured.cancelReason = reason;
             },
+            closeStream: async () => {},
           };
         },
         eventRelay: async () => relayPromise,
@@ -126,6 +129,44 @@ describe("ACPX turn sequence", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("bounds operator-stop cancellation after the relay deadline", async () => {
+    const operatorStop = new AbortController();
+    let cancelCalls = 0;
+    let signalTurnStarted!: () => void;
+    const turnStarted = new Promise<void>((resolve) => { signalTurnStarted = resolve; });
+    const finalizeInputs: TurnFinalizeInput<string>[] = [];
+    const steps = baseSteps([], {
+      signal: operatorStop.signal,
+      cancelDeadlineMs: 10,
+      turnStart: () => {
+        signalTurnStarted();
+        return {
+          cancel: async () => {
+            cancelCalls += 1;
+            await new Promise<void>(() => {});
+          },
+          closeStream: async () => {},
+        };
+      },
+      eventRelay: async (_turn, cancelDeadline) => {
+        await cancelDeadline;
+        return "terminal";
+      },
+      turnFinalize: async (input) => {
+        finalizeInputs.push(input);
+        return finalizedTurn();
+      },
+    });
+
+    const runPromise = runTurn(steps);
+    await turnStarted;
+    operatorStop.abort(new Error("operator stop"));
+
+    await expect(runPromise).resolves.toEqual({ kind: "finalized" });
+    expect(cancelCalls).toBe(1);
+    expect(finalizeInputs).toMatchObject([{ kind: "terminal", timedOut: false }]);
   });
 
   it("test_prompt_build_failure_is_failed_completion_with_prepare_turn", async () => {

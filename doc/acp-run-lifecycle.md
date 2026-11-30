@@ -29,6 +29,11 @@ The coordinator has no catch around the turn: the turn never rejects and returns
 typed completion. The coordinator reproduces the external result AFTER settlement,
 so a caller never observes a result before the run releases its resources.
 
+If a local turn cancellation reaches a provider that ignores `turn.cancel()`, the
+ACPX engine closes its local event stream after the cancellation deadline and
+returns a typed bounded outcome. This bounds Proprio's wait only; it does not
+prove that the provider stopped or completed provider-side cleanup.
+
 ## The six run resources
 
 A run resource ledger holds the resources between acquisition and settlement. The
