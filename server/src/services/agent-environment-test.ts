@@ -666,6 +666,24 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
           message: "The selected Claude ACP runtime has not completed an inference hello test. Retry before adopting it.",
         });
       }
+      // Codex ACP must complete a selected-account, selected-model hello even
+      // after endpoint API-key revalidation succeeds. The endpoint check alone
+      // does not prove this runtime can start and complete inference.
+      // `testEnvironment` resolves an omitted engine to ACP. Use the adapter's
+      // effective result marker as well as an explicit setting so API-key
+      // adoption cannot bypass the real hello gate when engine is implicit.
+      const codexAcpSelected = adapterType === "codex_local"
+        && context.config.engine !== "cli"
+        && (context.config.engine === "acp" || result.checks.some(check => check.code === "codex_engine_selected"));
+      if (result.status !== "fail" && codexAcpSelected
+        && !result.checks.some(check => check.code === "codex_acp_hello_probe_passed")) {
+        result.status = "fail";
+        result.checks.push({
+          code: "ai_connection_validation_incomplete",
+          level: "error",
+          message: "The selected Codex ACP account has not completed a hello test with the configured model. Retry before adopting it.",
+        });
+      }
       return finishManagedConnectionTest(adapterType, context, result);
     }
     let providerTestPassed = nativeClaudeHelloPassed;

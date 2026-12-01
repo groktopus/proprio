@@ -451,4 +451,3 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
     }
   } };
 }
-
