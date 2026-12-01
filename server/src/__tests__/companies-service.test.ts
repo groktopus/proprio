@@ -300,6 +300,11 @@ describeEmbeddedPostgres("companyService", () => {
     // The request commits the admission block; stopping providers is owed work.
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0].status).toBe("running");
     expect(await lifecycleWorker.hasPending()).toBe(true);
+    const beforeProjection = await db.select({ id: agents.id, status: agents.status,
+      lifecycleState: agents.lifecycleState, pauseReason: agents.pauseReason }).from(agents);
+    const beforeProjectionById = new Map(beforeProjection.map(row => [row.id, row]));
+    expect(beforeProjectionById.get(runningAgentId)).toMatchObject({ status: "paused", lifecycleState: "pausing", pauseReason: "company_archived" });
+    expect(beforeProjectionById.get(idleAgentId)).toMatchObject({ status: "idle", lifecycleState: "ready", pauseReason: null });
     await lifecycleWorker.sweep();
 
     const archiveActivity = await db

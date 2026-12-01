@@ -41,8 +41,10 @@ export async function updateAgentConfiguration(tx: Db, effects: LifecycleEffects
       Object.prototype.hasOwnProperty.call(patch, "defaultEnvironmentId") ? patch.defaultEnvironmentId : current.defaultEnvironmentId,
       { adapterType: patch.adapterType ?? current.adapterType,
         adapterConfig: Object.prototype.hasOwnProperty.call(patch, "adapterConfig") ? patch.adapterConfig : current.adapterConfig });
+  const verifyOnResume = changed && !prepareSetup && !prepareEnvironment
+    && ["paused", "pausing", "resuming"].includes(current.lifecycleState);
   const invalidate = changed && (["preparing", "verifying", "resuming"].includes(current.lifecycleState)
-    || prepareSetup || pauseForEnvironment || reverifyReady);
+    || prepareSetup || pauseForEnvironment || reverifyReady || current.lifecycleState === "pausing" || verifyOnResume);
   if(prepareSetup&&!canConfigureAgentConnection(current))await effects.beforeConnectionEligibilityRestore?.(tx,current.companyId,current.id);
   if (pauseForEnvironment || reverifyReady) await effects.beforeStatusChange(tx, current.companyId, id, current.status, "paused");
   if (invalidate) await effects.notifyWork(tx);
@@ -60,8 +62,8 @@ export async function updateAgentConfiguration(tx: Db, effects: LifecycleEffects
       retryAt: undefined, retryRequired: undefined, verificationFailures: undefined,
       waitingForSignal: undefined, recheckRequested: undefined,
       // With no new hold, completed pause work resumes automatically, then verifies the new environment.
-      ...(pauseForEnvironment || reverifyReady ? { resumeState: "verifying" as const,
-        pauseCause: { holds: current.lifecycleHolds, companyPauseReason: null } } : {}) },
+      ...(pauseForEnvironment || reverifyReady || verifyOnResume ? { resumeState: "verifying" as const,
+        ...((pauseForEnvironment || reverifyReady) ? { pauseCause: { holds: current.lifecycleHolds, companyPauseReason: null } } : {}) } : {}) },
   } : {}) }).where(eq(agents.id, id)).returning();
   if (pauseForEnvironment || reverifyReady) await effects.recordStatus(tx, current.companyId, id, current.status, "paused");
   await effects.completeConfiguration(tx, current, updated, patch, options, publications);

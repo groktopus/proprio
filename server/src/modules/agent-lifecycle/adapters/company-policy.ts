@@ -119,8 +119,9 @@ export async function fenceActiveCompanyAgentStopsInTransaction(tx: Db, effects:
     )).orderBy(asc(heartbeatRuns.agentId)) : [];
     const activeIds = new Set(active.map(row => row.id));
     for (const row of rows) {
+      if (!activeIds.has(row.id)) continue;
       await applyAgentPolicyHoldsInTransaction(tx, effects, companyId, row.id,
-        { companyStatus: status, restartPause: activeIds.has(row.id) }, row);
+        { companyStatus: status, restartPause: true }, row);
       fenced += 1;
     }
   }

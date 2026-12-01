@@ -1063,6 +1063,29 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(await current(agent.id)).toMatchObject({ lifecycleState: "ready", status: "idle" });
   });
 
+  it("requires verification after execution configuration changes while paused", async () => {
+    const lifecycle = createAgentLifecycle(db);
+    const agent = await hire();
+    const work = worker();
+    await lifecycle.pauseAgent(agent.id);
+    await work.process(agent.id);
+    expect((await current(agent.id)).lifecycleState).toBe("paused");
+
+    const paused = await current(agent.id);
+    await lifecycle.updateConfiguration(agent.id, { adapterConfig: { command: "echo" } });
+
+    expect(await current(agent.id)).toMatchObject({
+      lifecycleState: "paused", lifecycleVersion: paused.lifecycleVersion + 1,
+      harnessVerifiedDigest: null, harnessVerifiedAt: null,
+      lifecycleOperation: { resumeState: "verifying" },
+    });
+    await lifecycle.resumeAgent(agent.id);
+    await work.process(agent.id);
+    expect((await current(agent.id)).lifecycleState).toBe("verifying");
+    await work.process(agent.id);
+    expect((await current(agent.id)).lifecycleState).toBe("ready");
+  });
+
   it("fences a running heartbeat before ready re-verification", async () => {
     const lifecycle = createAgentLifecycle(db);
     const agent = await hire();
@@ -1096,10 +1119,13 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     const retry = lifecycle.retry(agent.id);
     let retrySettled = false;
     void retry.then(() => { retrySettled = true; }, () => { retrySettled = true; });
-    await new Promise(resolve => setTimeout(resolve, 20));
-    expect(retrySettled).toBe(false);
-    release();
-    await blocker;
+    try {
+      await new Promise(resolve => setTimeout(resolve, 20));
+      expect(retrySettled).toBe(false);
+    } finally {
+      release();
+      await blocker;
+    }
     await retry;
     expect(await current(agent.id)).toMatchObject({ lifecycleState: "pausing", status: "paused", harnessVerifiedDigest: null, harnessVerifiedAt: null });
   });
