@@ -1,3 +1,2 @@
-# Keep CODEOWNER routing for the privileged Storybook deploy workflow. Other
-# GitHub workflow changes use the Codex self-review process in CONTRIBUTING.md.
-.github/workflows/storybook-deploy.yml @magnus919
+# No automatic review requests for Codex-authored changes.
+# Follow the self-review and CI requirements in CONTRIBUTING.md.
