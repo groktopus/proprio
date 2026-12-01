@@ -117,7 +117,10 @@ export async function runTurn<TTerminal>(steps: TurnSteps<TTerminal>): Promise<T
       timeout = setTimeout(() => {
         timedOut = true;
         controller.abort();
-        void started?.cancel(steps.timeoutMessage).catch(() => {});
+        if (started && !cancellation) {
+          cancellation = started.cancel(steps.timeoutMessage);
+          void cancellation.catch(() => {});
+        }
         armCancelDeadline();
       }, timeoutMs);
     }
