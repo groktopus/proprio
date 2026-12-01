@@ -58,9 +58,12 @@ export async function projectCompanyHolds(db: Db, effects: LifecycleEffects, com
         exhausted = true;
         break;
       }
-      candidatesExamined += candidates.length;
-      afterId = candidates[candidates.length - 1]!.id;
       for (const row of candidates) {
+        // Advance only over rows whose readiness lock was actually attempted.
+        // The fetched page may be only partly consumed when the successful-lock
+        // cap is reached; persisting its tail would skip that unexamined suffix.
+        afterId = row.id;
+        candidatesExamined += 1;
         if (await lockAgentOnboardingReadiness(tx, row.id, { skipLocked: true })) lockedIds.push(row.id);
         if (lockedIds.length === 100) break;
       }

@@ -130,9 +130,11 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
     let runner: Record<string, unknown> | null = providerApi ? { kind: "provider_api" } : { kind: "local", version: serverVersion };
     const environmentId = providerApi ? null : await tests.resolveAdapterTestEnvironmentId(agent.companyId, agent.defaultEnvironmentId, agent.adapterType === "proprio_runner" && config.provider === "acpx" && config.acpxAgent === "copilot");
     let resolvedEnvironmentRevision: Date | null = null;
+    let environmentRowRevision: string | null = null;
     if (environmentId) {
       await tests.assertAdapterTestEnvironmentForCompany(agent.companyId, environmentId, agent.adapterType);
       const environment = await environments.getById(environmentId);
+      environmentRowRevision = environment?.updatedAt.toISOString() ?? null;
       if (environment && environment.driver !== "local") {
         resolvedEnvironmentRevision = environment.updatedAt;
         const image = environment.driver === "sandbox" ? await sandboxBinding(db, environment, agent.companyId).catch(() => null) : null;
@@ -167,6 +169,14 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
     // (and AI session epoch) of every secret its credential reads. Timestamps
     // that change on every use are left out, so a pass stays reusable.
     const connection = selected?.connection;
+    const selectedBindingRevision = selected ? JSON.stringify({
+      connectionId: selected.attribution.connectionId,
+      grantId: selected.attribution.grantId,
+      connectionUpdatedAt: selected.connection.updatedAt.toISOString(),
+      grantUpdatedAt: selected.grant.updatedAt.toISOString(),
+      connectionCredentialSecretRefs: selected.connection.credentialSecretRefs ?? [],
+      grantCredentialSecretRefs: selected.grant.credentialSecretRefs ?? [],
+    }) : null;
     const credentialRefs = [...(connection?.credentialSecretRefs ?? []), ...(selected?.grant?.credentialSecretRefs ?? [])];
     const credentialSecretIds = [...new Set(credentialRefs.map(ref => ref.secretId))];
     const readCredentialVersions = async () => credentialSecretIds.length ? await db.select({ id: companySecrets.id,
@@ -217,17 +227,34 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
       // pass only for the account it actually tested.
       const sameAccount = !selected || (probed.account?.connectionId === selected.attribution.connectionId
         && probed.account?.grantId === selected.attribution.grantId);
+      let sameBindingRevision = !selected;
+      if (selected) {
+        try {
+          const latestSelection = await selectAccount();
+          sameBindingRevision = JSON.stringify({
+            connectionId: latestSelection.attribution.connectionId,
+            grantId: latestSelection.attribution.grantId,
+            connectionUpdatedAt: latestSelection.connection.updatedAt.toISOString(),
+            grantUpdatedAt: latestSelection.grant.updatedAt.toISOString(),
+            connectionCredentialSecretRefs: latestSelection.connection.credentialSecretRefs ?? [],
+            grantCredentialSecretRefs: latestSelection.grant.credentialSecretRefs ?? [],
+          }) === selectedBindingRevision;
+        } catch {
+          sameBindingRevision = false;
+        }
+      }
       const [latestAgent] = await db.select().from(agents).where(and(eq(agents.id, agent.id), eq(agents.lifecycleVersion, snapshot.lifecycleVersion)));
       const [latestRunnerRevisionRow] = environmentId
         ? await db.select({ updatedAt: environmentRows.updatedAt }).from(environmentRows)
           .where(eq(environmentRows.id, environmentId)).limit(1)
         : [];
-      // A local execution environment has no immutable runner revision. Its
-      // proof is still valid when the local environment row is present; only
-      // an identified runner image participates in this freshness check.
+      // The runner revision identifies managed images; the row revision fences
+      // mutable environment configuration even for local environments.
       const runnerStable = runnerRevision === null || (latestRunnerRevisionRow?.updatedAt?.toISOString() ?? null) === runnerRevision;
+      const environmentStable = !environmentId
+        || (environmentRowRevision !== null && latestRunnerRevisionRow?.updatedAt?.toISOString() === environmentRowRevision);
       const configurationStable = latestAgent !== undefined && agentConfigurationRevision(latestAgent) === configurationRevision;
-      const verifiedDigest = sameEpochs && sameAccount && runnerStable && configurationStable
+      const verifiedDigest = sameEpochs && sameAccount && sameBindingRevision && runnerStable && environmentStable && configurationStable
         ? digest
           ? harnessVerificationDigest({ adapterType: agent.adapterType, config, account: accountWith(verifiedVersions), environmentId, runner, configurationRevision, runnerRevision })
           : harnessVerificationAdmissionReceipt(configurationRevision, runnerRevision)

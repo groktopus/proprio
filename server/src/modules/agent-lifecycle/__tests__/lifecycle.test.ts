@@ -857,6 +857,34 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect((await current(two.id)).lifecycleHolds).toEqual([]);
   });
 
+  it("resumes a contended company hold page after the last examined row", async () => {
+    const ids = Array.from({ length: 250 }, (_, index) => `00000000-0000-4000-8000-${String(index + 1).padStart(12, "0")}`);
+    await db.insert(agents).values(ids.map((id, index) => ({ id, companyId, name: `Policy page agent ${index}`, lifecycleState: "ready" as const })));
+    await db.update(companies).set({ status: "paused" }).where(eq(companies.id, companyId));
+
+    let releaseLocks!: () => void;
+    let signalLocksHeld!: () => void;
+    const locksHeld = new Promise<void>(resolve => { signalLocksHeld = resolve; });
+    const keepLocks = new Promise<void>(resolve => { releaseLocks = resolve; });
+    const blockers = db.transaction(async tx => {
+      for (const id of ids.slice(0, 50)) await lockAgentOnboardingReadiness(tx, id);
+      signalLocksHeld();
+      await keepLocks;
+    });
+    await locksHeld;
+    try {
+      await projectCompanyHolds(db, createAgentLifecycleEffects(), companyId);
+    } finally {
+      releaseLocks();
+      await blockers;
+    }
+
+    await projectCompanyHolds(db, createAgentLifecycleEffects(), companyId);
+    const suffix = await db.select({ id: agents.id, holds: agents.lifecycleHolds }).from(agents)
+      .where(and(eq(agents.companyId, companyId), eq(agents.id, ids[150]!)));
+    expect(suffix[0]!.holds).toContain("company_paused");
+  });
+
   it("keeps a manual hold when company policy changes", async () => {
     const work = worker(); const lifecycle = createAgentLifecycle(db); const agent = await hire(); await work.process(agent.id);
     await lifecycle.pauseAgent(agent.id); await work.process(agent.id);

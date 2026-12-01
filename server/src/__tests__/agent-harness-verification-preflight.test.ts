@@ -133,6 +133,34 @@ describePostgres("saved harness account preflight", () => {
     );
   });
 
+  it("does not record local-environment proof when its row changes during the probe", async () => {
+    const [environment] = await db.insert(environments).values({
+      name: "Mutable local harness environment", driver: "local", status: "active", config: {}, envVars: { FIXTURE_VALUE: "before" },
+    }).returning();
+    vi.mocked(environmentTests.agentEnvironmentTestService).mockImplementation((database, manager) => ({
+      ...realEnvironmentTests(database, manager),
+      resolveAdapterTestEnvironmentId: vi.fn().mockResolvedValue(environment!.id),
+      assertAdapterTestEnvironmentForCompany: vi.fn().mockResolvedValue(undefined),
+      resolveAdapterTestExecutionContext: allocate,
+      testManagedEnvironment: probe,
+    }));
+    [agent] = await db.update(agents).set({ defaultEnvironmentId: environment!.id }).where(eq(agents.id, agent.id)).returning();
+
+    let releaseProbe!: () => void;
+    let signalProbeStarted!: () => void;
+    const probeStarted = new Promise<void>(resolve => { signalProbeStarted = resolve; });
+    const probeGate = new Promise<void>(resolve => { releaseProbe = resolve; });
+    probe.mockImplementationOnce(async () => { signalProbeStarted(); await probeGate; return passed; });
+    const verifying = verify();
+    await probeStarted;
+    await db.update(environments).set({ envVars: { FIXTURE_VALUE: "after" }, updatedAt: new Date(Date.now() + 60_000) })
+      .where(eq(environments.id, environment!.id));
+    releaseProbe();
+    await expect(verifying).resolves.toBe("complete");
+    const [verified] = await db.select().from(agents).where(eq(agents.id, agent.id));
+    expect(verified!.harnessVerifiedDigest).toBeNull();
+  });
+
   it("checks account access again after allocation and releases on revocation", async () => {
     allocate.mockImplementationOnce(async () => {
       await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, account.grantId));
@@ -201,6 +229,28 @@ describePostgres("saved harness account preflight", () => {
     });
     await expect(verify()).resolves.toBe("complete");
     expect((await db.select().from(agents).where(eq(agents.id, agent.id)))[0]!.harnessVerifiedDigest).toBeNull();
+  });
+
+  it("does not record proof when the selected grant refs change during the probe", async () => {
+    const [grant] = await db.select({ refs: connectionGrants.credentialSecretRefs }).from(connectionGrants)
+      .where(eq(connectionGrants.id, account.grantId));
+    const refs = grant!.refs;
+    expect(refs.length).toBeGreaterThan(0);
+    let releaseProbe!: () => void;
+    let signalProbeStarted!: () => void;
+    const probeStarted = new Promise<void>(resolve => { signalProbeStarted = resolve; });
+    const probeGate = new Promise<void>(resolve => { releaseProbe = resolve; });
+    probe.mockImplementationOnce(async () => { signalProbeStarted(); await probeGate; return passed; });
+    const verifying = verify();
+    await probeStarted;
+    await db.update(connectionGrants).set({
+      credentialSecretRefs: refs.map((ref, index) => index === 0 ? { ...ref, configPath: `${ref.configPath}.changed` } : ref),
+      updatedAt: new Date(Date.now() + 60_000),
+    }).where(eq(connectionGrants.id, account.grantId));
+    releaseProbe();
+    await expect(verifying).resolves.toBe("complete");
+    const [verified] = await db.select().from(agents).where(eq(agents.id, agent.id));
+    expect(verified!.harnessVerifiedDigest).toBeNull();
   });
 
   it("reuses a passed verification of the same configuration and tests again after a change", async () => {
