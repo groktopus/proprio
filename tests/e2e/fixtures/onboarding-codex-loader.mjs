@@ -1,8 +1,8 @@
 import { registerHooks } from 'node:module';
 
 const fixture = process.env.PROPRIO_ONBOARDING_CODEX_COMMAND;
-if (process.env.NODE_ENV !== 'test' || process.env.PROPRIO_ONBOARDING_CODEX_FIXTURE !== '1' || !fixture) {
-  throw new Error('Controlled onboarding Codex fixture requires explicit test opt-in');
+if (process.env.PROPRIO_ONBOARDING_CODEX_FIXTURE !== '1' || !fixture) {
+  throw new Error('Controlled onboarding Codex fixture requires explicit fixture opt-in');
 }
 registerHooks({
   resolve(specifier, context, nextResolve) {
