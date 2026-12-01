@@ -136,6 +136,35 @@ describe("managed install commands", () => {
     expect(runCommand).toHaveBeenCalledTimes(2);
   });
 
+  it("redacts the bearer token from the GitHub curl config when the request fails", async () => {
+    const token = "diagnostic-github-token-secret";
+    vi.stubEnv("GH_TOKEN", token);
+    let configFile = "";
+    const runCommand = vi.fn<CommandRunner>(async (file, args, options) => {
+      expect(file).toBe("curl");
+      const configIndex = args.indexOf("--config");
+      expect(configIndex).toBeGreaterThanOrEqual(0);
+      configFile = args[configIndex + 1] ?? "";
+      const config = fs.readFileSync(configFile, "utf8");
+      expect(config).toContain(`Authorization: Bearer ${token}`);
+      return runCommandWithDiagnostics(process.execPath, [
+        "-e",
+        "const fs = require('node:fs'); fs.writeSync(2, fs.readFileSync(process.argv[1], 'utf8')); process.exit(23)",
+        configFile,
+      ], options);
+    });
+
+    const error = await resolveGitHubRef("groktopus/proprio", "main", runCommand).then(
+      () => { throw new Error("expected GitHub request to fail"); },
+      (caught: unknown) => caught as Error,
+    );
+
+    expect(error.message).toContain("Authorization: [REDACTED]");
+    expect(error.message).not.toContain(token);
+    expect(error.message).toContain("code=23");
+    expect(fs.existsSync(configFile)).toBe(false);
+  });
+
   it("supports fork overrides and classifies SHA refs as pinned", () => {
     expect(resolveGitInstallRequest({ ref: "feature/test", repo: "HenkDz/proprio" })).toEqual({ repo: "HenkDz/proprio", ref: "feature/test", pinned: false });
     expect(resolveGitInstallRequest({ ref: "abcdef1" })).toEqual({ repo: "groktopus/proprio", ref: "abcdef1", pinned: true });
