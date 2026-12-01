@@ -100,6 +100,13 @@ export async function runCommandWithDiagnostics(
     let collectNextArg = false;
     let collectHeaderValue = false;
     const addHeaderSecrets = (header: string, sensitiveOnly = false): void => {
+      if (/^\s*@/.test(header)) {
+        // curl reads header contents from this file (or stdin for @-), so the
+        // values cannot be inspected here. Do not expose child stderr that may
+        // echo those credentials.
+        unknownCredentialSource = true;
+        return;
+      }
       const match = /^\s*(authorization|proxy-authorization|cookie|set-cookie)\s*:\s*(.*?)\s*$/i.exec(header);
       if (sensitiveOnly && !match) return;
       addKnownSecret(header);
@@ -128,16 +135,21 @@ export async function runCommandWithDiagnostics(
       }
     };
     for (const arg of args) {
-      const assignedHeader = /^(--(?:header|proxy-header))=(.*)$/i.exec(arg);
-      if (assignedHeader) {
-        addHeaderSecrets(assignedHeader[2] ?? "", true);
-        continue;
-      }
       if (collectNextArg) {
         if (collectHeaderValue) addHeaderSecrets(arg);
         else addKnownSecret(arg);
         collectNextArg = false;
         collectHeaderValue = false;
+        continue;
+      }
+      const assignedHeader = /^(--(?:header|proxy-header))=(.*)$/i.exec(arg);
+      if (assignedHeader) {
+        addHeaderSecrets(assignedHeader[2] ?? "", true);
+        continue;
+      }
+      const attachedShortHeader = /^-H(.+)$/i.exec(arg);
+      if (attachedShortHeader) {
+        addHeaderSecrets(attachedShortHeader[1] ?? "");
         continue;
       }
       const assigned = assignedSecretFlag.exec(arg);

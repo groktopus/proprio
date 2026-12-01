@@ -568,6 +568,48 @@ describe("managed install commands", () => {
     expect(error.stderr).toContain("[REDACTED]");
   });
 
+  it("redacts a bare cookie printed to stderr when curl uses attached -H syntax", async () => {
+    const secret = "diagnostic-attached-cookie-secret";
+    vi.stubEnv("HEADER_OUTPUT_SECRET", secret);
+    const error = await runCommandWithDiagnostics(process.execPath, [
+      "-e",
+      "const fs = require('node:fs'); fs.writeSync(2, process.env.HEADER_OUTPUT_SECRET); process.exit(28)",
+      "--",
+      `-HCookie: session=${secret}`,
+    ]).then(
+      () => { throw new Error("expected attached-header command to fail"); },
+      (caught: unknown) => caught as Error & { stderr?: string },
+    );
+
+    expect(error.message).not.toContain(secret);
+    expect(error.stderr).not.toContain(secret);
+    expect(error.stderr).toContain("[REDACTED]");
+  });
+
+  it.each([
+    { label: "separated --header", args: ["--header", "@/tmp/proprio-header-file"] },
+    { label: "separated -H", args: ["-H", "@/tmp/proprio-header-file"] },
+    { label: "inline --header", args: ["--header=@/tmp/proprio-header-file"] },
+    { label: "inline --proxy-header", args: ["--proxy-header=@/tmp/proprio-header-file"] },
+    { label: "attached -H", args: ["-H@/tmp/proprio-header-file"] },
+  ])("omits stderr for curl $label file-backed headers", async ({ args: headerArgs }) => {
+    const secret = "diagnostic-header-file-secret";
+    vi.stubEnv("HEADER_OUTPUT_SECRET", secret);
+    const error = await runCommandWithDiagnostics(process.execPath, [
+      "-e",
+      "const fs = require('node:fs'); fs.writeSync(2, process.env.HEADER_OUTPUT_SECRET); process.exit(29)",
+      "--",
+      ...headerArgs,
+    ]).then(
+      () => { throw new Error("expected file-backed header command to fail"); },
+      (caught: unknown) => caught as Error & { stderr?: string },
+    );
+
+    expect(error.message).not.toContain(secret);
+    expect(error.stderr).not.toContain(secret);
+    expect(error.stderr).toBe("[omitted for opaque credential source]");
+  });
+
   it("caps redaction expansion in the final diagnostic and attached streams", async () => {
     const error = await runCommandWithDiagnostics(
       process.execPath,
