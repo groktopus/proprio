@@ -234,7 +234,7 @@ test("managed update failure diagnostics redact secrets and bound child output t
     signal: null,
     killed: false,
     stdout: `${"x".repeat(8_000)}\nBearer super-secret-token\nANTHROPIC_API_KEY=sk-12345678901234567890\ntail-marker`,
-    stderr: "https://user:password@example.test/build failed\n{\"api_key\":\"json-api-secret\",\"access_token\": \"json-access-secret\",\"Authorization\":\"Basic json-auth-secret\"}\nAuthorization: Bearer header-bearer-secret\nAuthorization: Basic dXNlcjpwYXNzd29yZA==\nProxy-Authorization: Basic cHJveHktc2VjcmV0",
+    stderr: "https://user:password@example.test/build failed\n{\"api_key\":\"json-api-secret\",\"access_token\": \"json-access-secret\",\"Authorization\":\"Basic json-auth-secret\"}\nAuthorization: Bearer header-bearer-secret\nAuthorization: Basic dXNlcjpwYXNzd29yZA==\nProxy-Authorization: Basic cHJveHktc2VjcmV0\n> Authorization: Basic cHJlZml4LXVzZXI6cGFzcw==\n[proxy] Proxy-Authorization: Basic cHJlZml4LXByb3h5LXNlY3JldA==",
   } });
   const diagnostic = formatManagedUpdateFailure(failure);
 
@@ -248,9 +248,11 @@ test("managed update failure diagnostics redact secrets and bound child output t
   assert.match(diagnostic, /"Authorization":\[REDACTED\]/);
   assert.match(diagnostic, /Authorization: \[REDACTED\]/);
   assert.match(diagnostic, /Proxy-Authorization: \[REDACTED\]/);
+  assert.match(diagnostic, /> Authorization: \[REDACTED\]/);
+  assert.match(diagnostic, /\[proxy\] Proxy-Authorization: \[REDACTED\]/);
   assert.match(diagnostic, /truncated to last 4000 characters/);
   assert.match(diagnostic, /tail-marker/);
-  assert.doesNotMatch(diagnostic, /super-secret-token|sk-12345678901234567890|user:password|json-api-secret|json-access-secret|json-auth-secret|header-bearer-secret|dXNlcjpwYXNzd29yZA==|cHJveHktc2VjcmV0/);
+  assert.doesNotMatch(diagnostic, /super-secret-token|sk-12345678901234567890|user:password|json-api-secret|json-access-secret|json-auth-secret|header-bearer-secret|dXNlcjpwYXNzd29yZA==|cHJveHktc2VjcmV0|cHJlZml4LXVzZXI6cGFzcw==|cHJlZml4LXByb3h5LXNlY3JldA==/);
   assert.ok(diagnostic.length < 8_500, "diagnostic output must remain bounded");
   assert.equal(managedUpdateFailureExitCode(failure), 7, "the child failure status must remain nonzero");
   assert.equal(managedUpdateFailureExitCode(new Error("failed")), 1, "non-child errors still fail the gate");

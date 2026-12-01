@@ -8,7 +8,7 @@ function redactDiagnosticText(value) {
   return String(value ?? "")
     .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
     .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, "$1[REDACTED]")
-    .replace(/(^|\r?\n)([ \t]*(?:proxy-authorization|authorization)\s*:\s*)[^\r\n]*/gi, "$1$2[REDACTED]")
+    .replace(/(^|\r?\n)([^\r\n]*?\b(?:proxy-authorization|authorization)\s*:\s*)[^\r\n]*/gi, "$1$2[REDACTED]")
     .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,}|glpat-[A-Za-z0-9_-]{12,}|xox[baprs]-[A-Za-z0-9-]{12,}|AIza[A-Za-z0-9_-]{35}|AKIA[A-Z0-9]{16})\b/g, "[REDACTED]")
     .replace(/\b[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]")
     .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, "[REDACTED PRIVATE KEY]")
