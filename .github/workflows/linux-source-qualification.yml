@@ -86,6 +86,53 @@ jobs:
             --build-arg USER_GID="$(id -g)" \
             --build-arg PROPRIO_BUILD_COMMIT="$EXPECTED_HEAD" \
             -t proprio-onboard-smoke .
+      - name: Create and trust a disposable HTTPS test certificate
+        run: |
+          openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 1 \
+            -keyout "$RUNNER_TEMP/onboarding-test-ca.key" \
+            -out "$RUNNER_TEMP/onboarding-test-ca.crt" \
+            -subj "/CN=Proprio compose acceptance test CA" \
+            -addext "basicConstraints=critical,CA:TRUE" \
+            -addext "keyUsage=critical,keyCertSign,cRLSign"
+          openssl req -newkey rsa:2048 -nodes -sha256 \
+            -keyout "$RUNNER_TEMP/onboarding-localhost.key" \
+            -out "$RUNNER_TEMP/onboarding-localhost.csr" \
+            -subj "/CN=localhost"
+          cat > "$RUNNER_TEMP/onboarding-localhost.ext" <<'EOF'
+          basicConstraints=critical,CA:FALSE
+          keyUsage=critical,digitalSignature,keyEncipherment
+          extendedKeyUsage=serverAuth
+          subjectAltName=DNS:localhost,IP:127.0.0.1
+          EOF
+          openssl x509 -req -sha256 -days 1 \
+            -in "$RUNNER_TEMP/onboarding-localhost.csr" \
+            -CA "$RUNNER_TEMP/onboarding-test-ca.crt" \
+            -CAkey "$RUNNER_TEMP/onboarding-test-ca.key" \
+            -CAcreateserial \
+            -out "$RUNNER_TEMP/onboarding-localhost.crt" \
+            -extfile "$RUNNER_TEMP/onboarding-localhost.ext"
+          sudo install -m 0644 "$RUNNER_TEMP/onboarding-test-ca.crt" \
+            /usr/local/share/ca-certificates/proprio-onboarding-test.crt
+          sudo update-ca-certificates
+      - name: Start a loopback HTTPS proxy for the public smoke URL
+        env:
+          SMOKE_HTTPS_PROXY_KEY: ${{ runner.temp }}/onboarding-localhost.key
+          SMOKE_HTTPS_PROXY_CERT: ${{ runner.temp }}/onboarding-localhost.crt
+          SMOKE_HTTPS_PROXY_PORT: '3132'
+          SMOKE_HTTP_UPSTREAM_PORT: '3131'
+        run: |
+          node scripts/onboarding-test-https-proxy.mjs \
+            > "$RUNNER_TEMP/onboarding-https-proxy.log" 2>&1 &
+          echo "$!" > "$RUNNER_TEMP/onboarding-https-proxy.pid"
+          for _ in $(seq 1 30); do
+            if curl --silent --show-error --max-time 2 \
+              https://localhost:3132/__proxy_health >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/onboarding-https-proxy.log"
+          exit 1
       - name: Start the provider-free onboarding smoke image
         env:
           IMAGE_NAME: proprio-onboard-smoke
@@ -102,16 +149,34 @@ jobs:
           SMOKE_DATABASE_URL: postgres://proprio:compose-smoke-password@host.docker.internal:5432/proprio
           PROPRIO_DEPLOYMENT_MODE: authenticated
           PROPRIO_DEPLOYMENT_EXPOSURE: public
+          PROPRIO_PUBLIC_URL: https://localhost:3132
         run: bash scripts/docker-onboard-smoke.sh
       - name: Run authenticated Compose onboarding acceptance
         env:
           SMOKE_DATA_DIR: ${{ runner.temp }}/onboarding-compose-data
           SMOKE_LOG_FILE: ${{ runner.temp }}/onboarding-compose.log
+          NODE_EXTRA_CA_CERTS: ${{ runner.temp }}/onboarding-test-ca.crt
         run: |
           set -a
           source "$RUNNER_TEMP/onboarding-compose.env"
           set +a
           pnpm exec playwright test --config tests/e2e/playwright-docker-onboard.config.ts
+      - name: Remove temporary HTTPS trust and proxy
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/onboarding-https-proxy.pid" ]]; then
+            kill "$(cat "$RUNNER_TEMP/onboarding-https-proxy.pid")" 2>/dev/null || true
+          fi
+          sudo rm -f /usr/local/share/ca-certificates/proprio-onboarding-test.crt
+          sudo update-ca-certificates
+          rm -f \
+            "$RUNNER_TEMP/onboarding-test-ca.key" \
+            "$RUNNER_TEMP/onboarding-test-ca.crt" \
+            "$RUNNER_TEMP/onboarding-test-ca.srl" \
+            "$RUNNER_TEMP/onboarding-localhost.key" \
+            "$RUNNER_TEMP/onboarding-localhost.crt" \
+            "$RUNNER_TEMP/onboarding-localhost.csr" \
+            "$RUNNER_TEMP/onboarding-localhost.ext"
 
   source-and-runner:
     if: github.repository == 'groktopus/proprio' && !(github.event_name == 'workflow_dispatch' && inputs.onboarding_compose_acceptance && !inputs.pr_number && !inputs.test_head && !inputs.base_sha)

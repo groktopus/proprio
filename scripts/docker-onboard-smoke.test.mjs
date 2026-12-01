@@ -80,6 +80,31 @@ test("the opt-in public onboarding job provisions disposable PostgreSQL", () => 
   assert.match(sourceAndRunnerJob, /inputs\.onboarding_compose_acceptance/);
 });
 
+test("the public onboarding fixture uses a trusted local HTTPS proxy", () => {
+  const job = qualificationWorkflow
+    .split(/^  onboarding-compose-acceptance:$/m)[1]
+    ?.split(/^  source-and-runner:$/m)[0] ?? "";
+  assert.match(job, /PROPRIO_DEPLOYMENT_EXPOSURE: public/);
+  assert.match(job, /PROPRIO_PUBLIC_URL: https:\/\/localhost:3132/);
+  assert.match(job, /onboarding-test-ca\.crt/);
+  assert.match(job, /update-ca-certificates/);
+  assert.match(job, /scripts\/onboarding-test-https-proxy\.mjs/);
+  assert.match(job, /SMOKE_HTTPS_PROXY_KEY:/);
+  assert.match(job, /NODE_EXTRA_CA_CERTS: \$\{\{ runner\.temp \}\}\/onboarding-test-ca\.crt/);
+  assert.match(job, /Remove temporary HTTPS trust and proxy[\s\S]*?if: always\(\)/);
+  assert.match(job, /onboarding-test-ca\.key[\s\S]*onboarding-localhost\.key[\s\S]*onboarding-localhost\.csr/);
+  assert.doesNotMatch(job, /ignoreHTTPSErrors|--ignore-certificate-errors|rejectUnauthorized:\s*false/);
+});
+
+test("the HTTPS test proxy forwards only to loopback without disabling TLS checks", () => {
+  const proxy = readFileSync(join(repoRoot, "scripts", "onboarding-test-https-proxy.mjs"), "utf8");
+  assert.match(proxy, /createServer\(/);
+  assert.match(proxy, /host: "127\.0\.0\.1"/);
+  assert.match(proxy, /"x-forwarded-proto": "https"/);
+  assert.match(proxy, /incoming\.url === "\/__proxy_health"/);
+  assert.doesNotMatch(proxy, /rejectUnauthorized\s*:\s*false|NODE_TLS_REJECT_UNAUTHORIZED/);
+});
+
 test("cleanup dumps the container logs before it tears the container down", () => {
   const cleanup = script.match(/^cleanup\(\) \{$[\s\S]*?^\}$/m)?.[0];
   assert.ok(cleanup, "cleanup() must exist");
