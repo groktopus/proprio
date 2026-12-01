@@ -31,6 +31,20 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
+    services:
+      postgres:
+        image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+        env:
+          POSTGRES_USER: proprio
+          POSTGRES_PASSWORD: compose-smoke-password
+          POSTGRES_DB: proprio
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U proprio -d proprio"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
     env:
       EXPECTED_HEAD: ${{ inputs.test_head || github.sha }}
     steps:
@@ -85,6 +99,7 @@ jobs:
           SMOKE_ONBOARDING_CODEX_FIXTURE: 'true'
           SMOKE_READY_TIMEOUT_SECONDS: '180'
           SMOKE_AUTO_BOOTSTRAP: 'true'
+          SMOKE_DATABASE_URL: postgres://proprio:compose-smoke-password@host.docker.internal:5432/proprio
           PROPRIO_DEPLOYMENT_MODE: authenticated
           PROPRIO_DEPLOYMENT_EXPOSURE: public
         run: bash scripts/docker-onboard-smoke.sh

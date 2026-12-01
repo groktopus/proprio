@@ -17,6 +17,10 @@ import { readExternalReleaseFile, testExternalReleaseContract } from "./test-ext
 const repoRoot = new URL("..", import.meta.url).pathname.replace(/\/$/, "");
 const scriptPath = join(repoRoot, "scripts", "docker-onboard-smoke.sh");
 const script = readFileSync(scriptPath, "utf8");
+const qualificationWorkflow = readFileSync(
+  join(repoRoot, ".github", "workflows", "linux-source-qualification.yml"),
+  "utf8",
+);
 function dockerSmokeJob() {
   const workflow = readExternalReleaseFile(".github/workflows/release-smoke.yml");
   return workflow.split(/^  smoke:$/m)[1] ?? "";
@@ -39,6 +43,32 @@ test("the container does not remove itself", () => {
   // takes the logs with it before any cleanup can read them.
   assert.match(script, /^docker run -d \\$/m);
   assert.doesNotMatch(script, /docker run [^\n]*--rm/);
+});
+
+test("an optional disposable database URL reaches the smoke container", () => {
+  assert.match(script, /SMOKE_DATABASE_URL="\$\{SMOKE_DATABASE_URL:-\}"/);
+  assert.match(script, /if \[\[ -n "\$SMOKE_DATABASE_URL" \]\]; then/);
+  assert.match(
+    script,
+    /DATABASE_RUN_ARGS=\(\s*--add-host "host\.docker\.internal:host-gateway"\s+-e "DATABASE_URL=\$SMOKE_DATABASE_URL"/,
+  );
+  assert.match(
+    script,
+    /\$\{DATABASE_RUN_ARGS\[@\]\+"\$\{DATABASE_RUN_ARGS\[@\]\}"\}/,
+  );
+});
+
+test("the opt-in public onboarding job provisions disposable PostgreSQL", () => {
+  const [job = "", sourceAndRunnerJob = ""] = qualificationWorkflow
+    .split(/^  onboarding-compose-acceptance:$/m)[1]
+    ?.split(/^  source-and-runner:$/m) ?? [];
+  assert.match(job, /services:\s+postgres:/);
+  assert.match(job, /image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73/);
+  assert.match(job, /--health-cmd "pg_isready -h 127\.0\.0\.1 -U proprio -d proprio"/);
+  assert.match(job, /5432:5432/);
+  assert.match(job, /SMOKE_DATABASE_URL: postgres:\/\/proprio:compose-smoke-password@host\.docker\.internal:5432\/proprio/);
+  assert.match(job, /SMOKE_PROVIDER_MOCK: 'false'/);
+  assert.match(sourceAndRunnerJob, /inputs\.onboarding_compose_acceptance/);
 });
 
 test("cleanup dumps the container logs before it tears the container down", () => {
