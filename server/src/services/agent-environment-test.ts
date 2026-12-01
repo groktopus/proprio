@@ -24,6 +24,7 @@ import { probeCopilotExecutionTarget } from "./copilot-connection-probe.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { assertEnvironmentSelectionForCompany } from "./environment-selection.js";
 import { pluginEnvironmentRequiresAgent } from "./plugin-environment-driver.js";
+import { resolveClaudeExecutionEngine } from "@groktopus/adapter-claude-local/server";
 const asRecord = (value: unknown): Record<string, unknown> | null => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 function finishManagedConnectionTest(adapterType: string, context: AdapterEnvironmentTestContext, result: AdapterEnvironmentTestResult): AdapterEnvironmentTestResult {
   const target = context.executionTarget;
@@ -611,14 +612,12 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
     const directNativeClaudeApiKey = adapterType === "proprio_runner" && binding.provider === "anthropic"
       && context.config.provider === "acpx" && context.config.acpxAgent === "claude"
       && resolvedMethod === "api_key" && !context.config.managedAiRouting;
-    // A direct native Claude API key takes its hello probe through the selected
-    // native ACPX runtime below; never substitute the CLI lane. Other direct
-    // API-key accounts still use live provider-endpoint revalidation because
-    // their adapter test already establishes runtime readiness and some clean
-    // environments do not have the provider CLI installed. That catches keys
-    // revoked since save without blocking those setups on a second harness.
-    // Subscription bindings still need a hello probe because proving that the
-    // runtime can consume a stored login takes a real turn.
+    const resolvedClaudeEngine = adapterType === "claude_local"
+      ? resolveClaudeExecutionEngine(context.config).engine
+      : null;
+    // Direct native Claude API keys must be revalidated and probed through the
+    // selected ACPX runtime. Legacy Claude ACP keeps its selected-adapter probe
+    // requirement below; neither path can substitute a CLI hello check.
     const nativePiOpenRouter = adapterType === "proprio_runner" && context.config.provider === "acpx"
       && context.config.acpxAgent === "pi" && binding.provider === "openrouter"
       && asRecord(context.config.managedAiRouting)?.kind === "openrouter";
@@ -658,6 +657,15 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
             message: "The selected native Claude hello test could not be completed. Retry before adopting this account." });
         }
       }
+      if (result.status !== "fail" && adapterType === "claude_local" && resolvedClaudeEngine === "acp"
+        && !result.checks.some(check => check.code === "claude_hello_probe_passed" && check.level === "info")) {
+        result.status = "fail";
+        result.checks.push({
+          code: "ai_connection_validation_incomplete",
+          level: "error",
+          message: "The selected Claude ACP runtime has not completed an inference hello test. Retry before adopting it.",
+        });
+      }
       return finishManagedConnectionTest(adapterType, context, result);
     }
     let providerTestPassed = nativeClaudeHelloPassed;
@@ -668,7 +676,10 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
       result.checks.push(...probe.checks);
       result.status = probe.status === "fail" ? "fail" : result.status === "warn" || probe.status === "warn" ? "warn" : "pass";
     }
-    if (!result.checks.some(check => /hello_probe_(passed|succeeded)$/.test(check.code))) {
+    const hasInferenceHello = adapterType === "claude_local" && resolvedClaudeEngine === "acp"
+      ? result.checks.some(check => check.code === "claude_hello_probe_passed" && check.level === "info")
+      : result.checks.some(check => /hello_probe_(passed|succeeded)$/.test(check.code));
+    if (!hasInferenceHello) {
       result.status = "fail";
       result.checks.push({ code: "ai_connection_validation_incomplete", level: "error", message: "The selected account has not completed a provider hello test. Retry before adopting it." });
     }

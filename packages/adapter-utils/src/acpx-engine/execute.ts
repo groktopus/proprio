@@ -689,6 +689,7 @@ export function projectAcpxInheritedHostEnvironment(
   inheritedEnv: NodeJS.ProcessEnv,
   acpxAgent: string,
   inheritHostEnvironment: boolean,
+  inheritProviderEnvironment = true,
 ): Record<string, string> {
   // A runner-backed remote sandbox crosses a serialization boundary. Ambient
   // server state is never part of that contract: provider auth/config must be
@@ -703,7 +704,7 @@ export function projectAcpxInheritedHostEnvironment(
     const allowed =
       ACPX_INHERITED_HOST_ENV_KEYS.has(normalizedKey) ||
       /^LC_[A-Z0-9_]{1,32}$/.test(normalizedKey) ||
-      providerKeys?.has(normalizedKey) === true;
+      (inheritProviderEnvironment && providerKeys?.has(normalizedKey) === true);
     if (allowed) projected[key] = value;
   }
   return projected;
@@ -726,6 +727,7 @@ export function finalizeLaunchEnvironment(
   options: {
     acpxAgent: string;
     inheritHostEnvironment: boolean;
+    inheritHostProviderEnvironment?: boolean;
     inheritedEnv?: NodeJS.ProcessEnv;
     platform?: typeof process.platform;
   },
@@ -734,7 +736,7 @@ export function finalizeLaunchEnvironment(
     Object.assign(baseEnv, contribution.env);
   }
   const env = Object.freeze(
-    resolveRuntimeEnv(baseEnv, options.acpxAgent, options),
+  resolveRuntimeEnv(baseEnv, options.acpxAgent, options),
   );
   return { env } as unknown as LaunchEnvironment;
 }
@@ -2039,6 +2041,14 @@ async function buildRuntime(input: {
   );
 
   const acpxAgent = normalizeAgent(config);
+  const managedAiConnection = config.managedAiConnection && typeof config.managedAiConnection === "object" && !Array.isArray(config.managedAiConnection)
+    ? config.managedAiConnection as Record<string, unknown>
+    : null;
+  const inheritHostProviderEnvironment = !(
+    acpxAgent === "claude" &&
+    managedAiConnection?.provider === "anthropic" &&
+    managedAiConnection.method === "api_key"
+  );
   // Run summaries always fail closed to the final output segment so internal
   // thought text and intermediate narration cannot become issue comments.
   const coalescePlaceholderToolUpdates = config.coalescePlaceholderToolUpdates === true;
@@ -2299,6 +2309,7 @@ async function buildRuntime(input: {
       agentCommandShell,
       resolveRuntimeEnv(env, acpxAgent, {
         inheritHostEnvironment: !useRemoteProcessSession,
+        inheritHostProviderEnvironment,
       }),
     );
     if (normalized !== agentCommandShell) {
@@ -2610,6 +2621,7 @@ async function buildRuntime(input: {
         const launchEnv = finalizeLaunchEnvironment(env, contributions, {
           acpxAgent,
           inheritHostEnvironment: !useRemoteProcessSession,
+          inheritHostProviderEnvironment,
         }).env;
         return input.deps.skipProprioCallbackBridgeForRemoteProcessSession && useRemoteProcessSession
           ? removeProprioControlPlaneEnvironment(launchEnv)
@@ -2726,6 +2738,7 @@ async function buildRuntime(input: {
       runtimeEnv = finalizeLaunchEnvironment(env, [], {
         acpxAgent,
         inheritHostEnvironment: !useRemoteProcessSession,
+        inheritHostProviderEnvironment,
       }).env;
     }
   } catch (err) {
@@ -2921,6 +2934,7 @@ function resolveRuntimeEnv(
   acpxAgent: string,
   options: {
     inheritHostEnvironment: boolean;
+    inheritHostProviderEnvironment?: boolean;
     inheritedEnv?: NodeJS.ProcessEnv;
     platform?: typeof process.platform;
   },
@@ -2930,6 +2944,7 @@ function resolveRuntimeEnv(
     inheritedEnv,
     acpxAgent,
     options.inheritHostEnvironment,
+    options.inheritHostProviderEnvironment,
   );
   const inheritedLaunchEnv = options.inheritHostEnvironment
     ? ensurePathInEnv(projectedHostEnv)
