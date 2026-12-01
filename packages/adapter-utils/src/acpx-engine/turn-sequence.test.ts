@@ -131,6 +131,33 @@ describe("ACPX turn sequence", () => {
     }
   });
 
+  it("starts the turn timer with the remaining shared budget after prompt preparation", async () => {
+    vi.useFakeTimers();
+    try {
+      let remaining = 1_000;
+      let resolveRelay!: (value: string) => void;
+      const relay = new Promise<string>((resolve) => { resolveRelay = resolve; });
+      const finalInputs: TurnFinalizeInput<string>[] = [];
+      const run = runTurn(baseSteps([], {
+        timeoutMs: () => remaining,
+        cancelDeadlineMs: 5,
+        promptBuild: async () => { remaining -= 300; },
+        eventRelay: async (_turn, cancelDeadline) => Promise.race([relay, cancelDeadline]).then(() => "terminal"),
+        turnFinalize: async (input) => {
+          finalInputs.push(input);
+          return finalizedTurn();
+        },
+      }));
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(705);
+      expect(finalInputs).toMatchObject([{ kind: "terminal", timedOut: true }]);
+      resolveRelay("late terminal");
+      await expect(run).resolves.toEqual({ kind: "finalized" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("bounds operator-stop cancellation after the relay deadline", async () => {
     const operatorStop = new AbortController();
     let cancelCalls = 0;

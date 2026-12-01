@@ -164,6 +164,52 @@ describe("ACPX settlement sequence", () => {
     ]);
   });
 
+  it("allows settlement to revoke a staged transfer when the shared deadline expires during close", async () => {
+    let expired = false;
+    const order: string[] = [];
+    const report = await settleAcpRun(ledgerWith(["acp_runtime", "staged_runtime", "staging_lease"]), cleanTurnCause, baseSteps(order, {
+      reuseCandidate: () => ({ kind: "sandbox", causePermitsSave: true, liveRunScopedCredentials: [] }),
+      endSession: (_slots, decision) => {
+        expect(decision).toEqual({ kind: "save", savedId: "staged_runtime" });
+        expired = true;
+        order.push("close-settled");
+      },
+      settleReuse: () => {
+        if (expired) return { kind: "discard", reason: "deadline expired during close" };
+        return;
+      },
+    }));
+
+    expect(order).toEqual(["close-settled", "stop_transport", "sync_back", "release_staging_lease"]);
+    expect(report.records).toContainEqual({ id: "staged_runtime", disposition: "finalized" });
+    expect(report.records).not.toContainEqual({ id: "staged_runtime", disposition: "transferred" });
+  });
+
+  it("keeps the staging lease until restore settles, then revokes an over-budget transfer", async () => {
+    let enterRestore!: () => void;
+    let finishRestore!: () => void;
+    const restoreStarted = new Promise<void>((resolve) => { enterRestore = resolve; });
+    const restoreGate = new Promise<void>((resolve) => { finishRestore = resolve; });
+    let leaseReleased = false;
+    const run = settleAcpRun(ledgerWith(["staged_runtime", "staging_lease"]), cleanTurnCause, baseSteps([], {
+      reuseCandidate: () => ({ kind: "sandbox", causePermitsSave: true, liveRunScopedCredentials: [] }),
+      syncBack: async (_slots, decision) => {
+        expect(decision).toEqual({ kind: "save", savedId: "staged_runtime" });
+        enterRestore();
+        await restoreGate;
+        return { kind: "discard", reason: "deadline expired during restore" };
+      },
+      releaseStagingLease: () => { leaseReleased = true; },
+    }));
+
+    await restoreStarted;
+    expect(leaseReleased).toBe(false);
+    finishRestore();
+    const report = await run;
+    expect(leaseReleased).toBe(true);
+    expect(report.records).toContainEqual({ id: "staged_runtime", disposition: "finalized" });
+  });
+
   it("test_step_error_is_recorded_and_later_steps_still_run", async () => {
     const order: string[] = [];
     const recorded: string[] = [];

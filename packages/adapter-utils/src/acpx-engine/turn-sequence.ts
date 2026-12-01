@@ -47,7 +47,9 @@ export type TurnFinalizeInput<TTerminal> =
 export interface TurnSteps<TTerminal> {
   readonly signal?: AbortSignal;
   /** The wall-clock timeout, in milliseconds, or undefined for no timeout. */
-  readonly timeoutMs: number | undefined;
+  readonly timeoutMs: number | (() => number | undefined) | undefined;
+  /** True when the shared run budget, rather than an operator stop, expired. */
+  readonly deadlineExpired?: () => boolean;
   /** The message the timeout cancel carries. */
   readonly timeoutMessage: string;
   /** The local bound after cancellation is requested but the provider stays silent. */
@@ -88,9 +90,11 @@ export async function runTurn<TTerminal>(steps: TurnSteps<TTerminal>): Promise<T
     cancelDeadlineTimer = setTimeout(() => resolveCancelDeadline?.(), steps.cancelDeadlineMs);
   };
   const cancel = () => {
+    const deadlineExpired = steps.deadlineExpired?.() === true;
+    if (deadlineExpired) timedOut = true;
     controller.abort(steps.signal?.reason);
     if (started && !cancellation) {
-      cancellation = started.cancel("Proprio operator stop");
+      cancellation = started.cancel(deadlineExpired ? steps.timeoutMessage : "Proprio operator stop");
       // The result is observed below; do not create an unhandled rejection
       // while the runtime drains its event stream.
       void cancellation.catch(() => {});
@@ -108,15 +112,16 @@ export async function runTurn<TTerminal>(steps: TurnSteps<TTerminal>): Promise<T
     // The sequence owns the wall-clock timer. On a timeout it marks the run timed
     // out, aborts the shared signal, and cancels the started turn. The cancel
     // no-ops before `turnStart` returns, because `started` is still null.
-    if (steps.timeoutMs !== undefined) {
+    const timeoutMs = typeof steps.timeoutMs === "function" ? steps.timeoutMs() : steps.timeoutMs;
+    if (timeoutMs !== undefined) {
       timeout = setTimeout(() => {
         timedOut = true;
         controller.abort();
         void started?.cancel(steps.timeoutMessage).catch(() => {});
         armCancelDeadline();
-      }, steps.timeoutMs);
+      }, timeoutMs);
     }
-    started = steps.turnStart(controller.signal, steps.timeoutMs);
+    started = steps.turnStart(controller.signal, timeoutMs);
     if (steps.signal?.aborted) cancel();
     turnStarted = true;
     const terminal = await steps.eventRelay(started, cancelDeadline);

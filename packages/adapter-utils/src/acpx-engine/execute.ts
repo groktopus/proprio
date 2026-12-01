@@ -5,6 +5,7 @@ import { prepareAcpxCodexObservabilityHome } from "../codex-observability-home.j
 import { codexShellEnvironmentKeys } from "../codex-shell-environment.js";
 import { applyObservabilityEnvironment } from "../agent-observability.js";
 import { cancellableSandboxStartup } from "./startup-cancellation.js";
+import { createRunDeadline, type RunDeadline } from "./run-deadline.js";
 import { emitStartupReuse, environmentStartupReuse, summarizeStartupReuse, type StartupReuseReason } from "../startup-reuse.js";
 import { withAdapterExecutionPhase, type AdapterExecutionPhase } from "../execution-phase.js";
 import fs from "node:fs/promises";
@@ -400,6 +401,8 @@ export type AcpxTerminalFailureClassification = Pick<
 export interface AcpxEngineExecutorOptions {
   createRuntime?: AcpxRuntimeFactory;
   now?: () => number;
+  /** Monotonic clock for the shared run deadline. `now` remains wall-clock time. */
+  monotonicNow?: () => number;
   /**
    * Skip the Proprio callback bridge only when ACPX uses a remote process-session
    * target. The process-session bridge and its launch environment remain active.
@@ -1903,6 +1906,7 @@ async function buildRuntime(input: {
   // seam. `buildRuntime` threads it into the staging seam. When it is absent, the
   // staging seam opens no `pack` span.
   stageRuntimeSpan?: RuntimeSpanRunner;
+  deadline: RunDeadline;
 }): Promise<AcpxPreparedRuntime> {
   const { runId, agent, config, context, authToken } = input.ctx;
   // Injectable monotonic clock for per-step startup timing. Hoisted above the
@@ -2064,6 +2068,10 @@ async function buildRuntime(input: {
     asNumber(config.timeoutSec, DEFAULT_ACP_ENGINE_TIMEOUT_SEC),
   );
   const timeoutSec = timeoutResolution.timeoutSec;
+  const stageTimeoutSec = (): number => {
+    const remainingMs = input.deadline.remainingMs();
+    return remainingMs === undefined ? timeoutSec : Math.min(timeoutSec, Math.max(0.001, remainingMs / 1000));
+  };
   const stateDir = path.resolve(asString(config.stateDir, "") || defaultStateDir(agent.companyId, agent.id));
   await fs.mkdir(stateDir, { recursive: true });
   const hostSpawnCwd = sshWorkspaceInPlace ? stateDir : cwd;
@@ -2494,7 +2502,7 @@ async function buildRuntime(input: {
           adapterKey: input.engine.adapterType,
           workspaceLocalDir: cwd,
           workspaceRemoteDir: remoteTarget.transport === "ssh" ? remoteTarget.remoteCwd : sessionCwd,
-          timeoutSec,
+          timeoutSec: stageTimeoutSec(),
           assets,
           additionalSources,
           onLog: input.ctx.onLog,
@@ -2514,7 +2522,7 @@ async function buildRuntime(input: {
               config,
               executionTarget: remoteTarget,
               workspaceLocalDir: cwd,
-              timeoutSec,
+              timeoutSec: stageTimeoutSec(),
               env,
               onLog: input.ctx.onLog,
               onRuntimeProgress: input.ctx.onRuntimeProgress,
@@ -2542,7 +2550,7 @@ async function buildRuntime(input: {
           target: remoteTarget,
           stagedRuntime: freshStagedRuntime,
           cwd: sessionCwd,
-          timeoutSec,
+          timeoutSec: stageTimeoutSec(),
           onLog: input.ctx.onLog,
         }),
       measureStageStep: (run) => measureStartupStep(input.ctx, nowMs, "stage.sync", run, stepMetrics),
@@ -2572,7 +2580,7 @@ async function buildRuntime(input: {
           target: remoteTarget.transport === "sandbox" ? { ...remoteTarget, streamRunLogs: false } : remoteTarget,
           runtimeRootDir,
           adapterKey: input.engine.adapterType,
-          timeoutSec,
+          timeoutSec: stageTimeoutSec(),
           hostApiToken: env.PROPRIO_API_KEY,
           enableSandboxDuplexBridge: adapterExecutionTargetEnablesSandboxDuplexBridge(remoteTarget),
           duplexObservabilityRecorder: adapterExecutionTargetDuplexObservabilityRecorder(remoteTarget),
@@ -2590,7 +2598,7 @@ async function buildRuntime(input: {
           args: [remoteTarget.transport === "ssh" ? "-c" : "-lc", `exec ${agentCommandShell}`],
           cwd: sessionCwd,
           env: launchEnv,
-          timeoutSec,
+          timeoutSec: stageTimeoutSec(),
           onLog: input.ctx.onLog,
           getRuntimeParentContext: input.getRuntimeParentContext,
           runtimeSpan: input.runtimeSpan,
@@ -3151,6 +3159,7 @@ class HandshakeAbandonmentFence {
 function guardEnsureSession(params: {
   call: () => Promise<AcpRuntimeHandle>;
   fence: HandshakeAbandonmentFence;
+  timeoutMs: number | undefined;
   isTransportLost: () => boolean;
   onLateHandleAfterSeal: (handle: AcpRuntimeHandle) => void;
   onLateRejection: () => void;
@@ -3184,7 +3193,7 @@ function guardEnsureSession(params: {
       outcome = "guard";
       clearInterval(poll);
       reject(new AcpxHandshakeTimeoutError());
-    }, ACPX_HANDSHAKE_TIMEOUT_MS);
+    }, params.timeoutMs === undefined ? ACPX_HANDSHAKE_TIMEOUT_MS : Math.min(ACPX_HANDSHAKE_TIMEOUT_MS, params.timeoutMs));
     const poll = setInterval(() => {
       if (settled) return;
       if (!params.isTransportLost()) return;
@@ -4220,6 +4229,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
       return createAcpRuntime(acpx);
     });
   const now = deps.now ?? (() => Date.now());
+  const monotonicNow = deps.monotonicNow ?? (() => performance.now());
   const duplexLossCancelDeadlineMs = deps.duplexLossCancelDeadlineMs ?? ACPX_DUPLEX_LOSS_CANCEL_DEADLINE_MS;
   const stalledToolCheckIntervalMs = deps.stalledToolCheckIntervalMs ?? ACPX_STALLED_TOOL_CHECK_INTERVAL_MS;
   const warmHandles = deps.warmHandles ?? defaultWarmHandles;
@@ -4228,6 +4238,30 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
   const engine = resolveEngineSettings(deps);
 
   return async function executeAcpxEngine(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
+    const deadlineTarget = readAdapterExecutionTarget({
+      executionTarget: ctx.executionTarget,
+      legacyRemoteExecution: ctx.executionTransport?.remoteExecution,
+    });
+    const deadlineResolution = resolveAdapterExecutionTargetTimeout(
+      deadlineTarget,
+      asNumber(ctx.config.timeoutSec, DEFAULT_ACP_ENGINE_TIMEOUT_SEC),
+    );
+    const deadline = createRunDeadline(
+      deadlineResolution.timeoutSec > 0 ? deadlineResolution.timeoutSec * 1000 : undefined,
+      monotonicNow,
+    );
+    const deadlineController = new AbortController();
+    const parentSignal = ctx.signal;
+    const abortForParent = () => deadlineController.abort(parentSignal?.reason);
+    if (parentSignal?.aborted) abortForParent();
+    else parentSignal?.addEventListener("abort", abortForParent, { once: true });
+    const deadlineTimer = deadline.remainingMs() === undefined
+      ? undefined
+      : setTimeout(() => deadlineController.abort(new Error("ACP execution deadline exceeded")), deadline.remainingMs());
+    // Every phase observes the same signal. Startup can stop its sandbox before
+    // abandoning RPCs; the turn can cancel its provider; settlement still owns
+    // resources until close, bridge stop, and restore have actually settled.
+    ctx = { ...ctx, signal: deadlineController.signal };
     let billingIdentity: AcpxEngineBillingIdentity | null = null;
     try {
       billingIdentity = (await deps.resolveBillingIdentity?.(ctx)) ?? null;
@@ -4488,7 +4522,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         emitRunPhaseTiming(ctx, phase, now() - startMs, outcome);
       // Time a settlement step and emit its phase timing on every path. A step
       // error still emits `failed` before it re-throws to the Phase 3 error policy.
-      const timedPhase = async (phase: AdapterExecutionPhase, run: () => Promise<void> | void): Promise<void> => {
+      const timedPhase = async <T>(phase: AdapterExecutionPhase, run: () => Promise<T> | T): Promise<T> => {
         const start = now();
         try {
           await withAdapterExecutionPhase(ctx, phase, run);
@@ -4583,6 +4617,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
               getRuntimeParentContext,
               runtimeSpan: runRuntimeSpan,
               stageRuntimeSpan: runStageSpan,
+              deadline,
             }),
           );
           buildRuntimeSettled = true;
@@ -4681,7 +4716,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
           permissionMode: prepared.permissionMode,
           nonInteractivePermissions: prepared.nonInteractivePermissions,
           mcpServers: prepared.mcpServers,
-          timeoutMs: prepared.timeoutSec > 0 ? prepared.timeoutSec * 1000 : undefined,
+          timeoutMs: deadline.remainingMs(),
           // Scope ACPX runtime verbose logs to the claude agent only. Codex
           // and custom agents already emit their own per-tool output and don't
           // benefit from doubling the log volume.
@@ -4826,6 +4861,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
                       sessionOptions: { env: prepared.env },
                     }),
                   fence: handshakeFence,
+                  timeoutMs: deadline.remainingMs(),
                   isTransportLost: isHandshakeTransportLost,
                   onLateHandleAfterSeal: closeLateHandshakeHandle,
                   onLateRejection: recordLateHandshakeRejection,
@@ -4864,6 +4900,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
                       sessionOptions: { env: prepared.env },
                     }),
                   fence: handshakeFence,
+                  timeoutMs: deadline.remainingMs(),
                   isTransportLost: isHandshakeTransportLost,
                   onLateHandleAfterSeal: closeLateHandshakeHandle,
                   onLateRejection: recordLateHandshakeRejection,
@@ -5811,7 +5848,8 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
       try {
         return await runTurnSequence<AcpRuntimeTurnResult>({
           signal: ctx.signal,
-          timeoutMs: prepared.timeoutSec > 0 ? prepared.timeoutSec * 1000 : undefined,
+          timeoutMs: deadline.remainingMs,
+          deadlineExpired: deadline.expired,
           timeoutMessage: formatAdapterExecutionTimeoutErrorMessage(prepared.timeoutResolution),
           promptBuild: stepPromptBuild,
           preTurnUsage: stepPreTurnUsage,
@@ -5856,7 +5894,10 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         // credential stays valid and the decision discards (close-and-relaunch). The
         // sandbox lane saves its staged files, which carry no credential.
         reuseCandidate: (slots, cause) => {
-          const clean = cause === null;
+          // A clean provider terminal is not a clean run if settlement began
+          // after the shared budget expired. In particular, do not transfer a
+          // staged runtime to the idle cache after an over-budget close/restore.
+          const clean = cause === null && !deadline.expired();
           if (prepared.processSessionBridge) {
             // Sandbox lane: the staged files are the reuse. Save only after a clean
             // turn and only when the run holds a staged runtime.
@@ -5968,6 +6009,10 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         settleReuse: (slots, decision) => timedPhase("settle_reuse", async () => {
           if (!slots.has("staged_runtime")) return;
           if (decision.kind === "save" && decision.savedId === "staged_runtime") {
+            if (deadline.expired()) {
+              await discardStagedRuntime({ handles: stagedRuntimes, prepared });
+              return { kind: "discard", reason: "shared execution deadline expired before staged-runtime transfer" };
+            }
             saveStagedRuntimeAfterCleanTurn({ handles: stagedRuntimes, prepared, now: now(), observabilityCompatibilityKey: ctx.observability?.compatibilityKey });
             return;
           }
@@ -5982,7 +6027,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         // publishes the run parent into the runtime-parent store while the restore
         // runs, so the host mints a `traceparent` for the provider spans, and the
         // per-task restore spans parent to `sandbox.syncBack`.
-        syncBack: () => timedPhase("sync_back", async () => {
+        syncBack: (slots, decision) => timedPhase("sync_back", async () => {
           // A transport error or terminal narrative cannot authorize collecting
           // mutable provider files. Require the owned close or local OS handle.
           const stopped = runtimeStopConfirmed || (!prepared.processSessionBridge && capturedProcessExited(processIdentitySink?.localProcess));
@@ -6002,6 +6047,14 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
                 };
               }
             }));
+          }
+          if (slots.has("staged_runtime") && decision.kind === "save" &&
+              decision.savedId === "staged_runtime" && deadline.expired()) {
+            // A close or restore may itself cross the run deadline. Revoke the
+            // staged-cache transfer before reporting settlement, but only after
+            // restore has returned and the staged runtime is no longer in use.
+            await discardStagedRuntime({ handles: stagedRuntimes, prepared });
+            return { kind: "discard", reason: "shared execution deadline expired during settlement" };
           }
         }),
         // The staging lease releases as the run's final act, AFTER the coordinator
@@ -6038,7 +6091,19 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
               : reason.completion.kind === "finalized"
                 ? null
                 : reason.completion.cause;
-          const report = await settleAcpRun(runResourceLedger, cause, settlementSteps);
+          let report = await settleAcpRun(runResourceLedger, cause, settlementSteps);
+          if (deadline.expired() && report.records.some((record) =>
+            record.id === "staged_runtime" && record.disposition === "transferred")) {
+            // The deadline can expire in the final settlement telemetry after
+            // restore returns. Revoke the cache entry only after every owner
+            // callback has settled, and correct the final disposition report.
+            await discardStagedRuntime({ handles: stagedRuntimes, prepared });
+            report = {
+              records: report.records.map((record) => record.id === "staged_runtime"
+                ? { id: record.id, disposition: "finalized" }
+                : record),
+            };
+          }
           recordDispositionReport(report);
           if (childStderrState) flushChildStderr(childStderrState);
         },
@@ -6103,6 +6168,23 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
           sessionReset: { code: "acpx_session_identity_changed", reason: "The agent configuration or execution identity changed." },
         } };
       }
+      if (deadline.expired() && !result.timedOut) {
+        // The shared budget also covers settlement. A clean turn whose close
+        // or restore crossed the deadline is reported as timed out; settlement
+        // above still waits for ownership callbacks before releasing the lease.
+        return {
+          ...result,
+          exitCode: result.exitCode ?? 1,
+          signal: result.signal ?? "SIGTERM",
+          timedOut: true,
+          errorCode: result.errorCode ?? "adapter_execution_timeout",
+          errorMessage: result.errorMessage ?? formatAdapterExecutionTimeoutErrorMessage(deadlineResolution),
+          resultJson: {
+            ...(result.resultJson ?? {}),
+            adapterExecutionDeadline: { expired: true },
+          },
+        };
+      }
       return result;
     } finally {
       // Record the in-memory evidence synchronously, but never let diagnostic
@@ -6113,6 +6195,8 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         reason: providerLaunchCount !== null && providerLaunchCount > 0 ? providerProcessReason : reusedProviderProcess ? "verified_reuse" : "evidence_missing",
       }, providerLaunchCount);
       clearTimeout(stopTimer);
+      clearTimeout(deadlineTimer);
+      parentSignal?.removeEventListener("abort", abortForParent);
       removeStopListener?.();
       removeLossListener?.();
       clearTimeout(lossDeadlineTimer);

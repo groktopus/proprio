@@ -9057,6 +9057,32 @@ describe("ACPX startup handshake guard and late-completion fence", () => {
     }
   });
 
+  it("uses the run's remaining budget for a pending handshake", async () => {
+    const root = await makeTempRoot();
+    const ensureSession = trackEnsureSessionCall(() => new Promise<never>(() => {}));
+    const execute = createAcpxEngineExecutor({
+      createRuntime: () => ({ ensureSession: ensureSession.call, close: async () => {} }) as never,
+    });
+    try {
+      vi.useFakeTimers();
+      const resultPromise = execute({
+        runId: "run-shared-handshake-deadline",
+        agent: { id: "agent-1", companyId: "company-1" },
+        runtime: {},
+        config: { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir: path.join(root, "state"), timeoutSec: 0.02 },
+        context: {},
+        onLog: async () => {},
+        onMeta: async () => {},
+      } as never);
+      await advanceHandshakeGuardAfterStart(ensureSession.started, 100);
+      const result = await resultPromise;
+      expect(result.timedOut).toBe(true);
+      expect(result.errorCode).toBe("acpx_handshake_timeout");
+    } finally {
+      vi.useRealTimers();
+    }
+  }, 10_000);
+
   it("never promotes a late ensureSession resolution into the live handle after a guard rejection", async () => {
     const root = await makeTempRoot();
     let resolveEnsure!: (handle: unknown) => void;
