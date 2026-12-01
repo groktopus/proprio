@@ -42,7 +42,12 @@ export type CommandRunner = (
   file: string,
   args: string[],
   options?: Parameters<typeof execFileAsync>[2],
+  diagnosticOptions?: CommandDiagnosticOptions,
 ) => Promise<{ stdout: string; stderr: string }>;
+export type CommandDiagnosticOptions = {
+  knownSecrets?: readonly string[];
+  credentialSourceKnown?: boolean;
+};
 
 type ReleasePackageEntry = { dir: string; name: string };
 
@@ -58,6 +63,7 @@ export async function runCommandWithDiagnostics(
   file: string,
   args: string[],
   options?: Parameters<typeof execFileAsync>[2],
+  diagnosticOptions?: CommandDiagnosticOptions,
 ): Promise<{ stdout: string; stderr: string }> {
   try {
     return await execFileAsync(file, args, { ...options, encoding: "utf8" });
@@ -66,35 +72,124 @@ export async function runCommandWithDiagnostics(
     const child = error as NodeJS.ErrnoException & { stdout?: unknown; stderr?: unknown; killed?: unknown };
     if (!("code" in child || "signal" in child || "stdout" in child || "stderr" in child || "killed" in child)) throw error;
 
-    const knownSecrets: string[] = [];
-    const redact = (value: unknown): string => knownSecrets.reduce((text, secret) => text.split(secret).join("[REDACTED]"), String(value ?? "")
+    const maxKnownSecrets = 64;
+    const maxKnownSecretLength = 4_096;
+    const knownSecrets = new Set<string>();
+    let secretOverflow = false;
+    let unknownCredentialSource = false;
+    for (const secret of diagnosticOptions?.knownSecrets ?? []) {
+      if (!secret) continue;
+      if (secret.length > maxKnownSecretLength || (knownSecrets.size >= maxKnownSecrets && !knownSecrets.has(secret))) {
+        secretOverflow = true;
+        continue;
+      }
+      knownSecrets.add(secret);
+    }
+    const addKnownSecret = (secret: string): void => {
+      if (!secret) return;
+      if (secret.length > maxKnownSecretLength || (knownSecrets.size >= maxKnownSecrets && !knownSecrets.has(secret))) {
+        secretOverflow = true;
+        unknownCredentialSource = true;
+        return;
+      }
+      knownSecrets.add(secret);
+    };
+    const sensitiveFlag = /^--?(?:api[-_]?key|access[-_]?token|refresh[-_]?token|auth(?:orization)?|password|passwd|secret|credential|cookie|private[-_]?key|client[-_]?secret|token|user|u)$/i;
+    const assignedSecretFlag = /^(--?(?:api[-_]?key|access[-_]?token|refresh[-_]?token|auth(?:orization)?|password|passwd|secret|credential|cookie|private[-_]?key|client[-_]?secret|token|user))=(.*)$/i;
+    let collectNextArg = false;
+    for (const arg of args) {
+      if (collectNextArg) {
+        addKnownSecret(arg);
+        collectNextArg = false;
+        continue;
+      }
+      const assigned = assignedSecretFlag.exec(arg);
+      if (assigned) addKnownSecret(assigned[2]);
+      else if (sensitiveFlag.test(arg)) collectNextArg = true;
+      if (/^--?(?:config)$/i.test(arg) && !(diagnosticOptions?.credentialSourceKnown && diagnosticOptions.knownSecrets?.length)) {
+        unknownCredentialSource = true;
+      }
+      if (/^(?:--?(?:header|proxy-header)|-H)$/i.test(arg)) collectNextArg = true;
+    }
+    if (collectNextArg) unknownCredentialSource = true;
+    if (secretOverflow) unknownCredentialSource = true;
+
+    const redactAssignments = (value: string): string => {
+      let result = "";
+      let index = 0;
+      let copiedThrough = 0;
+      while (index < value.length) {
+        const start = index;
+        const quote = value[index] === "'" || value[index] === '"' ? value[index] : "";
+        const keyStart = start + (quote ? 1 : 0);
+        let keyEnd = keyStart;
+        while (keyEnd < value.length && /[A-Za-z0-9_.-]/.test(value[keyEnd] ?? "") && keyEnd - keyStart < 128) keyEnd += 1;
+        if (keyEnd === keyStart || keyEnd - keyStart === 128 && /[A-Za-z0-9_.-]/.test(value[keyEnd] ?? "")) {
+          index += 1;
+          continue;
+        }
+        const key = value.slice(keyStart, keyEnd);
+        if (quote && value[keyEnd] !== quote) {
+          index += 1;
+          continue;
+        }
+        let separatorEnd = keyEnd + (quote ? 1 : 0);
+        while (separatorEnd < value.length && /\s/.test(value[separatorEnd] ?? "")) separatorEnd += 1;
+        if (!/(?:api[_-]?key|private[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|authorization|password|passwd|secret|credential|cookie|token)/i.test(key)
+          || (value[separatorEnd] !== "=" && value[separatorEnd] !== ":")) {
+          index = Math.max(start + 1, separatorEnd);
+          continue;
+        }
+        let valueStart = separatorEnd + 1;
+        while (valueStart < value.length && /\s/.test(value[valueStart] ?? "")) valueStart += 1;
+        const valueQuote = value[valueStart] === "'" || value[valueStart] === '"' ? value[valueStart] : "";
+        let valueEnd = valueStart;
+        if (valueQuote) {
+          valueEnd += 1;
+          while (valueEnd < value.length && value[valueEnd] !== valueQuote) valueEnd += 1;
+          if (valueEnd < value.length) valueEnd += 1;
+        } else {
+          while (valueEnd < value.length && !/[\s,;]/.test(value[valueEnd] ?? "")) valueEnd += 1;
+        }
+        if (valueEnd === valueStart) {
+          index = valueStart + 1;
+          continue;
+        }
+        result += value.slice(copiedThrough, valueStart) + "[REDACTED]";
+        index = valueEnd;
+        copiedThrough = valueEnd;
+      }
+      return result + value.slice(copiedThrough);
+    };
+    const redact = (input: unknown): string => {
+      let text = String(input ?? "")
       .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
       .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, "$1[REDACTED]")
       .replace(/(^|\r?\n)([^\r\n]*?\b(?:proxy-authorization|authorization)\s*:\s*)[^\r\n]*/gi, "$1$2[REDACTED]")
-      .replace(/(["']?[A-Za-z0-9_.-]*(?:api[_-]?key|private[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|authorization|password|passwd|secret|credential|cookie|token)["']?\s*[=:]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi, "$1[REDACTED]")
       .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,}|glpat-[A-Za-z0-9_-]{12,}|xox[baprs]-[A-Za-z0-9-]{12,}|AIza[A-Za-z0-9_-]{35}|AKIA[A-Z0-9]{16})\b/g, "[REDACTED]")
       .replace(/\b(https?:\/\/)[^\s/@:]+:[^\s/@]+@/gi, "$1[REDACTED]@")
-      .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ""));
-    const tail = (value: unknown): string => {
-      const sanitized = redact(value);
-      return sanitized.length > MAX_COMMAND_DIAGNOSTIC_TAIL_LENGTH
-        ? `[truncated to last ${MAX_COMMAND_DIAGNOSTIC_TAIL_LENGTH} characters]\n${sanitized.slice(-MAX_COMMAND_DIAGNOSTIC_TAIL_LENGTH)}`
-        : sanitized;
+      .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "");
+      text = redactAssignments(text);
+      for (const secret of knownSecrets) text = text.split(secret).join("[REDACTED]");
+      return text;
     };
-    const sensitiveFlag = /^--?(?:api[-_]?key|access[-_]?token|refresh[-_]?token|auth(?:orization)?|password|passwd|secret|credential|cookie|private[-_]?key|client[-_]?secret|token|user|u)$/i;
+    const tail = (value: unknown): string => {
+      const raw = String(value ?? "");
+      const truncated = raw.length > MAX_COMMAND_DIAGNOSTIC_TAIL_LENGTH;
+      const bounded = truncated ? raw.slice(-MAX_COMMAND_DIAGNOSTIC_TAIL_LENGTH) : raw;
+      return `${truncated ? `[truncated to last ${MAX_COMMAND_DIAGNOSTIC_TAIL_LENGTH} characters]\n` : ""}${redact(bounded)}`;
+    };
     const displayArgs: string[] = [];
-    let credentialBearingCommand = false;
+    let credentialBearingCommand = knownSecrets.size > 0 || diagnosticOptions?.credentialSourceKnown === true;
     let redactNextArg = false;
     for (const arg of args) {
       if (redactNextArg) {
-        if (arg) knownSecrets.push(arg);
         displayArgs.push("[REDACTED]");
         redactNextArg = false;
         continue;
       }
-      const assignedSecret = /^(--?(?:api[-_]?key|access[-_]?token|refresh[-_]?token|auth(?:orization)?|password|passwd|secret|credential|cookie|private[-_]?key|client[-_]?secret|token|user))=(.*)$/i.exec(arg);
+      const assignedSecret = assignedSecretFlag.exec(arg);
       if (assignedSecret) {
-        if (assignedSecret[2]) knownSecrets.push(assignedSecret[2]);
         displayArgs.push(`${assignedSecret[1]}=[REDACTED]`);
         credentialBearingCommand = true;
         continue;
@@ -119,10 +214,12 @@ export async function runCommandWithDiagnostics(
     const display = (value: unknown): string => value === undefined || value === null || value === ""
       ? "unavailable"
       : redact(value).replace(/[\r\n\u0000-\u001f\u007f]/g, " ").slice(0, 120);
-    const stdoutTail = credentialBearingCommand
+    const stdoutTail = credentialBearingCommand || unknownCredentialSource
       ? "[omitted for credential-bearing command]"
       : tail(child.stdout);
-    const stderrTail = tail(child.stderr);
+    const stderrTail = unknownCredentialSource
+      ? "[omitted for opaque credential source]"
+      : tail(child.stderr);
     const diagnostic = [
       `Command failed: ${command}`,
       `Child process: code=${display(child.code)} signal=${display(child.signal)} killed=${display(child.killed)}`,
@@ -259,7 +356,10 @@ async function runGitHubCurl(
   const configFile = path.join(configDir, "headers");
   try {
     fs.writeFileSync(configFile, `header = "Authorization: Bearer ${token}"\n`, { mode: 0o600 });
-    return await runCommand("curl", ["--config", configFile, ...args], options);
+    return await runCommand("curl", ["--config", configFile, ...args], options, {
+      knownSecrets: [token],
+      credentialSourceKnown: true,
+    });
   } finally {
     fs.rmSync(configDir, { recursive: true, force: true });
   }

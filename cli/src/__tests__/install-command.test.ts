@@ -141,7 +141,7 @@ describe("managed install commands", () => {
     const token = "diagnostic-github-token-secret";
     vi.stubEnv("GH_TOKEN", token);
     let configFile = "";
-    const runCommand = vi.fn<CommandRunner>(async (file, args, options) => {
+    const runCommand = vi.fn<CommandRunner>(async (file, args, options, diagnosticOptions) => {
       expect(file).toBe("curl");
       const configIndex = args.indexOf("--config");
       expect(configIndex).toBeGreaterThanOrEqual(0);
@@ -150,19 +150,21 @@ describe("managed install commands", () => {
       expect(config).toContain(`Authorization: Bearer ${token}`);
       return runCommandWithDiagnostics(process.execPath, [
         "-e",
-        "const fs = require('node:fs'); fs.writeSync(2, fs.readFileSync(process.argv[1], 'utf8')); process.exit(23)",
+        "const fs = require('node:fs'); fs.writeSync(2, process.env.GH_TOKEN); fs.writeSync(2, fs.readFileSync(process.argv[1], 'utf8')); process.exit(23)",
         configFile,
-      ], options);
+      ], options, diagnosticOptions);
     });
 
     const error = await resolveGitHubRef("groktopus/proprio", "main", runCommand).then(
       () => { throw new Error("expected GitHub request to fail"); },
-      (caught: unknown) => caught as Error,
+      (caught: unknown) => caught as Error & { stderr?: string },
     );
 
-    expect(error.message).toContain("Authorization: [REDACTED]");
+    expect(error.message).toContain("[REDACTED]");
     expect(error.message).not.toContain(token);
     expect(error.message).toContain("code=23");
+    expect(error.stderr).not.toContain(token);
+    expect(error.stderr).toContain("[REDACTED]");
     expect(JSON.stringify(error)).not.toContain(token);
     expect(inspect(error)).not.toContain(token);
     expect(fs.existsSync(configFile)).toBe(false);
@@ -476,7 +478,20 @@ describe("managed install commands", () => {
     expect(signaled.cause).toBeUndefined();
   });
 
-  it("redacts separate secret flags and omits stdout for credential-bearing commands", async () => {
+  it("bounds credential assignment parsing for large delimiter-free output", async () => {
+    const error = await runCommandWithDiagnostics(process.execPath, [
+      "-e",
+      "const fs = require('node:fs'); fs.writeSync(1, 'x'.repeat(2_000_000)); process.exit(19)",
+    ]).then(
+      () => { throw new Error("expected large-output command to fail"); },
+      (caught: unknown) => caught as Error,
+    );
+
+    expect(error.message).toContain("[truncated to last 4000 characters]");
+    expect(error.message.length).toBeLessThan(9_000);
+  });
+
+  it("redacts secret flag values before and after their flag and omits credential-bearing stdout", async () => {
     const flagSecret = "opaque-option-secret";
     const bareSecret = "opaque-bare-secret-value";
     vi.stubEnv("BARE_OUTPUT_SECRET", bareSecret);
@@ -485,8 +500,7 @@ describe("managed install commands", () => {
       "-e",
       "const fs = require('node:fs'); fs.writeSync(1, process.env.BARE_OUTPUT_SECRET); fs.writeSync(2, process.env.FLAG_OUTPUT_SECRET); process.exit(17)",
       "--",
-      "--config",
-      "/tmp/credential-config",
+      flagSecret,
       "--token",
       flagSecret,
     ]).then(
@@ -495,6 +509,7 @@ describe("managed install commands", () => {
     );
 
     expect(error.message).toContain("--token [REDACTED]");
+    expect(error.message).toContain("-- [REDACTED] --token [REDACTED]");
     expect(error.message).toContain("stdout tail:\n[omitted for credential-bearing command]");
     expect(error.message).not.toContain(flagSecret);
     expect(error.message).not.toContain(bareSecret);
@@ -504,6 +519,28 @@ describe("managed install commands", () => {
     expect(JSON.stringify(error)).not.toContain(flagSecret);
     expect(inspect(error)).not.toContain(bareSecret);
     expect(inspect(error)).not.toContain(flagSecret);
+  });
+
+  it("omits both output streams when a credential config is opaque to the runner", async () => {
+    const bareSecret = "opaque-config-secret-value";
+    vi.stubEnv("OPAQUE_CONFIG_SECRET", bareSecret);
+    const error = await runCommandWithDiagnostics(process.execPath, [
+      "-e",
+      "const fs = require('node:fs'); fs.writeSync(1, process.env.OPAQUE_CONFIG_SECRET); fs.writeSync(2, process.env.OPAQUE_CONFIG_SECRET); process.exit(18)",
+      "--",
+      "--config",
+      "/tmp/opaque-credential-config",
+    ]).then(
+      () => { throw new Error("expected opaque credential command to fail"); },
+      (caught: unknown) => caught as Error & { stdout?: string; stderr?: string },
+    );
+
+    expect(error.message).toContain("stdout tail:\n[omitted for credential-bearing command]");
+    expect(error.message).toContain("stderr tail:\n[omitted for opaque credential source]");
+    expect(error.message).not.toContain(bareSecret);
+    expect(error.stdout).toBe("[omitted for credential-bearing command]");
+    expect(error.stderr).toBe("[omitted for opaque credential source]");
+    expect(inspect(error)).not.toContain(bareSecret);
   });
 
   it("installs through the shim, reports provenance, and uninstalls without deleting user data", async () => {
