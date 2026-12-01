@@ -340,35 +340,38 @@ describe("probeClaudeAcpSandboxLogin", () => {
 });
 
 describe("Claude ACP setup executable boundary", () => {
-  it("does not run a caller-selected Claude executable with a selected API key", async () => {
-    const executeAcpProbe = vi.fn(async () => ({
-      exitCode: 0,
-      signal: null,
-      timedOut: false,
-      summary: "hello",
-    }));
-    const selectedKey = "selected-api-key-must-not-reach-untrusted-executable";
-    const result = await runClaudeAcpEnvironmentTest({
-      companyId: "company-1",
-      adapterType: "claude_local",
-      config: {
-        engine: "acp",
-        model: "claude-sonnet-4-5",
-        managedAiConnection: { provider: "anthropic", method: "api_key" },
-        env: { ANTHROPIC_API_KEY: selectedKey, CLAUDE_CODE_EXECUTABLE: process.execPath },
-      },
-      executionTarget: null,
-      environmentName: null,
-    }, { executeAcpProbe });
+  it.each(["CLAUDE_CODE_EXECUTABLE", "Claude_Code_Executable", "claude_code_executable"])(
+    "does not run caller-selected executable key %s with a selected API key",
+    async (executableKey) => {
+      const executeAcpProbe = vi.fn(async () => ({
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        summary: "hello",
+      }));
+      const selectedKey = "selected-api-key-must-not-reach-untrusted-executable";
+      const result = await runClaudeAcpEnvironmentTest({
+        companyId: "company-1",
+        adapterType: "claude_local",
+        config: {
+          engine: "acp",
+          model: "claude-sonnet-4-5",
+          managedAiConnection: { provider: "anthropic", method: "api_key" },
+          env: { ANTHROPIC_API_KEY: selectedKey, [executableKey]: process.execPath },
+        },
+        executionTarget: null,
+        environmentName: null,
+      }, { executeAcpProbe });
 
-    expect(result.checks).toContainEqual(expect.objectContaining({
-      code: "claude_acp_login_probe_unavailable",
-      level: "warn",
-      message: "The configured CLAUDE_CODE_EXECUTABLE cannot be authorized by a setup test.",
-    }));
-    expect(executeAcpProbe).not.toHaveBeenCalled();
-    expect(JSON.stringify(result.checks)).not.toContain(selectedKey);
-  });
+      expect(result.checks).toContainEqual(expect.objectContaining({
+        code: "claude_acp_login_probe_unavailable",
+        level: "warn",
+        message: "The configured CLAUDE_CODE_EXECUTABLE cannot be authorized by a setup test.",
+      }));
+      expect(executeAcpProbe).not.toHaveBeenCalled();
+      expect(JSON.stringify(result.checks)).not.toContain(selectedKey);
+    },
+  );
 });
 
 describe("Claude ACP hello probe on local and SSH targets", () => {

@@ -963,6 +963,10 @@ export async function testClaudeAcpEnvironment(
     });
   }
 
+  const hasCallerSelectedClaudeExecutable = Object.entries(envConfig).some(([key, value]) =>
+    key.toUpperCase() === "CLAUDE_CODE_EXECUTABLE" && typeof value === "string" && isNonEmpty(value),
+  );
+
   // The ACP executor owns bridge startup, managed config, and the actual
   // provider turn. A saved key reaches that selected inference process only;
   // no CLI detection, install, or config preparation receives it.
@@ -986,7 +990,7 @@ export async function testClaudeAcpEnvironment(
     if (isNonEmpty(hostConfigDir) && !isNonEmpty(probeEnv.CLAUDE_CONFIG_DIR)) {
       probeEnv.CLAUDE_CONFIG_DIR = hostConfigDir.trim();
     }
-    if (isNonEmpty(envConfig.CLAUDE_CODE_EXECUTABLE)) {
+    if (hasCallerSelectedClaudeExecutable) {
       // The configured Claude executable is caller-controlled and setup tests
       // may be authorized by an agents:create key. Do not send selected provider
       // credentials to an executable that this request selected.
