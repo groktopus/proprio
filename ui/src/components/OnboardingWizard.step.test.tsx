@@ -597,6 +597,12 @@ describe("OnboardingWizard — which step it lands on", () => {
       await pickModelSource();
       await press(stepCta());
 
+      expect(mockAgentsApi.testEnvironment).toHaveBeenCalledTimes(1);
+      const probe = await mockAgentsApi.testEnvironment.mock.results[0]?.value;
+      expect(probe.checks).toContainEqual(expect.objectContaining({
+        code: "claude_hello_probe_passed",
+        level: "info",
+      }));
       expect(mockAgentsApi.hire).toHaveBeenCalled();
       const [, payload] = mockAgentsApi.hire.mock.calls.at(-1)!;
       expect(payload.role).toBe("general");
