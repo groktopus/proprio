@@ -491,6 +491,53 @@ describe("managed install commands", () => {
     expect(error.message.length).toBeLessThan(9_000);
   });
 
+  it("redacts known secrets before taking a bounded output tail", async () => {
+    const secret = "cross-cutoff-secret-token";
+    const error = await runCommandWithDiagnostics(process.execPath, [
+      "-e",
+      `const fs = require('node:fs'); fs.writeSync(2, 'x'.repeat(10) + ${JSON.stringify(secret)} + 'y'.repeat(4000)); process.exit(21)`,
+    ], undefined, { knownSecrets: [secret] }).then(
+      () => { throw new Error("expected command to fail"); },
+      (caught: unknown) => caught as Error & { stderr?: string },
+    );
+
+    expect(error.message).not.toContain(secret);
+    expect(error.stderr).not.toContain(secret);
+  });
+
+  it("redacts complete Cookie and Set-Cookie header values", async () => {
+    const cookieValues = ["session=alpha", "theme=dark", "csrf=omega", "sid=delta"];
+    const error = await runCommandWithDiagnostics(process.execPath, [
+      "-e",
+      `const fs = require('node:fs'); fs.writeSync(2, 'Cookie: ${cookieValues[0]}; ${cookieValues[1]}\\nSet-Cookie: ${cookieValues[2]}; ${cookieValues[3]}\\n'); process.exit(22)`,
+    ]).then(
+      () => { throw new Error("expected command to fail"); },
+      (caught: unknown) => caught as Error & { stderr?: string },
+    );
+
+    for (const cookie of cookieValues) {
+      expect(error.message).not.toContain(cookie);
+      expect(error.stderr).not.toContain(cookie);
+    }
+    expect(error.stderr).toContain("Cookie: [REDACTED]");
+    expect(error.stderr).toContain("Set-Cookie: [REDACTED]");
+  });
+
+  it("caps redaction expansion in the final diagnostic and attached streams", async () => {
+    const error = await runCommandWithDiagnostics(
+      process.execPath,
+      ["-e", "const fs = require('node:fs'); fs.writeSync(2, 'x'.repeat(6000)); process.exit(24)", "--token", "x"],
+      undefined,
+      { knownSecrets: ["x"] },
+    ).then(
+      () => { throw new Error("expected command to fail"); },
+      (caught: unknown) => caught as Error & { stdout?: string; stderr?: string },
+    );
+
+    expect(error.message.length).toBeLessThanOrEqual(10_000);
+    expect(error.stderr?.length).toBeLessThanOrEqual(4_080);
+  });
+
   it("redacts secret flag values before and after their flag and omits credential-bearing stdout", async () => {
     const flagSecret = "opaque-option-secret";
     const bareSecret = "opaque-bare-secret-value";
@@ -566,6 +613,29 @@ describe("managed install commands", () => {
     expect(error.stderr).toBe("[omitted for opaque credential source]");
     expect(inspect(error)).not.toContain(bareSecret);
   });
+
+  it.each(["--config=/tmp/opaque-credential-config", "-K", "-K/tmp/opaque-credential-config"])(
+    "omits output streams for opaque curl config argument %s",
+    async (configArg) => {
+      const bareSecret = "opaque-curl-config-secret";
+      vi.stubEnv("OPAQUE_CURL_CONFIG_SECRET", bareSecret);
+      const args = [
+        "-e",
+        "const fs = require('node:fs'); fs.writeSync(1, process.env.OPAQUE_CURL_CONFIG_SECRET); fs.writeSync(2, process.env.OPAQUE_CURL_CONFIG_SECRET); process.exit(25)",
+        "--",
+        configArg,
+      ];
+      if (configArg === "-K") args.push("/tmp/opaque-credential-config");
+      const error = await runCommandWithDiagnostics(process.execPath, args).then(
+        () => { throw new Error("expected opaque curl config command to fail"); },
+        (caught: unknown) => caught as Error & { stdout?: string; stderr?: string },
+      );
+
+      expect(error.stdout).toBe("[omitted for credential-bearing command]");
+      expect(error.stderr).toBe("[omitted for opaque credential source]");
+      expect(error.message).not.toContain(bareSecret);
+    },
+  );
 
   it("installs through the shim, reports provenance, and uninstalls without deleting user data", async () => {
     stageFakeCorepack();

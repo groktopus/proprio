@@ -27,6 +27,7 @@ import {
 const execFileAsync = promisify(execFile);
 const MAX_COMMAND_DIAGNOSTIC_TAIL_LENGTH = 4_000;
 const MAX_COMMAND_CONTEXT_LENGTH = 500;
+const MAX_COMMAND_DIAGNOSTIC_LENGTH = 10_000;
 export const PUBLIC_NPM_REGISTRY = "https://registry.npmjs.org";
 const DEFAULT_GITHUB_REPO = "groktopus/proprio";
 const RELEASE_RUNTIME_SKILLS_PACKAGES = new Set([
@@ -106,7 +107,8 @@ export async function runCommandWithDiagnostics(
       const assigned = assignedSecretFlag.exec(arg);
       if (assigned) addKnownSecret(assigned[2]);
       else if (sensitiveFlag.test(arg)) collectNextArg = true;
-      if (/^--?(?:config)$/i.test(arg) && !(diagnosticOptions?.credentialSourceKnown && diagnosticOptions.knownSecrets?.length)) {
+      const opaqueConfigArg = /^(?:--config(?:=.*)?|-K(?:.*)?)$/i.test(arg);
+      if (opaqueConfigArg && !(diagnosticOptions?.credentialSourceKnown && diagnosticOptions.knownSecrets?.length)) {
         unknownCredentialSource = true;
       }
       if (/^(?:--?(?:header|proxy-header)|-H)$/i.test(arg)) collectNextArg = true;
@@ -165,7 +167,7 @@ export async function runCommandWithDiagnostics(
       let text = String(input ?? "")
       .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
       .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, "$1[REDACTED]")
-      .replace(/(^|\r?\n)([^\r\n]*?\b(?:proxy-authorization|authorization)\s*:\s*)[^\r\n]*/gi, "$1$2[REDACTED]")
+      .replace(/(^|\r?\n)([^\r\n]*?\b(?:proxy-authorization|authorization|set-cookie|cookie)\s*:\s*)[^\r\n]*/gi, "$1$2[REDACTED]")
       .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,}|glpat-[A-Za-z0-9_-]{12,}|xox[baprs]-[A-Za-z0-9-]{12,}|AIza[A-Za-z0-9_-]{35}|AKIA[A-Z0-9]{16})\b/g, "[REDACTED]")
       .replace(/\b(https?:\/\/)[^\s/@:]+:[^\s/@]+@/gi, "$1[REDACTED]@")
       .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "");
@@ -176,9 +178,13 @@ export async function runCommandWithDiagnostics(
     const tail = (value: unknown): string => {
       const raw = String(value ?? "");
       const truncated = raw.length > MAX_COMMAND_DIAGNOSTIC_TAIL_LENGTH;
-      const bounded = truncated ? raw.slice(-MAX_COMMAND_DIAGNOSTIC_TAIL_LENGTH) : raw;
-      return `${truncated ? `[truncated to last ${MAX_COMMAND_DIAGNOSTIC_TAIL_LENGTH} characters]\n` : ""}${redact(bounded)}`;
+      const safe = redact(raw);
+      const bounded = truncated ? safe.slice(-MAX_COMMAND_DIAGNOSTIC_TAIL_LENGTH) : safe;
+      return `${truncated ? `[truncated to last ${MAX_COMMAND_DIAGNOSTIC_TAIL_LENGTH} characters]\n` : ""}${bounded}`;
     };
+    const capDiagnosticText = (value: string, limit: number): string => value.length <= limit
+      ? value
+      : `${value.slice(0, limit - 24)}\n[diagnostic truncated]`;
     const displayArgs: string[] = [];
     let credentialBearingCommand = knownSecrets.size > 0 || diagnosticOptions?.credentialSourceKnown === true;
     let redactNextArg = false;
@@ -216,18 +222,18 @@ export async function runCommandWithDiagnostics(
     const display = (value: unknown): string => value === undefined || value === null || value === ""
       ? "unavailable"
       : redact(value).replace(/[\r\n\u0000-\u001f\u007f]/g, " ").slice(0, 120);
-    const stdoutTail = credentialBearingCommand || unknownCredentialSource
+    const stdoutTail = capDiagnosticText(credentialBearingCommand || unknownCredentialSource
       ? "[omitted for credential-bearing command]"
-      : tail(child.stdout);
-    const stderrTail = unknownCredentialSource
+      : tail(child.stdout), MAX_COMMAND_DIAGNOSTIC_TAIL_LENGTH + 80);
+    const stderrTail = capDiagnosticText(unknownCredentialSource
       ? "[omitted for opaque credential source]"
-      : tail(child.stderr);
-    const diagnostic = [
+      : tail(child.stderr), MAX_COMMAND_DIAGNOSTIC_TAIL_LENGTH + 80);
+    const diagnostic = capDiagnosticText([
       `Command failed: ${command}`,
       `Child process: code=${display(child.code)} signal=${display(child.signal)} killed=${display(child.killed)}`,
       `stdout tail:\n${stdoutTail || "(empty)"}`,
       `stderr tail:\n${stderrTail || "(empty)"}`,
-    ].join("\n");
+    ].join("\n"), MAX_COMMAND_DIAGNOSTIC_LENGTH);
     const diagnosticError = new Error(diagnostic) as Error & {
       code?: number | string;
       signal?: string | null;
