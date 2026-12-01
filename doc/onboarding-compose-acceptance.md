@@ -24,6 +24,15 @@ its optional `SMOKE_DATABASE_URL` into the container as `DATABASE_URL`; the
 service uses a throwaway password and is removed with the runner. Do not pass
 production database URLs to this check. The smoke script generates a fresh
 auth secret for each container run; it does not need a production auth secret.
+A fresh test-only CA and localhost server certificate provide HTTPS through a
+loopback reverse proxy to the HTTP app port. The runner trusts the test CA for
+curl, Node, and Chromium; the app image receives neither certificate key. This
+lets the fixture keep `public` exposure and the product's HTTPS requirement.
+The check does not disable certificate verification or relax public-mode
+security rules. A local run must provide an HTTPS reverse proxy with a
+certificate trusted by curl, Node, and Chromium, then set
+`PROPRIO_PUBLIC_URL` to that HTTPS origin; the default HTTP URL is unsuitable
+for public exposure.
 A local authenticated/public run also needs a disposable PostgreSQL instance
 published on the Docker host at port 5432. Set `SMOKE_DATABASE_URL` to its
 `host.docker.internal` URL before running the smoke script. Omit this setting
@@ -42,6 +51,7 @@ export DATA_DIR="$(mktemp -d)"
 export SMOKE_METADATA_FILE="$(mktemp)"
 export SMOKE_LOG_FILE="$(mktemp)"
 export SMOKE_DATABASE_URL="postgres://proprio:smoke-only-password@host.docker.internal:5432/proprio"
+export PROPRIO_PUBLIC_URL="https://localhost:3132" # use your locally trusted HTTPS proxy origin
 SMOKE_DETACH=true \
 PROPRIO_DEPLOYMENT_MODE=authenticated \
 PROPRIO_DEPLOYMENT_EXPOSURE=public \
