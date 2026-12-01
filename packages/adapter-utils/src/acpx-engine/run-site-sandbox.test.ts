@@ -124,6 +124,34 @@ function makeReady(stagedRuntime: PreparedAdapterExecutionTargetRuntime): ReadyR
 }
 
 describe("sandbox run site", () => {
+  it("aborts while waiting for a staging lease and releases its waiter slot", async () => {
+    let releaseStage!: () => void;
+    const stageGate = new Promise<void>(resolve => { releaseStage = resolve; });
+    const first = makeSite({ stage: async () => { await stageGate; return makeStagedRuntime("first"); } });
+    const controller = new AbortController();
+    const second = makeSite({ stagingLocks: first.stagingLocks, signal: controller.signal });
+    const firstPlacement = first.site.placeWorkspace(makeContext("same-session"));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const secondPlacement = second.site.placeWorkspace(makeContext("same-session"));
+    const reason = new DOMException("staging cancelled", "AbortError");
+    controller.abort(reason);
+    await expect(secondPlacement).rejects.toBe(reason);
+    // The canceled waiter has no successor yet. A later waiter must still chain
+    // behind the owner, rather than bypassing the active staging lease.
+    const third = makeSite({ stagingLocks: first.stagingLocks });
+    let thirdAcquired = false;
+    const thirdPlacement = third.site.placeWorkspace(makeContext("same-session")).then(result => {
+      thirdAcquired = true;
+      return result;
+    });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(thirdAcquired).toBe(false);
+    releaseStage();
+    await firstPlacement;
+    await first.site.syncBack(makeContext("same-session"));
+    await expect(thirdPlacement).resolves.toEqual({ referencedProjectStagingFailures: [] });
+  });
+
   it("test_sandbox_site_registers_staging_bridges_and_lease_in_ledger", async () => {
     const { site, registered } = makeSite();
     await site.placeWorkspace(makeContext("proprio:c:a:t:fp"));
@@ -143,6 +171,18 @@ describe("sandbox run site", () => {
     expect(scopeOf("staging_lease")).toBe("per_run");
     expect(scopeOf("control_bridge")).toBe("per_run");
     expect(scopeOf("agent_bridge")).toBe("per_run");
+  });
+
+  it("does not start provider transport after staging cancellation", async () => {
+    const controller = new AbortController();
+    const { site, bridgeCalls } = makeSite({ signal: controller.signal });
+    await site.placeWorkspace(makeContext("cancel-after-stage"));
+    const reason = new DOMException("transport cancelled", "AbortError");
+    controller.abort(reason);
+
+    await expect(site.startTransport(makeContext("cancel-after-stage"))).rejects.toBe(reason);
+    expect(bridgeCalls).toEqual([]);
+    site.stagingLeaseRelease?.();
   });
 
   it("test_sandbox_site_place_workspace_carries_referenced_project_failure_reason", async () => {

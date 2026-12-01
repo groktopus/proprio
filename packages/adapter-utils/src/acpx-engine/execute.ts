@@ -1799,6 +1799,7 @@ async function stageAcpRemoteRuntime(input: {
   // The caller passes a runner that parents to the active `stage.sync` step, so
   // the `pack` span nests under `stage.sync`. The default is a no-op.
   runtimeSpan?: RuntimeSpanRunner;
+  signal?: AbortSignal;
 }): Promise<PreparedAdapterExecutionTargetRuntime> {
   await input.onLog(
     "stdout",
@@ -1821,6 +1822,7 @@ async function stageAcpRemoteRuntime(input: {
     onProgress: (line) => input.onLog("stdout", line),
     onRuntimeProgress: input.onRuntimeProgress,
     runtimeSpan: input.runtimeSpan,
+    signal: input.signal,
   });
 }
 
@@ -2481,6 +2483,7 @@ async function buildRuntime(input: {
       env,
       managedHomeRunBinding: { env: { ...env }, onLog: input.ctx.onLog },
       isCompatibleResume,
+      signal: input.ctx.signal,
       observabilityCompatibilityKey: input.ctx.observability?.compatibilityKey,
       stage: async (assets) => {
         const staged = await stageAcpRemoteRuntime({
@@ -2497,6 +2500,7 @@ async function buildRuntime(input: {
           onLog: input.ctx.onLog,
           onRuntimeProgress: input.ctx.onRuntimeProgress,
           runtimeSpan: input.stageRuntimeSpan,
+          signal: input.ctx.signal,
         });
         if (remoteTarget.transport === "ssh" && config.managedAiConnection && staged.runtimeRootDir) Object.assign(env, managedRemoteHomeEnvironment(staged.runtimeRootDir));
         return staged;
@@ -2693,6 +2697,10 @@ async function buildRuntime(input: {
   const startTransportStart = nowMs();
   try {
     if (useRemoteProcessSession && sandboxSite) {
+      // Staging and the provider transport are separate phases. Recheck the
+      // run signal at their ownership boundary so SSH cannot launch after the
+      // final transfer loses the cancellation race.
+      input.ctx.signal?.throwIfAborted();
       // The sandbox run site brings up both host-side bridges concurrently, keeps
       // the one proprio-env → process-session-launch dependency at a single
       // sequencing point, settles both starts, and returns the started handles
