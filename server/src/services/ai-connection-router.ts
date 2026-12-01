@@ -19,6 +19,14 @@ const routedRuntimeKeys = new Set(["provider", "acpxAgent", "model", "modelReaso
 export function applyAiConnectionRouterTaskSettings(config: Record<string, unknown>, selection: AiConnectionRouterSelection) {
   return { ...Object.fromEntries(Object.entries(config).filter(([key]) => !routedRuntimeKeys.has(key))), ...selection.runtimeConfig };
 }
+export function resolveAiConnectionRouterTaskKey(input: { onboardingGreeting: boolean; lifecycleOperationId: string | null;
+  contextTaskKey: string | null; taskKey: string | null; runId: string }): string {
+  if (input.onboardingGreeting) {
+    if (!input.lifecycleOperationId) throw Object.assign(new Error("The lifecycle router selection is unavailable"), { code: "ai_connection_router_selection_changed" });
+    return `lifecycle:${input.lifecycleOperationId}`;
+  }
+  return input.contextTaskKey ?? input.taskKey ?? input.runId;
+}
 export class AiConnectionPoolExhausted extends Error {
   readonly code = "ai_connection_pool_exhausted";
   constructor(readonly retryAt: string, readonly poolId: string) { super("All eligible pool accounts are over their usage limit. Waiting for usage to reset."); }

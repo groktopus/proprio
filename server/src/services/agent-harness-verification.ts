@@ -3,7 +3,7 @@ import { readAiConnectionConfigurationFailure } from "./ai-connection-configurat
 import { logger } from "../middleware/logger.js";
 import { createHash, createHmac } from "node:crypto";
 import { and, eq, inArray } from "drizzle-orm";
-import { agents, aiProviderDefaults, companies, companySecrets, connectionGrants, environments as environmentRows, toolConnections, type Db } from "@groktopus/db";
+import { agents, aiConnectionPools, aiConnectionTaskPins, aiProviderDefaults, companies, companySecrets, connectionGrants, environments as environmentRows, toolConnections, type Db } from "@groktopus/db";
 import type { AdapterEnvironmentTestResult } from "@groktopus/adapter-utils";
 import { ADAPTER_AUTH_MISSING_CHECK_CODE, aiRuntimeConnectionBindingSchema } from "@groktopus/shared";
 import { isForbiddenConfigEnvKey, parseObject } from "@groktopus/adapter-utils/server-utils";
@@ -81,23 +81,46 @@ export type HarnessVerificationDependencySnapshot = {
   secrets: Array<{ id: string; updatedAt: Date; latestVersion: number; aiSessionEpoch: number }>;
   defaults: Array<{ provider: string; userId: string; grantId: string | null; updatedAt: Date }>;
   environment: { id: string; driver: string; updatedAt: Date; config: unknown; envVars: unknown } | null;
+  router: { poolId: string; revision: number; updatedAt: Date; config: unknown; selection: unknown; member: unknown; pinnedMember: unknown } | null;
 };
 
 /** Read the persisted inputs used to admit onboarding chat. */
 export async function readHarnessVerificationDependencies(
   db: Db,
-  input: { companyId: string; binding: Record<string, unknown> | null; environmentId: string | null; lockRows?: boolean },
+  input: { companyId: string; binding: Record<string, unknown> | null; environmentId: string | null; lockRows?: boolean;
+    routerSelection?: { poolId: string; memberId: string } | null; agentId?: string; lifecycleTaskKey?: string },
 ): Promise<HarnessVerificationDependencySnapshot> {
+  const routerPoolId = input.binding?.mode === "router" ? String(input.binding.connectionId ?? "") : "";
+  const routerPoolQuery = routerPoolId
+    ? db.select({ id: aiConnectionPools.id, revision: aiConnectionPools.revision, updatedAt: aiConnectionPools.updatedAt,
+      config: aiConnectionPools.config }).from(aiConnectionPools).where(and(
+      eq(aiConnectionPools.companyId, input.companyId), eq(aiConnectionPools.id, routerPoolId),
+    )).limit(1)
+    : null;
+  const poolRows = routerPoolQuery
+    ? input.lockRows ? await routerPoolQuery.for("share") : await routerPoolQuery
+    : [];
+  const poolMemberBindings = poolRows[0]?.config && Array.isArray(poolRows[0].config.members)
+    ? poolRows[0].config.members.flatMap(member => member && typeof member === "object" && "binding" in member
+      && member.binding && typeof member.binding === "object"
+      ? [member.binding as { connectionId?: unknown; grantId?: unknown }] : [])
+    : [];
+  const memberConnectionIds = [...new Set(poolMemberBindings.flatMap(member => typeof member.connectionId === "string" ? [member.connectionId] : []))];
+  const memberGrantIds = [...new Set(poolMemberBindings.flatMap(member => typeof member.grantId === "string" ? [member.grantId] : []))];
   const grantQuery = db.select({ id: connectionGrants.id, updatedAt: connectionGrants.updatedAt, refs: connectionGrants.credentialSecretRefs,
     status: connectionGrants.status, kind: connectionGrants.kind, subjectUserId: connectionGrants.subjectUserId })
-    .from(connectionGrants).where(input.binding?.grantId
+    .from(connectionGrants).where(input.binding?.mode === "router" && memberGrantIds.length
+      ? and(eq(connectionGrants.companyId, input.companyId), inArray(connectionGrants.id, memberGrantIds))
+      : input.binding?.grantId
       ? and(eq(connectionGrants.companyId, input.companyId), eq(connectionGrants.id, String(input.binding.grantId)))
       : eq(connectionGrants.companyId, input.companyId));
   const connectionQuery = db.select({ id: toolConnections.id, updatedAt: toolConnections.updatedAt, refs: toolConnections.credentialSecretRefs,
     config: toolConnections.config, externalCredential: toolConnections.externalCredential, connectionPurpose: toolConnections.connectionPurpose,
     credentialSource: toolConnections.credentialSource, credentialPolicy: toolConnections.credentialPolicy, enabled: toolConnections.enabled,
     status: toolConnections.status, healthStatus: toolConnections.healthStatus })
-    .from(toolConnections).where(input.binding?.connectionId
+    .from(toolConnections).where(input.binding?.mode === "router" && memberConnectionIds.length
+      ? and(eq(toolConnections.companyId, input.companyId), inArray(toolConnections.id, [...memberConnectionIds, routerPoolId]))
+      : input.binding?.connectionId
       ? and(eq(toolConnections.companyId, input.companyId), eq(toolConnections.id, String(input.binding.connectionId)))
       : eq(toolConnections.companyId, input.companyId));
   const defaultQuery = input.binding?.grantId ? null
@@ -109,13 +132,20 @@ export async function readHarnessVerificationDependencies(
       config: environmentRows.config, envVars: environmentRows.envVars })
       .from(environmentRows).where(eq(environmentRows.id, input.environmentId)).limit(1)
     : null;
-  const [grants, connections, defaults, environment] = await Promise.all([
+  const routerPinQuery = routerPoolId && input.agentId && input.lifecycleTaskKey
+    ? db.select({ selection: aiConnectionTaskPins.selection, member: aiConnectionTaskPins.member }).from(aiConnectionTaskPins).where(and(
+      eq(aiConnectionTaskPins.companyId, input.companyId), eq(aiConnectionTaskPins.poolId, routerPoolId),
+      eq(aiConnectionTaskPins.agentId, input.agentId), eq(aiConnectionTaskPins.taskKey, input.lifecycleTaskKey),
+    )).limit(1)
+    : null;
+  const [grants, connections, defaults, environment, pinRows] = await Promise.all([
     input.lockRows ? grantQuery.for("share") : grantQuery,
     input.lockRows ? connectionQuery.for("share") : connectionQuery,
     defaultQuery ? input.lockRows ? defaultQuery.for("share") : defaultQuery
       : Promise.resolve([] as Array<{ provider: string; userId: string; grantId: string | null; updatedAt: Date }>),
     environmentQuery ? (input.lockRows ? environmentQuery.for("share") : environmentQuery).then(rows => rows[0] ?? null)
       : Promise.resolve(null),
+    routerPinQuery ? (input.lockRows ? routerPinQuery.for("share") : routerPinQuery) : Promise.resolve([]),
   ]);
   const secretIds = [...new Set([...grants, ...connections].flatMap(row =>
     (Array.isArray(row.refs) ? row.refs : []).flatMap(ref => ref && typeof ref === "object" && "secretId" in ref
@@ -128,7 +158,17 @@ export async function readHarnessVerificationDependencies(
   const secrets = secretQuery
     ? input.lockRows ? await secretQuery.for("share") : await secretQuery
     : [];
-  return { grants, connections, secrets, defaults, environment: environment ?? null };
+  const pool = poolRows[0];
+  const pin = pinRows[0];
+  const selectedMemberId = input.routerSelection?.memberId
+    ?? (pin?.selection && typeof pin.selection === "object" && "memberId" in pin.selection ? String(pin.selection.memberId) : null);
+  const members = pool?.config && typeof pool.config === "object" && "members" in pool.config && Array.isArray(pool.config.members)
+    ? pool.config.members as Array<{ id?: unknown }> : [];
+  const member = selectedMemberId ? members.find(candidate => candidate.id === selectedMemberId) ?? null : null;
+  const router = pool ? { poolId: pool.id, revision: pool.revision, updatedAt: pool.updatedAt, config: pool.config,
+    selection: pin?.selection ?? input.routerSelection ?? null, member: member ?? (input.routerSelection || pin ? null : undefined),
+    pinnedMember: pin?.member ?? null } : null;
+  return { grants, connections, secrets, defaults, environment: environment ?? null, router };
 }
 
 export function harnessVerificationDependencyRevision(snapshot: HarnessVerificationDependencySnapshot): string {
@@ -138,9 +178,28 @@ export function harnessVerificationDependencyRevision(snapshot: HarnessVerificat
     secrets: [...snapshot.secrets].sort((a, b) => a.id.localeCompare(b.id)),
     defaults: [...snapshot.defaults].sort((a, b) => a.provider.localeCompare(b.provider) || a.userId.localeCompare(b.userId)),
     environment: snapshot.environment,
+    router: snapshot.router,
   }, (_key, value: unknown) => value && typeof value === "object" && !Array.isArray(value) && !(value instanceof Date)
     ? Object.fromEntries(Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b))) : value);
   return createHash("sha256").update(canonical).digest("hex");
+}
+
+/** Router-backed proofs are valid only for the member pinned by lifecycle and still present unchanged in the pool. */
+export function hasCurrentHarnessRouterSelection(snapshot: HarnessVerificationDependencySnapshot): boolean {
+  if (!snapshot.router) return true;
+  const router = snapshot.router as { poolId: string; config: unknown; selection: unknown; member: unknown; pinnedMember: unknown };
+  if (!router.selection || typeof router.selection !== "object" || !("memberId" in router.selection)) return false;
+  const selection = router.selection as { poolId?: unknown; memberId?: unknown; binding?: unknown };
+  const member = router.member as { id?: unknown; binding?: unknown } | null;
+  const pinnedMember = router.pinnedMember as { id?: unknown; binding?: unknown } | null;
+  const config = router.config as { members?: unknown } | null;
+  if (selection.poolId !== router.poolId || !member || !pinnedMember
+    || member.id !== selection.memberId || pinnedMember.id !== selection.memberId
+    || !Array.isArray(config?.members)) return false;
+  const currentMember = config.members.find(value => value && typeof value === "object" && "id" in value && value.id === selection.memberId);
+  return Boolean(currentMember && JSON.stringify(currentMember) === JSON.stringify(member)
+    && JSON.stringify(pinnedMember) === JSON.stringify(member)
+    && JSON.stringify(selection.binding) === JSON.stringify(member.binding));
 }
 
 export type AgentHarnessVerificationHooks = {
@@ -196,10 +255,14 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
     const persistedBinding = agent.runtimeConfig.aiConnection ? aiRuntimeConnectionBindingSchema.parse(agent.runtimeConfig.aiConnection) : undefined;
     let binding = persistedBinding;
     let config = agent.adapterConfig;
+    let routerSelection: { poolId: string; memberId: string } | null = null;
+    const lifecycleTaskKey = agent.lifecycleOperation?.id ? `lifecycle:${agent.lifecycleOperation.id}` : null;
     if (binding?.mode === "router") {
+      if (!lifecycleTaskKey) throw Object.assign(new Error("The lifecycle router selection is unavailable"), { code: "ai_connection_router_selection_changed" });
       const selected = await aiConnectionRouterService(db, manager).resolve({ companyId: agent.companyId,
         poolId: binding.connectionId, agentId: agent.id, userId: responsibleUserId,
-        adapterType: agent.adapterType, taskKey: `lifecycle:${agent.lifecycleOperation!.id}` });
+        adapterType: agent.adapterType, taskKey: lifecycleTaskKey });
+      routerSelection = { poolId: selected.poolId, memberId: selected.memberId };
       binding = selected.binding;
       config = { ...config, ...selected.runtimeConfig };
     }
@@ -269,7 +332,11 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
       companyId: agent.companyId,
       binding: persistedBinding ? persistedBinding as unknown as Record<string, unknown> : null,
       environmentId,
+      routerSelection, agentId: agent.id, lifecycleTaskKey,
     });
+    if (!hasCurrentHarnessRouterSelection(initialDependencies)) {
+      throw Object.assign(new Error("The selected AI connection pool member changed"), { code: "ai_connection_router_selection_changed" });
+    }
     // A configuration that already passed in this runner image is verified:
     // a restart or a return to verifying never boots another test sandbox.
     // A local probe without a managed AI connection can use the host's own
@@ -323,12 +390,15 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
             companyId: agent.companyId,
             binding: persistedBinding ? persistedBinding as unknown as Record<string, unknown> : null,
             environmentId,
+            routerSelection, agentId: agent.id, lifecycleTaskKey,
           });
+          if (!hasCurrentHarnessRouterSelection(dependencies)) return;
           const latestRunnerRevision = dependencies.environment?.driver === "local" ? null
             : dependencies.environment?.updatedAt.toISOString() ?? null;
           const runnerStable = runnerRevision === latestRunnerRevision;
           const environmentStable = !environmentId || (environmentRowRevision !== null
             && dependencies.environment?.updatedAt.toISOString() === environmentRowRevision);
+          const routerStable = JSON.stringify(dependencies.router) === JSON.stringify(initialDependencies.router);
           const currentSelection = selected
             ? await aiConnectionService(tx as unknown as Db).select({
               companyId: agent.companyId, userId: responsibleUserId, agentId: agent.id,
@@ -348,7 +418,7 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
             .sort((a, b) => a.id.localeCompare(b.id));
           const sameEpochs = currentVersions.length === credentialVersions.length && currentVersions.every((row, index) =>
             row.id === credentialVersions[index]!.id && row.aiSessionEpoch === credentialVersions[index]!.aiSessionEpoch);
-          if (!sameEpochs || !sameBindingRevision || !runnerStable || !environmentStable) return;
+          if (!sameEpochs || !sameBindingRevision || !runnerStable || !environmentStable || !routerStable) return;
 
           const dependencyRevision = harnessVerificationDependencyRevision(dependencies);
           const verifiedVersions = currentVersions.map(({ id, latestVersion, aiSessionEpoch }) => ({ id, latestVersion, aiSessionEpoch }));

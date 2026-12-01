@@ -5,7 +5,7 @@ import { conflict } from "../errors.js";
 import { evaluateAgentInvokabilityFromDb } from "./agent-invokability.js";
 import { issueService } from "./issues.js";
 import { logActivity } from "./activity-log.js";
-import { harnessRunnerRevisionHash, harnessVerificationDependencyRevision, hasCurrentHarnessVerificationProof,
+import { harnessRunnerRevisionHash, harnessVerificationDependencyRevision, hasCurrentHarnessRouterSelection, hasCurrentHarnessVerificationProof,
   readHarnessVerificationDependencies } from "./agent-harness-verification.js";
 import { lockAgentOnboardingReadiness } from "../lib/agent-onboarding-readiness-lock.js";
 import type { heartbeatService } from "./heartbeat.js";
@@ -49,7 +49,10 @@ export async function assertOnboardingAgentReady(db: Db, input: { companyId: str
   }
   const dependencies = await readHarnessVerificationDependencies(db, {
     companyId: agent.companyId, binding, environmentId: agent.defaultEnvironmentId, lockRows: true,
+    agentId: agent.id,
+    lifecycleTaskKey: agent.lifecycleOperation?.id ? `lifecycle:${agent.lifecycleOperation.id}` : undefined,
   });
+  if (!hasCurrentHarnessRouterSelection(dependencies)) onboardingReadinessConflict("harness_unverified");
   // Saved harness proofs bind immutable remote runner revisions. Local runner
   // rows have no such identity, so their mutable inputs use the dependency
   // snapshot fingerprint below.
@@ -128,7 +131,7 @@ export async function startOnboardingGreeting(db: Db, issue: Parameters<typeof o
     await lockAgentOnboardingReadiness(lock, issue.conversationAgentId);
     // Re-read the authoritative agent state under the greeting lock immediately
     // before wake admission. The opening check is only an early UX guard.
-    await assertOnboardingAgentReady(lock as unknown as Db, { companyId: issue.companyId, agentId: issue.conversationAgentId });
+    const readyAgent = await assertOnboardingAgentReady(lock as unknown as Db, { companyId: issue.companyId, agentId: issue.conversationAgentId });
     const key = `onboarding-chat-greeting:${issue.id}`;
     const [receipt] = await lock.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
       .leftJoin(heartbeatRuns, eq(heartbeatRuns.id, agentWakeupRequests.runId))
@@ -137,11 +140,16 @@ export async function startOnboardingGreeting(db: Db, issue: Parameters<typeof o
         ne(agentWakeupRequests.status, "timed_out"),
         sql`(${heartbeatRuns.status} is null or ${heartbeatRuns.status} not in ('failed', 'cancelled', 'timed_out'))`)).limit(1);
     if (receipt) return true;
+    const savedAiBinding = readyAgent.runtimeConfig?.aiConnection;
+    const aiRouterTaskKey = savedAiBinding && typeof savedAiBinding === "object" && !Array.isArray(savedAiBinding)
+      && savedAiBinding.mode === "router" && readyAgent.lifecycleOperation?.id
+      ? `lifecycle:${readyAgent.lifecycleOperation.id}` : undefined;
     const run = await wakeup(issue.conversationAgentId, {
       source: "on_demand", triggerDetail: "manual", reason: ONBOARDING_CHAT_GREETING_REASON,
       idempotencyKey: key, requestedByActorType: "user", requestedByActorId: userId, manualUserWake: true,
       allowRunCoalescing: false, payload: { issueId: issue.id },
-      contextSnapshot: { issueId: issue.id, taskId: issue.id, wakeReason: ONBOARDING_CHAT_GREETING_REASON },
+      contextSnapshot: { issueId: issue.id, taskId: issue.id, wakeReason: ONBOARDING_CHAT_GREETING_REASON,
+        ...(aiRouterTaskKey ? { aiRouterTaskKey } : {}) },
     });
     if (!run) throw new Error("The welcome could not start. Please try again.");
     await logActivity(lock as unknown as Db, { companyId: issue.companyId, actorType: "user", actorId: userId,
