@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { inspect } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   type CommandRunner,
@@ -162,6 +163,8 @@ describe("managed install commands", () => {
     expect(error.message).toContain("Authorization: [REDACTED]");
     expect(error.message).not.toContain(token);
     expect(error.message).toContain("code=23");
+    expect(JSON.stringify(error)).not.toContain(token);
+    expect(inspect(error)).not.toContain(token);
     expect(fs.existsSync(configFile)).toBe(false);
   });
 
@@ -444,11 +447,11 @@ describe("managed install commands", () => {
     ]);
   });
 
-  it("reports bounded, redacted child-process diagnostics while retaining the cause", async () => {
+  it("reports bounded, redacted child-process diagnostics with safe child status", async () => {
     const error = await runCommandWithDiagnostics(process.execPath, [
       "-e",
       "const fs = require('node:fs'); fs.writeSync(1, 'large-output-prefix'); fs.writeSync(1, 'x'.repeat(6000)); fs.writeSync(1, 'stdout-tail-marker'); fs.writeSync(2, 'API_TOKEN=diagnostic-secret\\nstderr-tail-marker'); process.exit(23)",
-    ]).then(() => { throw new Error("expected command to fail"); }, (caught: unknown) => caught as Error & { cause?: { code?: number } });
+    ]).then(() => { throw new Error("expected command to fail"); }, (caught: unknown) => caught as Error & { code?: number; cause?: unknown });
 
     expect(error.message).toContain(`Command failed: ${path.basename(process.execPath)} -e`);
     expect(error.message).toContain("code=23");
@@ -457,16 +460,50 @@ describe("managed install commands", () => {
     expect(error.message).not.toContain("large-output-prefix");
     expect(error.message).not.toContain("diagnostic-secret");
     expect(error.message.length).toBeLessThan(9_000);
-    expect(error.cause).toMatchObject({ code: 23 });
+    expect(error.code).toBe(23);
+    expect(error.cause).toBeUndefined();
+    expect(JSON.stringify(error)).not.toContain("diagnostic-secret");
+    expect(inspect(error)).not.toContain("diagnostic-secret");
 
     const signaled = await runCommandWithDiagnostics(process.execPath, ["-e", "process.kill(process.pid, 'SIGTERM')"]).then(
       () => { throw new Error("expected signaled command to fail"); },
-      (caught: unknown) => caught as Error & { cause?: { signal?: string } },
+      (caught: unknown) => caught as Error & { signal?: string; cause?: unknown },
     );
     expect(signaled.message).toContain(`Command failed: ${path.basename(process.execPath)} -e`);
     expect(signaled.message).toContain("signal=SIGTERM");
     expect(signaled.message).toContain("code=unavailable");
-    expect(signaled.cause).toMatchObject({ signal: "SIGTERM" });
+    expect(signaled.signal).toBe("SIGTERM");
+    expect(signaled.cause).toBeUndefined();
+  });
+
+  it("redacts separate secret flags and omits stdout for credential-bearing commands", async () => {
+    const flagSecret = "opaque-option-secret";
+    const bareSecret = "opaque-bare-secret-value";
+    vi.stubEnv("BARE_OUTPUT_SECRET", bareSecret);
+    vi.stubEnv("FLAG_OUTPUT_SECRET", flagSecret);
+    const error = await runCommandWithDiagnostics(process.execPath, [
+      "-e",
+      "const fs = require('node:fs'); fs.writeSync(1, process.env.BARE_OUTPUT_SECRET); fs.writeSync(2, process.env.FLAG_OUTPUT_SECRET); process.exit(17)",
+      "--",
+      "--config",
+      "/tmp/credential-config",
+      "--token",
+      flagSecret,
+    ]).then(
+      () => { throw new Error("expected credential-bearing command to fail"); },
+      (caught: unknown) => caught as Error & { code?: number; stderr?: string },
+    );
+
+    expect(error.message).toContain("--token [REDACTED]");
+    expect(error.message).toContain("stdout tail:\n[omitted for credential-bearing command]");
+    expect(error.message).not.toContain(flagSecret);
+    expect(error.message).not.toContain(bareSecret);
+    expect(error.code).toBe(17);
+    expect(error.stderr).toContain("[REDACTED]");
+    expect(JSON.stringify(error)).not.toContain(bareSecret);
+    expect(JSON.stringify(error)).not.toContain(flagSecret);
+    expect(inspect(error)).not.toContain(bareSecret);
+    expect(inspect(error)).not.toContain(flagSecret);
   });
 
   it("installs through the shim, reports provenance, and uninstalls without deleting user data", async () => {

@@ -359,13 +359,14 @@ describe("update command", () => {
     try {
       const error = await updateCommand({ yes: true, backup: false }, dependencies).then(
         () => { throw new Error("expected managed update to fail"); },
-        (caught: unknown) => caught as Error & { cause?: { code?: number } },
+        (caught: unknown) => caught as Error & { code?: number; cause?: unknown },
       );
 
       expect(error.message).toContain("Command failed: curl --fail");
       expect(error.message).toContain("code=23");
       expect(error.message).toContain("archive download failed");
-      expect(error.cause).toMatchObject({ code: 23 });
+      expect(error.code).toBe(23);
+      expect(error.cause).toBeUndefined();
       expect(error.message.length).toBeLessThan(9_000);
       expect(fs.readlinkSync(fixture.paths.currentPath)).toContain(fixture.currentSha.slice(0, 12));
       expect(readInstallManifest(fixture.paths)?.sha).toBe(fixture.currentSha);

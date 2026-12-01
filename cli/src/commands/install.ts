@@ -66,34 +66,90 @@ export async function runCommandWithDiagnostics(
     const child = error as NodeJS.ErrnoException & { stdout?: unknown; stderr?: unknown; killed?: unknown };
     if (!("code" in child || "signal" in child || "stdout" in child || "stderr" in child || "killed" in child)) throw error;
 
-    const redact = (value: unknown): string => String(value ?? "")
+    const knownSecrets: string[] = [];
+    const redact = (value: unknown): string => knownSecrets.reduce((text, secret) => text.split(secret).join("[REDACTED]"), String(value ?? "")
       .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
       .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, "$1[REDACTED]")
       .replace(/(^|\r?\n)([^\r\n]*?\b(?:proxy-authorization|authorization)\s*:\s*)[^\r\n]*/gi, "$1$2[REDACTED]")
       .replace(/(["']?[A-Za-z0-9_.-]*(?:api[_-]?key|private[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|authorization|password|passwd|secret|credential|cookie|token)["']?\s*[=:]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi, "$1[REDACTED]")
       .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,}|glpat-[A-Za-z0-9_-]{12,}|xox[baprs]-[A-Za-z0-9-]{12,}|AIza[A-Za-z0-9_-]{35}|AKIA[A-Z0-9]{16})\b/g, "[REDACTED]")
       .replace(/\b(https?:\/\/)[^\s/@:]+:[^\s/@]+@/gi, "$1[REDACTED]@")
-      .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "");
+      .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ""));
     const tail = (value: unknown): string => {
       const sanitized = redact(value);
       return sanitized.length > MAX_COMMAND_DIAGNOSTIC_TAIL_LENGTH
         ? `[truncated to last ${MAX_COMMAND_DIAGNOSTIC_TAIL_LENGTH} characters]\n${sanitized.slice(-MAX_COMMAND_DIAGNOSTIC_TAIL_LENGTH)}`
         : sanitized;
     };
-    const displayArgs = args.map((arg) => arg.length > 120 ? `[argument (${arg.length} characters)]` : redact(arg));
+    const sensitiveFlag = /^--?(?:api[-_]?key|access[-_]?token|refresh[-_]?token|auth(?:orization)?|password|passwd|secret|credential|cookie|private[-_]?key|client[-_]?secret|token|user|u)$/i;
+    const displayArgs: string[] = [];
+    let credentialBearingCommand = false;
+    let redactNextArg = false;
+    for (const arg of args) {
+      if (redactNextArg) {
+        if (arg) knownSecrets.push(arg);
+        displayArgs.push("[REDACTED]");
+        redactNextArg = false;
+        continue;
+      }
+      const assignedSecret = /^(--?(?:api[-_]?key|access[-_]?token|refresh[-_]?token|auth(?:orization)?|password|passwd|secret|credential|cookie|private[-_]?key|client[-_]?secret|token|user))=(.*)$/i.exec(arg);
+      if (assignedSecret) {
+        if (assignedSecret[2]) knownSecrets.push(assignedSecret[2]);
+        displayArgs.push(`${assignedSecret[1]}=[REDACTED]`);
+        credentialBearingCommand = true;
+        continue;
+      }
+      if (sensitiveFlag.test(arg)) {
+        displayArgs.push(arg);
+        redactNextArg = true;
+        credentialBearingCommand = true;
+        continue;
+      }
+      if (/^--?(?:config|user)$/i.test(arg)) credentialBearingCommand = true;
+      if (/^(?:--?(?:header|proxy-header)|-H)$/i.test(arg)) {
+        redactNextArg = true;
+        credentialBearingCommand = true;
+      }
+      if (/(?:authorization|proxy-authorization|cookie)\s*:\s*(?:bearer|basic)?\s*\S/i.test(arg)) credentialBearingCommand = true;
+      displayArgs.push(arg.length > 120 ? `[argument (${arg.length} characters)]` : redact(arg));
+    }
     const command = [path.basename(file), ...displayArgs].join(" ")
       .replace(/[\r\n\u0000-\u001f\u007f]/g, " ")
       .slice(0, MAX_COMMAND_CONTEXT_LENGTH);
     const display = (value: unknown): string => value === undefined || value === null || value === ""
       ? "unavailable"
-      : String(value).replace(/[\r\n\u0000-\u001f\u007f]/g, " ").slice(0, 120);
+      : redact(value).replace(/[\r\n\u0000-\u001f\u007f]/g, " ").slice(0, 120);
+    const stdoutTail = credentialBearingCommand
+      ? "[omitted for credential-bearing command]"
+      : tail(child.stdout);
+    const stderrTail = tail(child.stderr);
     const diagnostic = [
       `Command failed: ${command}`,
       `Child process: code=${display(child.code)} signal=${display(child.signal)} killed=${display(child.killed)}`,
-      `stdout tail:\n${tail(child.stdout) || "(empty)"}`,
-      `stderr tail:\n${tail(child.stderr) || "(empty)"}`,
+      `stdout tail:\n${stdoutTail || "(empty)"}`,
+      `stderr tail:\n${stderrTail || "(empty)"}`,
     ].join("\n");
-    throw new Error(diagnostic, { cause: error });
+    const diagnosticError = new Error(diagnostic) as Error & {
+      code?: number | string;
+      signal?: string | null;
+      killed?: boolean;
+      stdout?: string;
+      stderr?: string;
+    };
+    if (typeof child.code === "number") {
+      diagnosticError.code = child.code;
+    } else if (typeof child.code === "string") {
+      diagnosticError.code = redact(child.code).replace(/[\r\n\u0000-\u001f\u007f]/g, " ").slice(0, 120);
+    }
+    if (typeof child.signal === "string") {
+      diagnosticError.signal = redact(child.signal).replace(/[\r\n\u0000-\u001f\u007f]/g, " ").slice(0, 120);
+    } else if (child.signal === null) {
+      diagnosticError.signal = null;
+    }
+    if (typeof child.killed === "boolean") diagnosticError.killed = child.killed;
+    diagnosticError.stdout = stdoutTail;
+    diagnosticError.stderr = stderrTail;
+    throw diagnosticError;
   }
 }
 
