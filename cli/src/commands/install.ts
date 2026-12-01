@@ -98,10 +98,46 @@ export async function runCommandWithDiagnostics(
     const sensitiveFlag = /^--?(?:api[-_]?key|access[-_]?token|refresh[-_]?token|auth(?:orization)?|password|passwd|secret|credential|cookie|private[-_]?key|client[-_]?secret|token|user|u)$/i;
     const assignedSecretFlag = /^(--?(?:api[-_]?key|access[-_]?token|refresh[-_]?token|auth(?:orization)?|password|passwd|secret|credential|cookie|private[-_]?key|client[-_]?secret|token|user|u))=(.*)$/i;
     let collectNextArg = false;
+    let collectHeaderValue = false;
+    const addHeaderSecrets = (header: string, sensitiveOnly = false): void => {
+      const match = /^\s*(authorization|proxy-authorization|cookie|set-cookie)\s*:\s*(.*?)\s*$/i.exec(header);
+      if (sensitiveOnly && !match) return;
+      addKnownSecret(header);
+      if (!match) return;
+
+      const name = (match[1] ?? "").toLowerCase();
+      const value = match[2] ?? "";
+      addKnownSecret(value);
+      if (name === "authorization" || name === "proxy-authorization") {
+        const schemeValue = /^(?:basic|bearer|digest|negotiate|token)\s+(.+)$/i.exec(value)?.[1];
+        if (schemeValue) {
+          addKnownSecret(schemeValue);
+          if (/^basic\s/i.test(value)) {
+            const [username, password] = schemeValue.split(":", 2);
+            addKnownSecret(username ?? "");
+            addKnownSecret(password ?? "");
+          }
+        }
+        return;
+      }
+
+      for (const cookie of value.split(";")) {
+        const cookieValue = /^\s*[^=;]+\s*=\s*(.*?)\s*$/.exec(cookie)?.[1];
+        if (cookieValue === undefined) continue;
+        addKnownSecret(cookieValue.replace(/^(["'])(.*)\1$/, "$2"));
+      }
+    };
     for (const arg of args) {
+      const assignedHeader = /^(--(?:header|proxy-header))=(.*)$/i.exec(arg);
+      if (assignedHeader) {
+        addHeaderSecrets(assignedHeader[2] ?? "", true);
+        continue;
+      }
       if (collectNextArg) {
-        addKnownSecret(arg);
+        if (collectHeaderValue) addHeaderSecrets(arg);
+        else addKnownSecret(arg);
         collectNextArg = false;
+        collectHeaderValue = false;
         continue;
       }
       const assigned = assignedSecretFlag.exec(arg);
@@ -111,7 +147,10 @@ export async function runCommandWithDiagnostics(
       if (opaqueConfigArg && !(diagnosticOptions?.credentialSourceKnown && diagnosticOptions.knownSecrets?.length)) {
         unknownCredentialSource = true;
       }
-      if (/^(?:--?(?:header|proxy-header)|-H)$/i.test(arg)) collectNextArg = true;
+      if (/^(?:--?(?:header|proxy-header)|-H)$/i.test(arg)) {
+        collectNextArg = true;
+        collectHeaderValue = true;
+      }
     }
     if (collectNextArg) unknownCredentialSource = true;
     if (secretOverflow) unknownCredentialSource = true;

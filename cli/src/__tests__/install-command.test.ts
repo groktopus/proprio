@@ -527,6 +527,47 @@ describe("managed install commands", () => {
     expect(error.stderr).toContain("Set-Cookie: [REDACTED]");
   });
 
+  it.each([
+    ["Authorization: Basic diagnostic-header-basic-secret", "diagnostic-header-basic-secret"],
+    ["Cookie: session=diagnostic-header-cookie-secret; theme=dark", "diagnostic-header-cookie-secret"],
+  ])("redacts credential values printed without their header name", async (header, secret) => {
+    vi.stubEnv("HEADER_OUTPUT_SECRET", secret);
+    const error = await runCommandWithDiagnostics(process.execPath, [
+      "-e",
+      "const fs = require('node:fs'); fs.writeSync(2, process.env.HEADER_OUTPUT_SECRET); process.exit(26)",
+      "--",
+      "--header",
+      header,
+    ]).then(
+      () => { throw new Error("expected header-bearing command to fail"); },
+      (caught: unknown) => caught as Error & { stderr?: string },
+    );
+
+    expect(error.message).not.toContain(secret);
+    expect(error.stderr).not.toContain(secret);
+    expect(error.stderr).toContain("[REDACTED]");
+  });
+
+  it.each([
+    ["--header=Authorization: Basic diagnostic-inline-header-secret", "diagnostic-inline-header-secret"],
+    ["--proxy-header=Cookie: session=diagnostic-inline-cookie-secret", "diagnostic-inline-cookie-secret"],
+  ])("redacts bare credentials from inline header argument %s", async (headerArg, secret) => {
+    vi.stubEnv("HEADER_OUTPUT_SECRET", secret);
+    const error = await runCommandWithDiagnostics(process.execPath, [
+      "-e",
+      "const fs = require('node:fs'); fs.writeSync(2, process.env.HEADER_OUTPUT_SECRET); process.exit(27)",
+      "--",
+      headerArg,
+    ]).then(
+      () => { throw new Error("expected inline header command to fail"); },
+      (caught: unknown) => caught as Error & { stderr?: string },
+    );
+
+    expect(error.message).not.toContain(secret);
+    expect(error.stderr).not.toContain(secret);
+    expect(error.stderr).toContain("[REDACTED]");
+  });
+
   it("caps redaction expansion in the final diagnostic and attached streams", async () => {
     const error = await runCommandWithDiagnostics(
       process.execPath,
