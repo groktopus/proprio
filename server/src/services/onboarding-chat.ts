@@ -56,12 +56,16 @@ export async function assertOnboardingAgentReady(db: Db, input: { companyId: str
       ? Promise.resolve([] as Array<{ updatedAt: Date }>)
       : db.select({ updatedAt: aiProviderDefaults.updatedAt }).from(aiProviderDefaults).where(eq(aiProviderDefaults.companyId, agent.companyId)).for("share"),
     agent.defaultEnvironmentId
-      ? db.select({ updatedAt: environments.updatedAt }).from(environments).where(eq(environments.id, agent.defaultEnvironmentId)).limit(1).for("share")
-      : Promise.resolve([] as Array<{ updatedAt: Date }>),
+      ? db.select({ driver: environments.driver, updatedAt: environments.updatedAt }).from(environments).where(eq(environments.id, agent.defaultEnvironmentId)).limit(1).for("share")
+      : Promise.resolve([] as Array<{ driver: string; updatedAt: Date }>),
   ]);
   const grant = grantRows.map(({ updatedAt }) => ({ updatedAt }));
   const connection = connectionRows.map(({ updatedAt }) => ({ updatedAt }));
-  const currentRunnerRevisionHash = harnessRunnerRevisionHash(environment[0]?.updatedAt?.toISOString() ?? null);
+  // Saved harness proofs bind immutable remote runner revisions. Local runner
+  // rows have no such identity; their mutable inputs are covered by the
+  // dependency timestamp check below instead.
+  const runnerRevision = environment[0]?.driver === "local" ? null : environment[0]?.updatedAt?.toISOString() ?? null;
+  const currentRunnerRevisionHash = harnessRunnerRevisionHash(runnerRevision);
   if (!hasCurrentHarnessVerificationProof(agent, currentRunnerRevisionHash)) onboardingReadinessConflict("harness_unverified");
   const latestDependencyChange = [...secret, ...grant, ...connection, ...defaultAccount, ...environment].map(row => row.updatedAt)
     .filter((value): value is Date => value instanceof Date)

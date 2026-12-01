@@ -101,6 +101,24 @@ describeEmbeddedPostgres("onboarding chat", () => {
     }));
   });
 
+  it("accepts a current proof for a local environment without an immutable runner revision", async () => {
+    const { agent, app, path, companyId } = await setup();
+    const [environment] = await ctx.db.insert(environments).values({
+      name: `Local environment ${agent.id}`, driver: "local", status: "active", config: {},
+    }).returning();
+    const [configured] = await ctx.db.update(agents).set({ defaultEnvironmentId: environment!.id })
+      .where(eq(agents.id, agent.id)).returning();
+    await ctx.db.update(agents).set({
+      harnessVerifiedDigest: `v3:hmac-sha256:${agentConfigurationRevision(configured!)}:${harnessRunnerRevisionHash(null)}:${"a".repeat(64)}`,
+      harnessVerifiedAt: new Date(Date.now() + 1_000),
+    }).where(eq(agents.id, agent.id));
+
+    const response = await request(app).post(path);
+
+    expect(response.status).toBe(200);
+    expect(await ctx.db.select().from(issues).where(eq(issues.companyId, companyId))).toHaveLength(1);
+  });
+
   it.each([
     { name: "lifecycle verification", patch: { lifecycleState: "verifying" as const, status: "paused" as const }, reason: "lifecycle_in_progress" },
     { name: "a held agent", patch: { lifecycleHolds: ["manual"] }, reason: "lifecycle_held" },
