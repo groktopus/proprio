@@ -79,12 +79,17 @@ const mockAgentsApi = vi.hoisted(() => ({
   update: vi.fn(async (_id: string, input: Record<string, unknown>) => input),
   adapterModels: vi.fn(async () => [] as Array<{ id: string; label: string }>),
   testEnvironment: vi.fn(
-    async (): Promise<import("@groktopus/shared").AdapterEnvironmentTestResult> => ({
-      adapterType: "claude_local",
-      status: "pass",
-      checks: [{ code: "claude_hello_probe_passed", level: "info", message: "Claude login probe succeeded." }],
-      testedAt: new Date().toISOString(),
-    }),
+    async (_companyId: string, adapterType: string, input?: { runner?: string }): Promise<import("@groktopus/shared").AdapterEnvironmentTestResult> => {
+      const lastBuild = mockAdapterBuild.buildAdapterConfig.mock.calls.at(-1)?.[0] as CreateConfigValues | undefined;
+      const native = input?.runner === "proprio" || lastBuild?.resolvedRunner === "proprio";
+      const probePrefix = adapterType.endsWith("_local") ? adapterType.slice(0, -"_local".length) : adapterType;
+      return {
+        adapterType: native ? "proprio_runner" : adapterType,
+        status: "pass",
+        checks: [{ code: `${native ? "proprio_runner_" : ""}${probePrefix}_hello_probe_passed`, level: "info", message: `${probePrefix} hello probe succeeded.` }],
+        testedAt: new Date().toISOString(),
+      };
+    },
   ),
   hire: vi.fn(async () => ({ agent: { id: "agent-1" }, approval: null })),
   // The hire step lists the company's agents first and adopts one that already
@@ -433,10 +438,13 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
       const probePrefix = selectedAdapterType.endsWith("_local")
         ? selectedAdapterType.slice(0, -"_local".length)
         : selectedAdapterType;
+      const input = args[2] && typeof args[2] === "object" ? args[2] as { runner?: string } : {};
+      const buildValues = mockAdapterBuild.buildAdapterConfig.mock.calls.at(-1)?.[0] as CreateConfigValues | undefined;
+      const native = input.runner === "proprio" || buildValues?.resolvedRunner === "proprio";
       return {
-        adapterType: selectedAdapterType,
+        adapterType: native ? "proprio_runner" : selectedAdapterType,
         status: "pass" as const,
-        checks: [{ code: `${probePrefix}_hello_probe_passed`, level: "info" as const, message: `${probePrefix} hello probe succeeded.` }],
+        checks: [{ code: `${native ? "proprio_runner_" : ""}${probePrefix}_hello_probe_passed`, level: "info" as const, message: `${probePrefix} hello probe succeeded.` }],
         testedAt: new Date().toISOString(),
       };
     });
@@ -1533,23 +1541,31 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
 
     ;
 
-    it("reads the stored-login status once for each create attempt", async () => {
+    it("re-probes after the saved Claude credential version rotates", async () => {
       mockAgentsApi.getClaudeOAuthTokenStatus.mockReset();
-      mockAgentsApi.getClaudeOAuthTokenStatus.mockResolvedValue({
+      let latestVersion = 1;
+      mockAgentsApi.getClaudeOAuthTokenStatus.mockImplementation(async () => ({
         secretId: "11111111-1111-1111-1111-111111111111",
-        latestVersion: 1,
-      });
-      // Fails after the gate opens, so the button stays clickable for a
-      // second attempt instead of advancing past step 4.
+        latestVersion,
+      }));
       mockAgentsApi.hire.mockRejectedValue(new Error("hire failed"));
       const { root, clickByText } = await openConnectStep();
 
       const discoveryReads = mockAgentsApi.getClaudeOAuthTokenStatus.mock.calls.length;
+      const probesBeforeFirstAttempt = mockAgentsApi.testEnvironment.mock.calls.length;
+      const hiresBeforeFirstAttempt = mockAgentsApi.hire.mock.calls.length;
       await clickByText((t) => isArcPrimary(t));
       expect(mockAgentsApi.getClaudeOAuthTokenStatus).toHaveBeenCalledTimes(discoveryReads + 1);
+      expect(mockAgentsApi.testEnvironment).toHaveBeenCalledTimes(probesBeforeFirstAttempt + 1);
+      expect(mockAgentsApi.hire).toHaveBeenCalledTimes(hiresBeforeFirstAttempt + 1);
 
+      latestVersion = 2;
+      const probesBeforeRotatedAttempt = mockAgentsApi.testEnvironment.mock.calls.length;
+      const hiresBeforeRotatedAttempt = mockAgentsApi.hire.mock.calls.length;
       await clickByText((t) => isArcPrimary(t));
       expect(mockAgentsApi.getClaudeOAuthTokenStatus).toHaveBeenCalledTimes(discoveryReads + 2);
+      expect(mockAgentsApi.testEnvironment).toHaveBeenCalledTimes(probesBeforeRotatedAttempt + 1);
+      expect(mockAgentsApi.hire).toHaveBeenCalledTimes(hiresBeforeRotatedAttempt + 1);
 
       await act(async () => root.unmount());
     });

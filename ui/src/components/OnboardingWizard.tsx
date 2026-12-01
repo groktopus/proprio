@@ -2577,6 +2577,11 @@ function OnboardingWizardInner({
         // problem or signed in.
         const testRunner = existingRunner ?? runner;
         const cachedUsable =
+          // Stored Claude OAuth bindings use `version: "latest"`; the probe
+          // result cannot be tied to a fixed secret generation. Always probe
+          // again after reading the current status so a rotated token is never
+          // hired using evidence from the prior generation.
+          !(adapterType === "claude_local" && shouldApplyStoredClaudeLogin) &&
           !needsClaudeSetupQualification({ adapterType, runner, savedAgentId: createdAgentId, environment: resolvedLoginEnvironment }) && adapterEnvResult &&
           adapterEnvResultAppliedStoredLoginRef.current === shouldApplyStoredClaudeLogin &&
           adapterEnvResultSelectionKeyRef.current === adapterEnvEvidenceSelectionKey &&
