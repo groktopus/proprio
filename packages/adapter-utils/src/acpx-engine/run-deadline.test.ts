@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createRunDeadline } from "./run-deadline.js";
+import { boundedTimerDelay, createRunDeadline, MAX_TIMER_DELAY_MS } from "./run-deadline.js";
 
 describe("shared ACP run deadline", () => {
   it("uses one monotonic expiry and reports remaining budget after startup work", () => {
@@ -19,5 +19,10 @@ describe("shared ACP run deadline", () => {
     expect(deadline.expiresAt).toBeNull();
     expect(deadline.remainingMs()).toBeUndefined();
     expect(deadline.expired()).toBe(false);
+  });
+
+  it("rounds fractional timers up and caps long timers at Node's maximum delay", () => {
+    expect(boundedTimerDelay(1.2)).toBe(2);
+    expect(boundedTimerDelay(3_000_000_000)).toBe(MAX_TIMER_DELAY_MS);
   });
 });

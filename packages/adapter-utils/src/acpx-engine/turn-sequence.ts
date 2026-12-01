@@ -12,6 +12,7 @@
 // This keeps the sequence free of the engine's private run state.
 
 import type { TurnCompletion } from "./run-contracts.js";
+import { boundedTimerDelay } from "./run-deadline.js";
 
 /**
  * A turn the site started. The sequence borrows it to cancel it on a timeout; it
@@ -140,7 +141,7 @@ export async function runTurn<TTerminal>(steps: TurnSteps<TTerminal>): Promise<T
           void cancellation.catch(() => {});
         }
         armCancelDeadline();
-      }, Math.max(1, Math.ceil(timeoutMs)));
+      }, boundedTimerDelay(timeoutMs));
     };
     let startTimeoutMs = readTimeoutMs();
     if (startTimeoutMs !== undefined && startTimeoutMs <= 0) {

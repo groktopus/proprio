@@ -5,7 +5,7 @@ import { prepareAcpxCodexObservabilityHome } from "../codex-observability-home.j
 import { codexShellEnvironmentKeys } from "../codex-shell-environment.js";
 import { applyObservabilityEnvironment } from "../agent-observability.js";
 import { cancellableSandboxStartup } from "./startup-cancellation.js";
-import { createRunDeadline, type RunDeadline } from "./run-deadline.js";
+import { boundedTimerDelay, createRunDeadline, type RunDeadline } from "./run-deadline.js";
 import { emitStartupReuse, environmentStartupReuse, summarizeStartupReuse, type StartupReuseReason } from "../startup-reuse.js";
 import { withAdapterExecutionPhase, type AdapterExecutionPhase } from "../execution-phase.js";
 import fs from "node:fs/promises";
@@ -3159,11 +3159,15 @@ class HandshakeAbandonmentFence {
 function guardEnsureSession(params: {
   call: () => Promise<AcpRuntimeHandle>;
   fence: HandshakeAbandonmentFence;
-  timeoutMs: number | undefined;
+  deadline: RunDeadline;
+  monotonicNow: () => number;
   isTransportLost: () => boolean;
   onLateHandleAfterSeal: (handle: AcpRuntimeHandle) => void;
   onLateRejection: () => void;
 }): Promise<AcpRuntimeHandle> {
+  if (params.deadline.expired()) {
+    return Promise.reject(new AcpxHandshakeTimeoutError());
+  }
   const sessionPromise = params.call();
   let outcome: "pending" | "session" | "guard" = "pending";
 
@@ -3187,13 +3191,26 @@ function guardEnsureSession(params: {
 
   return new Promise<AcpRuntimeHandle>((resolve, reject) => {
     let settled = false;
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      outcome = "guard";
-      clearInterval(poll);
-      reject(new AcpxHandshakeTimeoutError());
-    }, params.timeoutMs === undefined ? ACPX_HANDSHAKE_TIMEOUT_MS : Math.min(ACPX_HANDSHAKE_TIMEOUT_MS, params.timeoutMs));
+    const timeoutAt = Math.min(
+      params.monotonicNow() + ACPX_HANDSHAKE_TIMEOUT_MS,
+      params.deadline.expiresAt ?? Number.POSITIVE_INFINITY,
+    );
+    let timer: ReturnType<typeof setTimeout>;
+    const armTimeout = (): void => {
+      const remainingMs = timeoutAt - params.monotonicNow();
+      timer = setTimeout(() => {
+        if (settled) return;
+        if (timeoutAt - params.monotonicNow() > 0) {
+          armTimeout();
+          return;
+        }
+        settled = true;
+        outcome = "guard";
+        clearInterval(poll);
+        reject(new AcpxHandshakeTimeoutError());
+      }, boundedTimerDelay(remainingMs));
+    };
+    armTimeout();
     const poll = setInterval(() => {
       if (settled) return;
       if (!params.isTransportLost()) return;
@@ -4255,8 +4272,13 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
     const parentSignal = ctx.signal;
     const abortForParent = () => {
       if (deadlineController.signal.aborted) return;
-      stopCause = "operator";
-      deadlineController.abort(parentSignal?.reason);
+      if (deadline.expired()) {
+        stopCause = "deadline";
+        deadlineController.abort(new Error("ACP execution deadline exceeded"));
+      } else {
+        stopCause = "operator";
+        deadlineController.abort(parentSignal?.reason);
+      }
     };
     if (parentSignal?.aborted) abortForParent();
     else parentSignal?.addEventListener("abort", abortForParent, { once: true });
@@ -4273,7 +4295,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         if (deadlineController.signal.aborted) return;
         stopCause = "deadline";
         deadlineController.abort(new Error("ACP execution deadline exceeded"));
-      }, Math.max(1, Math.ceil(remainingMs)));
+      }, boundedTimerDelay(remainingMs));
     };
     armDeadlineTimer();
     // Every phase observes the same signal. Startup can stop its sandbox before
@@ -4881,7 +4903,8 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
                       sessionOptions: { env: prepared.env },
                     }),
                   fence: handshakeFence,
-                  timeoutMs: deadline.remainingMs(),
+                  deadline,
+                  monotonicNow,
                   isTransportLost: isHandshakeTransportLost,
                   onLateHandleAfterSeal: closeLateHandshakeHandle,
                   onLateRejection: recordLateHandshakeRejection,
@@ -4920,7 +4943,8 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
                       sessionOptions: { env: prepared.env },
                     }),
                   fence: handshakeFence,
-                  timeoutMs: deadline.remainingMs(),
+                  deadline,
+                  monotonicNow,
                   isTransportLost: isHandshakeTransportLost,
                   onLateHandleAfterSeal: closeLateHandshakeHandle,
                   onLateRejection: recordLateHandshakeRejection,

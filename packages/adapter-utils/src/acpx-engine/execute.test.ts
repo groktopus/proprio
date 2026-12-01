@@ -7997,6 +7997,7 @@ describe("ACPX engine run lifecycle corrections (F3: one teardown error policy)"
     const { stateDir, localCwd, executionTarget } = await setupRemoteSandbox();
     stubBridges();
     let monotonicMs = 0;
+    const parentStop = new AbortController();
     const dispositionReports: Array<{ records: readonly { id: string; disposition: string }[] }> = [];
     const stagingLocks = new Map<string, Promise<unknown>>();
     const execute = createAcpxEngineExecutor({
@@ -8012,11 +8013,15 @@ describe("ACPX engine run lifecycle corrections (F3: one teardown error policy)"
       createRuntime: () => ({
         ensureSession: async () => okHandle,
         startTurn: () => completedTurn(),
-        close: async () => { monotonicMs = 11_000; },
+        close: async () => {
+          monotonicMs = 11_000;
+          parentStop.abort(new Error("operator stop arrived after expiry"));
+        },
       }) as never,
     });
     const args = remoteArgs(stateDir, localCwd, executionTarget);
     args.config = { ...(args.config as Record<string, unknown>), timeoutSec: 10 };
+    args.signal = parentStop.signal;
 
     const result = await execute({ runId: "deadline-during-close", ...args } as never);
 
@@ -9159,11 +9164,17 @@ describe("ACPX startup handshake guard and late-completion fence", () => {
         runId: "run-shared-handshake-deadline",
         agent: { id: "agent-1", companyId: "company-1" },
         runtime: {},
-        config: { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir: path.join(root, "state"), timeoutSec: 0.02 },
+        config: { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir: path.join(root, "state"), timeoutSec: 0.0019 },
         context: {},
         onLog: async () => {},
         onMeta: async () => {},
       } as never);
+      let settled = false;
+      void resultPromise.finally(() => { settled = true; });
+      await ensureSession.started;
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(2);
       await advanceHandshakeGuardAfterStart(ensureSession.started, 100);
       const result = await resultPromise;
       expect(result.timedOut).toBe(true);
