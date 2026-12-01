@@ -12,6 +12,7 @@
 // This keeps the sequence free of the engine's private run state.
 
 import type { TurnCompletion } from "./run-contracts.js";
+import { boundedTimerDelay } from "./run-deadline.js";
 
 /**
  * A turn the site started. The sequence borrows it to cancel it on a timeout; it
@@ -47,7 +48,11 @@ export type TurnFinalizeInput<TTerminal> =
 export interface TurnSteps<TTerminal> {
   readonly signal?: AbortSignal;
   /** The wall-clock timeout, in milliseconds, or undefined for no timeout. */
-  readonly timeoutMs: number | undefined;
+  readonly timeoutMs: number | (() => number | undefined) | undefined;
+  /** True only when the shared deadline timer caused the signal abort. */
+  readonly deadlineTriggered?: () => boolean;
+  /** Record a shared deadline reached by this sequence's own timer. */
+  readonly onDeadlineTriggered?: () => void;
   /** The message the timeout cancel carries. */
   readonly timeoutMessage: string;
   /** The local bound after cancellation is requested but the provider stays silent. */
@@ -88,9 +93,11 @@ export async function runTurn<TTerminal>(steps: TurnSteps<TTerminal>): Promise<T
     cancelDeadlineTimer = setTimeout(() => resolveCancelDeadline?.(), steps.cancelDeadlineMs);
   };
   const cancel = () => {
+    const deadlineTriggered = steps.deadlineTriggered?.() === true;
+    if (deadlineTriggered) timedOut = true;
     controller.abort(steps.signal?.reason);
     if (started && !cancellation) {
-      cancellation = started.cancel("Proprio operator stop");
+      cancellation = started.cancel(deadlineTriggered ? steps.timeoutMessage : "Proprio operator stop");
       // The result is observed below; do not create an unhandled rejection
       // while the runtime drains its event stream.
       void cancellation.catch(() => {});
@@ -108,15 +115,60 @@ export async function runTurn<TTerminal>(steps: TurnSteps<TTerminal>): Promise<T
     // The sequence owns the wall-clock timer. On a timeout it marks the run timed
     // out, aborts the shared signal, and cancels the started turn. The cancel
     // no-ops before `turnStart` returns, because `started` is still null.
-    if (steps.timeoutMs !== undefined) {
+    const readTimeoutMs = () => typeof steps.timeoutMs === "function" ? steps.timeoutMs() : steps.timeoutMs;
+    const armTimeout = (): void => {
+      const timeoutMs = readTimeoutMs();
+      if (timeoutMs === undefined) return;
       timeout = setTimeout(() => {
+        // Node can truncate fractional timer delays. Recheck the monotonic
+        // remaining budget so an early wake cannot turn an operator stop into
+        // a timeout or cancel the provider before the shared expiry.
+        const remainingMs = typeof steps.timeoutMs === "function" ? steps.timeoutMs() : undefined;
+        if (remainingMs !== undefined && remainingMs > 0) {
+          armTimeout();
+          return;
+        }
+        if (steps.signal?.aborted && steps.deadlineTriggered?.() !== true) {
+          // An operator abort won the race with the deadline timer. Preserve
+          // that source even if the monotonic clock crossed the expiry first.
+          return;
+        }
         timedOut = true;
+        steps.onDeadlineTriggered?.();
         controller.abort();
-        void started?.cancel(steps.timeoutMessage).catch(() => {});
+        if (started && !cancellation) {
+          cancellation = started.cancel(steps.timeoutMessage);
+          void cancellation.catch(() => {});
+        }
         armCancelDeadline();
-      }, steps.timeoutMs);
+      }, boundedTimerDelay(timeoutMs));
+    };
+    let startTimeoutMs = readTimeoutMs();
+    if (startTimeoutMs !== undefined && startTimeoutMs <= 0) {
+      if (steps.signal?.aborted) steps.signal.throwIfAborted();
+      timedOut = true;
+      return await steps.turnFinalize({
+        kind: "error",
+        error: new Error(steps.timeoutMessage),
+        phase: "prepare_turn",
+        timedOut,
+      });
     }
-    started = steps.turnStart(controller.signal, steps.timeoutMs);
+    armTimeout();
+    // Prompt preparation and timer arming are synchronous up to this point,
+    // but re-read the absolute budget immediately before starting provider work.
+    startTimeoutMs = readTimeoutMs();
+    if (startTimeoutMs !== undefined && startTimeoutMs <= 0) {
+      if (steps.signal?.aborted) steps.signal.throwIfAborted();
+      timedOut = true;
+      return await steps.turnFinalize({
+        kind: "error",
+        error: new Error(steps.timeoutMessage),
+        phase: "prepare_turn",
+        timedOut,
+      });
+    }
+    started = steps.turnStart(controller.signal, startTimeoutMs);
     if (steps.signal?.aborted) cancel();
     turnStarted = true;
     const terminal = await steps.eventRelay(started, cancelDeadline);
