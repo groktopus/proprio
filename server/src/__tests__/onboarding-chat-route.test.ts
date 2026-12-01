@@ -146,6 +146,7 @@ describeEmbeddedPostgres("onboarding chat", () => {
 
   it("does not admit a host-only CLI probe receipt without a saved account binding", async () => {
     const { agent, companyId, app, path, wakeup } = await setup();
+    await ctx.db.update(agents).set({ adapterType: "opencode_local" }).where(eq(agents.id, agent.id));
     const [current] = await ctx.db.select().from(agents).where(eq(agents.id, agent.id));
     const dependencies = await readHarnessVerificationDependencies(ctx.db, {
       companyId, binding: null, environmentId: current!.defaultEnvironmentId,
@@ -161,6 +162,15 @@ describeEmbeddedPostgres("onboarding chat", () => {
     expect(await ctx.db.select().from(issues).where(eq(issues.companyId, companyId))).toHaveLength(0);
     expect(await ctx.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId))).toHaveLength(0);
     expect(wakeup).not.toHaveBeenCalled();
+  });
+
+  it("admits a process agent with its current proof", async () => {
+    const { app, path, companyId } = await setup();
+
+    const response = await request(app).post(path);
+
+    expect(response.status).toBe(200);
+    expect(await ctx.db.select().from(issues).where(eq(issues.companyId, companyId))).toHaveLength(1);
   });
 
   it("rejects a nonempty proof after an agent configuration revision changes", async () => {
