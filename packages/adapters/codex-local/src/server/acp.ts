@@ -17,9 +17,12 @@ import {
 import { inferOpenAiCompatibleBiller, resolveManagedOpenAiBilling } from "@groktopus/adapter-utils";
 import {
   ensureAdapterExecutionTargetCommandResolvable,
+  overrideAdapterExecutionTargetRemoteCwd,
   readAdapterExecutionTarget,
+  runAdapterExecutionTargetShellCommand,
   resolveAdapterExecutionTargetCwd,
 } from "@groktopus/adapter-utils/execution-target";
+import { shellQuote } from "@groktopus/adapter-utils/ssh";
 import {
   DEFAULT_ACP_ENGINE_MODE,
   DEFAULT_ACP_ENGINE_NON_INTERACTIVE_PERMISSIONS,
@@ -564,9 +567,11 @@ export async function testCodexAcpEnvironment(
     });
   }
 
-  const cwd = asString(config.cwd, process.cwd());
+  // A remote target owns its cwd. Never create or validate the caller's
+  // control-plane path as part of a remote probe preflight.
+  const cwd = targetIsRemote ? target.remoteCwd : asString(config.cwd, process.cwd());
   try {
-    await fs.mkdir(cwd, { recursive: true });
+    if (!targetIsRemote) await fs.mkdir(cwd, { recursive: true });
     checks.push({
       code: "codex_acp_cwd_valid",
       level: "info",
@@ -746,11 +751,30 @@ export async function testCodexAcpEnvironment(
       });
     } else {
       const runId = `codex-acp-envtest-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-      // Never run a managed probe with the caller's real workspace as the cwd.
-      // The remote ACP lane uses this directory as the local staging source;
-      // the probe-only marker below also disables workspace sync while leaving
-      // the managed Codex home asset enabled.
+      // Never run a managed probe with the caller's real workspace or Codex
+      // home. The local temp roots are disposable staging sources; remote
+      // targets receive a fresh cwd under the target's runtime root.
       const probeWorkspace = await fs.mkdtemp(path.join(os.tmpdir(), "proprio-codex-acp-probe-"));
+      const probeHome = await fs.mkdtemp(path.join(os.tmpdir(), "proprio-codex-acp-home-"));
+      const sourceHome = asString(parseObject(config.env).CODEX_HOME, "").trim();
+      if (sourceHome) {
+        const auth = await fs.readFile(path.join(sourceHome, "auth.json")).catch(() => null);
+        if (auth) await fs.writeFile(path.join(probeHome, "auth.json"), auth, { mode: 0o600 });
+      }
+      // Codex's managed credential mode is the only config needed by this
+      // probe. Do not copy caller/provider config.toml or startup state.
+      await fs.writeFile(path.join(probeHome, "config.toml"), 'cli_auth_credentials_store = "file"\n', { mode: 0o600 });
+      const probeRemoteCwd = targetIsRemote
+        ? path.posix.join(target.remoteCwd, ".proprio-runtime", "codex-probes", runId, "workspace")
+        : null;
+      const probeTarget = overrideAdapterExecutionTargetRemoteCwd(target, probeRemoteCwd) ?? target;
+      const { args: _args, extraArgs: _extraArgs, ...probeConfigBase } = config;
+      const { CODEX_CONFIG: _codexConfig, CODEX_CONFIG_JSON: _codexConfigJson, ...probeEnvBase } = parseObject(config.env);
+      const probeConfig = {
+        ...probeConfigBase,
+        cwd: probeWorkspace,
+        env: { ...probeEnvBase, CODEX_HOME: probeHome },
+      };
       const probeContext: AdapterExecutionContext = {
         runId,
         agent: {
@@ -762,13 +786,12 @@ export async function testCodexAcpEnvironment(
         },
         runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
         config: {
-          ...config,
+          ...probeConfig,
           cwd: probeWorkspace,
           probeWorkspaceIsolated: true,
           permissionMode: "deny-all",
           nonInteractivePermissions: "deny",
           probeDisableSkills: true,
-          engine: "acp",
           mode: "oneshot",
           warmHandleIdleMs: 0,
           timeoutSec: 45,
@@ -777,10 +800,21 @@ export async function testCodexAcpEnvironment(
           promptTemplate: "Respond with exactly hello.",
         },
         context: {},
-        executionTarget: ctx.executionTarget ?? null,
+        executionTarget: probeTarget,
         onLog: async () => {},
       };
       try {
+        // A failed command/node/credential preflight must not launch a second,
+        // potentially slow remote process. Existing error checks remain the
+        // operator-facing diagnostic.
+        if (!commandResolvable || checks.some(check => check.level === "error")) {
+          return {
+            adapterType: ctx.adapterType,
+            status: summarizeStatus(checks),
+            checks,
+            testedAt: new Date().toISOString(),
+          };
+        }
         const inference = await createCodexAcpExecutor({
           skipProprioCallbackBridgeForRemoteProcessSession: true,
         })(probeContext);
@@ -812,6 +846,15 @@ export async function testCodexAcpEnvironment(
         });
       } finally {
         await fs.rm(probeWorkspace, { recursive: true, force: true }).catch(() => {});
+        await fs.rm(probeHome, { recursive: true, force: true }).catch(() => {});
+        if (probeRemoteCwd && targetIsRemote) {
+          await runAdapterExecutionTargetShellCommand(`${runId}-cleanup`, target,
+            `rm -rf -- ${shellQuote(probeRemoteCwd)}`, {
+              cwd: target.remoteCwd,
+              env: {},
+              timeoutSec: 15,
+            }).catch(() => {});
+        }
       }
     }
   }

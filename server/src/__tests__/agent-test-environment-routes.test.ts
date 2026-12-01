@@ -1406,7 +1406,10 @@ describe("agent test-environment route", () => {
     const codexProbe = vi.fn(async () => ({
       adapterType: "codex_local" as const,
       status: "warn" as const,
-      checks: [{ code: "codex_acp_hello_probe_failed", level: "warn" as const, message: "The selected runtime did not complete the hello turn." }],
+      checks: [
+        { code: "codex_engine_selected", level: "info" as const, message: "Execution engine selected: ACP." },
+        { code: "codex_acp_hello_probe_failed", level: "warn" as const, message: "The selected runtime did not complete the hello turn." },
+      ],
       testedAt: new Date(0).toISOString(),
     }));
     registerServerAdapter({ ...externalAdapter, type: "codex_local", testEnvironment: codexProbe });
@@ -1417,7 +1420,7 @@ describe("agent test-environment route", () => {
     try {
       const app = await createApp();
       const response = await request(app).post("/api/companies/company-1/adapters/codex_local/test-environment").send({
-        runner: "legacy", adapterConfig: { engine: "acp", model: "gpt-5.6" }, aiConnection: { provider: "openai", method: "api_key", mode: "responsible_user" },
+        runner: "legacy", adapterConfig: { model: "gpt-5.6" }, aiConnection: { provider: "openai", method: "api_key", mode: "responsible_user" },
       });
       expect(response.status, JSON.stringify(response.body)).toBe(200);
       expect(response.body.status).toBe("fail");

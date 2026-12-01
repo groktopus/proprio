@@ -642,7 +642,13 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
       // runtime can start, authenticate, and complete inference. Keep this
       // gate specific to the ACP lane so legacy CLI/provider API adapters keep
       // their existing adoption contract.
-      if (adapterType === "codex_local" && context.config.engine === "acp"
+      // `testEnvironment` resolves an omitted engine to ACP. Use the adapter's
+      // effective result marker as well as an explicit setting so API-key
+      // adoption cannot bypass the real hello gate when engine is implicit.
+      const codexAcpSelected = adapterType === "codex_local"
+        && context.config.engine !== "cli"
+        && (context.config.engine === "acp" || result.checks.some(check => check.code === "codex_engine_selected"));
+      if (codexAcpSelected
         && !result.checks.some(check => check.code === "codex_acp_hello_probe_passed")) {
         result.status = "fail";
         result.checks.push({
