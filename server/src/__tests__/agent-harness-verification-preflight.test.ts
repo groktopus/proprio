@@ -5,7 +5,7 @@ import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { agents, aiConnectionPools, aiProviderDefaults, companies, companyMemberships, connectionGrants, createDb, environments, plugins, toolConnections } from "@groktopus/db";
-import { ONBOARDING_CHAT_ORIGIN_KIND } from "@groktopus/shared";
+import { ONBOARDING_CHAT_ORIGIN_KIND, type AiConnectionPoolMember } from "@groktopus/shared";
 import type { AdapterEnvironmentTestResult } from "@groktopus/adapter-utils";
 import { agentHarnessVerificationService, harnessRunnerRevisionHash, harnessVerificationDependencyRevision,
   readHarnessVerificationDependencies } from "../services/agent-harness-verification.js";
@@ -101,10 +101,10 @@ describePostgres("saved harness account preflight", () => {
         capabilities: ["ai.connections.route"], aiConnectionRouter: { name: "Fixture router", description: "Fixture" },
         entrypoints: { worker: "worker.js" } } } as any);
     await instanceSettingsService(db).updateExperimental({ enableAiConnectionRouters: true });
-    const member = { id: randomUUID(), binding: { mode: "delegated", provider: "openrouter", method: "api_key",
+    const member: AiConnectionPoolMember = { id: randomUUID(), binding: { mode: "delegated", provider: "openrouter", method: "api_key",
       connectionId: account.connectionId, grantId: account.grantId },
       profile: { provider: "opencode", model: "openrouter/anthropic/claude-sonnet-4.5" } };
-    const members = [member];
+    const members: AiConnectionPoolMember[] = [member];
     if (multiMember) {
       const alternateAccount = await aiConnectionService(db).save(agent.companyId, userId, {
         provider: "openrouter", method: "api_key", ownership: "personal", name: "Alternate fixture account",
@@ -123,7 +123,7 @@ describePostgres("saved harness account preflight", () => {
       mode: "round_robin", thresholdPercent: 90, members } }, userId);
     const operationId = randomUUID();
     [agent] = await db.update(agents).set({ adapterType: "opencode_local", runtimeConfig: { aiConnection: { mode: "router", connectionId: pool.id } },
-      lifecycleOperation: { id: operationId, responsibleUserId: userId },
+      lifecycleOperation: { id: operationId, responsibleUserId: userId, hostComplete: false, completedPluginIds: [], attempts: 0 },
       adapterConfig: { model: "openrouter/anthropic/claude-sonnet-4.5" } }).where(eq(agents.id, agent.id)).returning();
     return { pool, member, members, operationId, router };
   }

@@ -332,7 +332,7 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
       companyId: agent.companyId,
       binding: persistedBinding ? persistedBinding as unknown as Record<string, unknown> : null,
       environmentId,
-      routerSelection, agentId: agent.id, lifecycleTaskKey,
+      routerSelection, agentId: agent.id, lifecycleTaskKey: lifecycleTaskKey ?? undefined,
     });
     if (!hasCurrentHarnessRouterSelection(initialDependencies)) {
       throw Object.assign(new Error("The selected AI connection pool member changed"), { code: "ai_connection_router_selection_changed" });
@@ -390,7 +390,7 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
             companyId: agent.companyId,
             binding: persistedBinding ? persistedBinding as unknown as Record<string, unknown> : null,
             environmentId,
-            routerSelection, agentId: agent.id, lifecycleTaskKey,
+            routerSelection, agentId: agent.id, lifecycleTaskKey: lifecycleTaskKey ?? undefined,
           });
           if (!hasCurrentHarnessRouterSelection(dependencies)) return;
           const latestRunnerRevision = dependencies.environment?.driver === "local" ? null

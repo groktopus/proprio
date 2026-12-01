@@ -141,8 +141,9 @@ export async function startOnboardingGreeting(db: Db, issue: Parameters<typeof o
         sql`(${heartbeatRuns.status} is null or ${heartbeatRuns.status} not in ('failed', 'cancelled', 'timed_out'))`)).limit(1);
     if (receipt) return true;
     const savedAiBinding = readyAgent.runtimeConfig?.aiConnection;
-    const aiRouterTaskKey = savedAiBinding && typeof savedAiBinding === "object" && !Array.isArray(savedAiBinding)
-      && savedAiBinding.mode === "router" && readyAgent.lifecycleOperation?.id
+    const savedAiBindingRecord = savedAiBinding && typeof savedAiBinding === "object" && !Array.isArray(savedAiBinding)
+      ? savedAiBinding as Record<string, unknown> : null;
+    const aiRouterTaskKey = savedAiBindingRecord?.mode === "router" && readyAgent.lifecycleOperation?.id
       ? `lifecycle:${readyAgent.lifecycleOperation.id}` : undefined;
     const run = await wakeup(issue.conversationAgentId, {
       source: "on_demand", triggerDetail: "manual", reason: ONBOARDING_CHAT_GREETING_REASON,
