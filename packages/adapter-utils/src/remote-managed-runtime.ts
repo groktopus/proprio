@@ -147,12 +147,15 @@ export async function prepareRemoteManagedRuntime(input: {
   const baseWorkspaceRemoteDir = input.workspaceRemoteDir ?? input.spec.remoteCwd;
   const syncWorkspace = input.syncWorkspace !== false;
   input.signal?.throwIfAborted();
+  // The persisted run ID can be reused by a retry. Give every staging attempt
+  // a fresh owner directory so rollback can never delete a prior attempt's tree.
+  const stagingAttemptId = randomUUID();
   const workspaceRemoteDir = syncWorkspace
     ? path.posix.join(
         baseWorkspaceRemoteDir,
         ".proprio-runtime",
         "runs",
-        input.runId,
+        stagingAttemptId,
         "workspace",
       )
     : baseWorkspaceRemoteDir;
@@ -276,6 +279,7 @@ export async function prepareRemoteManagedRuntime(input: {
   }
 
   try {
+    const stagedAssetKeys = new Set<string>();
     if (input.privateRuntime) {
       // Let the tiny allocation command finish even if staging is cancelled so
       // a directory created remotely is observable and can be removed below.
@@ -289,7 +293,9 @@ export async function prepareRemoteManagedRuntime(input: {
     }
     for (const asset of input.assets ?? []) {
       if (!/^[A-Za-z0-9_-]+$/.test(asset.key)) throw new Error("Invalid SSH runtime asset key");
-      const remoteDir = path.posix.join(runOwnedRuntimeDir ?? runtimeRootDir, asset.key);
+      if (stagedAssetKeys.has(asset.key)) throw new Error(`Duplicate SSH runtime asset key: ${asset.key}`);
+      stagedAssetKeys.add(asset.key);
+      const remoteDir = path.posix.join(runOwnedRuntimeDir ?? runtimeRootDir, "assets", asset.key);
       assetDirs[asset.key] = remoteDir;
       await syncDirectoryToSsh({
         spec: input.spec,
@@ -309,12 +315,19 @@ export async function prepareRemoteManagedRuntime(input: {
   }
 
   // Stage each referenced (additional) project as a plain, read-only tree in its
-  // OWN isolated remote directory (`project-<projectId>`). Additional sources
-  // never get the anchor's git-history/overlay semantics. Per-project failure
+  // own `projects/<projectId>` namespace. Assets live under `assets/`, so a
+  // project ID cannot collide with an asset key. Additional sources never get
+  // the anchor's git-history/overlay semantics. Per-project failure
   // isolation: one project's failure logs a warning and is skipped; the run and
   // the other projects continue (no workspace restore, unlike an asset failure).
+  const seenAdditionalSourceIds = new Set<string>();
   for (const source of input.additionalSources ?? []) {
     const { localPath, projectId, ignoreResolution } = source;
+    if (seenAdditionalSourceIds.has(projectId)) {
+      console.warn(`[proprio] Duplicate referenced project ${projectId}; skipping the later source.`);
+      continue;
+    }
+    seenAdditionalSourceIds.add(projectId);
     try {
       if (!path.posix.isAbsolute(localPath)) {
         throw new Error(`additional source localPath is not an absolute path: ${localPath}`);
@@ -332,7 +345,7 @@ export async function prepareRemoteManagedRuntime(input: {
       if (ignoreResolution.kind === "failed") {
         throw new Error(`referenced project ignore resolution failed: ${ignoreResolution.reason}`);
       }
-      const remoteDir = path.posix.join(runOwnedRuntimeDir ?? runtimeRootDir, `project-${projectId}`);
+      const remoteDir = path.posix.join(runOwnedRuntimeDir ?? runtimeRootDir, "projects", projectId);
       partialAdditionalSourceDirs[projectId] = remoteDir;
       const exclude = mergeExcludes(
         REMOTE_ADDITIONAL_SOURCE_HEAVY_DIR_EXCLUDES,
@@ -390,7 +403,7 @@ export async function prepareRemoteManagedRuntime(input: {
     for (const asset of input.assets ?? []) {
       if (!asset.restore) continue;
       try { await asset.restore({
-        assetDir: assetDirs[asset.key] ?? path.posix.join(runtimeRootDir, asset.key),
+        assetDir: assetDirs[asset.key] ?? path.posix.join(runtimeRootDir, "assets", asset.key),
         readFile: (remotePath) => readRemoteFile(input.spec, remotePath),
       }); } catch (error) { failure ??= error; }
     }

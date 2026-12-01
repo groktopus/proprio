@@ -532,6 +532,11 @@ conversation. The launch still receives the current credentials. When a Codex
 ACP session reuses its staged remote home, credential copyback and logging bind
 to the current run's local managed home before the remote environment is applied.
 Refreshed credentials cannot recreate a retired run's local home.
+Each SSH staging attempt uses a unique remote owner path, including retries of
+the same run. Assets and referenced projects use separate subdirectories under
+that owner. Cancellation or upload failure removes only the current attempt's
+partial tree, so a retry cannot delete a prior workspace or collide with an
+asset path.
 Older managed SSH ACP sessions used a different
 working-directory identity and start fresh after this change. Native runner
 session identities and sandbox staging are unchanged.
