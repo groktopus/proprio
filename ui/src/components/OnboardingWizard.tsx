@@ -3435,6 +3435,17 @@ function OnboardingWizardInner({
                     ) : hasSavedSubscription || localLogin.status === "ready" ? null : connectStepHasNoSandbox ? (
                       canUseLocalLogin && managedProvider ? (
                         <LocalProviderLoginInstructions adapterType={adapterType} login={{ ...localLogin, retry: () => { autoConnectStartedRef.current = false; setError(null); localLogin.retry(); } }} />
+                      ) : localLoginHealth.data?.deploymentMode === "authenticated" && localLoginHealth.data.deploymentExposure === "public" && resolvedLoginEnvironment?.driver === "local" ? (
+                        <div className="space-y-2 text-xs text-muted-foreground">
+                          <p>This public deployment cannot start browser sign-in for its local runner. Keep provider sign-in in the runner environment you trust.</p>
+                          <p>
+                            {adapterType === "codex_local" ? (
+                              <>For Codex, run <code>codex login --device-auth</code> in the runner terminal, choose an environment that supports browser sign-in, or connect with an API key.</>
+                            ) : (
+                              <>Choose an environment that supports browser sign-in or connect with an API key.</>
+                            )}
+                          </p>
+                        </div>
                       ) : <p className="text-xs text-muted-foreground">This environment does not support browser sign-in. Choose another sign-in environment or connect with an API key.</p>
                     ) : null}
                   </motion.div>

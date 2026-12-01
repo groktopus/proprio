@@ -957,7 +957,7 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
 
   describe("hire gate: adapter authentication (claude_local, the default onboarding adapter)", () => {
     /** Drives the wizard to the Connect step, agent name already filled in. */
-    async function openConnectStep({ useApiKeys = false, runner }: { useApiKeys?: boolean; runner?: "auto" | "proprio" | "legacy" } = {}) {
+    async function openConnectStep({ useApiKeys = false, runner, sourceLabel }: { useApiKeys?: boolean; runner?: "auto" | "proprio" | "legacy"; sourceLabel?: string } = {}) {
       // The tile row is built from this registry, and the suite's default is
       // empty. That was survivable while the step preselected a source; now that
       // nothing is chosen until a tile is pressed, a step with no tiles is a step
@@ -1011,10 +1011,49 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
       // having answered — so the input surface stays closed and the step will
       // not advance until a tile is pressed. Every case below is about what
       // happens *after* that choice, so the helper makes it.
-      await pickFirstSource(clickByText);
+      if (sourceLabel) {
+        const tile = [...document.body.querySelectorAll<HTMLButtonElement>("button[aria-checked]")]
+          .find(button => button.textContent?.includes(sourceLabel));
+        if (!tile) throw new Error(`Could not find model source ${sourceLabel}`);
+        await clickByText(text => text === tile.textContent?.trim());
+      } else {
+        await pickFirstSource(clickByText);
+      }
 
       return { root, queryClient, clickByText };
     }
+
+    it("explains public local Codex recovery before Connect without starting login, hire, or greeting", async () => {
+      mockEnvironmentsApi.list.mockResolvedValue([{
+        id: "env-local-public",
+        driver: "local",
+        status: "active",
+        config: { provider: "daytona" },
+        metadata: { defaultForInstance: true },
+      }]);
+      mockInstanceSettingsApi.get.mockResolvedValue({ defaultEnvironmentId: null });
+      localHealth.get.mockResolvedValue({ deploymentMode: "authenticated", deploymentExposure: "public" });
+
+      const { root } = await openConnectStep({ sourceLabel: "OpenAI" });
+      try {
+        await vi.waitFor(() => {
+          expect(document.body.textContent).toContain("This public deployment cannot start browser sign-in for its local runner.");
+        });
+
+        const copy = document.body.textContent ?? "";
+        expect(copy).toContain("Keep provider sign-in in the runner environment you trust.");
+        expect(copy).toContain("codex login --device-auth");
+        expect(copy).toContain("choose an environment that supports browser sign-in");
+        expect(copy).toContain("connect with an API key");
+        expect([...document.body.querySelectorAll("button")].some(button => button.textContent?.trim().startsWith("Connect"))).toBe(true);
+
+        expect(mockAgentsApi.startAdapterAuthLogin).not.toHaveBeenCalled();
+        expect(mockAgentsApi.startClaudeSetupTokenLogin).not.toHaveBeenCalled();
+        expect(managedApi.startLocalLogin).not.toHaveBeenCalled();
+        expect(mockAgentsApi.hire).not.toHaveBeenCalled();
+        expect(mockAgentChatsApi.startOnboarding).not.toHaveBeenCalled();
+      } finally { await act(async () => root.unmount()); }
+    });
 
     it("blocks the hire on a warn result that holds adapter_auth_missing, and shows the returned checks", async () => {
       mockAgentsApi.testEnvironment.mockResolvedValue({
