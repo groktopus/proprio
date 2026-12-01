@@ -234,7 +234,7 @@ test("managed update failure diagnostics redact secrets and bound child output t
     signal: null,
     killed: false,
     stdout: `${"x".repeat(8_000)}\nBearer super-secret-token\nANTHROPIC_API_KEY=sk-12345678901234567890\ntail-marker`,
-    stderr: "https://user:password@example.test/build failed",
+    stderr: "https://user:password@example.test/build failed\n{\"api_key\":\"json-api-secret\",\"access_token\": \"json-access-secret\",\"Authorization\":\"Basic json-auth-secret\"}\nAuthorization: Bearer header-bearer-secret",
   } });
   const diagnostic = formatManagedUpdateFailure(failure);
 
@@ -243,9 +243,13 @@ test("managed update failure diagnostics redact secrets and bound child output t
   assert.match(diagnostic, /Bearer \[REDACTED\]/);
   assert.match(diagnostic, /ANTHROPIC_API_KEY=\[REDACTED\]/);
   assert.match(diagnostic, /https:\/\/\[REDACTED\]@example\.test/);
+  assert.match(diagnostic, /"api_key":\[REDACTED\]/);
+  assert.match(diagnostic, /"access_token": \[REDACTED\]/);
+  assert.match(diagnostic, /"Authorization":\[REDACTED\]/);
+  assert.match(diagnostic, /Authorization: \[REDACTED\] \[REDACTED\]/);
   assert.match(diagnostic, /truncated to last 4000 characters/);
   assert.match(diagnostic, /tail-marker/);
-  assert.doesNotMatch(diagnostic, /super-secret-token|sk-12345678901234567890|user:password/);
+  assert.doesNotMatch(diagnostic, /super-secret-token|sk-12345678901234567890|user:password|json-api-secret|json-access-secret|json-auth-secret|header-bearer-secret/);
   assert.ok(diagnostic.length < 8_500, "diagnostic output must remain bounded");
   assert.equal(managedUpdateFailureExitCode(failure), 7, "the child failure status must remain nonzero");
   assert.equal(managedUpdateFailureExitCode(new Error("failed")), 1, "non-child errors still fail the gate");
