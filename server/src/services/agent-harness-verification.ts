@@ -343,7 +343,7 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
     // credentials (environment variables, a CLI login) that no saved
     // configuration names, so such a pass is never reused.
     if (runner?.kind === "local" && !binding) runner = null;
-    const unboundHostProbe = !binding && runner === null;
+    const unboundHostProbe = agent.adapterType !== "process" && !binding && runner === null;
     const runnerRevision = resolvedEnvironmentRevision?.toISOString() ?? null;
     const configurationRevision = agentConfigurationRevision(agent);
     const digest = harnessVerificationDigest({ adapterType: agent.adapterType, config, account: accountWith(credentialVersions), environmentId, runner,
@@ -451,3 +451,4 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
     }
   } };
 }
+
