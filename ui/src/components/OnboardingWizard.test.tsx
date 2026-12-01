@@ -1201,9 +1201,11 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
     });
 
     it.each([
-      ["fail", "claude_hello_probe_auth_required", "couldn't verify that this setup can run the selected model"],
+      ["fail", "claude_hello_probe_auth_required", "authentication is missing or was rejected"],
+      ["warn", "adapter_auth_missing", "authentication is missing or was rejected"],
       ["pass", "claude_hello_probe_skipped_cli_version", "the inference probe was skipped"],
-      ["pass", "cli_version_probe_mismatch", "the installed CLI version cannot verify it"],
+      ["fail", "claude_cli_version_probe_mismatch", "the installed CLI version cannot verify it"],
+      ["pass", "codex_cli_version_compatible", "no successful inference was recorded"],
       ["fail", "claude_hello_probe_timed_out", "its inference timed out in the selected environment"],
     ] as const)("gives recovery guidance for a %s/%s adapter result", async (status, code, message) => {
       mockAgentsApi.testEnvironment.mockResolvedValue({
@@ -4688,6 +4690,31 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
           await act(async () => finish({ ok: true, driver: "sandbox", summary: "Measured image", details: { platformQualificationRecorded: true, leaseId: "platform-lease" } }));
           for (let i = 0; i < 8; i++) await flushReact();
           expect(mockEnvironmentsApi.probe).toHaveBeenCalledTimes(1);
+          expect(mockAgentsApi.testEnvironment).not.toHaveBeenCalled();
+          expect(mockAgentsApi.hire).not.toHaveBeenCalled();
+        } finally { await act(async () => handles.root.unmount()); }
+      });
+
+      it("does not show a stale platform-probe failure after the selected image changes", async () => {
+        let finish!: (value: import("@groktopus/shared").EnvironmentProbeResult) => void;
+        const handles = await openManaged();
+        mockEnvironmentsApi.probe.mockReturnValue(new Promise(resolve => { finish = resolve; }));
+        const diagnostic = "The environment changed during the probe. Probe its current configuration again.";
+        try {
+          await pickSource(/OpenAI/);
+          expect(mockEnvironmentsApi.probe).toHaveBeenCalledTimes(1);
+          await act(async () => handles.queryClient.setQueryData(queryKeys.environments.list("company-new"), [{
+            ...SANDBOX_ENVIRONMENT,
+            config: { provider: "daytona", image: `registry.example.test/runtime@sha256:${"b".repeat(64)}` },
+          }]));
+          await flushReact();
+          await act(async () => finish({ ok: false, driver: "sandbox", summary: diagnostic, details: {
+            platformQualificationRecorded: false,
+            leaseId: "platform-lease",
+            platformQualificationDiagnostic: diagnostic,
+          } }));
+          for (let i = 0; i < 8; i++) await flushReact();
+          expect(document.body.textContent).not.toContain(diagnostic);
           expect(mockAgentsApi.testEnvironment).not.toHaveBeenCalled();
           expect(mockAgentsApi.hire).not.toHaveBeenCalled();
         } finally { await act(async () => handles.root.unmount()); }

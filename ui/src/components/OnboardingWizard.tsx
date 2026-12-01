@@ -249,11 +249,21 @@ function adapterEnvironmentRecoveryMessage(
   if (codes.some((code) => code.includes("timed_out") || code.includes("timeout"))) {
     return "Proprio couldn't verify that this setup can run the selected model because its inference timed out in the selected environment. Check the environment and retry the connection test.";
   }
+  if (
+    codes.includes(ADAPTER_AUTH_MISSING_CHECK_CODE) ||
+    codes.some((code) => code.endsWith("_hello_probe_auth_required"))
+  ) {
+    return "Proprio couldn't verify that this setup can run the selected model because authentication is missing or was rejected. Sign in to the provider or choose a working saved credential, then retry the connection test.";
+  }
+  if (codes.some((code) => [
+    "claude_cli_version_probe_mismatch",
+    "claude_cli_version_incompatible",
+    "codex_cli_version_incompatible",
+  ].includes(code))) {
+    return "Proprio couldn't verify that this setup can run the selected model because the installed CLI version cannot verify it. Update the adapter in the selected environment, then retry the connection test.";
+  }
   if (codes.some((code) => code.includes("skipped"))) {
     return "Proprio couldn't verify that this setup can run the selected model because the inference probe was skipped. Use a supported command and model, then retry the connection test.";
-  }
-  if (codes.some((code) => code.includes("version"))) {
-    return "Proprio couldn't verify that this setup can run the selected model because the installed CLI version cannot verify it. Update the adapter in the selected environment, then retry the connection test.";
   }
   if (result.status === "fail") {
     return cloudInstance
@@ -2344,8 +2354,7 @@ function OnboardingWizardInner({
               const diagnostic = typeof probe.details?.platformQualificationDiagnostic === "string"
                 ? probe.details.platformQualificationDiagnostic
                 : probe.summary || "The environment's platform qualification could not be confirmed. Retry the connection probe.";
-              if (createdCompanyIdRef.current !== createdCompanyId
-                || resolvedLoginEnvironmentId !== environmentId || step !== 4) return null;
+              if (!testIsCurrent()) return null;
               // The authoritative discovery read can change the automatic
               // runner while this platform probe is in flight. Keep the
               // platform failure attached to the current selection so the
