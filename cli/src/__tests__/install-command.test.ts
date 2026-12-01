@@ -618,6 +618,21 @@ describe("managed install commands", () => {
     expect(error.stderr).toBe("[omitted for opaque credential source]");
   });
 
+  it("does not treat curl -N as the netrc option", async () => {
+    const diagnostic = "diagnostic-no-buffer-output";
+    const error = await runCommandWithDiagnostics(process.execPath, [
+      "-e",
+      `const fs = require('node:fs'); fs.writeSync(2, ${JSON.stringify(diagnostic)}); process.exit(32)`,
+      "--",
+      "-N",
+    ]).then(
+      () => { throw new Error("expected -N command to fail"); },
+      (caught: unknown) => caught as Error & { stderr?: string },
+    );
+
+    expect(error.stderr).toBe(diagnostic);
+  });
+
   it.each([
     { label: "empty password", url: "https://diagnostic-uri-user:@host", secrets: ["diagnostic-uri-user"] },
     { label: "absent password", url: "https://diagnostic-uri-user@host", secrets: ["diagnostic-uri-user"] },

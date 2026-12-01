@@ -209,7 +209,7 @@ export async function runCommandWithDiagnostics(
       if (opaqueConfigArg && !(diagnosticOptions?.credentialSourceKnown && diagnosticOptions.knownSecrets?.length)) {
         unknownCredentialSource = true;
       }
-      if (/^(?:--netrc|-n|--netrc-optional|--netrc-file(?:=.*)?)$/i.test(arg)) {
+      if (arg === "-n" || /^--(?:netrc|netrc-optional|netrc-file(?:=.*)?)$/i.test(arg)) {
         unknownCredentialSource = true;
       }
       if (/^(?:--?(?:header|proxy-header)|-H)$/i.test(arg)) {
