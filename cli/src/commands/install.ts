@@ -95,10 +95,21 @@ export async function runCommandWithDiagnostics(
       }
       knownSecrets.add(secret);
     };
-    const sensitiveFlag = /^--?(?:api[-_]?key|access[-_]?token|refresh[-_]?token|auth(?:orization)?|password|passwd|secret|credential|cookie|private[-_]?key|client[-_]?secret|token|user|u)$/i;
-    const assignedSecretFlag = /^(--?(?:api[-_]?key|access[-_]?token|refresh[-_]?token|auth(?:orization)?|password|passwd|secret|credential|cookie|private[-_]?key|client[-_]?secret|token|user|u))=(.*)$/i;
+    const addSensitiveValue = (flag: string, value: string): void => {
+      addKnownSecret(value);
+      if (/^(?:--?(?:proxy[-_]?user|user)|-u)$/i.test(flag)) {
+        const separator = value.indexOf(":");
+        if (separator >= 0) {
+          addKnownSecret(value.slice(0, separator));
+          addKnownSecret(value.slice(separator + 1));
+        }
+      }
+    };
+    const sensitiveFlag = /^--?(?:api[-_]?key|access[-_]?token|refresh[-_]?token|auth(?:orization)?|password|passwd|pass|proxy[-_]?(?:user|password|passwd|pass)|oauth2[-_]?bearer|secret|credential|cookie|private[-_]?key|client[-_]?secret|token|user|u)$/i;
+    const assignedSecretFlag = /^(--?(?:api[-_]?key|access[-_]?token|refresh[-_]?token|auth(?:orization)?|password|passwd|pass|proxy[-_]?(?:user|password|passwd|pass)|oauth2[-_]?bearer|secret|credential|cookie|private[-_]?key|client[-_]?secret|token|user|u))=(.*)$/i;
     let collectNextArg = false;
     let collectHeaderValue = false;
+    let collectSensitiveFlag = "";
     const addHeaderSecrets = (header: string, sensitiveOnly = false): void => {
       if (/^\s*@/.test(header)) {
         // curl reads header contents from this file (or stdin for @-), so the
@@ -116,14 +127,29 @@ export async function runCommandWithDiagnostics(
       const value = match[2] ?? "";
       addKnownSecret(value);
       if (name === "authorization" || name === "proxy-authorization") {
-        const schemeValue = /^(?:basic|bearer|digest|negotiate|token)\s+(.+)$/i.exec(value)?.[1];
-        if (schemeValue) {
-          addKnownSecret(schemeValue);
-          if (/^basic\s/i.test(value)) {
+        const schemeMatch = /^([^\s]+)\s+(.+)$/i.exec(value);
+        const scheme = (schemeMatch?.[1] ?? "").toLowerCase();
+        const schemeValue = schemeMatch?.[2];
+        if (schemeValue !== undefined) {
+          if (scheme === "basic" || scheme === "bearer" || scheme === "token") {
+            addKnownSecret(schemeValue);
+          } else {
+            // Digest parameters and provider-defined schemes may contain
+            // independently echoed credential components. The whole value
+            // cannot safely redact a component printed on its own.
+            unknownCredentialSource = true;
+            addKnownSecret(schemeValue);
+          }
+          if (scheme === "basic") {
             const [username, password] = schemeValue.split(":", 2);
             addKnownSecret(username ?? "");
             addKnownSecret(password ?? "");
           }
+        } else {
+          // An Authorization value without a parseable scheme payload may be
+          // malformed or provider-specific, so its stderr cannot be inspected
+          // safely either.
+          unknownCredentialSource = true;
         }
         return;
       }
@@ -137,9 +163,10 @@ export async function runCommandWithDiagnostics(
     for (const arg of args) {
       if (collectNextArg) {
         if (collectHeaderValue) addHeaderSecrets(arg);
-        else addKnownSecret(arg);
+        else addSensitiveValue(collectSensitiveFlag, arg);
         collectNextArg = false;
         collectHeaderValue = false;
+        collectSensitiveFlag = "";
         continue;
       }
       const assignedHeader = /^(--(?:header|proxy-header))=(.*)$/i.exec(arg);
@@ -153,8 +180,11 @@ export async function runCommandWithDiagnostics(
         continue;
       }
       const assigned = assignedSecretFlag.exec(arg);
-      if (assigned) addKnownSecret(assigned[2]);
-      else if (sensitiveFlag.test(arg)) collectNextArg = true;
+      if (assigned) addSensitiveValue(assigned[1], assigned[2] ?? "");
+      else if (sensitiveFlag.test(arg)) {
+        collectNextArg = true;
+        collectSensitiveFlag = arg;
+      }
       const opaqueConfigArg = /^(?:--config(?:=.*)?|-K(?:.*)?)$/i.test(arg);
       if (opaqueConfigArg && !(diagnosticOptions?.credentialSourceKnown && diagnosticOptions.knownSecrets?.length)) {
         unknownCredentialSource = true;

@@ -549,6 +549,53 @@ describe("managed install commands", () => {
   });
 
   it.each([
+    ["Digest", "username=alice, realm=example, nonce=n, uri=/, response=diagnostic-digest-response-secret", "diagnostic-digest-response-secret"],
+    ["Custom", "diagnostic-custom-scheme-token", "diagnostic-custom-scheme-token"],
+  ])("omits stderr for Authorization %s components that may be echoed independently", async (scheme, value, secret) => {
+    vi.stubEnv("HEADER_OUTPUT_SECRET", secret);
+    const error = await runCommandWithDiagnostics(process.execPath, [
+      "-e",
+      "const fs = require('node:fs'); fs.writeSync(2, process.env.HEADER_OUTPUT_SECRET); process.exit(26)",
+      "--",
+      "--header",
+      `Authorization: ${scheme} ${value}`,
+    ]).then(
+      () => { throw new Error("expected header-bearing command to fail"); },
+      (caught: unknown) => caught as Error & { stderr?: string },
+    );
+
+    expect(error.message).not.toContain(secret);
+    expect(error.stderr).not.toContain(secret);
+    expect(error.stderr).toBe("[omitted for opaque credential source]");
+  });
+
+  it.each([
+    { label: "separate --proxy-user", args: ["--proxy-user", "diagnostic-proxy-user:diagnostic-proxy-password"], secret: "diagnostic-proxy-password" },
+    { label: "assigned --proxy-user", args: ["--proxy-user=diagnostic-proxy-user:diagnostic-proxy-password"], secret: "diagnostic-proxy-password" },
+    { label: "separate --oauth2-bearer", args: ["--oauth2-bearer", "diagnostic-oauth2-bearer-secret"], secret: "diagnostic-oauth2-bearer-secret" },
+    { label: "assigned --oauth2-bearer", args: ["--oauth2-bearer=diagnostic-oauth2-bearer-secret"], secret: "diagnostic-oauth2-bearer-secret" },
+    { label: "separate --pass", args: ["--pass", "diagnostic-pass-secret"], secret: "diagnostic-pass-secret" },
+    { label: "assigned --pass", args: ["--pass=diagnostic-pass-secret"], secret: "diagnostic-pass-secret" },
+    { label: "separate --proxy-pass", args: ["--proxy-pass", "diagnostic-proxy-pass-secret"], secret: "diagnostic-proxy-pass-secret" },
+    { label: "assigned --proxy-pass", args: ["--proxy-pass=diagnostic-proxy-pass-secret"], secret: "diagnostic-proxy-pass-secret" },
+  ])("redacts bare credentials from curl $label diagnostics", async ({ args: credentialArgs, secret }) => {
+    vi.stubEnv("FLAG_OUTPUT_SECRET", secret);
+    const error = await runCommandWithDiagnostics(process.execPath, [
+      "-e",
+      "const fs = require('node:fs'); fs.writeSync(2, process.env.FLAG_OUTPUT_SECRET); process.exit(26)",
+      "--",
+      ...credentialArgs,
+    ]).then(
+      () => { throw new Error("expected credential-bearing command to fail"); },
+      (caught: unknown) => caught as Error & { stderr?: string },
+    );
+
+    expect(error.message).not.toContain(secret);
+    expect(error.stderr).not.toContain(secret);
+    expect(error.stderr).toContain("[REDACTED]");
+  });
+
+  it.each([
     ["--header=Authorization: Basic diagnostic-inline-header-secret", "diagnostic-inline-header-secret"],
     ["--proxy-header=Cookie: session=diagnostic-inline-cookie-secret", "diagnostic-inline-cookie-secret"],
   ])("redacts bare credentials from inline header argument %s", async (headerArg, secret) => {
