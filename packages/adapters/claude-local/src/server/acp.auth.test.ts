@@ -43,6 +43,20 @@ const probeClaudeAcpSandboxLogin = (input: {
 const testClaudeAcpEnvironment = (context: AdapterEnvironmentTestContext) =>
   runClaudeAcpEnvironmentTest(context, { executeAcpProbe: executeProbe });
 
+const lastProbeConfig = (): Record<string, unknown> => {
+  const call = executeProbe.mock.calls[0];
+  if (!call) throw new Error("Expected the Claude ACP probe executor to be called");
+  return call[0].config;
+};
+
+const lastProbeEnv = (): Record<string, unknown> => {
+  const env = lastProbeConfig().env;
+  if (env === null || typeof env !== "object" || Array.isArray(env)) {
+    throw new Error("Expected the Claude ACP probe config to include an env object");
+  }
+  return env as Record<string, unknown>;
+};
+
 const sandboxTarget: AdapterExecutionTarget = {
   kind: "remote",
   transport: "sandbox",
@@ -474,8 +488,7 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
     });
 
     expect(executeProbe).toHaveBeenCalledTimes(1);
-    const probeContext = executeProbe.mock.calls[0]?.[0];
-    expect(probeContext.config).toMatchObject({
+    expect(lastProbeConfig()).toMatchObject({
       engine: "acp",
       agentCommand: "selected-claude-acp-bridge",
       mode: "oneshot",
@@ -484,9 +497,9 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
       dangerouslySkipPermissions: false,
       timeoutSec: 45,
     });
-    expect(probeContext.config.env).toMatchObject({ ANTHROPIC_API_KEY: "keep-this-key" });
-    expect(probeContext.config.env).not.toHaveProperty("PATH");
-    expect(probeContext.config.env).not.toHaveProperty("NODE_OPTIONS");
+    expect(lastProbeEnv()).toMatchObject({ ANTHROPIC_API_KEY: "keep-this-key" });
+    expect(lastProbeEnv()).not.toHaveProperty("PATH");
+    expect(lastProbeEnv()).not.toHaveProperty("NODE_OPTIONS");
   });
 
   it("passes selected Claude credentials and model to the executor child without caller env overrides", async () => {
@@ -513,16 +526,23 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
               env: { ...sessionEnv, PROBE_OUTPUT_FILE: childOutputPath },
             });
             childEnv = JSON.parse(await readFile(childOutputPath, "utf8")) as Record<string, string | undefined>;
-            return { backendSessionId: "backend-session", agentSessionId: "agent-session", runtimeSessionName: "runtime-session" };
+            return { sessionKey: "test-session", backend: "test-backend", backendSessionId: "backend-session", agentSessionId: "agent-session", runtimeSessionName: "runtime-session" };
           },
           startTurn: () => ({
+            requestId: "test-turn",
+            promptStarted: Promise.resolve(),
             events: (async function* () {
               yield { type: "text_delta", text: "hello", stream: "output", tag: "agent_message_chunk" };
               yield { type: "done", stopReason: "end_turn" };
             })(),
             result: Promise.resolve({ status: "completed", stopReason: "end_turn", summary: "hello" }),
             cancel: async () => {},
+            closeStream: async () => {},
           }),
+          runTurn: () => (async function* () {
+            yield { type: "done", stopReason: "end_turn" };
+          })(),
+          cancel: async () => {},
           close: async () => {},
         };
       },
@@ -633,8 +653,7 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
     }));
     expect(result.checks).toContainEqual(expect.objectContaining({ code: "claude_hello_probe_passed", level: "info" }));
     expect(executeProbe).toHaveBeenCalledTimes(1);
-    const probeContext = executeProbe.mock.calls[0]?.[0];
-    expect(probeContext.config.env).toMatchObject({
+    expect(lastProbeEnv()).toMatchObject({
       ANTHROPIC_API_KEY: "selected-test-key",
       ANTHROPIC_MODEL: "claude-sonnet-4-5",
     });
@@ -667,8 +686,7 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
 
     expect(result.checks).toContainEqual(expect.objectContaining({ code: "claude_hello_probe_passed" }));
     expect(JSON.stringify(runnerExecute.mock.calls)).not.toContain("saved-api-key-marker");
-    const probeContext = executeProbe.mock.calls[0]?.[0];
-    expect(probeContext.config.env.ANTHROPIC_API_KEY).toBe("saved-api-key-marker");
+    expect(lastProbeEnv().ANTHROPIC_API_KEY).toBe("saved-api-key-marker");
   });
 
   it("uses host ANTHROPIC_MODEL when resolving the local ACP hello model", async () => {
@@ -683,8 +701,7 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
       environmentName: null,
     });
 
-    const probeContext = executeProbe.mock.calls[0]?.[0];
-    expect(probeContext.config.env.ANTHROPIC_MODEL).toBe("host-configured-model");
+    expect(lastProbeEnv().ANTHROPIC_MODEL).toBe("host-configured-model");
   });
 
   it("honors only the host model for a local managed API-key ACP probe", async () => {
@@ -706,17 +723,16 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
       environmentName: null,
     });
 
-    const probeContext = executeProbe.mock.calls[0]?.[0];
-    expect(probeContext.config).toMatchObject({
+    expect(lastProbeConfig()).toMatchObject({
       model: "host-managed-model",
       env: {
         ANTHROPIC_MODEL: "host-managed-model",
         ANTHROPIC_API_KEY: "selected-managed-key",
       },
     });
-    expect(probeContext.config.env.ANTHROPIC_API_KEY).not.toBe("host-api-key-must-not-inherit");
-    expect(probeContext.config.env.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
-    expect(probeContext.config.env.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
+    expect(lastProbeEnv().ANTHROPIC_API_KEY).not.toBe("host-api-key-must-not-inherit");
+    expect(lastProbeEnv().CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+    expect(lastProbeEnv().ANTHROPIC_AUTH_TOKEN).toBeUndefined();
     expect(result.checks).toContainEqual(expect.objectContaining({ code: "claude_hello_probe_passed" }));
     expect(JSON.stringify(result.checks)).not.toContain("selected-managed-key");
     expect(JSON.stringify(result.checks)).not.toContain("host-api-key-must-not-inherit");
@@ -743,8 +759,7 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
     // The probe runs once with the host key, so it authenticates and reports no
     // false auth-required and no probe-unavailable check.
     expect(executeProbe).toHaveBeenCalledTimes(1);
-    const probeContext = executeProbe.mock.calls[0]?.[0];
-    expect(probeContext.config.env.ANTHROPIC_API_KEY).toBe("sk-ant-host-key");
+    expect(lastProbeEnv().ANTHROPIC_API_KEY).toBe("sk-ant-host-key");
     expect(result.checks.some((check) => check.code === "claude_hello_probe_auth_required")).toBe(false);
     expect(result.checks.some((check) => check.code === "claude_acp_login_probe_unavailable")).toBe(false);
     // The lane still reports that API-key auth is in use.
@@ -777,8 +792,7 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
     // The probe runs once with the host token, so it authenticates and reports
     // no false auth-required and no probe-unavailable check.
     expect(executeProbe).toHaveBeenCalledTimes(1);
-    const probeContext = executeProbe.mock.calls[0]?.[0];
-    expect(probeContext.config.env.CLAUDE_CODE_OAUTH_TOKEN).toBe("oauth-host-token");
+    expect(lastProbeEnv().CLAUDE_CODE_OAUTH_TOKEN).toBe("oauth-host-token");
     expect(result.checks.some((check) => check.code === "claude_hello_probe_auth_required")).toBe(false);
     expect(result.checks.some((check) => check.code === "claude_acp_login_probe_unavailable")).toBe(false);
     // The lane reports that the configured OAuth token is in use.
@@ -806,8 +820,7 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
     // The probe runs once with the host token, so it authenticates and reports
     // no false auth-required and no probe-unavailable check.
     expect(executeProbe).toHaveBeenCalledTimes(1);
-    const probeContext = executeProbe.mock.calls[0]?.[0];
-    expect(probeContext.config.env.ANTHROPIC_AUTH_TOKEN).toBe("auth-host-token");
+    expect(lastProbeEnv().ANTHROPIC_AUTH_TOKEN).toBe("auth-host-token");
     expect(result.checks.some((check) => check.code === "claude_hello_probe_auth_required")).toBe(false);
     expect(result.checks.some((check) => check.code === "claude_acp_login_probe_unavailable")).toBe(false);
     // The host token value never enters a check.
@@ -833,8 +846,7 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
     // The probe runs once with the host config dir, so it reads the stored login
     // and reports no false auth-required and no probe-unavailable check.
     expect(executeProbe).toHaveBeenCalledTimes(1);
-    const probeContext = executeProbe.mock.calls[0]?.[0];
-    expect(probeContext.config.env.CLAUDE_CONFIG_DIR).toBe("/host/claude/config");
+    expect(lastProbeEnv().CLAUDE_CONFIG_DIR).toBe("/host/claude/config");
     expect(result.checks.some((check) => check.code === "claude_hello_probe_auth_required")).toBe(false);
     expect(result.checks.some((check) => check.code === "claude_acp_login_probe_unavailable")).toBe(false);
   });
@@ -856,8 +868,7 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
     });
 
     expect(executeProbe).toHaveBeenCalledTimes(1);
-    const probeContext = executeProbe.mock.calls[0]?.[0];
-    expect(probeContext.config.env.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
-    expect(probeContext.config.env.CLAUDE_CONFIG_DIR).toBeUndefined();
+    expect(lastProbeEnv().ANTHROPIC_AUTH_TOKEN).toBeUndefined();
+    expect(lastProbeEnv().CLAUDE_CONFIG_DIR).toBeUndefined();
   });
 });
