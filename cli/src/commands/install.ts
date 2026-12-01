@@ -25,6 +25,8 @@ import {
 } from "../install-store.js";
 
 const execFileAsync = promisify(execFile);
+const MAX_COMMAND_DIAGNOSTIC_TAIL_LENGTH = 4_000;
+const MAX_COMMAND_CONTEXT_LENGTH = 500;
 export const PUBLIC_NPM_REGISTRY = "https://registry.npmjs.org";
 const DEFAULT_GITHUB_REPO = "groktopus/proprio";
 const RELEASE_RUNTIME_SKILLS_PACKAGES = new Set([
@@ -60,11 +62,38 @@ export async function runCommandWithDiagnostics(
   try {
     return await execFileAsync(file, args, { ...options, encoding: "utf8" });
   } catch (error) {
-    const stderr = error && typeof error === "object" && "stderr" in error && typeof error.stderr === "string"
-      ? error.stderr.trim()
-      : "";
-    if (!stderr || (error instanceof Error && error.message.includes(stderr))) throw error;
-    throw new Error(`${error instanceof Error ? error.message : String(error)}\n${stderr}`, { cause: error });
+    if (!error || typeof error !== "object") throw error;
+    const child = error as NodeJS.ErrnoException & { stdout?: unknown; stderr?: unknown; killed?: unknown };
+    if (!("code" in child || "signal" in child || "stdout" in child || "stderr" in child || "killed" in child)) throw error;
+
+    const redact = (value: unknown): string => String(value ?? "")
+      .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
+      .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, "$1[REDACTED]")
+      .replace(/(^|\r?\n)([^\r\n]*?\b(?:proxy-authorization|authorization)\s*:\s*)[^\r\n]*/gi, "$1$2[REDACTED]")
+      .replace(/(["']?[A-Za-z0-9_.-]*(?:api[_-]?key|private[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|authorization|password|passwd|secret|credential|cookie|token)["']?\s*[=:]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi, "$1[REDACTED]")
+      .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,}|glpat-[A-Za-z0-9_-]{12,}|xox[baprs]-[A-Za-z0-9-]{12,}|AIza[A-Za-z0-9_-]{35}|AKIA[A-Z0-9]{16})\b/g, "[REDACTED]")
+      .replace(/\b(https?:\/\/)[^\s/@:]+:[^\s/@]+@/gi, "$1[REDACTED]@")
+      .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "");
+    const tail = (value: unknown): string => {
+      const sanitized = redact(value);
+      return sanitized.length > MAX_COMMAND_DIAGNOSTIC_TAIL_LENGTH
+        ? `[truncated to last ${MAX_COMMAND_DIAGNOSTIC_TAIL_LENGTH} characters]\n${sanitized.slice(-MAX_COMMAND_DIAGNOSTIC_TAIL_LENGTH)}`
+        : sanitized;
+    };
+    const displayArgs = args.map((arg) => arg.length > 120 ? `[argument (${arg.length} characters)]` : redact(arg));
+    const command = [path.basename(file), ...displayArgs].join(" ")
+      .replace(/[\r\n\u0000-\u001f\u007f]/g, " ")
+      .slice(0, MAX_COMMAND_CONTEXT_LENGTH);
+    const display = (value: unknown): string => value === undefined || value === null || value === ""
+      ? "unavailable"
+      : String(value).replace(/[\r\n\u0000-\u001f\u007f]/g, " ").slice(0, 120);
+    const diagnostic = [
+      `Command failed: ${command}`,
+      `Child process: code=${display(child.code)} signal=${display(child.signal)} killed=${display(child.killed)}`,
+      `stdout tail:\n${tail(child.stdout) || "(empty)"}`,
+      `stderr tail:\n${tail(child.stderr) || "(empty)"}`,
+    ].join("\n");
+    throw new Error(diagnostic, { cause: error });
   }
 }
 

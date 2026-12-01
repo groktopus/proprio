@@ -415,9 +415,29 @@ describe("managed install commands", () => {
     ]);
   });
 
-  it("includes child-process stderr in command failures", async () => {
-    await expect(runCommandWithDiagnostics(process.execPath, ["-e", "process.stderr.write('unsupported workspace dependency\\n'); process.exit(1)"]))
-      .rejects.toThrow("unsupported workspace dependency");
+  it("reports bounded, redacted child-process diagnostics while retaining the cause", async () => {
+    const error = await runCommandWithDiagnostics(process.execPath, [
+      "-e",
+      "const fs = require('node:fs'); fs.writeSync(1, 'large-output-prefix'); fs.writeSync(1, 'x'.repeat(6000)); fs.writeSync(1, 'stdout-tail-marker'); fs.writeSync(2, 'API_TOKEN=diagnostic-secret\\nstderr-tail-marker'); process.exit(23)",
+    ]).then(() => { throw new Error("expected command to fail"); }, (caught: unknown) => caught as Error & { cause?: { code?: number } });
+
+    expect(error.message).toContain(`Command failed: ${path.basename(process.execPath)} -e`);
+    expect(error.message).toContain("code=23");
+    expect(error.message).toContain("stdout-tail-marker");
+    expect(error.message).toContain("stderr-tail-marker");
+    expect(error.message).not.toContain("large-output-prefix");
+    expect(error.message).not.toContain("diagnostic-secret");
+    expect(error.message.length).toBeLessThan(9_000);
+    expect(error.cause).toMatchObject({ code: 23 });
+
+    const signaled = await runCommandWithDiagnostics(process.execPath, ["-e", "process.kill(process.pid, 'SIGTERM')"]).then(
+      () => { throw new Error("expected signaled command to fail"); },
+      (caught: unknown) => caught as Error & { cause?: { signal?: string } },
+    );
+    expect(signaled.message).toContain(`Command failed: ${path.basename(process.execPath)} -e`);
+    expect(signaled.message).toContain("signal=SIGTERM");
+    expect(signaled.message).toContain("code=unavailable");
+    expect(signaled.cause).toMatchObject({ signal: "SIGTERM" });
   });
 
   it("installs through the shim, reports provenance, and uninstalls without deleting user data", async () => {
