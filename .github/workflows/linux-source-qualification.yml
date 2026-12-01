@@ -15,14 +15,91 @@ on:
       base_sha:
         description: Exact baseline SHA (required with test_head, or omit both to use v0.0.1)
         type: string
+      onboarding_compose_acceptance:
+        description: Build the exact source SHA and run provider-free Compose onboarding acceptance
+        type: boolean
+        default: false
   workflow_call:
 
 permissions:
   contents: read
 
 jobs:
+  onboarding-compose-acceptance:
+    if: github.repository == 'groktopus/proprio' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.onboarding_compose_acceptance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      EXPECTED_HEAD: ${{ inputs.test_head || github.sha }}
+    steps:
+      - name: Validate manual qualification subject
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
+          TEST_HEAD: ${{ inputs.test_head }}
+          BASE_SHA: ${{ inputs.base_sha }}
+        shell: bash
+        run: |
+          [[ "$GITHUB_REF" == refs/heads/main ]]
+          if [[ -n "$PR_NUMBER" ]]; then
+            [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ && "$TEST_HEAD" =~ ^[0-9a-f]{40}$ && "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          elif [[ -n "$TEST_HEAD" || -n "$BASE_SHA" ]]; then
+            [[ "$TEST_HEAD" =~ ^[0-9a-f]{40}$ && "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          fi
+      - name: Check out the exact source SHA
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.EXPECTED_HEAD }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify the checked out source SHA
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Install locked dependencies and Chromium
+        run: |
+          npm install --global --ignore-scripts pnpm@9.15.4
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm exec playwright install --with-deps chromium
+      - name: Build a local production image from the checked out source
+        run: |
+          docker build --target production \
+            --build-arg USER_UID="$(id -u)" \
+            --build-arg USER_GID="$(id -g)" \
+            --build-arg PROPRIO_BUILD_COMMIT="$EXPECTED_HEAD" \
+            -t proprio-onboard-smoke .
+      - name: Start the provider-free onboarding smoke image
+        env:
+          IMAGE_NAME: proprio-onboard-smoke
+          HOST_PORT: '3131'
+          DATA_DIR: ${{ runner.temp }}/onboarding-compose-data
+          SMOKE_METADATA_FILE: ${{ runner.temp }}/onboarding-compose.env
+          SMOKE_LOG_FILE: ${{ runner.temp }}/onboarding-compose.log
+          SMOKE_DETACH: 'true'
+          SMOKE_SKIP_BUILD: 'true'
+          SMOKE_PROVIDER_MOCK: 'false'
+          SMOKE_ONBOARDING_CODEX_FIXTURE: 'true'
+          SMOKE_READY_TIMEOUT_SECONDS: '180'
+          SMOKE_AUTO_BOOTSTRAP: 'true'
+          PROPRIO_DEPLOYMENT_MODE: authenticated
+          PROPRIO_DEPLOYMENT_EXPOSURE: public
+        run: bash scripts/docker-onboard-smoke.sh
+      - name: Run authenticated Compose onboarding acceptance
+        env:
+          SMOKE_DATA_DIR: ${{ runner.temp }}/onboarding-compose-data
+          SMOKE_LOG_FILE: ${{ runner.temp }}/onboarding-compose.log
+        run: |
+          set -a
+          source "$RUNNER_TEMP/onboarding-compose.env"
+          set +a
+          pnpm exec playwright test --config tests/e2e/playwright-docker-onboard.config.ts
+
   source-and-runner:
-    if: github.repository == 'groktopus/proprio'
+    if: github.repository == 'groktopus/proprio' && !(github.event_name == 'workflow_dispatch' && inputs.onboarding_compose_acceptance && !inputs.pr_number && !inputs.test_head && !inputs.base_sha)
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
