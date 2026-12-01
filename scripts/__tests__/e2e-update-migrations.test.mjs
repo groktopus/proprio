@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { parseManagedUpdateInvocation } from "../ci/managed-update-command.mjs";
+import { formatManagedUpdateFailure, managedUpdateFailureExitCode, parseManagedUpdateInvocation } from "../ci/managed-update-command.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const script = path.join(repoRoot, "scripts", "e2e-update-migrations.sh");
@@ -226,6 +226,36 @@ test("managed update qualification wrapper accepts only the lifecycle flags", ()
   for (const args of [[], ["status"], ["update", "--check"], ["update", "--check", "--json", "--yes"]]) {
     assert.throws(() => parseManagedUpdateInvocation(args), /Unsupported managed update qualification command/);
   }
+});
+
+test("managed update failure diagnostics redact secrets and bound child output tails", () => {
+  const failure = new Error("Build failed with API_KEY=message-secret", { cause: {
+    code: 7,
+    signal: null,
+    killed: false,
+    stdout: `${"x".repeat(8_000)}\nBearer super-secret-token\nANTHROPIC_API_KEY=sk-12345678901234567890\ntail-marker`,
+    stderr: "https://user:password@example.test/build failed\n{\"api_key\":\"json-api-secret\",\"access_token\": \"json-access-secret\",\"Authorization\":\"Basic json-auth-secret\"}\nAuthorization: Bearer header-bearer-secret\nAuthorization: Basic dXNlcjpwYXNzd29yZA==\nProxy-Authorization: Basic cHJveHktc2VjcmV0\n> Authorization: Basic cHJlZml4LXVzZXI6cGFzcw==\n[proxy] Proxy-Authorization: Basic cHJlZml4LXByb3h5LXNlY3JldA==",
+  } });
+  const diagnostic = formatManagedUpdateFailure(failure);
+
+  assert.match(diagnostic, /code=7 signal=unavailable killed=false/);
+  assert.match(diagnostic, /Reason: Build failed with API_KEY=\[REDACTED\]/);
+  assert.match(diagnostic, /Bearer \[REDACTED\]/);
+  assert.match(diagnostic, /ANTHROPIC_API_KEY=\[REDACTED\]/);
+  assert.match(diagnostic, /https:\/\/\[REDACTED\]@example\.test/);
+  assert.match(diagnostic, /"api_key":\[REDACTED\]/);
+  assert.match(diagnostic, /"access_token": \[REDACTED\]/);
+  assert.match(diagnostic, /"Authorization":\[REDACTED\]/);
+  assert.match(diagnostic, /Authorization: \[REDACTED\]/);
+  assert.match(diagnostic, /Proxy-Authorization: \[REDACTED\]/);
+  assert.match(diagnostic, /> Authorization: \[REDACTED\]/);
+  assert.match(diagnostic, /\[proxy\] Proxy-Authorization: \[REDACTED\]/);
+  assert.match(diagnostic, /truncated to last 4000 characters/);
+  assert.match(diagnostic, /tail-marker/);
+  assert.doesNotMatch(diagnostic, /super-secret-token|sk-12345678901234567890|user:password|json-api-secret|json-access-secret|json-auth-secret|header-bearer-secret|dXNlcjpwYXNzd29yZA==|cHJveHktc2VjcmV0|cHJlZml4LXVzZXI6cGFzcw==|cHJlZml4LXByb3h5LXNlY3JldA==/);
+  assert.ok(diagnostic.length < 8_500, "diagnostic output must remain bounded");
+  assert.equal(managedUpdateFailureExitCode(failure), 7, "the child failure status must remain nonzero");
+  assert.equal(managedUpdateFailureExitCode(new Error("failed")), 1, "non-child errors still fail the gate");
 });
 
 test("cross-version migration harness requires both refs before side effects", () => {

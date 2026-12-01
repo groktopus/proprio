@@ -435,6 +435,7 @@ async function executeTurn(ctx: AdapterExecutionContext): Promise<AdapterExecuti
         detectCommand: ctx.runtimeCommandSpec?.detectCommand ?? command,
         onProgress: (line) => onLog("stdout", line),
         onRuntimeProgress: ctx.onRuntimeProgress,
+        signal: ctx.signal,
         assets: projectAssetsDir || stagedGrokHomeDir ? [
           ...(projectAssetsDir ? [{ key: "project", localDir: projectAssetsDir, followSymlinks: false }] : []),
           ...(stagedGrokHomeDir

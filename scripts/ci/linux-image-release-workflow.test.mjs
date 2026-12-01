@@ -6,12 +6,13 @@ const workflow = readFileSync(new URL("../../.github/workflows/linux-image-relea
 const qualification = readFileSync(new URL("./qualify-linux-image-provider-pack.mjs", import.meta.url), "utf8");
 const startupQualification = readFileSync(new URL("./probe-linux-image-provider-pack-startup.mjs", import.meta.url), "utf8");
 const qualificationUtils = readFileSync(new URL("./provider-pack-qualification-utils.mjs", import.meta.url), "utf8");
+const buildJob = workflow.split("\n  qualify:\n")[0];
 
 test("Linux image provider-pack qualification is opt-in and pins only the checked-out revision", () => {
   assert.match(workflow, /build_provider_pack:\n\s+description:.*#412[\s\S]*?type: boolean\n\s+default: false/);
   assert.match(workflow, /build_args=\(\)\n\s+if \[\[ "\$BUILD_PROVIDER_PACK" == "true" \]\]; then\n\s+build_args\+=\(--build-arg "PROPRIO_BUILD_COMMIT=\$GITHUB_SHA"\)\n\s+fi/);
   assert.ok(workflow.includes('            "${build_args[@]}" .'));
-  assert.doesNotMatch(workflow, /inputs\.[A-Za-z0-9_]*sha|inputs\.[A-Za-z0-9_]*commit/i);
+  assert.doesNotMatch(buildJob, /inputs\.[A-Za-z0-9_]*sha|inputs\.[A-Za-z0-9_]*commit/i);
   assert.match(workflow, /name: Check out the exact workflow qualification source[\s\S]*?ref: \$\{\{ github\.sha \}\}\n\s+path: trusted-source/);
   assert.match(workflow, /name: Check out the candidate source as data[\s\S]*?ref: \$\{\{ github\.sha \}\}\n\s+path: candidate-source/);
   assert.match(workflow, /uses: actions\/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1[\s\S]*?node-version-file: trusted-source\/\.nvmrc/);
@@ -78,7 +79,7 @@ test("Linux image provider-pack qualification is opt-in and pins only the checke
   assert.match(startupQualification, /resolveContainedFile\(runtimeRoot, runtimeRoot, nodeManifestEntry\.path/);
   assert.match(startupQualification, /method: "initialize"/);
   assert.match(startupQualification, /parseInitializeResponse\(startup\.stdout, requestId\)/);
-  assert.match(startupQualification, /input: request, env: \{\}/);
+  assert.match(startupQualification, /input: request,\s*env: \{ PROPRIO_ACPX_ISOLATED_CONTEXT: "1" \}/);
   assert.match(qualificationUtils, /message\?\.id === requestId/);
   assert.match(qualificationUtils, /initialize response is invalid/);
   assert.match(qualification, /candidateProviders\?\.pi, pi/);

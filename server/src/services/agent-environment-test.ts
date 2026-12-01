@@ -606,21 +606,23 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
     if (adapterType === "proprio_runner" && context.executionTarget?.kind === "remote"
       && context.executionTarget.transport === "sandbox" && context.executionTarget.runnerTask) return result;
     const resolvedMethod = (context.config as { managedAiConnection?: { method?: string } }).managedAiConnection?.method;
+    const nativeClaudeHelloPassed = adapterType === "proprio_runner" && context.config.provider === "acpx"
+      && context.config.acpxAgent === "claude"
+      && result.status === "pass" && result.checks.some(check => check.code === "claude_hello_probe_passed" && check.level === "info");
+    const directNativeClaudeApiKey = adapterType === "proprio_runner" && binding.provider === "anthropic"
+      && context.config.provider === "acpx" && context.config.acpxAgent === "claude"
+      && resolvedMethod === "api_key" && !context.config.managedAiRouting;
     const resolvedClaudeEngine = adapterType === "claude_local"
       ? resolveClaudeExecutionEngine(context.config).engine
       : null;
-    // Never replace the selected adapter engine with a CLI hello fallback for
-    // an API key. ACP engines can authenticate directly from their managed
-    // provider settings; their adapter test owns any hello probe for that
-    // runtime and model. This endpoint rechecks that the saved key is still
-    // accepted. Key validity alone is not inference evidence: consumers that
-    // require a successful turn must also require the adapter's positive hello
-    // check. Subscription credentials still need a real turn because checking
-    // a stored login file alone does not prove the selected runtime can use it.
+    // Direct native Claude API keys must be revalidated and probed through the
+    // selected ACPX runtime. Legacy Claude ACP keeps its selected-adapter probe
+    // requirement below; neither path can substitute a CLI hello check.
     const nativePiOpenRouter = adapterType === "proprio_runner" && context.config.provider === "acpx"
       && context.config.acpxAgent === "pi" && binding.provider === "openrouter"
       && asRecord(context.config.managedAiRouting)?.kind === "openrouter";
-    if (resolvedMethod === "api_key" && (!context.config.managedAiRouting || nativePiOpenRouter)) {
+    if (resolvedMethod === "api_key" && (!nativeClaudeHelloPassed || directNativeClaudeApiKey)
+      && (!context.config.managedAiRouting || nativePiOpenRouter)) {
       const envKey = AI_CONNECTION_CAPABILITIES[binding.provider].methods.api_key?.envKey;
       const key = envKey ? parseObject(context.config.env)[envKey] : undefined;
       try {
@@ -632,11 +634,30 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
         const rejected = error instanceof HttpError && asRecord(error.details)?.code === "ai_connection_api_key_rejected";
         result.checks.push({ code: rejected ? "ai_connection_api_key_rejected" : "ai_connection_verification_failed", level: "error", message: error instanceof HttpError ? error.message : "Could not verify the account. Try again." });
       }
-      // The Anthropic /v1/models check proves that a saved key is still
-      // accepted, but it does not prove the selected Claude ACP bridge can
-      // complete inference with the configured model. Legacy Claude ACP
-      // adoption therefore requires its own positive hello result.
-      if (adapterType === "claude_local" && resolvedClaudeEngine === "acp"
+      if (result.status !== "fail" && directNativeClaudeApiKey) {
+        const selectedModel = typeof context.config.model === "string" ? context.config.model.trim() || null : null;
+        try {
+          const { testNativeAcpxClaudeAuthentication } = await import("./native-runtime/setup-readiness.js");
+          const probe = await testNativeAcpxClaudeAuthentication(context, selectedModel);
+          const nativeHelloPassed = probe.adapterType === "proprio_runner" && probe.status !== "fail"
+            && probe.checks.some(check => check.code === "claude_hello_probe_passed" && check.level === "info");
+          result.checks.push(...probe.checks);
+          if (!nativeHelloPassed) {
+            result.status = "fail";
+            if (!probe.checks.some(check => check.level === "error")) {
+              result.checks.push({ code: "ai_connection_validation_incomplete", level: "error",
+                message: "The selected native Claude account has not completed a hello test with the configured model. Retry before adopting it." });
+            }
+          } else if (probe.status === "warn") {
+            result.status = "warn";
+          }
+        } catch {
+          result.status = "fail";
+          result.checks.push({ code: "ai_connection_validation_incomplete", level: "error",
+            message: "The selected native Claude hello test could not be completed. Retry before adopting this account." });
+        }
+      }
+      if (result.status !== "fail" && adapterType === "claude_local" && resolvedClaudeEngine === "acp"
         && !result.checks.some(check => check.code === "claude_hello_probe_passed" && check.level === "info")) {
         result.status = "fail";
         result.checks.push({
@@ -647,7 +668,7 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
       }
       return finishManagedConnectionTest(adapterType, context, result);
     }
-    let providerTestPassed = false;
+    let providerTestPassed = nativeClaudeHelloPassed;
     if (!result.checks.some(check => check.code.includes("hello_probe"))) {
       const providerAdapter = context.config.managedAiRouting ? aiRoutingHarness(adapterType, context.config.provider, context.config.acpxAgent) : { anthropic: "claude_local", openai: "codex_local", openrouter: "opencode_local", xai: "grok_local", google: "gemini_local" }[binding.provider];
       const probe = await requireServerAdapter(providerAdapter).testEnvironment({ ...context, adapterType: providerAdapter, config: { ...context.config, engine: "cli" } });

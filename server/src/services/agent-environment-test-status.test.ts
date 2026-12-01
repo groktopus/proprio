@@ -4,11 +4,16 @@ import type { AdapterEnvironmentTestContext } from "@groktopus/adapter-utils";
 import type { AdapterEnvironmentTestResult } from "@groktopus/shared";
 import type { Db } from "@groktopus/db";
 import { environmentTaskErrorCodeData, JsonRpcCallError, PluginEnvironmentTaskError } from "@groktopus/plugin-sdk";
+import { unprocessable } from "../errors.js";
 
-const { runtimeProbe, claudeProbe, verifyKey, markAuthFailed } = vi.hoisted(() => ({
-  runtimeProbe: vi.fn(), claudeProbe: vi.fn(), verifyKey: vi.fn(), markAuthFailed: vi.fn(),
+const { runtimeProbe, claudeProbe, nativeClaudeProbe, verifyKey, markAuthFailed } = vi.hoisted(() => ({
+  runtimeProbe: vi.fn(), claudeProbe: vi.fn(), nativeClaudeProbe: vi.fn(), verifyKey: vi.fn(), markAuthFailed: vi.fn(),
 }));
 vi.mock("../adapters/index.js", () => ({ requireServerAdapter: (type: string) => ({ testEnvironment: type === "proprio_runner" ? runtimeProbe : claudeProbe }) }));
+vi.mock("./native-runtime/setup-readiness.js", async original => ({
+  ...await original<typeof import("./native-runtime/setup-readiness.js")>(),
+  testNativeAcpxClaudeAuthentication: nativeClaudeProbe,
+}));
 vi.mock("./ai-api-key-test.js", () => ({ validateAiApiKey: verifyKey }));
 vi.mock("./ai-connections.js", async original => ({ ...await original<typeof import("./ai-connections.js")>(), aiConnectionService: () => ({ markAuthenticationFailed: markAuthFailed }) }));
 import { agentEnvironmentTestService } from "./agent-environment-test.js";
@@ -109,20 +114,66 @@ describe("managed Runner connection test status", () => {
     expect(result.status).toBe("fail");
     expect(result.checks).toContainEqual(expect.objectContaining({ code: "ai_connection_validation_incomplete" }));
   });
-  it("passes a managed API-key connection only after provider re-verification", async () => {
+  it("revalidates a direct native Claude API key and infers with the selected ACP model", async () => {
     vi.stubEnv("PROPRIO_CLOUD_TENANT_SERVER_TOKEN", "managed-fixture"); verifiedClaude();
+    nativeClaudeProbe.mockResolvedValue({ adapterType: "proprio_runner", status: "pass", testedAt: checkedAt,
+      checks: [{ code: "claude_hello_probe_passed", level: "info", message: "The selected native Claude model completed hello." }] });
     const result = await testConnection({ config: { ...context.config, env: { ANTHROPIC_API_KEY: "fixture-key" }, managedAiConnection: { method: "api_key" } } });
     expect(result.status).toBe("pass");
     expect(verifyKey).toHaveBeenCalledExactlyOnceWith("anthropic", "fixture-key");
+    expect(result.checks).toContainEqual(expect.objectContaining({ code: "ai_connection_api_key_reverified" }));
+    expect(nativeClaudeProbe).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      adapterType: "proprio_runner",
+      executionTarget: context.executionTarget,
+      config: expect.objectContaining({
+        provider: "acpx", acpxAgent: "claude", model: "claude-opus-5-5",
+        env: { ANTHROPIC_API_KEY: "fixture-key" },
+        managedAiConnection: { method: "api_key" },
+      }),
+    }), "claude-opus-5-5");
+    expect(nativeClaudeProbe.mock.calls[0]?.[0].config).not.toHaveProperty("engine", "cli");
     expect(claudeProbe).not.toHaveBeenCalled();
   });
-  it("accepts a verified native Claude API-key hello without a second catalog request", async () => {
-    vi.stubEnv("PROPRIO_CLOUD_TENANT_SERVER_TOKEN", "managed-fixture");
-    runtimeProbe.mockResolvedValue({ adapterType: "proprio_runner", status: "pass", testedAt: checkedAt,
-      checks: [{ code: "claude_hello_probe_passed", level: "info", message: "The selected model completed the native hello." }] });
+
+  it.each([
+    { label: "missing", status: "pass" as const, checks: [] },
+    { label: "failed", status: "fail" as const, checks: [{ code: "claude_hello_probe_failed", level: "error" as const, message: "The selected model is unavailable." }] },
+  ])("fails closed when native Claude API-key inference is $label", async probe => {
+    vi.stubEnv("PROPRIO_CLOUD_TENANT_SERVER_TOKEN", "managed-fixture"); verifiedClaude();
+    nativeClaudeProbe.mockResolvedValue({ adapterType: "proprio_runner", status: probe.status, testedAt: checkedAt, checks: probe.checks });
     const result = await testConnection({ config: { ...context.config, env: { ANTHROPIC_API_KEY: "fixture-key" }, managedAiConnection: { method: "api_key" } } });
-    expect(result.status).toBe("pass");
-    expect(verifyKey).not.toHaveBeenCalled();
+    expect(result.status).toBe("fail");
+    expect(verifyKey).toHaveBeenCalledExactlyOnceWith("anthropic", "fixture-key");
+    expect(result.checks).toContainEqual(expect.objectContaining({ code: "ai_connection_api_key_reverified" }));
+    expect(markAuthFailed).not.toHaveBeenCalled();
+    expect(claudeProbe).not.toHaveBeenCalled();
+  });
+
+  it("sanitizes a thrown native Claude hello probe failure", async () => {
+    vi.stubEnv("PROPRIO_CLOUD_TENANT_SERVER_TOKEN", "managed-fixture"); verifiedClaude();
+    nativeClaudeProbe.mockRejectedValue(new Error("secret-bearing runner diagnostic"));
+    const result = await testConnection({ config: { ...context.config, env: { ANTHROPIC_API_KEY: "fixture-key" }, managedAiConnection: { method: "api_key" } } });
+    expect(result.status).toBe("fail");
+    expect(result.checks).toContainEqual(expect.objectContaining({
+      code: "ai_connection_validation_incomplete", level: "error",
+      message: "The selected native Claude hello test could not be completed. Retry before adopting this account.",
+    }));
+    expect(JSON.stringify(result.checks)).not.toContain("secret-bearing runner diagnostic");
+    expect(markAuthFailed).not.toHaveBeenCalled();
+    expect(claudeProbe).not.toHaveBeenCalled();
+  });
+
+  it("marks a revoked direct native Claude API key failed before starting inference", async () => {
+    vi.stubEnv("PROPRIO_CLOUD_TENANT_SERVER_TOKEN", "managed-fixture"); verifiedClaude();
+    verifyKey.mockRejectedValueOnce(unprocessable("The provider rejected this API key.", { code: "ai_connection_api_key_rejected" }));
+    const result = await testConnection({ config: { ...context.config, env: { ANTHROPIC_API_KEY: "fixture-key" }, managedAiConnection: { method: "api_key" } } });
+    expect(result.status).toBe("fail");
+    expect(result.checks).toContainEqual(expect.objectContaining({ code: "ai_connection_api_key_rejected", level: "error" }));
+    expect(nativeClaudeProbe).not.toHaveBeenCalled();
+    expect(markAuthFailed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      companyId: "company-1",
+      attribution: expect.objectContaining({ provider: "anthropic", connectionId: "connection-1", grantId: "grant-1" }),
+    }));
     expect(claudeProbe).not.toHaveBeenCalled();
   });
   it("does not revoke a managed Claude grant for model access denial", async () => {
