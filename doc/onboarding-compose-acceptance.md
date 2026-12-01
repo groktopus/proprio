@@ -6,6 +6,26 @@ the application invokes the configured CLI and reports the selected model,
 but it does not contact OpenAI or establish that a genuine provider credential
 is accepted. A separate run with a real Codex account is required for that.
 
+## GitHub-hosted source qualification
+
+From the `main` branch, open **Actions → Linux source qualification → Run
+workflow** and enable **Build the exact source SHA and run provider-free
+Compose onboarding acceptance**. Leave **Exact source SHA** (`test_head`)
+empty to test the selected `main` revision. To test another exact commit, set
+`test_head` to its full 40-character SHA and also provide the required full
+`base_sha` for the workflow's existing source qualification validation. The
+conditional `ubuntu-24.04` job checks out and verifies `test_head` (or the
+selected `main` revision when it is empty),
+builds its local `production` Docker target with `PROPRIO_BUILD_COMMIT` set to
+that SHA, then starts the existing smoke script with the controlled Codex
+fixture and no provider mock. The image is not pushed or signed. The workflow
+uses read-only repository permissions and needs no provider or deployment
+secrets.
+
+A passing run proves the onboarding and browser flow against the synthetic
+Codex command only. It does not verify OpenAI credentials or provider
+availability, and is not genuine-provider acceptance.
+
 ```sh
 export DATA_DIR="$(mktemp -d)"
 export SMOKE_METADATA_FILE="$(mktemp)"
