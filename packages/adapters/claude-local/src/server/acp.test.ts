@@ -74,7 +74,7 @@ type FakeRuntimeHandle = {
   backendSessionId: string;
   agentSessionId: string;
 };
-type FakeRuntimeTurnResult = { status: "completed" | "failed" | "cancelled"; stopReason?: string };
+type FakeRuntimeTurnResult = { status: "completed" | "failed" | "cancelled"; stopReason?: string; _meta?: Record<string, unknown> };
 type FakeRuntimeTurn = {
   requestId: string;
   events: AsyncIterable<FakeRuntimeEvent>;
@@ -273,6 +273,39 @@ function buildContext(root: string, overrides: Partial<AdapterExecutionContext> 
 }
 
 describe("claude_local ACP lane", () => {
+  it("normalizes a raw ACP 401 access event to Claude auth-required at the executor boundary", async () => {
+    const root = await makeTempRoot("proprio-claude-acp-auth-event-");
+    const accessEvent = {
+      status: "completed",
+      stopReason: "end_turn",
+      _meta: {
+        jetbrains: {
+          air: {
+            version: 1,
+            sessionFailure: {
+              severity: "error",
+              category: "access",
+              title: "HTTP 401 Unauthorized",
+              details: "Invalid API key; authentication failed.",
+            },
+          },
+        },
+      },
+    } as unknown as FakeRuntimeTurnResult;
+    const execute = createClaudeAcpExecutor({
+      createRuntime: (options: FakeRuntimeOptions) => new FakeRuntime(options, undefined, accessEvent) as never,
+    });
+
+    const result = await execute(buildContext(root));
+
+    expect(result).toMatchObject({ exitCode: 1, errorCode: "claude_auth_required" });
+    expect(result.resultJson?.terminalSessionFailure).toMatchObject({
+      category: "access",
+      title: "HTTP 401 Unauthorized",
+      details: "Invalid API key; authentication failed.",
+    });
+  });
+
   it("uses the same default model in ACP startup and session identity", async () => {
     const root = await makeTempRoot("proprio-claude-acp-default-");
     const meta: AdapterInvocationMeta[] = [];

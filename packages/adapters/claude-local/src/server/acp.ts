@@ -986,10 +986,20 @@ export async function testClaudeAcpEnvironment(
     if (isNonEmpty(hostConfigDir) && !isNonEmpty(probeEnv.CLAUDE_CONFIG_DIR)) {
       probeEnv.CLAUDE_CONFIG_DIR = hostConfigDir.trim();
     }
-    checks.push(...(await probeClaudeAcpSandboxLogin(
-      { config, target, companyId: ctx.companyId, env: probeEnv },
-      options.executeAcpProbe,
-    )));
+    if (isNonEmpty(envConfig.CLAUDE_CODE_EXECUTABLE)) {
+      // The configured Claude executable is caller-controlled and setup tests
+      // may be authorized by an agents:create key. Do not send selected provider
+      // credentials to an executable that this request selected.
+      checks.push(buildAcpLoginProbeUnavailableCheck(
+        "The configured CLAUDE_CODE_EXECUTABLE cannot be authorized by a setup test.",
+        targetIsSandbox,
+      ));
+    } else {
+      checks.push(...(await probeClaudeAcpSandboxLogin(
+        { config, target, companyId: ctx.companyId, env: probeEnv },
+        options.executeAcpProbe,
+      )));
+    }
   }
 
   const mode = firstNonEmptyString(config.mode, config.acpMode) ?? DEFAULT_ACP_ENGINE_MODE;

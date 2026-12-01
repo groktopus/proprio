@@ -339,6 +339,38 @@ describe("probeClaudeAcpSandboxLogin", () => {
   });
 });
 
+describe("Claude ACP setup executable boundary", () => {
+  it("does not run a caller-selected Claude executable with a selected API key", async () => {
+    const executeAcpProbe = vi.fn(async () => ({
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      summary: "hello",
+    }));
+    const selectedKey = "selected-api-key-must-not-reach-untrusted-executable";
+    const result = await runClaudeAcpEnvironmentTest({
+      companyId: "company-1",
+      adapterType: "claude_local",
+      config: {
+        engine: "acp",
+        model: "claude-sonnet-4-5",
+        managedAiConnection: { provider: "anthropic", method: "api_key" },
+        env: { ANTHROPIC_API_KEY: selectedKey, CLAUDE_CODE_EXECUTABLE: process.execPath },
+      },
+      executionTarget: null,
+      environmentName: null,
+    }, { executeAcpProbe });
+
+    expect(result.checks).toContainEqual(expect.objectContaining({
+      code: "claude_acp_login_probe_unavailable",
+      level: "warn",
+      message: "The configured CLAUDE_CODE_EXECUTABLE cannot be authorized by a setup test.",
+    }));
+    expect(executeAcpProbe).not.toHaveBeenCalled();
+    expect(JSON.stringify(result.checks)).not.toContain(selectedKey);
+  });
+});
+
 describe("Claude ACP hello probe on local and SSH targets", () => {
   const sshTarget: AdapterExecutionTarget = {
     kind: "remote",
@@ -457,6 +489,11 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
   it("passes selected Claude credentials and model to the executor child without caller env overrides", async () => {
     process.env.HTTP_PROXY = "http://trusted-proxy:8443";
     delete process.env.NODE_OPTIONS;
+    const providerAuthKeys = ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN"] as const;
+    const originalProviderAuth = Object.fromEntries(providerAuthKeys.map((key) => [key, process.env[key]]));
+    process.env.ANTHROPIC_API_KEY = "host-api-key-must-not-inherit";
+    process.env.CLAUDE_CODE_OAUTH_TOKEN = "host-oauth-must-not-inherit";
+    process.env.ANTHROPIC_AUTH_TOKEN = "host-auth-token-must-not-inherit";
     let childEnv: Record<string, string | undefined> | undefined;
     let runtimeCreated = false;
     let ensureCalled = false;
@@ -468,7 +505,7 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
             ensureCalled = true;
             const sessionEnv = input.sessionOptions?.env ?? {};
             const childOutputPath = path.join(tempDir!, "executor-child-env.json");
-            await execFileAsync(process.execPath, ["-e", "require('node:fs').writeFileSync(process.env.PROBE_OUTPUT_FILE, JSON.stringify({ apiKey: process.env.ANTHROPIC_API_KEY, model: process.env.ANTHROPIC_MODEL, path: process.env.PATH, mixedPath: process.env.Path, nodeOptions: process.env.NODE_OPTIONS, mixedNodeOptions: process.env.Node_Options, httpProxy: process.env.HTTP_PROXY, mixedHttpProxy: process.env.Http_Proxy, httpsProxy: process.env.HTTPS_PROXY, mixedHttpsProxy: process.env.Https_Proxy, noProxy: process.env.NO_PROXY, mixedNoProxy: process.env.No_Proxy }))"], {
+            await execFileAsync(process.execPath, ["-e", "require('node:fs').writeFileSync(process.env.PROBE_OUTPUT_FILE, JSON.stringify({ apiKey: process.env.ANTHROPIC_API_KEY, oauthToken: process.env.CLAUDE_CODE_OAUTH_TOKEN, authToken: process.env.ANTHROPIC_AUTH_TOKEN, model: process.env.ANTHROPIC_MODEL, path: process.env.PATH, mixedPath: process.env.Path, nodeOptions: process.env.NODE_OPTIONS, mixedNodeOptions: process.env.Node_Options, httpProxy: process.env.HTTP_PROXY, mixedHttpProxy: process.env.Http_Proxy, httpsProxy: process.env.HTTPS_PROXY, mixedHttpsProxy: process.env.Https_Proxy, noProxy: process.env.NO_PROXY, mixedNoProxy: process.env.No_Proxy }))"], {
               cwd: process.cwd(),
               env: { ...sessionEnv, PROBE_OUTPUT_FILE: childOutputPath },
             });
@@ -487,29 +524,39 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
         };
       },
     });
-    const checks = await probeClaudeAcpSandboxLogin({
-      config: {
-        engine: "acp",
-        model: "claude-sonnet-4-5",
-        agentCommand: process.execPath,
-        stateDir: tempDir,
-        env: {
-          ANTHROPIC_API_KEY: "selected-api-key",
-          PATH: "/caller/hostile-bin",
-          Path: "/caller/mixed-hostile-bin",
-          NODE_OPTIONS: "--require /caller/hostile-loader.js",
-          Node_Options: "--require /caller/mixed-hostile-loader.js",
-          HTTP_PROXY: "http://caller-proxy:8080",
-          Http_Proxy: "http://mixed-caller-proxy:8080",
-          HTTPS_PROXY: "http://caller-https-proxy:8443",
-          Https_Proxy: "http://mixed-caller-https-proxy:8443",
-          NO_PROXY: "caller.internal",
-          No_Proxy: "mixed.caller.internal",
+    let checks: Awaited<ReturnType<typeof probeClaudeAcpSandboxLogin>>;
+    try {
+      checks = await probeClaudeAcpSandboxLogin({
+        config: {
+          engine: "acp",
+          model: "claude-sonnet-4-5",
+          agentCommand: process.execPath,
+          stateDir: tempDir,
+          managedAiConnection: { provider: "anthropic", method: "api_key" },
+          env: {
+            ANTHROPIC_API_KEY: "selected-api-key",
+            PATH: "/caller/hostile-bin",
+            Path: "/caller/mixed-hostile-bin",
+            NODE_OPTIONS: "--require /caller/hostile-loader.js",
+            Node_Options: "--require /caller/mixed-hostile-loader.js",
+            HTTP_PROXY: "http://caller-proxy:8080",
+            Http_Proxy: "http://mixed-caller-proxy:8080",
+            HTTPS_PROXY: "http://caller-https-proxy:8443",
+            Https_Proxy: "http://mixed-caller-https-proxy:8443",
+            NO_PROXY: "caller.internal",
+            No_Proxy: "mixed.caller.internal",
+          },
         },
-      },
-      target: null,
-      companyId: "company-1",
-    }, executor);
+        target: null,
+        companyId: "company-1",
+      }, executor);
+    } finally {
+      for (const key of providerAuthKeys) {
+        const value = originalProviderAuth[key];
+        if (typeof value === "string") process.env[key] = value;
+        else delete process.env[key];
+      }
+    }
 
     expect(runtimeCreated).toBe(true);
     expect(ensureCalled).toBe(true);
@@ -521,6 +568,8 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
       model: "claude-sonnet-4-5",
       httpProxy: "http://trusted-proxy:8443",
     });
+    expect(childEnv?.oauthToken).toBeUndefined();
+    expect(childEnv?.authToken).toBeUndefined();
     expect(childEnv?.path).not.toBe("/caller/hostile-bin");
     expect(childEnv?.mixedPath).toBeUndefined();
     expect(childEnv?.nodeOptions).toBeUndefined();
