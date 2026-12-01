@@ -12,6 +12,10 @@ export function assertRootDatabase(db: Db) {
 }
 
 type LifecycleRow = typeof agents.$inferSelect;
+type ReadinessLockedLifecycleRow = LifecycleRow & {
+  /** The transaction acquired readiness before locking this agent row. */
+  readonly readinessLock: "held_before_row_lock";
+};
 
 const LIFECYCLE_PENDING_BASE_MS = 2_000;
 const LIFECYCLE_PENDING_MAX_MS = 60_000;
@@ -219,12 +223,17 @@ async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: Lifec
   return updated;
 }
 
-/** Apply a computed hold without resolving policies or opening another transaction. */
+/** Apply a computed hold without resolving policies or opening another transaction.
+ * A supplied row must come from a transaction that acquired the readiness lock
+ * before SELECT FOR UPDATE. Do not acquire that lock here: doing so after the
+ * row lock would invert onboarding's readiness-lock order.
+ */
 export async function applyAgentPolicyHoldsInTransaction(tx: Db, effects: LifecycleEffects,
-  companyId: string, agentId: string, patch: { budget?: boolean; companyStatus?: string; restartPause?: boolean }, lockedAgent?: LifecycleRow) {
+  companyId: string, agentId: string, patch: { budget?: boolean; companyStatus?: string; restartPause?: boolean },
+  prelockedAgent?: ReadinessLockedLifecycleRow) {
   if (!("nestedIndex" in tx)) throw new AgentLifecycleConflict("Policy holds require the caller's accounting transaction");
-  if (!lockedAgent) await lockAgentOnboardingReadiness(tx, agentId);
-  const agent = lockedAgent ?? (await tx.select().from(agents).where(and(
+  if (!prelockedAgent) await lockAgentOnboardingReadiness(tx, agentId);
+  const agent = prelockedAgent ?? (await tx.select().from(agents).where(and(
     eq(agents.id, agentId), eq(agents.companyId, companyId),
   )).for("update"))[0];
   if (!agent || agent.companyId !== companyId || ["pending_approval", "terminating", "cleaning_up", "terminated", "rejected"].includes(agent.lifecycleState)) return null;

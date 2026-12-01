@@ -83,7 +83,8 @@ export async function projectCompanyHolds(db: Db, effects: LifecycleEffects, com
     const activeAgents = new Set(running.map(row => row.agentId));
     for (const row of rows) {
       await applyAgentPolicyHoldsInTransaction(tx, effects, candidate.companyId, row.id,
-        { companyStatus: company.status, restartPause: activeAgents.has(row.id) }, row);
+        { companyStatus: company.status, restartPause: activeAgents.has(row.id) },
+        { ...row, readinessLock: "held_before_row_lock" });
     }
     return rows.length;
   });
@@ -124,7 +125,7 @@ export async function fenceActiveCompanyAgentStopsInTransaction(tx: Db, effects:
     for (const row of rows) {
       if (!activeIds.has(row.id)) continue;
       await applyAgentPolicyHoldsInTransaction(tx, effects, companyId, row.id,
-        { companyStatus: status, restartPause: true }, row);
+        { companyStatus: status, restartPause: true }, { ...row, readinessLock: "held_before_row_lock" });
       fenced += 1;
     }
   }

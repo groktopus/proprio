@@ -30,6 +30,7 @@ import type { LifecycleAgent, LifecycleDriver } from "../application/ports.js";
 import { budgetService } from "../../../services/budgets.js";
 import { agentConfigurationRevision } from "../../../lib/agent-configuration-revision.js";
 import { lockAgentOnboardingReadiness } from "../../../lib/agent-onboarding-readiness-lock.js";
+import * as heartbeatModule from "../../../services/heartbeat.js";
 
 const createLifecycleStore = (db: Db) => createStore(db, createAgentLifecycleEffects());
 
@@ -1114,18 +1115,82 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect((await current(agent.id)).lifecycleState).toBe("ready");
   });
 
-  it("fences a running heartbeat before ready re-verification", async () => {
+  it("cancels a queued heartbeat before ready re-verification", async () => {
     const lifecycle = createAgentLifecycle(db);
     const agent = await hire();
-    const work = worker();
-    await work.process(agent.id);
+    const initialWork = worker();
+    await initialWork.process(agent.id);
     const ready = await current(agent.id);
     expect(ready.lifecycleState).toBe("ready");
-    await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, status: "queued" });
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, status: "queued" }).returning();
+    const driver = createLifecycleDriver(db, {} as never);
+    let verificationSawStoppedRun = false;
+    const work = worker(async row => {
+      if (row.lifecycleState !== "verifying") return driver.runHost(row);
+      const [stopped] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+      expect(stopped.status).toBe("cancelled");
+      verificationSawStoppedRun = true;
+      return "complete";
+    });
     await lifecycle.updateConfiguration(agent.id, { adapterConfig: { command: "echo" } });
-    expect(await current(agent.id)).toMatchObject({ lifecycleState: "pausing", status: "paused", harnessVerifiedDigest: null });
     await work.process(agent.id);
+    expect(verificationSawStoppedRun).toBe(true);
     expect((await current(agent.id)).lifecycleState).toBe("ready");
+  });
+
+  it("waits for a running heartbeat stop fence before ready re-verification", async () => {
+    const lifecycle = createAgentLifecycle(db);
+    const agent = await hire();
+    const initialWork = worker();
+    await initialWork.process(agent.id);
+    expect((await current(agent.id)).lifecycleState).toBe("ready");
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id,
+      status: "running", runtimeMode: "legacy", startedAt: new Date() }).returning();
+
+    let signalStop!: () => void;
+    let releaseStop!: () => void;
+    const stopRequested = new Promise<void>(resolve => { signalStop = resolve; });
+    const stopHeld = new Promise<void>(resolve => { releaseStop = resolve; });
+    const stopFence = vi.fn(async (agentIds: string[]) => {
+      expect(agentIds).toContain(agent.id);
+      signalStop();
+      await stopHeld;
+      await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date(), resultJson: {
+        executionCancellation: { state: "acknowledged", acknowledgedAt: new Date().toISOString() },
+      } }).where(eq(heartbeatRuns.id, run.id));
+      return null;
+    });
+    const heartbeatSpy = vi.spyOn(heartbeatModule, "heartbeatService").mockReturnValue({
+      agentInvocationStopBlocker: stopFence,
+      resumeQueuedRunsForAgent: vi.fn(),
+    } as never);
+    try {
+      const driver = createLifecycleDriver(db, {} as never);
+      let verificationStarted = false;
+      const work = worker(async row => {
+        if (row.lifecycleState !== "verifying") return driver.runHost(row);
+        verificationStarted = true;
+        expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0]!.status).toBe("cancelled");
+        expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(true);
+        return "complete";
+      });
+
+      await lifecycle.updateConfiguration(agent.id, { adapterConfig: { command: "echo" } });
+      const processing = work.process(agent.id);
+      await stopRequested;
+      expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0]!.status).toBe("running");
+      expect((await current(agent.id)).lifecycleState).toBe("pausing");
+      expect(verificationStarted).toBe(false);
+
+      releaseStop();
+      await processing;
+      expect(stopFence).toHaveBeenCalledOnce();
+      expect(verificationStarted).toBe(true);
+      expect((await current(agent.id)).lifecycleState).toBe("ready");
+    } finally {
+      releaseStop();
+      heartbeatSpy.mockRestore();
+    }
   });
 
   it("serializes a ready retry behind onboarding readiness admission", async () => {
