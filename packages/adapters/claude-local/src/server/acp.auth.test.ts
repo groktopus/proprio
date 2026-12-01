@@ -171,7 +171,13 @@ describe("probeClaudeAcpSandboxLogin", () => {
     // The probe fails on a transient upstream error and prints an auth phrase in
     // its assistant text. The parsed result is not an auth failure, so the probe
     // stays on the neutral probe-unavailable code, not the login gate.
-    probeResult.value = { exitCode: 1, signal: null, timedOut: false, errorCode: "acpx_turn_failed", errorMessage: "API Error: 503 service unavailable" };
+    probeResult.value = {
+      exitCode: 1,
+      signal: null,
+      timedOut: false,
+      errorCode: "acpx_turn_failed",
+      errorMessage: "API Error: 503 service unavailable; authentication_failed was mentioned in the transient response",
+    };
 
     const checks = await probeClaudeAcpSandboxLogin({
       config: { engine: "acp" },
@@ -470,7 +476,10 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
             return { backendSessionId: "backend-session", agentSessionId: "agent-session", runtimeSessionName: "runtime-session" };
           },
           startTurn: () => ({
-            events: (async function* () { yield { type: "done", stopReason: "end_turn" }; })(),
+            events: (async function* () {
+              yield { type: "text_delta", text: "hello", stream: "output", tag: "agent_message_chunk" };
+              yield { type: "done", stopReason: "end_turn" };
+            })(),
             result: Promise.resolve({ status: "completed", stopReason: "end_turn", summary: "hello" }),
             cancel: async () => {},
           }),
@@ -478,11 +487,7 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
         };
       },
     });
-    const execute = async (context: AdapterExecutionContext) => ({
-      ...(await executor(context)),
-      summary: "hello",
-    });
-    await probeClaudeAcpSandboxLogin({
+    const checks = await probeClaudeAcpSandboxLogin({
       config: {
         engine: "acp",
         model: "claude-sonnet-4-5",
@@ -504,10 +509,13 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
       },
       target: null,
       companyId: "company-1",
-    }, execute);
+    }, executor);
 
     expect(runtimeCreated).toBe(true);
     expect(ensureCalled).toBe(true);
+    expect(checks).toEqual([
+      expect.objectContaining({ code: "claude_hello_probe_passed", level: "info" }),
+    ]);
     expect(childEnv).toMatchObject({
       apiKey: "selected-api-key",
       model: "claude-sonnet-4-5",
@@ -526,6 +534,30 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
     expect(JSON.stringify(childEnv)).not.toContain("mixed-caller-proxy");
     expect(JSON.stringify(childEnv)).not.toContain("hostile-loader");
     expect(JSON.stringify(childEnv)).not.toContain("mixed-hostile-loader");
+  });
+
+  it("does not report success when the ACP executor fails or times out", async () => {
+    const config = { engine: "acp", model: "claude-sonnet-4-5", env: { ANTHROPIC_API_KEY: "selected-api-key" } };
+    const failedChecks = await probeClaudeAcpSandboxLogin({ config, target: null }, async () => ({
+      exitCode: 1,
+      signal: null,
+      timedOut: false,
+      errorCode: "acpx_turn_failed",
+      summary: "hello",
+    }));
+    expect(failedChecks).toEqual([
+      expect.objectContaining({ code: "claude_acp_login_probe_unavailable", level: "warn" }),
+    ]);
+
+    const timedOutChecks = await probeClaudeAcpSandboxLogin({ config, target: null }, async () => ({
+      exitCode: null,
+      signal: null,
+      timedOut: true,
+      summary: "hello",
+    }));
+    expect(timedOutChecks).toEqual([
+      expect.objectContaining({ code: "claude_acp_login_probe_unavailable", level: "warn" }),
+    ]);
   });
 
   it("probes a selected API key using the configured model on the ACP lane", async () => {

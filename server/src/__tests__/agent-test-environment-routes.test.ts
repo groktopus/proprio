@@ -803,6 +803,37 @@ describe("agent test-environment route", () => {
   // its save performed, catching a key revoked since — and the selected engine
   // must return its own hello evidence. A stored subscription login still
   // needs a hello probe because only a real turn proves the runtime can use it.
+  it("adopts a non-ACP api_key connection without a CLI hello fallback", async () => {
+    mockManagedRuntime("api_key");
+    const { registerServerAdapter, getServerAdapter, unregisterServerAdapter } = await import("../adapters/index.js");
+    const previous = getServerAdapter("claude_local");
+    unregisterServerAdapter("claude_local");
+    const cliFallbackProbe = vi.fn(async () => ({
+      adapterType: "claude_local",
+      status: "fail" as const,
+      checks: [{ code: "adapter_command_missing", level: "error" as const, message: 'Command not found in PATH: "claude"' }],
+      testedAt: new Date(0).toISOString(),
+    }));
+    registerServerAdapter({ ...externalAdapter, type: "claude_local", testEnvironment: cliFallbackProbe });
+    try {
+      const app = await createApp();
+      const res = await request(app)
+        .post("/api/companies/company-1/adapters/external_test/test-environment")
+        .send({
+          adapterConfig: { cwd: "/" },
+          aiConnection: { provider: "anthropic", method: "api_key", mode: "responsible_user" },
+        });
+      expect(res.status).toBe(200);
+      expect(res.body.status).toBe("pass");
+      expect(res.body.checks.map((check: { code: string }) => check.code)).toContain("ai_connection_api_key_reverified");
+      expect(testEnvironmentSpy).toHaveBeenCalledTimes(1);
+      expect(cliFallbackProbe).not.toHaveBeenCalled();
+    } finally {
+      unregisterServerAdapter("claude_local");
+      if (previous) registerServerAdapter(previous);
+    }
+  });
+
   it("adopts an api_key connection with the selected engine's hello and a live key check", async () => {
     mockManagedRuntime("api_key");
     const { registerServerAdapter, getServerAdapter, unregisterServerAdapter } = await import("../adapters/index.js");
@@ -1375,7 +1406,10 @@ describe("agent test-environment route", () => {
     }
   });
 
-  it("rejects Legacy Claude ACP adoption when key revalidation has no inference hello", async () => {
+  it.each([
+    ["explicit ACP", { cwd: "/", engine: "acp", model: "claude-sonnet-4-5" }],
+    ["default ACP", { cwd: "/", model: "claude-sonnet-4-5" }],
+  ])("rejects Legacy Claude ACP adoption when key revalidation has no inference hello (%s)", async (_label, adapterConfig) => {
     mockManagedRuntime("api_key");
     const { registerServerAdapter, getServerAdapter, unregisterServerAdapter } = await import("../adapters/index.js");
     const previous = getServerAdapter("claude_local");
@@ -1392,7 +1426,7 @@ describe("agent test-environment route", () => {
       const res = await request(app)
         .post("/api/companies/company-1/adapters/claude_local/test-environment")
         .send({
-          adapterConfig: { cwd: "/", engine: "acp", model: "claude-sonnet-4-5" },
+          adapterConfig,
           aiConnection: { provider: "anthropic", method: "api_key", mode: "responsible_user" },
         });
       expect(res.status).toBe(200);

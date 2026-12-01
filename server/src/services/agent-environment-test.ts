@@ -24,6 +24,7 @@ import { probeCopilotExecutionTarget } from "./copilot-connection-probe.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { assertEnvironmentSelectionForCompany } from "./environment-selection.js";
 import { pluginEnvironmentRequiresAgent } from "./plugin-environment-driver.js";
+import { resolveClaudeExecutionEngine } from "@groktopus/adapter-claude-local/server";
 const asRecord = (value: unknown): Record<string, unknown> | null => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 function finishManagedConnectionTest(adapterType: string, context: AdapterEnvironmentTestContext, result: AdapterEnvironmentTestResult): AdapterEnvironmentTestResult {
   const target = context.executionTarget;
@@ -605,6 +606,9 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
     if (adapterType === "proprio_runner" && context.executionTarget?.kind === "remote"
       && context.executionTarget.transport === "sandbox" && context.executionTarget.runnerTask) return result;
     const resolvedMethod = (context.config as { managedAiConnection?: { method?: string } }).managedAiConnection?.method;
+    const resolvedClaudeEngine = adapterType === "claude_local"
+      ? resolveClaudeExecutionEngine(context.config).engine
+      : null;
     // Never replace the selected adapter engine with a CLI hello fallback for
     // an API key. ACP engines can authenticate directly from their managed
     // provider settings; their adapter test owns any hello probe for that
@@ -632,7 +636,7 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
       // accepted, but it does not prove the selected Claude ACP bridge can
       // complete inference with the configured model. Legacy Claude ACP
       // adoption therefore requires its own positive hello result.
-      if (adapterType === "claude_local" && context.config.engine === "acp"
+      if (adapterType === "claude_local" && resolvedClaudeEngine === "acp"
         && !result.checks.some(check => check.code === "claude_hello_probe_passed" && check.level === "info")) {
         result.status = "fail";
         result.checks.push({
@@ -651,7 +655,7 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
       result.checks.push(...probe.checks);
       result.status = probe.status === "fail" ? "fail" : result.status === "warn" || probe.status === "warn" ? "warn" : "pass";
     }
-    const hasInferenceHello = adapterType === "claude_local" && context.config.engine === "acp"
+    const hasInferenceHello = adapterType === "claude_local" && resolvedClaudeEngine === "acp"
       ? result.checks.some(check => check.code === "claude_hello_probe_passed" && check.level === "info")
       : result.checks.some(check => /hello_probe_(passed|succeeded)$/.test(check.code));
     if (!hasInferenceHello) {
