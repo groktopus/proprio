@@ -165,6 +165,11 @@ summary retains both revisions and the executed case outcomes. The active-work
 schema migration and its run and workspace recovery evidence remain tracked in
 [#127](https://github.com/groktopus/proprio/issues/127).
 
+If the managed update command fails, its wrapper reports the child exit code,
+signal, killed state, and bounded sanitized stdout and stderr tails. The wrapper
+still exits nonzero, so diagnostics do not turn a failed qualification into a
+pass.
+
 ### Scheduled Linux source qualification
 
 GitHub Actions runs Linux source qualification on the default branch daily at
