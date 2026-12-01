@@ -33,7 +33,12 @@ const request = JSON.stringify({
   method: "initialize",
   params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "proprio-provider-pack-startup", version: "1" } },
 }) + "\n";
-const startup = await runPiStartup({ executable: piNode, entrypoint: piEntrypoint, input: request, env: {} });
+const startup = await runPiStartup({
+  executable: piNode,
+  entrypoint: piEntrypoint,
+  input: request,
+  env: { PROPRIO_ACPX_ISOLATED_CONTEXT: "1" },
+});
 assert.equal(startup.status, 0, `Pi ACP entrypoint did not start cleanly: ${startup.stderr || "no details"}`);
 parseInitializeResponse(startup.stdout, requestId);
 console.log(`Pi ACP startup passed for ${pi.version}.`);
