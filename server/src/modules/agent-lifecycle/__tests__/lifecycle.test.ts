@@ -29,6 +29,8 @@ import { transition } from "../domain/policy.js";
 import type { LifecycleAgent, LifecycleDriver } from "../application/ports.js";
 import { budgetService } from "../../../services/budgets.js";
 import { agentConfigurationRevision } from "../../../lib/agent-configuration-revision.js";
+import { lockAgentOnboardingReadiness } from "../../../lib/agent-onboarding-readiness-lock.js";
+import * as heartbeatModule from "../../../services/heartbeat.js";
 
 const createLifecycleStore = (db: Db) => createStore(db, createAgentLifecycleEffects());
 
@@ -856,6 +858,34 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect((await current(two.id)).lifecycleHolds).toEqual([]);
   });
 
+  it("resumes a contended company hold page after the last examined row", async () => {
+    const ids = Array.from({ length: 250 }, (_, index) => `00000000-0000-4000-8000-${String(index + 1).padStart(12, "0")}`);
+    await db.insert(agents).values(ids.map((id, index) => ({ id, companyId, name: `Policy page agent ${index}`, lifecycleState: "ready" as const })));
+    await db.update(companies).set({ status: "paused" }).where(eq(companies.id, companyId));
+
+    let releaseLocks!: () => void;
+    let signalLocksHeld!: () => void;
+    const locksHeld = new Promise<void>(resolve => { signalLocksHeld = resolve; });
+    const keepLocks = new Promise<void>(resolve => { releaseLocks = resolve; });
+    const blockers = db.transaction(async tx => {
+      for (const id of ids.slice(0, 50)) await lockAgentOnboardingReadiness(tx, id);
+      signalLocksHeld();
+      await keepLocks;
+    });
+    await locksHeld;
+    try {
+      await projectCompanyHolds(db, createAgentLifecycleEffects(), companyId);
+    } finally {
+      releaseLocks();
+      await blockers;
+    }
+
+    await projectCompanyHolds(db, createAgentLifecycleEffects(), companyId);
+    const suffix = await db.select({ id: agents.id, holds: agents.lifecycleHolds }).from(agents)
+      .where(and(eq(agents.companyId, companyId), eq(agents.id, ids[150]!)));
+    expect(suffix[0]!.holds).toContain("company_paused");
+  });
+
   it("keeps a manual hold when company policy changes", async () => {
     const work = worker(); const lifecycle = createAgentLifecycle(db); const agent = await hire(); await work.process(agent.id);
     await lifecycle.pauseAgent(agent.id); await work.process(agent.id);
@@ -871,7 +901,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
   it("defers automatic policy changes while a task holds the agent lock", async () => {
     const agent = await hire("paused");
     await db.transaction(async tx => {
-      await tx.select().from(agents).where(eq(agents.id, agent.id)).for("update");
+      await lockAgentOnboardingReadiness(tx, agent.id);
       expect(await createLifecycleStore(db).change(agent.id, "reconcile")).toBeNull();
     });
     expect(await createLifecycleStore(db).change(agent.id, "reconcile")).not.toBeNull();
@@ -1037,7 +1067,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect((await lifecycle.get(agent.id))!.lifecycleVersion).toBeGreaterThan(claimed.lifecycleVersion);
   });
 
-  it("invalidates only changed execution configuration during setup", async () => {
+  it("invalidates changed execution configuration and re-runs verification for ready agents", async () => {
     const lifecycle = createAgentLifecycle(db);
     const agent = await hire();
     const before = await current(agent.id);
@@ -1050,8 +1080,147 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await work.process(agent.id);
     const ready = await current(agent.id);
     expect(ready.lifecycleState).toBe("ready");
+    await db.update(agents).set({ harnessVerifiedDigest: "verified-before-change", harnessVerifiedAt: new Date() }).where(eq(agents.id, agent.id));
     await lifecycle.updateConfiguration(agent.id, { adapterConfig: { command: "echo" } });
-    expect(await current(agent.id)).toMatchObject({ lifecycleState: "ready", lifecycleVersion: ready.lifecycleVersion });
+    expect(await current(agent.id)).toMatchObject({ lifecycleState: "pausing", status: "paused", lifecycleVersion: ready.lifecycleVersion + 1,
+      harnessVerifiedDigest: null, harnessVerifiedAt: null });
+    await work.process(agent.id);
+    expect(await current(agent.id)).toMatchObject({ lifecycleState: "ready", status: "idle" });
+    await lifecycle.retry(agent.id);
+    expect(await current(agent.id)).toMatchObject({ lifecycleState: "pausing", status: "paused", harnessVerifiedDigest: null });
+    await work.process(agent.id);
+    expect(await current(agent.id)).toMatchObject({ lifecycleState: "ready", status: "idle" });
+  });
+
+  it("requires verification after execution configuration changes while paused", async () => {
+    const lifecycle = createAgentLifecycle(db);
+    const agent = await hire();
+    const work = worker();
+    await lifecycle.pauseAgent(agent.id);
+    await work.process(agent.id);
+    expect((await current(agent.id)).lifecycleState).toBe("paused");
+
+    const paused = await current(agent.id);
+    await lifecycle.updateConfiguration(agent.id, { adapterConfig: { command: "echo" } });
+
+    expect(await current(agent.id)).toMatchObject({
+      lifecycleState: "paused", lifecycleVersion: paused.lifecycleVersion + 1,
+      harnessVerifiedDigest: null, harnessVerifiedAt: null,
+      lifecycleOperation: { resumeState: "verifying" },
+    });
+    await lifecycle.resumeAgent(agent.id);
+    await work.process(agent.id);
+    expect((await current(agent.id)).lifecycleState).toBe("verifying");
+    await work.process(agent.id);
+    expect((await current(agent.id)).lifecycleState).toBe("ready");
+  });
+
+  it("cancels a queued heartbeat before ready re-verification", async () => {
+    const lifecycle = createAgentLifecycle(db);
+    const agent = await hire();
+    const initialWork = worker();
+    await initialWork.process(agent.id);
+    const ready = await current(agent.id);
+    expect(ready.lifecycleState).toBe("ready");
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, status: "queued" }).returning();
+    const driver = createLifecycleDriver(db, {} as never);
+    let verificationSawStoppedRun = false;
+    const work = worker(async row => {
+      if (row.lifecycleState !== "verifying") return driver.runHost(row);
+      const [stopped] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+      expect(stopped.status).toBe("cancelled");
+      verificationSawStoppedRun = true;
+      return "complete";
+    });
+    await lifecycle.updateConfiguration(agent.id, { adapterConfig: { command: "echo" } });
+    await work.process(agent.id);
+    expect(verificationSawStoppedRun).toBe(true);
+    expect((await current(agent.id)).lifecycleState).toBe("ready");
+  });
+
+  it("waits for a running heartbeat stop fence before ready re-verification", async () => {
+    const lifecycle = createAgentLifecycle(db);
+    const agent = await hire();
+    const initialWork = worker();
+    await initialWork.process(agent.id);
+    expect((await current(agent.id)).lifecycleState).toBe("ready");
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id,
+      status: "running", runtimeMode: "legacy", startedAt: new Date() }).returning();
+
+    let signalStop!: () => void;
+    let releaseStop!: () => void;
+    const stopRequested = new Promise<void>(resolve => { signalStop = resolve; });
+    const stopHeld = new Promise<void>(resolve => { releaseStop = resolve; });
+    const stopFence = vi.fn(async (agentIds: string[]) => {
+      expect(agentIds).toContain(agent.id);
+      signalStop();
+      await stopHeld;
+      await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date(), resultJson: {
+        executionCancellation: { state: "acknowledged", acknowledgedAt: new Date().toISOString() },
+      } }).where(eq(heartbeatRuns.id, run.id));
+      return null;
+    });
+    const heartbeatSpy = vi.spyOn(heartbeatModule, "heartbeatService").mockReturnValue({
+      agentInvocationStopBlocker: stopFence,
+      resumeQueuedRunsForAgent: vi.fn(),
+    } as never);
+    try {
+      const driver = createLifecycleDriver(db, {} as never);
+      let verificationStarted = false;
+      const work = worker(async row => {
+        if (row.lifecycleState !== "verifying") return driver.runHost(row);
+        verificationStarted = true;
+        expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0]!.status).toBe("cancelled");
+        expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(true);
+        return "complete";
+      });
+
+      await lifecycle.updateConfiguration(agent.id, { adapterConfig: { command: "echo" } });
+      const processing = work.process(agent.id);
+      await stopRequested;
+      expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0]!.status).toBe("running");
+      expect((await current(agent.id)).lifecycleState).toBe("pausing");
+      expect(verificationStarted).toBe(false);
+
+      releaseStop();
+      await processing;
+      expect(stopFence).toHaveBeenCalledOnce();
+      expect(verificationStarted).toBe(true);
+      expect((await current(agent.id)).lifecycleState).toBe("ready");
+    } finally {
+      releaseStop();
+      heartbeatSpy.mockRestore();
+    }
+  });
+
+  it("serializes a ready retry behind onboarding readiness admission", async () => {
+    const lifecycle = createAgentLifecycle(db);
+    const agent = await hire();
+    await db.update(agents).set({ lifecycleState: "ready", status: "idle", lifecycleHolds: [],
+      harnessVerifiedDigest: `v2:hmac-sha256:${"a".repeat(64)}`, harnessVerifiedAt: new Date() }).where(eq(agents.id, agent.id));
+    await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, status: "queued" });
+    let release!: () => void;
+    let acquired!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const lockAcquired = new Promise<void>(resolve => { acquired = resolve; });
+    const blocker = db.transaction(async tx => {
+      await lockAgentOnboardingReadiness(tx, agent.id);
+      acquired();
+      await held;
+    });
+    await lockAcquired;
+    const retry = lifecycle.retry(agent.id);
+    let retrySettled = false;
+    void retry.then(() => { retrySettled = true; }, () => { retrySettled = true; });
+    try {
+      await new Promise(resolve => setTimeout(resolve, 20));
+      expect(retrySettled).toBe(false);
+    } finally {
+      release();
+      await blocker;
+    }
+    await retry;
+    expect(await current(agent.id)).toMatchObject({ lifecycleState: "pausing", status: "paused", harnessVerifiedDigest: null, harnessVerifiedAt: null });
   });
 
   it("rejects identity, accounting, and unknown fields through every configuration entry point", async () => {

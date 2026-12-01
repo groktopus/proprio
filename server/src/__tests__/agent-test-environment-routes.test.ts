@@ -62,7 +62,9 @@ const mockInstanceSettingsService = vi.hoisted(() => ({
   getGeneral: vi.fn(async () => ({ censorUsernameInLogs: false, executionMode: "local" })),
   getExperimental: vi.fn(async (): Promise<{
     enableManagedSandboxOnly: boolean;
+    enableNativeRunner?: boolean;
     enableOpenAiDot?: boolean;
+    enableGrokBot?: boolean;
   }> => ({ enableManagedSandboxOnly: false })),
 }));
 
@@ -122,6 +124,7 @@ const testEnvironmentSpy = vi.fn();
 
 const externalAdapter: ServerAdapterModule = {
   type: "external_test",
+  environmentTestCapabilities: { localHostProcess: true, remote: true },
   execute: async () => ({ exitCode: 0, signal: null, timedOut: false }),
   testEnvironment: testEnvironmentSpy,
 };
@@ -223,6 +226,10 @@ async function createApp(actor: Record<string, unknown> = {}) {
   return app;
 }
 
+function stubLinuxPlatform() {
+  return vi.spyOn(process, "platform", "get").mockReturnValue("linux");
+}
+
 async function unregisterTestAdapter(type: string) {
   const { unregisterServerAdapter } = await import("../adapters/index.js");
   unregisterServerAdapter(type);
@@ -304,7 +311,7 @@ describe("agent test-environment route", () => {
     const previous = getServerAdapter("proprio_runner");
     const probe = vi.fn(async () => ({ adapterType: "proprio_runner", status: "warn" as const, testedAt: new Date().toISOString(),
       checks: [{ code: "cursor_cloud_account_ready", level: "info" as const, message: "Synthetic account probe; no prompt." }] }));
-    registerServerAdapter({ ...externalAdapter, type: "proprio_runner", testEnvironment: probe });
+    registerServerAdapter({ ...externalAdapter, type: "proprio_runner", environmentTestCapabilities: { localHostProcess: true, remote: true, providerApi: true }, testEnvironment: probe });
     try {
       const id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
       const adapterConfig = { provider: "cursor_cloud", model: "caller-model", repoUrl: "https://github.com/example/qualification", env: { CURSOR_API_KEY: "synthetic" } };
@@ -793,26 +800,21 @@ describe("agent test-environment route", () => {
 
   // The managed-adoption verdict, all three ways. An api_key account is
   // re-verified against the provider's endpoint at adoption — the same check
-  // its save performed, catching a key revoked since — but never through the
-  // CLI-lane hello probe, which a clean machine without a provider CLI can
-  // never pass (the regression that walled off onboarding's API-key path in
-  // the nightly release smoke). A stored subscription login still needs the
-  // hello probe: only a real turn proves the runtime lane can consume it.
-  it("adopts an api_key connection on the engine's verdict plus a live key check, without a CLI hello probe", async () => {
+  // its save performed, catching a key revoked since — and the selected engine
+  // must return its own hello evidence. A stored subscription login still
+  // needs a hello probe because only a real turn proves the runtime can use it.
+  it("adopts a non-ACP api_key connection without a CLI hello fallback", async () => {
     mockManagedRuntime("api_key");
-    // A sentinel in claude_local's slot: the forced CLI-lane fallback would
-    // land here, so the fix is proven by this never being consulted — not by
-    // whatever verdict the host machine's real adapter would return.
     const { registerServerAdapter, getServerAdapter, unregisterServerAdapter } = await import("../adapters/index.js");
     const previous = getServerAdapter("claude_local");
     unregisterServerAdapter("claude_local");
-    const cliProbeSpy = vi.fn(async () => ({
+    const cliFallbackProbe = vi.fn(async () => ({
       adapterType: "claude_local",
       status: "fail" as const,
       checks: [{ code: "adapter_command_missing", level: "error" as const, message: 'Command not found in PATH: "claude"' }],
       testedAt: new Date(0).toISOString(),
     }));
-    registerServerAdapter({ ...externalAdapter, type: "claude_local", testEnvironment: cliProbeSpy });
+    registerServerAdapter({ ...externalAdapter, type: "claude_local", testEnvironment: cliFallbackProbe });
     try {
       const app = await createApp();
       const res = await request(app)
@@ -823,11 +825,620 @@ describe("agent test-environment route", () => {
         });
       expect(res.status).toBe(200);
       expect(res.body.status).toBe("pass");
+      expect(res.body.checks.map((check: { code: string }) => check.code)).toContain("ai_connection_api_key_reverified");
+      expect(testEnvironmentSpy).toHaveBeenCalledTimes(1);
+      expect(cliFallbackProbe).not.toHaveBeenCalled();
+    } finally {
+      unregisterServerAdapter("claude_local");
+      if (previous) registerServerAdapter(previous);
+    }
+  });
+
+  it("adopts an api_key connection with the selected engine's hello and a live key check", async () => {
+    mockManagedRuntime("api_key");
+    const { registerServerAdapter, getServerAdapter, unregisterServerAdapter } = await import("../adapters/index.js");
+    const previous = getServerAdapter("claude_local");
+    unregisterServerAdapter("claude_local");
+    const selectedEngineProbe = vi.fn(async (_context: AdapterEnvironmentTestContext) => ({
+      adapterType: "claude_local",
+      status: "pass" as const,
+      checks: [{ code: "claude_hello_probe_passed", level: "info" as const, message: "Claude returned a hello response." }],
+      testedAt: new Date(0).toISOString(),
+    }));
+    registerServerAdapter({ ...externalAdapter, type: "claude_local", testEnvironment: selectedEngineProbe });
+    try {
+      const app = await createApp();
+      const res = await request(app)
+        .post("/api/companies/company-1/adapters/claude_local/test-environment")
+        .send({
+          adapterConfig: { cwd: "/", engine: "acp", model: "claude-sonnet-4-5" },
+          aiConnection: { provider: "anthropic", method: "api_key", mode: "responsible_user" },
+        });
+      expect(res.status).toBe(200);
+      expect(res.body.status).toBe("pass");
       expect(JSON.stringify(res.body)).not.toContain("ai_connection_validation_incomplete");
       expect(res.body.checks.map((check: { code: string }) => check.code)).toContain("ai_connection_api_key_reverified");
+      expect(res.body.checks.map((check: { code: string }) => check.code)).toContain("claude_hello_probe_passed");
       expect(mockValidateAiApiKey).toHaveBeenCalledWith("anthropic", "sk-ant-test-key");
-      expect(testEnvironmentSpy).toHaveBeenCalledTimes(1);
-      expect(cliProbeSpy).not.toHaveBeenCalled();
+      expect(selectedEngineProbe).toHaveBeenCalledTimes(1);
+      expect(selectedEngineProbe.mock.calls[0]?.[0]).toEqual(expect.objectContaining({
+        adapterType: "claude_local",
+        config: expect.objectContaining({ engine: "acp", model: "claude-sonnet-4-5" }),
+      }));
+    } finally {
+      unregisterServerAdapter("claude_local");
+      if (previous) registerServerAdapter(previous);
+    }
+  });
+
+  it("denies an agent with only agents:create before a local Codex ACP probe or credential resolution", async () => {
+    const apiKey = "sk-should-not-be-resolved";
+    const identity = "spoofed-grant:agent:0000000000000000";
+    const { registerServerAdapter, getServerAdapter, unregisterServerAdapter } = await import("../adapters/index.js");
+    const previous = getServerAdapter("codex_local");
+    unregisterServerAdapter("codex_local");
+    const codexProbe = vi.fn(async () => ({
+      adapterType: "codex_local" as const,
+      status: "pass" as const,
+      checks: [{ code: "codex_acp_hello_probe_passed", level: "info" as const, message: "hello" }],
+      testedAt: new Date(0).toISOString(),
+    }));
+    registerServerAdapter({ ...externalAdapter, type: "codex_local", testEnvironment: codexProbe });
+
+    try {
+      mockAgentService.getById.mockResolvedValue({
+        id: "agent-actor",
+        companyId: "company-1",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+      });
+      const app = await createApp({
+        type: "agent",
+        agentId: "agent-actor",
+        companyId: "company-1",
+        source: "agent_jwt",
+        onBehalfOfUserId: "local-board",
+        onBehalfOfMemberships: [{ companyId: "company-1", membershipRole: "owner", status: "active" }],
+      });
+      const response = await request(app)
+        .post("/api/companies/company-1/adapters/codex_local/test-environment")
+        .send({
+          runner: "legacy",
+          adapterConfig: {
+            engine: "acp",
+            model: "gpt-5.6",
+            agentCommand: "/tmp/unauthorized-host-command",
+            env: { OPENAI_API_KEY: apiKey },
+            managedAiConnection: { provider: "openai", method: "api_key", identity },
+          },
+          aiConnection: { provider: "openai", method: "api_key", mode: "responsible_user" },
+        });
+
+      expect(response.status).toBe(403);
+      expect(response.body.error).toContain("Board access required");
+      expect(codexProbe).not.toHaveBeenCalled();
+      expect(mockPrepareManagedAiRuntime).not.toHaveBeenCalled();
+      expect(mockSecretService.resolveAdapterConfigForRuntime).not.toHaveBeenCalled();
+      expect(mockValidateAiApiKey).not.toHaveBeenCalled();
+    } finally {
+      unregisterServerAdapter("codex_local");
+      if (previous) registerServerAdapter(previous);
+    }
+  });
+
+  it("allows an agent local selection only after managed-only redirects it to a sandbox probe", async () => {
+    const localEnvironmentId = "22222222-2222-4222-8222-222222222222";
+    const managedSandbox = {
+      id: "33333333-3333-4333-8333-333333333333",
+      companyId: "company-1",
+      name: "Managed Sandbox",
+      driver: "sandbox",
+      config: { provider: "fake-plugin" },
+    };
+    const localEnvironment = { id: localEnvironmentId, companyId: "company-1", name: "Control Plane", driver: "local", config: {} };
+    const sandboxExecutionTarget = {
+      kind: "remote", transport: "sandbox", remoteCwd: "/home/user/proprio-workspace",
+      runner: { execute: vi.fn() },
+    };
+    const { registerServerAdapter, getServerAdapter, unregisterServerAdapter } = await import("../adapters/index.js");
+    const previous = getServerAdapter("codex_local");
+    unregisterServerAdapter("codex_local");
+    const platform = stubLinuxPlatform();
+    const codexProbe = vi.fn(async (_context: AdapterEnvironmentTestContext) => ({
+      adapterType: "codex_local" as const,
+      status: "pass" as const,
+      checks: [{ code: "codex_acp_hello_probe_passed", level: "info" as const, message: "hello" }],
+      testedAt: new Date(0).toISOString(),
+    }));
+    registerServerAdapter({ ...externalAdapter, type: "codex_local", testEnvironment: codexProbe });
+
+    try {
+      mockAgentService.getById.mockResolvedValue({
+        id: "agent-actor",
+        companyId: "company-1",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+      });
+      mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableManagedSandboxOnly: true });
+      mockEnvironmentService.getById.mockImplementation(async (id: string) => id === localEnvironmentId ? localEnvironment : managedSandbox);
+      mockEnvironmentService.findManagedSandboxEnvironment.mockResolvedValue(managedSandbox);
+      mockResolveEnvironmentExecutionTarget.mockResolvedValue(sandboxExecutionTarget);
+      const app = await createApp({
+        type: "agent",
+        agentId: "agent-actor",
+        companyId: "company-1",
+        source: "agent_jwt",
+        onBehalfOfUserId: "local-board",
+        onBehalfOfMemberships: [{ companyId: "company-1", membershipRole: "owner", status: "active" }],
+      });
+      const response = await request(app)
+        .post("/api/companies/company-1/adapters/codex_local/test-environment")
+        .send({ runner: "legacy", environmentId: localEnvironmentId, adapterConfig: { engine: "acp", model: "gpt-5.6" } });
+
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(codexProbe).toHaveBeenCalledOnce();
+      expect(codexProbe.mock.calls[0]?.[0].executionTarget).toBe(sandboxExecutionTarget);
+      expect(mockEnvironmentRuntime.acquireRunLease).toHaveBeenCalledOnce();
+      expect(mockSecretService.resolveAdapterConfigForRuntime).toHaveBeenCalledOnce();
+    } finally {
+      platform.mockRestore();
+      unregisterServerAdapter("codex_local");
+      if (previous) registerServerAdapter(previous);
+    }
+  });
+
+  it("denies an agent local selection when managed-only has no sandbox", async () => {
+    const localEnvironmentId = "22222222-2222-4222-8222-222222222222";
+    const localEnvironment = { id: localEnvironmentId, companyId: "company-1", name: "Control Plane", driver: "local", config: {} };
+    const { registerServerAdapter, getServerAdapter, unregisterServerAdapter } = await import("../adapters/index.js");
+    const previous = getServerAdapter("codex_local");
+    unregisterServerAdapter("codex_local");
+    const codexProbe = vi.fn(async () => ({
+      adapterType: "codex_local" as const,
+      status: "pass" as const,
+      checks: [],
+      testedAt: new Date(0).toISOString(),
+    }));
+    registerServerAdapter({ ...externalAdapter, type: "codex_local", testEnvironment: codexProbe });
+
+    try {
+      mockAgentService.getById.mockResolvedValue({
+        id: "agent-actor",
+        companyId: "company-1",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+      });
+      mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableManagedSandboxOnly: true });
+      mockEnvironmentService.getById.mockResolvedValue(localEnvironment);
+      mockEnvironmentService.findManagedSandboxEnvironment.mockResolvedValue(null);
+      const app = await createApp({
+        type: "agent",
+        agentId: "agent-actor",
+        companyId: "company-1",
+        source: "agent_jwt",
+        onBehalfOfUserId: "local-board",
+        onBehalfOfMemberships: [{ companyId: "company-1", membershipRole: "owner", status: "active" }],
+      });
+      const response = await request(app)
+        .post("/api/companies/company-1/adapters/codex_local/test-environment")
+        .send({ runner: "legacy", environmentId: localEnvironmentId, adapterConfig: { engine: "acp", model: "gpt-5.6" } });
+
+      expect(response.status).toBe(403);
+      expect(response.body.error).toContain("Board access required");
+      expect(codexProbe).not.toHaveBeenCalled();
+      expect(mockSecretService.resolveAdapterConfigForRuntime).not.toHaveBeenCalled();
+    } finally {
+      unregisterServerAdapter("codex_local");
+      if (previous) registerServerAdapter(previous);
+    }
+  });
+
+  it("denies an unsupported agent remote probe instead of falling back to the host", async () => {
+    const platform = stubLinuxPlatform();
+    const { registerServerAdapter, getServerAdapter, unregisterServerAdapter } = await import("../adapters/index.js");
+    const previous = getServerAdapter("external_test");
+    unregisterServerAdapter("external_test");
+    registerServerAdapter({ ...externalAdapter, environmentTestCapabilities: { localHostProcess: true } });
+    try {
+      mockAgentService.getById.mockResolvedValue({
+        id: "agent-actor",
+        companyId: "company-1",
+        adapterType: "external_test",
+        adapterConfig: {},
+        runtimeConfig: {},
+      });
+      mockResolveEnvironmentExecutionTarget.mockResolvedValue({
+        kind: "remote",
+        transport: "sandbox",
+        remoteCwd: "/home/user/proprio-workspace",
+        runner: { execute: vi.fn() },
+      });
+      const app = await createApp({
+        type: "agent",
+        agentId: "agent-actor",
+        companyId: "company-1",
+        source: "agent_jwt",
+        onBehalfOfUserId: "local-board",
+        onBehalfOfMemberships: [{ companyId: "company-1", membershipRole: "owner", status: "active" }],
+      });
+
+      const response = await request(app)
+        .post("/api/companies/company-1/adapters/external_test/test-environment")
+        .send({ environmentId: "11111111-1111-4111-8111-111111111111", adapterConfig: {} });
+
+      expect(response.status).toBe(403);
+      expect(response.body.error).toContain("Board access required");
+      expect(mockResolveEnvironmentExecutionTarget).toHaveBeenCalled();
+      expect(testEnvironmentSpy).not.toHaveBeenCalled();
+    } finally {
+      unregisterServerAdapter("external_test");
+      if (previous) registerServerAdapter(previous);
+      platform.mockRestore();
+    }
+  });
+
+  it("fails closed for agent probes on non-Linux hosts", async () => {
+    const platform = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    try {
+      mockAgentService.getById.mockResolvedValue({
+        id: "agent-actor",
+        companyId: "company-1",
+        adapterType: "external_test",
+        adapterConfig: {},
+        runtimeConfig: {},
+      });
+      mockResolveEnvironmentExecutionTarget.mockResolvedValue({
+        kind: "local",
+      });
+      const app = await createApp({
+        type: "agent",
+        agentId: "agent-actor",
+        companyId: "company-1",
+        source: "agent_jwt",
+        onBehalfOfUserId: "local-board",
+        onBehalfOfMemberships: [{ companyId: "company-1", membershipRole: "owner", status: "active" }],
+      });
+
+      const response = await request(app)
+        .post("/api/companies/company-1/adapters/external_test/test-environment")
+        .send({ adapterConfig: {} });
+
+      expect(response.status).toBe(403);
+      expect(testEnvironmentSpy).not.toHaveBeenCalled();
+      expect(mockEnvironmentRuntime.acquireRunLease).not.toHaveBeenCalled();
+      expect(mockResolveEnvironmentExecutionTarget).not.toHaveBeenCalled();
+    } finally {
+      platform.mockRestore();
+    }
+  });
+
+  it("denies an agent's local Proprio Runner ACP probe despite the adapter's remote and provider capabilities", async () => {
+    const platform = stubLinuxPlatform();
+    const { registerServerAdapter, getServerAdapter, unregisterServerAdapter } = await import("../adapters/index.js");
+    const previous = getServerAdapter("proprio_runner");
+    unregisterServerAdapter("proprio_runner");
+    const acpxProbe = vi.fn(async () => ({
+      adapterType: "proprio_runner" as const,
+      status: "pass" as const,
+      checks: [],
+      testedAt: new Date(0).toISOString(),
+    }));
+    registerServerAdapter({ ...externalAdapter, type: "proprio_runner", testEnvironment: acpxProbe });
+
+    try {
+      const app = await createApp({
+        type: "agent",
+        agentId: "agent-actor",
+        companyId: "company-1",
+        source: "agent_jwt",
+        onBehalfOfUserId: "local-board",
+        onBehalfOfMemberships: [{ companyId: "company-1", membershipRole: "owner", status: "active" }],
+      });
+      const response = await request(app)
+        .post("/api/companies/company-1/adapters/proprio_runner/test-environment")
+        .send({ adapterConfig: { provider: "acpx", acpxAgent: "claude", model: "claude-opus-5-5" } });
+
+      expect(response.status).toBe(403);
+      expect(response.body.error).toContain("Board access required");
+      expect(acpxProbe).not.toHaveBeenCalled();
+      expect(mockSecretService.resolveAdapterConfigForRuntime).not.toHaveBeenCalled();
+    } finally {
+      unregisterServerAdapter("proprio_runner");
+      if (previous) registerServerAdapter(previous);
+      platform.mockRestore();
+    }
+  });
+
+  it("allows an agent's proven remote Proprio Runner ACP probe on non-Linux", async () => {
+    const platform = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    const { registerServerAdapter, getServerAdapter, unregisterServerAdapter } = await import("../adapters/index.js");
+    const previous = getServerAdapter("proprio_runner");
+    unregisterServerAdapter("proprio_runner");
+    const acpxProbe = vi.fn(async () => ({
+      adapterType: "proprio_runner" as const,
+      status: "pass" as const,
+      checks: [],
+      testedAt: new Date(0).toISOString(),
+    }));
+    registerServerAdapter({ ...externalAdapter, type: "proprio_runner", testEnvironment: acpxProbe });
+    const target = {
+      kind: "remote",
+      transport: "sandbox",
+      remoteCwd: "/home/user/proprio-workspace",
+      runner: { execute: vi.fn() },
+    } as const;
+    mockResolveEnvironmentExecutionTarget.mockResolvedValue(target);
+
+    try {
+      const app = await createApp({
+        type: "agent",
+        agentId: "agent-actor",
+        companyId: "company-1",
+        source: "agent_jwt",
+        onBehalfOfUserId: "local-board",
+        onBehalfOfMemberships: [{ companyId: "company-1", membershipRole: "owner", status: "active" }],
+      });
+      const response = await request(app)
+        .post("/api/companies/company-1/adapters/proprio_runner/test-environment")
+        .send({ environmentId: "11111111-1111-4111-8111-111111111111", adapterConfig: { provider: "acpx", acpxAgent: "claude", model: "claude-opus-5-5" } });
+
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(acpxProbe).toHaveBeenCalledWith(expect.objectContaining({ executionTarget: target }));
+    } finally {
+      unregisterServerAdapter("proprio_runner");
+      if (previous) registerServerAdapter(previous);
+      platform.mockRestore();
+    }
+  });
+
+  it("allows an agent's proven Proprio Runner provider API probe on non-Linux", async () => {
+    const platform = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    const { registerServerAdapter, getServerAdapter, unregisterServerAdapter } = await import("../adapters/index.js");
+    const previous = getServerAdapter("proprio_runner");
+    unregisterServerAdapter("proprio_runner");
+    const providerProbe = vi.fn(async () => ({
+      adapterType: "proprio_runner" as const,
+      status: "warn" as const,
+      checks: [],
+      testedAt: new Date(0).toISOString(),
+    }));
+    registerServerAdapter({ ...externalAdapter, type: "proprio_runner", environmentTestCapabilities: { localHostProcess: true, remote: true, providerApi: true }, testEnvironment: providerProbe });
+    mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableManagedSandboxOnly: false, enableNativeRunner: true });
+
+    try {
+      const app = await createApp({
+        type: "agent",
+        agentId: "agent-actor",
+        companyId: "company-1",
+        source: "agent_jwt",
+        onBehalfOfUserId: "local-board",
+        onBehalfOfMemberships: [{ companyId: "company-1", membershipRole: "owner", status: "active" }],
+      });
+      const response = await request(app)
+        .post("/api/companies/company-1/adapters/proprio_runner/test-environment")
+        .send({ adapterConfig: {
+          provider: "cursor_cloud",
+          model: "caller-model",
+          repoUrl: "https://github.com/example/qualification",
+          env: { CURSOR_API_KEY: "synthetic" },
+        } });
+
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(providerProbe).toHaveBeenCalledWith(expect.objectContaining({ executionTarget: null }));
+    } finally {
+      unregisterServerAdapter("proprio_runner");
+      if (previous) registerServerAdapter(previous);
+      platform.mockRestore();
+    }
+  });
+
+  it("denies a Grok Bot agent before the real Proprio Runner fallback can probe the host", async () => {
+    const platform = stubLinuxPlatform();
+    const { getServerAdapter } = await import("../adapters/index.js");
+    const realAdapter = getServerAdapter("proprio_runner");
+    const realProbe = vi.spyOn(realAdapter, "testEnvironment");
+    mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableManagedSandboxOnly: false, enableNativeRunner: true, enableGrokBot: true });
+
+    try {
+      const app = await createApp({
+        type: "agent",
+        agentId: "agent-actor",
+        companyId: "company-1",
+        source: "agent_jwt",
+        onBehalfOfUserId: "local-board",
+        onBehalfOfMemberships: [{ companyId: "company-1", membershipRole: "owner", status: "active" }],
+      });
+      const response = await request(app)
+        .post("/api/companies/company-1/adapters/proprio_runner/test-environment")
+        .send({ adapterConfig: {
+          provider: "grok_bot",
+          externalBindingId: "11111111-1111-4111-8111-111111111111",
+          allowUnmeteredProvider: true,
+        } });
+
+      expect(response.status).toBe(403);
+      expect(response.body.error).toContain("Board access required");
+      expect(realProbe).not.toHaveBeenCalled();
+      expect(mockSecretService.resolveAdapterConfigForRuntime).not.toHaveBeenCalled();
+    } finally {
+      realProbe.mockRestore();
+      platform.mockRestore();
+    }
+  });
+
+  it("allows a proven remote agent probe on non-Linux without launching on the host", async () => {
+    const platform = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    try {
+      mockAgentService.getById.mockResolvedValue({
+        id: "agent-actor",
+        companyId: "company-1",
+        adapterType: "external_test",
+        adapterConfig: {},
+        runtimeConfig: {},
+      });
+      const target = {
+        kind: "remote",
+        transport: "sandbox",
+        remoteCwd: "/home/user/proprio-workspace",
+        runner: { execute: vi.fn() },
+      } as const;
+      mockResolveEnvironmentExecutionTarget.mockResolvedValue(target);
+      const app = await createApp({
+        type: "agent",
+        agentId: "agent-actor",
+        companyId: "company-1",
+        source: "agent_jwt",
+        onBehalfOfUserId: "local-board",
+        onBehalfOfMemberships: [{ companyId: "company-1", membershipRole: "owner", status: "active" }],
+      });
+
+      const response = await request(app)
+        .post("/api/companies/company-1/adapters/external_test/test-environment")
+        .send({ environmentId: "11111111-1111-4111-8111-111111111111", adapterConfig: {} });
+
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(mockResolveEnvironmentExecutionTarget).toHaveBeenCalled();
+      expect(testEnvironmentSpy).toHaveBeenCalledWith(expect.objectContaining({ executionTarget: target }));
+    } finally {
+      platform.mockRestore();
+    }
+  });
+
+  it("allows a declared provider API probe on non-Linux without a host process", async () => {
+    const platform = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    const { registerServerAdapter, getServerAdapter, unregisterServerAdapter } = await import("../adapters/index.js");
+    const previous = getServerAdapter("external_test");
+    unregisterServerAdapter("external_test");
+    registerServerAdapter({ ...externalAdapter, environmentTestCapabilities: { providerApi: true } });
+    try {
+      mockAgentService.getById.mockResolvedValue({ id: "agent-actor", companyId: "company-1", adapterType: "external_test", adapterConfig: {} });
+      const app = await createApp({ type: "agent", agentId: "agent-actor", companyId: "company-1", source: "agent_jwt" });
+      const response = await request(app)
+        .post("/api/companies/company-1/adapters/external_test/test-environment")
+        .send({ adapterConfig: {} });
+
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(testEnvironmentSpy).toHaveBeenCalled();
+    } finally {
+      unregisterServerAdapter("external_test");
+      if (previous) registerServerAdapter(previous);
+      platform.mockRestore();
+    }
+  });
+
+  it("returns an unavailable remote target diagnostic to an agent without resolving credentials or probing the host", async () => {
+    const platform = stubLinuxPlatform();
+    try {
+      mockAgentService.getById.mockResolvedValue({
+        id: "agent-actor",
+        companyId: "company-1",
+        adapterType: "external_test",
+        adapterConfig: {},
+        runtimeConfig: {},
+      });
+      mockResolveEnvironmentExecutionTarget.mockResolvedValue(null);
+      const app = await createApp({
+        type: "agent",
+        agentId: "agent-actor",
+        companyId: "company-1",
+        source: "agent_jwt",
+        onBehalfOfUserId: "local-board",
+        onBehalfOfMemberships: [{ companyId: "company-1", membershipRole: "owner", status: "active" }],
+      });
+      const response = await request(app)
+        .post("/api/companies/company-1/adapters/external_test/test-environment")
+        .send({ environmentId: "11111111-1111-4111-8111-111111111111", adapterConfig: {} });
+
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(response.body).toMatchObject({
+        adapterType: "external_test",
+        status: "warn",
+        checks: [expect.objectContaining({ code: "environment_target_unsupported", level: "warn" })],
+      });
+      expect(testEnvironmentSpy).not.toHaveBeenCalled();
+      expect(mockSecretService.normalizeAdapterConfigForPersistence).not.toHaveBeenCalled();
+      expect(mockSecretService.resolveAdapterConfigForRuntime).not.toHaveBeenCalled();
+      // A warning diagnostic still means no probe ran, so the lease is released
+      // as failed rather than being reported as a successful test allocation.
+      expect(mockReleaseRunLease).toHaveBeenCalledOnce();
+      expect(mockReleaseRunLease).toHaveBeenCalledWith(expect.objectContaining({ status: "failed" }));
+    } finally {
+      platform.mockRestore();
+    }
+  });
+
+  it("does not treat request-supplied managed runtime markers as selected auth", async () => {
+    const { registerServerAdapter, getServerAdapter, unregisterServerAdapter } = await import("../adapters/index.js");
+    const previous = getServerAdapter("codex_local");
+    unregisterServerAdapter("codex_local");
+    const codexProbe = vi.fn(async (_context: AdapterEnvironmentTestContext) => ({
+      adapterType: "codex_local" as const,
+      status: "fail" as const,
+      checks: [{ code: "codex_acp_credentials_missing", level: "warn" as const, message: "missing" }],
+      testedAt: new Date(0).toISOString(),
+    }));
+    registerServerAdapter({ ...externalAdapter, type: "codex_local", testEnvironment: codexProbe });
+
+    try {
+      const app = await createApp();
+      const response = await request(app)
+        .post("/api/companies/company-1/adapters/codex_local/test-environment")
+        .send({
+          runner: "legacy",
+          adapterConfig: {
+            engine: "acp",
+            model: "gpt-5.6",
+            managedAiConnection: { provider: "openai", method: "api_key", identity: "spoofed" },
+            managedAiRouting: { provider: "openai" },
+          },
+        });
+
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(codexProbe).toHaveBeenCalledOnce();
+      expect(codexProbe.mock.calls[0]?.[0].config).not.toHaveProperty("managedAiConnection");
+      expect(codexProbe.mock.calls[0]?.[0].config).not.toHaveProperty("managedAiRouting");
+    } finally {
+      unregisterServerAdapter("codex_local");
+      if (previous) registerServerAdapter(previous);
+    }
+  });
+
+  it.each([
+    ["explicit ACP", { cwd: "/", engine: "acp", model: "claude-sonnet-4-5" }],
+    ["default ACP", { cwd: "/", model: "claude-sonnet-4-5" }],
+  ])("rejects Legacy Claude ACP adoption when key revalidation has no inference hello (%s)", async (_label, adapterConfig) => {
+    mockManagedRuntime("api_key");
+    const { registerServerAdapter, getServerAdapter, unregisterServerAdapter } = await import("../adapters/index.js");
+    const previous = getServerAdapter("claude_local");
+    unregisterServerAdapter("claude_local");
+    const selectedEngineProbe = vi.fn(async (_context: AdapterEnvironmentTestContext) => ({
+      adapterType: "claude_local",
+      status: "pass" as const,
+      checks: [{ code: "claude_hello_probe_passed", level: "warn" as const, message: "Probe reported a warning." }],
+      testedAt: new Date(0).toISOString(),
+    }));
+    registerServerAdapter({ ...externalAdapter, type: "claude_local", testEnvironment: selectedEngineProbe });
+    try {
+      const app = await createApp();
+      const res = await request(app)
+        .post("/api/companies/company-1/adapters/claude_local/test-environment")
+        .send({
+          adapterConfig,
+          aiConnection: { provider: "anthropic", method: "api_key", mode: "responsible_user" },
+        });
+      expect(res.status).toBe(200);
+      expect(res.body.status).toBe("fail");
+      expect(res.body.checks.map((check: { code: string }) => check.code)).toContain("ai_connection_api_key_reverified");
+      expect(res.body.checks).toContainEqual(expect.objectContaining({
+        code: "ai_connection_validation_incomplete",
+        level: "error",
+        message: "The selected Claude ACP runtime has not completed an inference hello test. Retry before adopting it.",
+      }));
+      expect(selectedEngineProbe).toHaveBeenCalledTimes(1);
+      expect(mockValidateAiApiKey).toHaveBeenCalledWith("anthropic", "sk-ant-test-key");
     } finally {
       unregisterServerAdapter("claude_local");
       if (previous) registerServerAdapter(previous);
@@ -854,6 +1465,41 @@ describe("agent test-environment route", () => {
       companyId: "company-1",
       attribution: expect.objectContaining({ connectionId: "conn-1", grantId: "grant-1" }),
     }));
+  });
+
+  it("blocks Codex ACP API-key adoption when the managed hello probe fails", async () => {
+    const apiKey = "sk-openai-codex-route-test";
+    const { registerServerAdapter, getServerAdapter, unregisterServerAdapter } = await import("../adapters/index.js");
+    const previous = getServerAdapter("codex_local");
+    unregisterServerAdapter("codex_local");
+    const codexProbe = vi.fn(async () => ({
+      adapterType: "codex_local" as const,
+      status: "warn" as const,
+      checks: [
+        { code: "codex_engine_selected", level: "info" as const, message: "Execution engine selected: ACP." },
+        { code: "codex_acp_hello_probe_failed", level: "warn" as const, message: "The selected runtime did not complete the hello turn." },
+      ],
+      testedAt: new Date(0).toISOString(),
+    }));
+    registerServerAdapter({ ...externalAdapter, type: "codex_local", testEnvironment: codexProbe });
+    mockPrepareManagedAiRuntime.mockImplementationOnce(async (_db: unknown, input: { config: Record<string, unknown> }) => ({
+      config: { ...input.config, env: { OPENAI_API_KEY: apiKey }, managedAiConnection: { provider: "openai", method: "api_key", mode: "responsible_user", identity: "openai-grant:local-board:0000000000000000" } },
+      attribution: { provider: "openai", method: "api_key", mode: "responsible_user" }, accountName: "My Codex Account", accountOwnerUserId: "local-board", identity: "openai-grant:local-board:0000000000000000", cleanup: vi.fn(async () => {}),
+    }));
+    try {
+      const app = await createApp();
+      const response = await request(app).post("/api/companies/company-1/adapters/codex_local/test-environment").send({
+        runner: "legacy", adapterConfig: { model: "gpt-5.6" }, aiConnection: { provider: "openai", method: "api_key", mode: "responsible_user" },
+      });
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(response.body.status).toBe("fail");
+      expect(response.body.checks.map((check: { code: string }) => check.code)).toContain("ai_connection_validation_incomplete");
+      expect(mockValidateAiApiKey).toHaveBeenCalledWith("openai", apiKey);
+      expect(codexProbe).toHaveBeenCalledOnce();
+    } finally {
+      unregisterServerAdapter("codex_local");
+      if (previous) registerServerAdapter(previous);
+    }
   });
 
   it("still fails subscription adoption when no hello probe can run", async () => {
@@ -1546,6 +2192,230 @@ describe("agent test-environment route", () => {
       expect(testEnvironmentSpy.mock.calls[0]?.[0]?.executionTarget ?? null).toBeNull();
     });
   });
+
+  it("rate limits repeated probes and isolates the budget by board user", async () => {
+    const actor = { userId: "user-1" };
+    const app = await createApp(actor);
+    const path = "/api/companies/company-1/adapters/external_test/test-environment";
+    const body = { adapterConfig: {} };
+
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      await request(app).post(path).send(body).expect(200);
+    }
+
+    const limited = await request(app).post(path).send(body);
+    expect(limited.status).toBe(429);
+    expect(limited.headers["retry-after"]).toBe("60");
+    expect(limited.body).toEqual({
+      error: "Too many adapter environment tests",
+      retryAfterSeconds: 60,
+    });
+    expect(testEnvironmentSpy).toHaveBeenCalledTimes(10);
+
+    actor.userId = "user-2";
+    await request(app).post(path).send(body).expect(200);
+    expect(testEnvironmentSpy).toHaveBeenCalledTimes(11);
+  }, 20_000);
+
+  it("reports the remaining limiter reset time after a mid-window rejection", async () => {
+    const startedAt = 1_700_000_000_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(startedAt);
+    try {
+      const app = await createApp({ userId: "mid-window-user" });
+      const path = "/api/companies/company-1/adapters/external_test/test-environment";
+      const body = { adapterConfig: {} };
+
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        await request(app).post(path).send(body).expect(200);
+      }
+      clock.mockReturnValue(startedAt + 1_100);
+      const limited = await request(app).post(path).send(body);
+
+      expect(limited.status).toBe(429);
+      expect(limited.body.retryAfterSeconds).toBe(59);
+      expect(limited.headers["retry-after"]).toBe("59");
+    } finally {
+      clock.mockRestore();
+    }
+  }, 20_000);
+
+  it("caps concurrent probes per caller and releases the slot after completion", async () => {
+    let unblock!: () => void;
+    const blocked = new Promise<void>(resolve => { unblock = resolve; });
+    testEnvironmentSpy.mockImplementation(async () => {
+      await blocked;
+      return {
+        adapterType: "external_test",
+        status: "pass",
+        checks: [],
+        testedAt: new Date(0).toISOString(),
+      };
+    });
+    const app = await createApp({ userId: "concurrent-user" });
+    const path = "/api/companies/company-1/adapters/external_test/test-environment";
+    const body = { adapterConfig: {} };
+    const first = request(app).post(path).send(body).then(response => response);
+    const second = request(app).post(path).send(body).then(response => response);
+    await vi.waitFor(() => expect(testEnvironmentSpy).toHaveBeenCalledTimes(2));
+    const limited = await request(app).post(path).send(body);
+    expect(limited.status).toBe(429);
+    expect(limited.body).toEqual({
+      error: "Too many adapter environment tests are already running",
+      retryAfterSeconds: 1,
+    });
+    unblock();
+    await Promise.all([first, second]);
+    await request(app).post(path).send(body).expect(200);
+    expect(testEnvironmentSpy).toHaveBeenCalledTimes(3);
+  }, 20_000);
+
+  it("releases the caller slot when remote target cleanup fails", async () => {
+    mockResolveEnvironmentExecutionTarget.mockResolvedValue({
+      kind: "remote",
+      transport: "sandbox",
+      remoteCwd: "/workspace",
+      providerKey: "daytona",
+      runner: { execute: vi.fn() },
+    });
+    let unblock!: () => void;
+    const blocked = new Promise<void>(resolve => { unblock = resolve; });
+    let probeCount = 0;
+    testEnvironmentSpy.mockImplementation(async () => {
+      probeCount += 1;
+      if (probeCount > 1) await blocked;
+      return {
+        adapterType: "external_test",
+        status: "pass",
+        checks: [],
+        testedAt: new Date(0).toISOString(),
+      };
+    });
+    mockReleaseRunLease.mockRejectedValueOnce(new Error("target cleanup failed"));
+    const app = await createApp({ userId: "cleanup-user" });
+    const path = "/api/companies/company-1/adapters/external_test/test-environment";
+    const body = { adapterConfig: {}, environmentId: "11111111-1111-4111-8111-111111111111" };
+
+    await request(app).post(path).send(body).expect(200);
+    expect(mockReleaseRunLease).toHaveBeenCalledOnce();
+    const second = request(app).post(path).send(body).then(response => response);
+    const third = request(app).post(path).send(body).then(response => response);
+    await vi.waitFor(() => expect(testEnvironmentSpy).toHaveBeenCalledTimes(3));
+    // Both reusable slots are occupied by the retries before either probe
+    // completes; this proves cleanup failure did not retain the first slot.
+    expect(mockReleaseRunLease).toHaveBeenCalledOnce();
+    unblock();
+    await Promise.all([second, third]);
+  });
+
+  it("shares adapter probe budgets across company paths for one board user", async () => {
+    const actor = { companyIds: ["company-1", "company-2"], userId: "user-1" };
+    const app = await createApp(actor);
+    const body = { adapterConfig: {} };
+
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      await request(app).post("/api/companies/company-1/adapters/external_test/test-environment").send(body).expect(200);
+    }
+    await request(app).post("/api/companies/company-1/adapters/external_test/test-environment").send(body).expect(429);
+    await request(app).post("/api/companies/company-2/adapters/external_test/test-environment").send(body).expect(429);
+
+    actor.userId = "user-2";
+    await request(app).post("/api/companies/company-2/adapters/external_test/test-environment").send(body).expect(200);
+
+    expect(testEnvironmentSpy).toHaveBeenCalledTimes(11);
+  }, 20_000);
+
+  it("shares one pre-auth probe budget across unauthorized company paths", async () => {
+    const app = await createApp({ userId: "unauthorized-user", source: "session" });
+    const body = { adapterConfig: {} };
+
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      await request(app)
+        .post(`/api/companies/nonexistent-company-${attempt}/adapters/external_test/test-environment`)
+        .send(body)
+        .expect(403);
+    }
+
+    const limited = await request(app)
+      .post("/api/companies/nonexistent-company-final/adapters/external_test/test-environment")
+      .send(body);
+    expect(limited.status).toBe(429);
+    expect(testEnvironmentSpy).not.toHaveBeenCalled();
+  }, 20_000);
+
+  it("does not let one board user bypass the limit by cycling saved agent IDs", async () => {
+    mockAgentService.getById.mockImplementation(async (id: string) => ({
+      id,
+      companyId: "company-1",
+      adapterType: "external_test",
+      adapterConfig: {},
+      defaultEnvironmentId: null,
+    }));
+    const app = await createApp({ userId: "user-1" });
+    const path = "/api/companies/company-1/adapters/external_test/test-environment";
+
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      await request(app).post(path).send({
+        agentId: `00000000-0000-4000-8000-${attempt.toString(16).padStart(12, "0")}`,
+        adapterConfig: {},
+      }).expect(200);
+    }
+
+    const limited = await request(app).post(path).send({
+      agentId: "00000000-0000-4000-8000-00000000000a",
+      adapterConfig: {},
+    });
+    expect(limited.status).toBe(429);
+    expect(testEnvironmentSpy).toHaveBeenCalledTimes(10);
+  }, 20_000);
+
+  it("uses the socket IP fallback when no authenticated actor identity is available", async () => {
+    const app = await createApp({ userId: undefined });
+    app.set("trust proxy", true);
+    const path = "/api/companies/company-1/adapters/external_test/test-environment";
+    const body = { adapterConfig: {} };
+
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      await request(app).post(path).send(body).expect(200);
+    }
+
+    const limited = await request(app).post(path).set("x-forwarded-for", "203.0.113.9").send(body);
+    expect(limited.status).toBe(429);
+    expect(testEnvironmentSpy).toHaveBeenCalledTimes(10);
+  }, 20_000);
+
+  it("keys agent callers by their authenticated agent identity", async () => {
+    const platform = stubLinuxPlatform();
+    try {
+      mockAgentService.getById.mockImplementation(async (id: string) => ({ id, companyId: "company-1" }));
+      mockResolveEnvironmentExecutionTarget.mockResolvedValue({
+        kind: "remote",
+        transport: "sandbox",
+        remoteCwd: "/workspace",
+        runner: { execute: vi.fn() },
+      });
+      const actor = {
+        type: "agent",
+        agentId: "actor-agent-1",
+        companyId: "company-1",
+        source: "agent_jwt",
+        onBehalfOfUserId: "local-board",
+        onBehalfOfMemberships: [{ companyId: "company-1", membershipRole: "owner", status: "active" }],
+      };
+      const app = await createApp(actor);
+      const path = "/api/companies/company-1/adapters/external_test/test-environment";
+      const body = { adapterConfig: {}, environmentId: "11111111-1111-4111-8111-111111111111" };
+
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        await request(app).post(path).send(body).expect(200);
+      }
+      await request(app).post(path).send(body).expect(429);
+
+      actor.agentId = "actor-agent-2";
+      await request(app).post(path).send(body).expect(200);
+    } finally {
+      platform.mockRestore();
+    }
+  }, 20_000);
 });
 
 vi.mock("../services/agent-lifecycle.js", async (importOriginal) => {

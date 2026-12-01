@@ -12,6 +12,26 @@ export function createAdapterExecutionControl() {
   return { controller, settled, phases, finish: () => { phases.finish(); finish(); } };
 }
 
+/**
+ * Build the authority used to stop a remote startup. The server controller is
+ * aborted before the release operation starts, and concurrent callers share
+ * one release promise. Publishing the promise before aborting is important:
+ * abort listeners may synchronously call this authority again.
+ */
+export function createAdapterExecutionStopAuthority(
+  control: ReturnType<typeof createAdapterExecutionControl>,
+  release: () => Promise<void>,
+) {
+  let stopping: Promise<void> | undefined;
+  return () => {
+    if (!stopping) stopping = Promise.resolve().then(release);
+    if (!control.controller.signal.aborted) {
+      control.controller.abort(new Error("Remote startup stop requested"));
+    }
+    return stopping;
+  };
+}
+
 export const adapterExecutionControls = new Map<
   string,
   ReturnType<typeof createAdapterExecutionControl>

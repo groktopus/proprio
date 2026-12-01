@@ -21,15 +21,19 @@ function failedTurn(error: unknown): TurnCompletion {
 }
 
 function noopStarted(): StartedTurn {
-  return { cancel: async () => {} };
+  return { cancel: async () => {}, closeStream: async () => {} };
 }
 
 // A base set of steps whose bodies do nothing. Each test overrides the steps it
 // drives and records the calls it cares about.
 function baseSteps(order: string[], overrides: Partial<TurnSteps<string>> = {}): TurnSteps<string> {
   return {
+    signal: overrides.signal,
     timeoutMs: overrides.timeoutMs,
+    deadlineTriggered: overrides.deadlineTriggered,
+    onDeadlineTriggered: overrides.onDeadlineTriggered,
     timeoutMessage: overrides.timeoutMessage ?? "timed out",
+    cancelDeadlineMs: overrides.cancelDeadlineMs,
     promptBuild: overrides.promptBuild ?? (async () => {
       order.push("promptBuild");
     }),
@@ -97,6 +101,7 @@ describe("ACPX turn sequence", () => {
             cancel: async (reason) => {
               captured.cancelReason = reason;
             },
+            closeStream: async () => {},
           };
         },
         eventRelay: async () => relayPromise,
@@ -126,6 +131,162 @@ describe("ACPX turn sequence", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("starts the turn timer with the remaining shared budget after prompt preparation", async () => {
+    vi.useFakeTimers();
+    try {
+      const expiresAt = Date.now() + 1_000;
+      let resolveRelay!: (value: string) => void;
+      const relay = new Promise<string>((resolve) => { resolveRelay = resolve; });
+      const finalInputs: TurnFinalizeInput<string>[] = [];
+      const deadlineTriggers = vi.fn();
+      const run = runTurn(baseSteps([], {
+        timeoutMs: () => Math.max(0, expiresAt - Date.now()),
+        onDeadlineTriggered: deadlineTriggers,
+        cancelDeadlineMs: 5,
+        promptBuild: async () => {
+          await vi.advanceTimersByTimeAsync(300);
+        },
+        eventRelay: async (_turn, cancelDeadline) => Promise.race([relay, cancelDeadline]).then(() => "terminal"),
+        turnFinalize: async (input) => {
+          finalInputs.push(input);
+          return finalizedTurn();
+        },
+      }));
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(705);
+      expect(finalInputs).toMatchObject([{ kind: "terminal", timedOut: true }]);
+      expect(deadlineTriggers).toHaveBeenCalledOnce();
+      resolveRelay("late terminal");
+      await expect(run).resolves.toEqual({ kind: "finalized" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("rechecks a fractional deadline timer and preserves an operator stop source", async () => {
+    vi.useFakeTimers();
+    try {
+      const operatorStop = new AbortController();
+      let remainingMs = 0.5;
+      let cancelReason = "";
+      const finalInputs: TurnFinalizeInput<string>[] = [];
+      let started!: () => void;
+      const turnStarted = new Promise<void>((resolve) => { started = resolve; });
+      const steps = baseSteps([], {
+        signal: operatorStop.signal,
+        timeoutMs: () => remainingMs,
+        deadlineTriggered: () => false,
+        cancelDeadlineMs: 5,
+        turnStart: () => {
+          started();
+          return {
+            cancel: async (reason) => { cancelReason = reason; },
+            closeStream: async () => {},
+          };
+        },
+        eventRelay: async (_turn, cancelDeadline) => {
+          await cancelDeadline;
+          return "terminal";
+        },
+        turnFinalize: async (input) => {
+          finalInputs.push(input);
+          return finalizedTurn();
+        },
+      });
+      const run = runTurn(steps);
+      await turnStarted;
+      await vi.advanceTimersByTimeAsync(1);
+      expect(cancelReason).toBe("");
+      remainingMs = 0;
+      operatorStop.abort(new Error("operator stopped"));
+      await vi.advanceTimersByTimeAsync(6);
+      await expect(run).resolves.toEqual({ kind: "finalized" });
+      expect(cancelReason).toBe("Proprio operator stop");
+      expect(finalInputs).toMatchObject([{ kind: "terminal", timedOut: false }]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not start the provider when prompt preparation consumes the full shared budget", async () => {
+    const started = vi.fn(() => noopStarted());
+    const finalizeInputs: TurnFinalizeInput<string>[] = [];
+    const run = runTurn(baseSteps([], {
+      timeoutMs: () => 0,
+      turnStart: started,
+      turnFinalize: async (input) => {
+        finalizeInputs.push(input);
+        return failedTurn(input.kind === "error" ? input.error : "unexpected terminal");
+      },
+    }));
+
+    await expect(run).resolves.toMatchObject({ kind: "failed" });
+    expect(started).not.toHaveBeenCalled();
+    expect(finalizeInputs).toMatchObject([{ kind: "error", phase: "prepare_turn", timedOut: true }]);
+  });
+
+  it("keeps an operator stop during preparation distinct from a later deadline", async () => {
+    const operatorStop = new AbortController();
+    let remainingMs = 100;
+    const startTurn = vi.fn(() => noopStarted());
+    const finalizeInputs: TurnFinalizeInput<string>[] = [];
+    await runTurn(baseSteps([], {
+      signal: operatorStop.signal,
+      timeoutMs: () => remainingMs,
+      deadlineTriggered: () => false,
+      promptBuild: async () => {
+        operatorStop.abort(new Error("operator stop"));
+        remainingMs = 0;
+      },
+      turnStart: startTurn,
+      turnFinalize: async (input) => {
+        finalizeInputs.push(input);
+        return failedTurn(input.kind === "error" ? input.error : "unexpected terminal");
+      },
+    }));
+
+    expect(startTurn).not.toHaveBeenCalled();
+    expect(finalizeInputs).toMatchObject([{ kind: "error", phase: "prepare_turn", timedOut: false }]);
+  });
+
+  it("bounds operator-stop cancellation after the relay deadline", async () => {
+    const operatorStop = new AbortController();
+    let cancelCalls = 0;
+    let signalTurnStarted!: () => void;
+    const turnStarted = new Promise<void>((resolve) => { signalTurnStarted = resolve; });
+    const finalizeInputs: TurnFinalizeInput<string>[] = [];
+    const steps = baseSteps([], {
+      signal: operatorStop.signal,
+      cancelDeadlineMs: 10,
+      turnStart: () => {
+        signalTurnStarted();
+        return {
+          cancel: async () => {
+            cancelCalls += 1;
+            await new Promise<void>(() => {});
+          },
+          closeStream: async () => {},
+        };
+      },
+      eventRelay: async (_turn, cancelDeadline) => {
+        await cancelDeadline;
+        return "terminal";
+      },
+      turnFinalize: async (input) => {
+        finalizeInputs.push(input);
+        return finalizedTurn();
+      },
+    });
+
+    const runPromise = runTurn(steps);
+    await turnStarted;
+    operatorStop.abort(new Error("operator stop"));
+
+    await expect(runPromise).resolves.toEqual({ kind: "finalized" });
+    expect(cancelCalls).toBe(1);
+    expect(finalizeInputs).toMatchObject([{ kind: "terminal", timedOut: false }]);
   });
 
   it("test_prompt_build_failure_is_failed_completion_with_prepare_turn", async () => {

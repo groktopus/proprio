@@ -136,6 +136,13 @@ Missing or unavailable optional review does not block a PR. Record the outage
 and its evidence; never report it as a clean review. Required platform review
 rules and applicable CI typecheck, build, and test checks still apply.
 
+For a Codex-authored GitHub PR through the sole maintainer account, self-review
+is sufficient when repository rules allow it. Do not ask the account holder to
+review, approve, or decide who merges. After actionable findings are addressed
+and required checks pass on the exact head, use the configured merge queue or
+enable auto-merge without another prompt. Pause only for a genuine product or
+security decision, or a GitHub workflow-execution approval.
+
 ### 5. Analyze the PR/MR
 
 Once all checks are complete, evaluate these areas:

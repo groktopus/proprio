@@ -532,6 +532,11 @@ conversation. The launch still receives the current credentials. When a Codex
 ACP session reuses its staged remote home, credential copyback and logging bind
 to the current run's local managed home before the remote environment is applied.
 Refreshed credentials cannot recreate a retired run's local home.
+Each SSH staging attempt uses a unique remote owner path, including retries of
+the same run. Assets and referenced projects use separate subdirectories under
+that owner. Cancellation or upload failure removes only the current attempt's
+partial tree, so a retry cannot delete a prior workspace or collide with an
+asset path.
 Older managed SSH ACP sessions used a different
 working-directory identity and start fresh after this change. Native runner
 session identities and sandbox staging are unchanged.
@@ -567,6 +572,17 @@ and stages files. Stop requests termination of that run's sandbox. Daytona close
 admission and stops the sandbox before waiting for outstanding setup commands.
 The host requires a receipt for the exact company, run, and provider lease before
 abandoning the blocked setup RPC. Normal completion still drains work gracefully.
+
+The ACP execution signal also reaches SSH archive and workspace staging. A waiter
+for the staging lease can abort before it enters the stage. Cancellation discards
+partial remote state and private runtime directories. It gives SSH and tar
+children a five-second SIGTERM grace period, escalates to SIGKILL when needed,
+and waits for confirmed exit before it reports the stop; the grace period is not
+a total cancellation bound. A final signal check also runs after staging and
+before provider transport starts. In-place SSH assets use a unique run-owned
+subtree under the stable runtime root, so rollback preserves prior contents.
+This applies to Proprio-managed staging only; it does not cancel arbitrary
+provider processes.
 
 Late setup responses cannot launch the agent. A cancelled sandbox cannot resume
 while its old provider requests are still settling; a retry receives an explicit

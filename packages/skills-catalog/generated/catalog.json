@@ -479,11 +479,11 @@
         {
           "path": "SKILL.md",
           "kind": "skill",
-          "sizeBytes": 6945,
-          "sha256": "d745cca96350518fabae14f5c407d779e1df2c5d091b5b4a5c55bb888b569e5f"
+          "sizeBytes": 7144,
+          "sha256": "602fd1922a19b1f9e0666f86afc1618d093ecdbb82d09c3a06ead56d7169c14b"
         }
       ],
-      "contentHash": "sha256:efe8ea89b552df95222609867c9c75f1b40e16f457d34e7e4a124f54daa33efa"
+      "contentHash": "sha256:ebc28ea7b9e58092c6471d0c8030c7c9fed4c3612356f51da221799bd125ea62"
     },
     {
       "id": "proprio:optional:content:simplified-english",

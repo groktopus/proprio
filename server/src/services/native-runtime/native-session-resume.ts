@@ -418,7 +418,7 @@ export function nativeSessionIdForBootstrapPersistence(input: {
   if (input.run.nativeSessionId === input.selectedSessionId)
     return input.selectedSessionId;
   if (
-    record(input.run.runnerProfileJson).nativeExecutionInput !== undefined ||
+    record(input.run.runnerProfileJson).nativeExecutionInput != null ||
     !isUnusedNativeSessionBootstrap(input.run, input.hasProviderEvents)
   ) {
     throw new Error("native_session_bootstrap_identity_conflict");
@@ -444,7 +444,7 @@ export async function prepareNativeSessionBootstrapPersistence(
   ).has(input.run.id);
   const profile = record(input.run.runnerProfileJson);
   if (
-    profile.nativeExecutionInput !== undefined &&
+    profile.nativeExecutionInput != null &&
     !isDeepStrictEqual(
       parseNativeExecutionInput(profile.nativeExecutionInput),
       input.execution,

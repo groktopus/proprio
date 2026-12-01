@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -17,7 +17,7 @@ const {
     stdout: Buffer.from('{"token":"remote"}\n').toString("base64"),
     stderr: "",
   })),
-  syncDirectoryToSsh: vi.fn(async (_input: { localDir: string }) => undefined),
+  syncDirectoryToSsh: vi.fn(async (_input: { localDir: string; remoteDir?: string; signal?: AbortSignal }) => undefined),
 }));
 
 vi.mock("./ssh.js", () => ({
@@ -60,9 +60,253 @@ describe("remote managed runtime", () => {
     expect(args[0].baselineSnapshot.entries.has("node_modules/personal.bin")).toBe(true);
   });
 
+  it("discards partial remote workspace staging without touching intact local files", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "proprio-ssh-workspace-abort-"));
+    cleanupDirs.push(root);
+    await writeFile(path.join(root, "intact.txt"), "keep me");
+    const controller = new AbortController();
+    const reason = new DOMException("workspace stage stopped", "AbortError");
+    prepareWorkspaceForSshExecution.mockImplementationOnce(async () => {
+      controller.abort(reason);
+      throw reason;
+    });
+    await expect(prepareRemoteManagedRuntime({
+      spec: { host: "127.0.0.1", port: 2222, username: "fixture", remoteWorkspacePath: "/app", remoteCwd: "/app", privateKey: null, knownHosts: null, strictHostKeyChecking: true },
+      runId: "workspace-abort", adapterKey: "test", workspaceLocalDir: root, signal: controller.signal,
+    })).rejects.toBe(reason);
+    expect(restoreWorkspaceFromSshExecution).not.toHaveBeenCalled();
+    expect(runSshCommand).toHaveBeenCalledWith(expect.anything(), expect.stringMatching(/^rm -rf -- '\/app\/\.proprio-runtime\/runs\/[^/]+\/workspace'$/u), expect.objectContaining({ timeoutMs: 15_000 }));
+    expect(await readFile(path.join(root, "intact.txt"), "utf8")).toBe("keep me");
+  });
+
+  it("uses a distinct workspace staging owner when retrying the same run ID", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "proprio-ssh-workspace-retry-"));
+    cleanupDirs.push(root);
+    prepareWorkspaceForSshExecution
+      .mockImplementationOnce(async (...args: unknown[]) => {
+        const remoteDir = (args[0] as { remoteDir: string }).remoteDir;
+        await mkdir(remoteDir, { recursive: true });
+        await writeFile(path.join(remoteDir, "owner.txt"), "prior attempt", "utf8");
+        return { gitBacked: false };
+      })
+      .mockImplementationOnce(async (...args: unknown[]) => {
+        const remoteDir = (args[0] as { remoteDir: string }).remoteDir;
+        await mkdir(remoteDir, { recursive: true });
+        await writeFile(path.join(remoteDir, "owner.txt"), "retry", "utf8");
+        throw new Error("retry workspace staging failed");
+      });
+    runSshCommand.mockImplementation(async (_spec, command) => {
+      const result = await promisify(execFile)("sh", ["-c", command ?? "true"]);
+      return { stdout: result.stdout, stderr: "" };
+    });
+
+    const input = {
+      spec: { host: "127.0.0.1", port: 2222, username: "fixture", remoteWorkspacePath: root, remoteCwd: root, privateKey: null, knownHosts: null, strictHostKeyChecking: true },
+      runId: "retry-same-run-id", adapterKey: "test", workspaceLocalDir: root,
+    };
+    const prior = await prepareRemoteManagedRuntime(input);
+    const firstAttemptDir = prior.workspaceRemoteDir;
+    expect(await readFile(path.join(firstAttemptDir, "owner.txt"), "utf8")).toBe("prior attempt");
+
+    await expect(prepareRemoteManagedRuntime(input)).rejects.toThrow("retry workspace staging failed");
+    const secondAttemptDir = ((prepareWorkspaceForSshExecution.mock.calls[1] as unknown as [{ remoteDir: string }])[0]).remoteDir;
+    expect(secondAttemptDir).not.toBe(firstAttemptDir);
+    expect(await readFile(path.join(firstAttemptDir, "owner.txt"), "utf8")).toBe("prior attempt");
+    await expect(readFile(path.join(secondAttemptDir, "owner.txt"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("discards partial asset staging without restoring the intact local workspace", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "proprio-ssh-asset-failure-"));
+    cleanupDirs.push(root);
+    await writeFile(path.join(root, "intact.txt"), "keep me");
+    syncDirectoryToSsh.mockRejectedValueOnce(new Error("asset upload failed"));
+
+    await expect(prepareRemoteManagedRuntime({
+      spec: { host: "127.0.0.1", port: 2222, username: "fixture", remoteWorkspacePath: "/app", remoteCwd: "/app", privateKey: null, knownHosts: null, strictHostKeyChecking: true },
+      runId: "asset-failure", adapterKey: "test", workspaceLocalDir: root,
+      assets: [{ key: "home", localDir: root }],
+    })).rejects.toThrow("asset upload failed");
+    expect(restoreWorkspaceFromSshExecution).not.toHaveBeenCalled();
+    expect(runSshCommand).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.stringMatching(/^rm -rf -- '\/app\/\.proprio-runtime\/runs\/[^/]+\/workspace'$/u),
+      expect.objectContaining({ timeoutMs: 15_000 }),
+    );
+    expect(await readFile(path.join(root, "intact.txt"), "utf8")).toBe("keep me");
+  });
+
+  it.each(["failure", "cancel"] as const)("preserves the stable runtime tree on in-place staging %s", async outcome => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "proprio-ssh-stable-runtime-"));
+    cleanupDirs.push(root);
+    const stableRoot = path.join(root, ".proprio-runtime", "codex");
+    await mkdir(stableRoot, { recursive: true });
+    const retained = path.join(stableRoot, "prior-run.json");
+    await writeFile(retained, "prior owner", "utf8");
+    const controller = new AbortController();
+    const reason = new DOMException("in-place staging stopped", "AbortError");
+    const stagingFailure = new Error("in-place asset upload failed");
+    runSshCommand.mockImplementation(async (_spec, command) => {
+      const result = await promisify(execFile)("sh", ["-c", command ?? "true"]);
+      return { stdout: result.stdout, stderr: result.stderr };
+    });
+    if (outcome === "failure") {
+      syncDirectoryToSsh.mockRejectedValueOnce(stagingFailure);
+    } else {
+      syncDirectoryToSsh.mockImplementationOnce(async () => {
+        controller.abort(reason);
+      });
+    }
+
+    const prepare = prepareRemoteManagedRuntime({
+      spec: { host: "127.0.0.1", port: 2222, username: "fixture", remoteWorkspacePath: root, remoteCwd: root, privateKey: null, knownHosts: null, strictHostKeyChecking: true },
+      runId: "in-place", adapterKey: "codex", workspaceLocalDir: root, workspaceRemoteDir: root,
+      syncWorkspace: false, assets: [{ key: "home", localDir: root }],
+      ...(outcome === "cancel" ? { signal: controller.signal } : {}),
+    });
+    if (outcome === "failure") await expect(prepare).rejects.toBe(stagingFailure);
+    else await expect(prepare).rejects.toBe(reason);
+
+    const stagedAssetCall = syncDirectoryToSsh.mock.calls[0];
+    expect(stagedAssetCall).toBeDefined();
+    const stagedAssetDir = (stagedAssetCall![0] as { remoteDir: string }).remoteDir;
+    expect(stagedAssetDir).toMatch(new RegExp(`^${stableRoot.replaceAll("/", "\\/")}\\/runs\\/[^/]+\\/assets\\/home$`));
+    expect(await readFile(retained, "utf8")).toBe("prior owner");
+    expect(runSshCommand).toHaveBeenCalledWith(expect.anything(), `rm -rf -- '${path.posix.dirname(path.posix.dirname(stagedAssetDir))}'`, expect.objectContaining({ timeoutMs: 15_000 }));
+  });
+
+  it("rejects unsafe asset keys before staging in an in-place runtime", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "proprio-ssh-asset-key-"));
+    cleanupDirs.push(root);
+    await expect(prepareRemoteManagedRuntime({
+      spec: { host: "127.0.0.1", port: 2222, username: "fixture", remoteWorkspacePath: "/app", remoteCwd: "/app", privateKey: null, knownHosts: null, strictHostKeyChecking: true },
+      runId: "unsafe-key", adapterKey: "codex", workspaceLocalDir: root, syncWorkspace: false,
+      assets: [{ key: "../prior-owner", localDir: root }],
+    })).rejects.toThrow("Invalid SSH runtime asset key");
+    expect(syncDirectoryToSsh).not.toHaveBeenCalled();
+  });
+
+  it("cleans the invocation-owned root and preserves the primary staging failure", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "proprio-ssh-cleanup-failure-"));
+    cleanupDirs.push(root);
+    const stagingFailure = new Error("second asset upload failed");
+    const cleanupFailure = new Error("first remote cleanup failed");
+    syncDirectoryToSsh
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(stagingFailure);
+    runSshCommand
+      .mockRejectedValueOnce(cleanupFailure)
+      .mockResolvedValueOnce({ stdout: "", stderr: "" });
+
+    await expect(prepareRemoteManagedRuntime({
+      spec: { host: "127.0.0.1", port: 2222, username: "fixture", remoteWorkspacePath: "/app", remoteCwd: "/app", privateKey: null, knownHosts: null, strictHostKeyChecking: true },
+      runId: "cleanup-failure", adapterKey: "test", workspaceLocalDir: root, syncWorkspace: false,
+      assets: [{ key: "first", localDir: root }, { key: "second", localDir: root }],
+    })).rejects.toMatchObject({
+      cause: stagingFailure,
+      errors: [stagingFailure, cleanupFailure],
+    });
+    expect(runSshCommand).toHaveBeenCalledTimes(1);
+    expect(runSshCommand).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.stringMatching(/^rm -rf -- '\/app\/\.proprio-runtime\/test\/runs\/[0-9a-f-]+'$/),
+      expect.objectContaining({ timeoutMs: 15_000 }),
+    );
+  });
+
+  it("discards the remote stage when cancellation wins after baseline capture", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "proprio-ssh-baseline-abort-"));
+    cleanupDirs.push(root);
+    await writeFile(path.join(root, "intact.txt"), "keep me");
+    const controller = new AbortController();
+    const reason = new DOMException("baseline capture stopped", "AbortError");
+    prepareWorkspaceForSshExecution.mockImplementationOnce(async () => {
+      controller.abort(reason);
+      return { gitBacked: false };
+    });
+
+    await expect(prepareRemoteManagedRuntime({
+      spec: { host: "127.0.0.1", port: 2222, username: "fixture", remoteWorkspacePath: "/app", remoteCwd: "/app", privateKey: null, knownHosts: null, strictHostKeyChecking: true },
+      runId: "baseline-abort", adapterKey: "test", workspaceLocalDir: root,
+      assets: [{ key: "home", localDir: root }], signal: controller.signal,
+    })).rejects.toBe(reason);
+    expect(syncDirectoryToSsh).not.toHaveBeenCalled();
+    expect(restoreWorkspaceFromSshExecution).not.toHaveBeenCalled();
+    expect(runSshCommand).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.stringMatching(/^rm -rf -- '\/app\/\.proprio-runtime\/runs\/[^/]+\/workspace'$/u),
+      expect.objectContaining({ timeoutMs: 15_000 }),
+    );
+    expect(await readFile(path.join(root, "intact.txt"), "utf8")).toBe("keep me");
+  });
+
+  it("discards the remote stage when cancellation wins after the final asset transfer", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "proprio-ssh-final-abort-"));
+    cleanupDirs.push(root);
+    await writeFile(path.join(root, "intact.txt"), "keep me");
+    const controller = new AbortController();
+    const reason = new DOMException("final transfer stopped", "AbortError");
+    syncDirectoryToSsh.mockImplementationOnce(async () => {
+      controller.abort(reason);
+    });
+
+    await expect(prepareRemoteManagedRuntime({
+      spec: { host: "127.0.0.1", port: 2222, username: "fixture", remoteWorkspacePath: "/app", remoteCwd: "/app", privateKey: null, knownHosts: null, strictHostKeyChecking: true },
+      runId: "final-abort", adapterKey: "test", workspaceLocalDir: root,
+      assets: [{ key: "home", localDir: root }], signal: controller.signal,
+    })).rejects.toBe(reason);
+    expect(restoreWorkspaceFromSshExecution).not.toHaveBeenCalled();
+    expect(runSshCommand).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.stringMatching(/^rm -rf -- '\/app\/\.proprio-runtime\/runs\/[^/]+\/workspace'$/u),
+      expect.objectContaining({ timeoutMs: 15_000 }),
+    );
+    expect(await readFile(path.join(root, "intact.txt"), "utf8")).toBe("keep me");
+  });
+
+  it("cleans a private runtime allocated just before staging aborts", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "proprio-ssh-runtime-abort-"));
+    cleanupDirs.push(root);
+    const controller = new AbortController();
+    const reason = new DOMException("runtime stage stopped", "AbortError");
+    runSshCommand.mockImplementationOnce(async () => {
+      controller.abort(reason);
+      return { stdout: "/tmp/proprio-ssh-runtime.justcreated\n", stderr: "" };
+    });
+    await expect(prepareRemoteManagedRuntime({
+      spec: { host: "127.0.0.1", port: 2222, username: "fixture", remoteWorkspacePath: "/app", remoteCwd: "/app", privateKey: null, knownHosts: null, strictHostKeyChecking: true },
+      runId: "runtime-abort", adapterKey: "test", workspaceLocalDir: root, syncWorkspace: false,
+      privateRuntime: true, signal: controller.signal,
+    })).rejects.toBe(reason);
+    expect(runSshCommand).toHaveBeenCalledWith(expect.anything(), "rm -rf -- '/tmp/proprio-ssh-runtime.justcreated'", expect.objectContaining({ timeoutMs: 15_000 }));
+  });
+
+  it("preserves an abort as the primary error when private cleanup fails", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "proprio-ssh-runtime-cleanup-failure-"));
+    cleanupDirs.push(root);
+    const controller = new AbortController();
+    const reason = new DOMException("runtime stage stopped", "AbortError");
+    const cleanupFailure = new Error("private runtime cleanup failed");
+    runSshCommand
+      .mockImplementationOnce(async () => {
+        controller.abort(reason);
+        return { stdout: "/tmp/proprio-ssh-runtime.justcreated\n", stderr: "" };
+      })
+      .mockRejectedValueOnce(cleanupFailure);
+
+    await expect(prepareRemoteManagedRuntime({
+      spec: { host: "127.0.0.1", port: 2222, username: "fixture", remoteWorkspacePath: "/app", remoteCwd: "/app", privateKey: null, knownHosts: null, strictHostKeyChecking: true },
+      runId: "runtime-cleanup-failure", adapterKey: "test", workspaceLocalDir: root, syncWorkspace: false,
+      privateRuntime: true, signal: controller.signal,
+    })).rejects.toMatchObject({
+      cause: reason,
+      errors: [reason, cleanupFailure],
+    });
+  });
+
 
   afterEach(async () => {
     vi.clearAllMocks();
+    syncDirectoryToSsh.mockReset().mockResolvedValue(undefined);
     runSshCommand.mockReset().mockResolvedValue({ stdout: Buffer.from('{"token":"remote"}\n').toString("base64"), stderr: "" });
     while (cleanupDirs.length > 0) {
       const dir = cleanupDirs.pop();
@@ -93,7 +337,7 @@ describe("remote managed runtime", () => {
     await Promise.all([first.restoreWorkspace(), first.restoreWorkspace()]);
     await first.restoreWorkspace();
     expect(restore).toHaveBeenCalledTimes(1);
-    expect(restore).toHaveBeenCalledWith(expect.objectContaining({ assetDir: "/tmp/proprio-ssh-runtime.first/home" }));
+    expect(restore).toHaveBeenCalledWith(expect.objectContaining({ assetDir: "/tmp/proprio-ssh-runtime.first/assets/home" }));
     expect(runSshCommand).toHaveBeenCalledWith(expect.anything(), "rm -rf -- '/tmp/proprio-ssh-runtime.first'", expect.anything());
     expect(runSshCommand.mock.calls.some(call => call[1] === "rm -rf -- '/tmp/proprio-ssh-runtime.second'")).toBe(false);
     expect(prepareWorkspaceForSshExecution).not.toHaveBeenCalled();
@@ -170,7 +414,7 @@ describe("remote managed runtime", () => {
     expect(prepareWorkspaceForSshExecution).not.toHaveBeenCalled();
     expect(syncDirectoryToSsh).toHaveBeenCalledWith(expect.objectContaining({
       localDir: homeDir,
-      remoteDir: "/app/.proprio-runtime/codex/home",
+      remoteDir: prepared.assetDirs.home,
     }));
 
     await prepared.restoreWorkspace();
@@ -178,7 +422,7 @@ describe("remote managed runtime", () => {
     expect(restoreWorkspaceFromSshExecution).not.toHaveBeenCalled();
     expect(runSshCommand).toHaveBeenCalledWith(
       expect.anything(),
-      expect.stringContaining("base64 < '/app/.proprio-runtime/codex/home/auth.json'"),
+      expect.stringContaining(`base64 < '${prepared.assetDirs.home}/auth.json'`),
       { maxBuffer: 1024 * 1024 },
     );
     expect(restoredAuth).toBe('{"token":"remote"}\n');
@@ -190,10 +434,7 @@ describe("remote managed runtime", () => {
       const root = await mkdtemp(path.join(os.tmpdir(), "proprio-ssh-file-read-"));
       cleanupDirs.push(root);
       const remoteCwd = path.join(root, "remote's workspace");
-      const assetDir = path.join(remoteCwd, ".proprio-runtime", "codex", "home");
-      await mkdir(assetDir, { recursive: true });
       const content = Buffer.from([0, 255, 1, 10]);
-      if (!outcome.startsWith("missing")) await writeFile(path.join(assetDir, "auth.json"), content);
       const transportError = Object.assign(new Error("fixture SSH connection failed"), { code: 255 });
       runSshCommand.mockImplementationOnce(async (_spec, command) => {
         if (outcome === "connection failure") throw transportError;
@@ -214,6 +455,9 @@ describe("remote managed runtime", () => {
           bytes = await readFile(path.posix.join(assetDir, "auth.json"));
         } }],
       });
+      const stagedAssetDir = prepared.assetDirs.home;
+      await mkdir(stagedAssetDir, { recursive: true });
+      if (!outcome.startsWith("missing")) await writeFile(path.join(stagedAssetDir, "auth.json"), content);
       if (outcome === "present") {
         await prepared.restoreWorkspace();
         expect(bytes).toEqual(content);
@@ -268,17 +512,148 @@ describe("remote managed runtime", () => {
     // Each healthy project staged into its OWN isolated dir under the runtime
     // root; the broken one is skipped, not fatal.
     expect(Object.keys(prepared.additionalSourceDirs).sort()).toEqual(["first", "second"]);
-    expect(prepared.additionalSourceDirs.first).toBe("/app/.proprio-runtime/codex/project-first");
-    expect(prepared.additionalSourceDirs.second).toBe("/app/.proprio-runtime/codex/project-second");
+    expect(prepared.additionalSourceDirs.first).toMatch(/^\/app\/\.proprio-runtime\/codex\/runs\/[^/]+\/projects\/first$/);
+    expect(prepared.additionalSourceDirs.second).toMatch(/^\/app\/\.proprio-runtime\/codex\/runs\/[^/]+\/projects\/second$/);
+    expect(prepared.additionalSourceDirs.first).toContain("/runs/");
+    expect(prepared.additionalSourceDirs.second).toContain("/runs/");
     expect(prepared.additionalSourceDirs.broken).toBeUndefined();
     expect(syncDirectoryToSsh).toHaveBeenCalledWith(expect.objectContaining({
       localDir: firstDir,
-      remoteDir: "/app/.proprio-runtime/codex/project-first",
+      remoteDir: prepared.additionalSourceDirs.first,
     }));
     expect(syncDirectoryToSsh).toHaveBeenCalledWith(expect.objectContaining({
       localDir: secondDir,
-      remoteDir: "/app/.proprio-runtime/codex/project-second",
+      remoteDir: prepared.additionalSourceDirs.second,
     }));
+  });
+
+  it("cleans a non-abort partial additional-source upload without deleting other staged data", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "proprio-remote-runtime-additional-partial-"));
+    cleanupDirs.push(rootDir);
+    const workspaceDir = path.join(rootDir, "workspace");
+    const healthyDir = path.join(rootDir, "referenced-healthy");
+    const brokenDir = path.join(rootDir, "referenced-broken");
+    await mkdir(workspaceDir, { recursive: true });
+    await mkdir(healthyDir, { recursive: true });
+    await mkdir(brokenDir, { recursive: true });
+    const partialMarker = "partial upload";
+    syncDirectoryToSsh.mockImplementation(async (input) => {
+      const remoteDir = input.remoteDir!;
+      await mkdir(remoteDir, { recursive: true });
+      await writeFile(path.join(remoteDir, "marker"), partialMarker, "utf8");
+      if (input.localDir === brokenDir) throw new Error("referenced upload failed");
+    });
+    runSshCommand.mockImplementation(async (_spec, command) => {
+      const result = await promisify(execFile)("sh", ["-c", command ?? "true"]);
+      return { stdout: result.stdout, stderr: result.stderr };
+    });
+
+    const prepared = await prepareRemoteManagedRuntime({
+      spec: { host: "127.0.0.1", port: 2222, username: "fixture", remoteWorkspacePath: rootDir, remoteCwd: rootDir, privateKey: null, knownHosts: null, strictHostKeyChecking: true },
+      runId: "additional-partial", adapterKey: "codex", workspaceLocalDir: workspaceDir,
+      workspaceRemoteDir: rootDir, syncWorkspace: false,
+      additionalSources: [
+        { localPath: healthyDir, projectId: "healthy", ignoreResolution: { kind: "other" } },
+        { localPath: brokenDir, projectId: "broken", ignoreResolution: { kind: "other" } },
+      ],
+    });
+
+    const brokenCall = syncDirectoryToSsh.mock.calls.find(call => call[0].localDir === brokenDir);
+    expect(brokenCall).toBeDefined();
+    const brokenRemoteDir = (brokenCall![0] as { remoteDir: string }).remoteDir;
+    const healthyRemoteDir = prepared.additionalSourceDirs.healthy;
+    expect(prepared.additionalSourceDirs).toEqual({ healthy: expect.any(String) });
+    await expect(readFile(path.join(brokenRemoteDir, "marker"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readFile(path.join(healthyRemoteDir, "marker"), "utf8")).toBe(partialMarker);
+    expect(runSshCommand).toHaveBeenCalledWith(expect.anything(), `rm -rf -- '${brokenRemoteDir}'`, expect.objectContaining({ timeoutMs: 15_000 }));
+    await prepared.disposeRuntime();
+  });
+
+  it("keeps an asset when an additional source has the same display-name prefix", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "proprio-remote-runtime-path-collision-"));
+    cleanupDirs.push(rootDir);
+    const workspaceDir = path.join(rootDir, "workspace");
+    const assetDirLocal = path.join(rootDir, "asset");
+    const sourceDirLocal = path.join(rootDir, "source");
+    await mkdir(workspaceDir, { recursive: true });
+    await mkdir(assetDirLocal, { recursive: true });
+    await mkdir(sourceDirLocal, { recursive: true });
+    syncDirectoryToSsh.mockReset().mockImplementation(async (input) => {
+      const remoteDir = input.remoteDir!;
+      await mkdir(remoteDir, { recursive: true });
+      await writeFile(path.join(remoteDir, "marker"), input.localDir, "utf8");
+      if (input.localDir === sourceDirLocal) throw new Error("source upload failed");
+    });
+    runSshCommand.mockReset().mockImplementation(async (_spec, command) => {
+      const result = await promisify(execFile)("sh", ["-c", command ?? "true"]);
+      return { stdout: result.stdout, stderr: "" };
+    });
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    try {
+      const prepared = await prepareRemoteManagedRuntime({
+        spec: { host: "127.0.0.1", port: 2222, username: "fixture", remoteWorkspacePath: rootDir, remoteCwd: rootDir, privateKey: null, knownHosts: null, strictHostKeyChecking: true },
+        runId: "path-collision", adapterKey: "codex", workspaceLocalDir: workspaceDir,
+        workspaceRemoteDir: rootDir, syncWorkspace: false,
+        assets: [{ key: "project-foo", localDir: assetDirLocal }],
+        additionalSources: [{ localPath: sourceDirLocal, projectId: "foo", ignoreResolution: { kind: "other" } }],
+      });
+
+      const assetDir = prepared.assetDirs["project-foo"];
+      const sourceCall = syncDirectoryToSsh.mock.calls.find(call => call[0].localDir === sourceDirLocal);
+      expect(sourceCall).toBeDefined();
+      const sourceDir = (sourceCall![0] as { remoteDir: string }).remoteDir;
+      expect(assetDir).not.toBe(sourceDir);
+      expect(assetDir).toMatch(/\/assets\/project-foo$/u);
+      expect(sourceDir).toMatch(/\/projects\/foo$/u);
+      expect(prepared.additionalSourceDirs.foo).toBeUndefined();
+      expect(await readFile(path.join(assetDir, "marker"), "utf8")).toBe(assetDirLocal);
+      await expect(readFile(path.join(sourceDir, "marker"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+      await prepared.disposeRuntime();
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("does not let a duplicate additional source ID remove its successful first stage", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "proprio-remote-runtime-duplicate-source-"));
+    cleanupDirs.push(rootDir);
+    const workspaceDir = path.join(rootDir, "workspace");
+    const firstSourceDir = path.join(rootDir, "first-source");
+    const duplicateSourceDir = path.join(rootDir, "duplicate-source");
+    await mkdir(workspaceDir, { recursive: true });
+    await mkdir(firstSourceDir, { recursive: true });
+    await mkdir(duplicateSourceDir, { recursive: true });
+    syncDirectoryToSsh.mockReset().mockImplementation(async (input) => {
+      const remoteDir = input.remoteDir!;
+      await mkdir(remoteDir, { recursive: true });
+      await writeFile(path.join(remoteDir, "marker"), input.localDir, "utf8");
+    });
+    runSshCommand.mockReset().mockImplementation(async (_spec, command) => {
+      const result = await promisify(execFile)("sh", ["-c", command ?? "true"]);
+      return { stdout: result.stdout, stderr: "" };
+    });
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    try {
+      const prepared = await prepareRemoteManagedRuntime({
+        spec: { host: "127.0.0.1", port: 2222, username: "fixture", remoteWorkspacePath: rootDir, remoteCwd: rootDir, privateKey: null, knownHosts: null, strictHostKeyChecking: true },
+        runId: "duplicate-source-id", adapterKey: "codex", workspaceLocalDir: workspaceDir,
+        workspaceRemoteDir: rootDir, syncWorkspace: false,
+        additionalSources: [
+          { localPath: firstSourceDir, projectId: "shared", ignoreResolution: { kind: "other" } },
+          { localPath: duplicateSourceDir, projectId: "shared", ignoreResolution: { kind: "other" } },
+        ],
+      });
+
+      expect(syncDirectoryToSsh).toHaveBeenCalledTimes(1);
+      expect(prepared.additionalSourceDirs.shared).toMatch(/\/projects\/shared$/u);
+      expect(await readFile(path.join(prepared.additionalSourceDirs.shared, "marker"), "utf8")).toBe(firstSourceDir);
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("Duplicate referenced project shared"));
+      await prepared.disposeRuntime();
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 
   it("skips an additional project whose localPath is not absolute", async () => {

@@ -21,7 +21,7 @@ export function isAgentAwaitingSetup(agent: { lifecycleState: string; lifecycleH
 export function transition(state: AgentLifecycleState, command: LifecycleCommand,
   resumeState: "preparing" | "verifying" | "ready" = "ready"): AgentLifecycleState {
   if (command === "retry") {
-    if (["preparing", "verifying", "pausing", "resuming", "terminating", "cleaning_up"].includes(state)) return state;
+    if (["ready", "preparing", "verifying", "pausing", "resuming", "terminating", "cleaning_up"].includes(state)) return state;
   } else if (command === "terminate") {
     if (["terminated", "rejected", "terminating", "cleaning_up"].includes(state)) return state;
     return "terminating";

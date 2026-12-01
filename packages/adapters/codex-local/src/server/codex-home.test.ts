@@ -1083,6 +1083,29 @@ describe("stageCodexHomeForSync", () => {
     } finally { if (staged) await fs.rm(staged, { recursive: true, force: true }); await fs.rm(root, { recursive: true, force: true }); }
   });
 
+  it("can omit caller skills from a deny-all probe home", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "codex-probe-home-"));
+    let staged: string | undefined;
+    try {
+      const { home } = await buildFakeHomeForProbe(root);
+      staged = await stageCodexHomeForSync(home, { runId: "probe", includeSkills: false });
+      await expect(fs.stat(path.join(staged, "auth.json"))).resolves.toBeTruthy();
+      await expect(fs.stat(path.join(staged, "skills"))).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      if (staged) await fs.rm(staged, { recursive: true, force: true });
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  async function buildFakeHomeForProbe(root: string): Promise<{ home: string }> {
+    const home = path.join(root, "home");
+    await fs.mkdir(path.join(home, "skills"), { recursive: true });
+    await fs.writeFile(path.join(home, "auth.json"), '{"OPENAI_API_KEY":"sk-test"}\n', { mode: 0o600 });
+    await fs.writeFile(path.join(home, "config.toml"), "model = \"gpt-5.6\"\n");
+    await fs.writeFile(path.join(home, "skills", "caller.md"), "caller skill\n");
+    return { home };
+  }
+
   // Builds a fake managed CODEX_HOME containing the full allowlist (with
   // `auth.json` as a symlink into a separate source-bytes file and a populated
   // `skills/` symlink, mirroring the real managed home) plus decoy runtime

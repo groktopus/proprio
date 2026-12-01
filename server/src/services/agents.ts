@@ -3,6 +3,7 @@ import { notifyAttentionRetentionWork } from "./retention-work-notifications.js"
 import { type BudgetServiceHooks } from "./budgets.js";
 
 import { and, desc, eq, inArray } from "drizzle-orm";
+import { withAccountHomeSecretMutationLock } from "@groktopus/adapter-codex-local/server";
 import type { Db } from "@groktopus/db";
 import { agents, agentConfigRevisions, agentApiKeys, heartbeatRuns } from "@groktopus/db";
 import { isUuidLike, normalizeAgentApiKeyScope, normalizeAgentUrlKey, type AgentApiKeyScope } from "@groktopus/shared";
@@ -11,6 +12,7 @@ import { conflict, notFound, unprocessable } from "../errors.js";
 
 import { preserveAgentInteractionPermissions } from "../lib/agent-interaction-permissions.js";
 import { normalizeAgentPermissions } from "../lib/agent-permissions.js";
+import { lockAgentOnboardingReadiness } from "../lib/agent-onboarding-readiness-lock.js";
 
 import {
   agentRecordQueries,
@@ -56,6 +58,7 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
       }
 
       const updated = await db.transaction(async tx => {
+        await lockAgentOnboardingReadiness(tx, id);
         await assertAgentInteraction(tx, { companyId: existing.companyId, actorAgentId: options?.actorAgentId,
           operation: "configure", targetAgentId: id, lock: "update" });
         const [current] = await tx.select().from(agents).where(eq(agents.id, id)).for("update");
@@ -289,7 +292,12 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
       return { agent: null, ambiguous: false } as const;
     },
     update: updateAgent,
-    remove: (id: string) => createAgentLifecycle(db, budgetHooks).purgeAgent(id),
+    remove: async (id: string) => {
+      const agent = await getById(id);
+      if (!agent) return null;
+      return withAccountHomeSecretMutationLock(undefined, agent.companyId,
+        () => createAgentLifecycle(db, budgetHooks).purgeAgent(id));
+    },
     clearError: (id: string) => createAgentLifecycle(db, budgetHooks).clearError(id),
   };
 }

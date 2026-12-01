@@ -301,6 +301,15 @@ fn only_registered_asset_text_changed(
 // is moved to the current release. The launch profile rebind and validation
 // still decide whether that session resumes.
 const CARRIED_ACPX_RELEASES: &[&str] = &["0.13.1"];
+// Pi profile 37 was previously derived from the complete Proprio-owned
+// closure. It is admitted only through the exact persisted-state migration
+// below; it is never accepted as a current descriptor identity.
+const PI_PROFILE_37_PREVIOUS_COMMAND_DIGEST: &str =
+    "sha256:d22aeb0b796f6af2a72d8856bad15f26752e77162a015012b498050686ae15ec";
+const PI_PROFILE_37_PREVIOUS_PROVIDER_VERSION: &str = "0.22.0";
+const PI_PROFILE_37_PREVIOUS_ACPX_VERSION: &str = "0.22.0";
+const PI_PROFILE_37_MIGRATION_DESTINATION_COMMAND_DIGEST: &str =
+    "sha256:dfe6231f72bc7cc32e7015f13429d26b36d32d2496d6e2db816ad7c0a96f1c74";
 
 impl AcpxProviderDescriptor {
     fn carry_forward_acpx_release(&mut self) {
@@ -1182,6 +1191,120 @@ impl AcpxCommandExecutor {
         prior.canonical_digest()
     }
 
+    /// Migrate only the one Pi profile-37 identity written by the previous
+    /// main release. This runs on persisted state, never on a fresh
+    /// controller descriptor. The complete old tuple (qualified package
+    /// identity, old command digest, sidecar shape and a well-formed persisted
+    /// launch-profile digest) must match before any bytes are rewritten. The
+    /// opaque prior launch digest cannot be recomputed after an absolute-path
+    /// relocation; current artifact verification remains the evidence boundary.
+    fn migrate_known_pi_profile_37(
+        &self,
+        state: &AcpxDurableState,
+    ) -> Result<Option<AcpxLaunchProfile>, DurableRunnerError> {
+        let Some(profile) = self.launch_profile.as_ref() else {
+            return Ok(None);
+        };
+        let Some(expected) = acpx_release_profile("pi") else {
+            return Ok(None);
+        };
+        // The persisted alias is deliberately one-way: this build may only
+        // migrate to the reviewed upstream-only identity. If qualification
+        // changes again, refuse the old state until a new migration is
+        // reviewed rather than silently broadening the compatibility bridge.
+        if expected.command_digest != PI_PROFILE_37_MIGRATION_DESTINATION_COMMAND_DIGEST {
+            return Ok(None);
+        }
+        if profile.candidate_admission.is_some()
+            || state.descriptor.agent != "pi"
+            || state.descriptor.command_digest != PI_PROFILE_37_PREVIOUS_COMMAND_DIGEST
+        {
+            return Ok(None);
+        }
+        match state.identity.as_ref() {
+            Some(identity)
+                if identity.profile_digest == PI_PROFILE_37_PREVIOUS_COMMAND_DIGEST => {}
+            Some(_) => return Ok(None),
+            None if matches!(state.lifecycle.as_str(), "prepared" | "closed") => {}
+            None => return Ok(None),
+        }
+        if state.descriptor.provider_version != PI_PROFILE_37_PREVIOUS_PROVIDER_VERSION
+            || state.descriptor.acpx_version != PI_PROFILE_37_PREVIOUS_ACPX_VERSION
+            || state.descriptor.agent_server_package != expected.agent_server_package
+            || state.descriptor.agent_server_version != expected.agent_server_version
+            || state.descriptor.agent_runtime_package.as_deref() != expected.agent_runtime_package
+            || state.descriptor.agent_runtime_version.as_deref() != expected.agent_runtime_version
+        {
+            return Ok(None);
+        }
+        let mut previous = profile.clone();
+        let mut digest_argument = false;
+        for argument in &mut previous.args {
+            if argument == expected.command_digest {
+                if digest_argument {
+                    return Ok(None);
+                }
+                *argument = PI_PROFILE_37_PREVIOUS_COMMAND_DIGEST.to_owned();
+                digest_argument = true;
+            }
+        }
+        if !digest_argument
+            || !same_launch_shape(&state.descriptor, &previous)
+            || state.launch_profile_digest.len() != 71
+            || !state.launch_profile_digest.starts_with("sha256:")
+            || !state.launch_profile_digest[7..]
+                .bytes()
+                .all(|value| value.is_ascii_hexdigit())
+        {
+            return Ok(None);
+        }
+        Ok(Some(previous))
+    }
+
+    fn normalize_migrated_pi_profile_37(
+        &self,
+        state: &mut AcpxDurableState,
+    ) -> Result<(), DurableRunnerError> {
+        let Some(profile) = self.launch_profile.as_ref() else {
+            return Err(DurableRunnerError::invalid(
+                "Pi profile-37 migration lost its qualified destination",
+            ));
+        };
+        state.descriptor.command_digest = PI_PROFILE_37_MIGRATION_DESTINATION_COMMAND_DIGEST.to_owned();
+        state.descriptor.sidecar_command = profile.command.clone();
+        state.descriptor.sidecar_args = profile.args.clone();
+        state.launch_profile_digest = profile.canonical_digest()?;
+        if let Some(identity) = state.identity.as_mut() {
+            identity.profile_digest = PI_PROFILE_37_MIGRATION_DESTINATION_COMMAND_DIGEST.to_owned();
+        }
+        Ok(())
+    }
+
+    fn legacy_pi_pre_session_state_is_safe(state: &AcpxDurableState) -> bool {
+        state.identity.is_none()
+            && matches!(state.lifecycle.as_str(), "prepared" | "closed")
+            && state.active_turn_id.is_none()
+            && state.pending_events.is_empty()
+            && state.pending_runtime_requests.is_empty()
+            && !state.provider_exit_unconfirmed
+            && state.semantic_result.is_none()
+            && state.open_semantic_calls.is_empty()
+            && state.retired_semantic_calls.is_empty()
+            && state.provider_turn_wait.is_none()
+            && (state.goal_projection.is_null() || goal_is_dormant(&state.goal_projection))
+    }
+
+    fn legacy_pi_migration_is_safe(
+        state: &AcpxDurableState,
+        blockers: &[&str],
+    ) -> bool {
+        blockers.is_empty()
+            || (Self::legacy_pi_pre_session_state_is_safe(state)
+                && blockers.iter().all(|blocker| {
+                    matches!(*blocker, "provider_identity_unavailable" | "durable_closed")
+                }))
+    }
+
     // A deploy changes the provider-pack authority and the sidecar and Node
     // artifact digests, so a saved digest from the previous build never
     // matches. The digest is a hash, so restore cannot tell which part
@@ -1201,8 +1324,12 @@ impl AcpxCommandExecutor {
     // validate() still binds the descriptor to this build's qualified agent
     // profile (ACPX, agent server and command digest), and session start
     // still verifies every artifact and the restored provider identity.
-    fn launch_profile_rebind_blockers(&self, state: &AcpxDurableState) -> Vec<&'static str> {
-        let mut blockers = match self.launch_profile.as_ref() {
+    fn launch_profile_rebind_blockers(
+        &self,
+        state: &AcpxDurableState,
+        migration_profile: Option<&AcpxLaunchProfile>,
+    ) -> Vec<&'static str> {
+        let mut blockers = match migration_profile.or(self.launch_profile.as_ref()) {
             None => vec!["launch_profile_unavailable"],
             Some(profile) if profile.candidate_admission.is_some() => {
                 vec!["candidate_admission"]
@@ -1302,27 +1429,45 @@ impl AcpxCommandExecutor {
         let mut state: AcpxDurableState = serde_json::from_slice(&bytes).map_err(|error| {
             DurableRunnerError::invalid(format!("ACPX provider state is malformed: {error}"))
         })?;
+        let migrated_pi_profile = self.migrate_known_pi_profile_37(&state)?;
+        // The Pi bridge must inspect the original persisted tuple. General
+        // carried-release normalization is deliberately after that decision.
         state.descriptor.carry_forward_acpx_release();
         let launch_profile_digest = self.restore_launch_profile_digest(&state)?;
         let digest_changed = state.launch_profile_digest != launch_profile_digest;
         let rebind_blockers = if digest_changed {
-            self.launch_profile_rebind_blockers(&state)
+            self.launch_profile_rebind_blockers(&state, migrated_pi_profile.as_ref())
         } else {
             Vec::new()
         };
-        if digest_changed && rebind_blockers.is_empty() {
-            state.launch_profile_digest = launch_profile_digest.clone();
-            // An upgrade may install the same launch files at a new path. The
-            // runner-owned qualified profile is authoritative for where they
-            // live; the saved descriptor only recorded the old location.
-            let profile = self
-                .launch_profile
-                .as_ref()
-                .expect("a re-bind requires the runner launch profile");
-            state.descriptor.sidecar_command = profile.command.clone();
-            state.descriptor.sidecar_args = profile.args.clone();
+        let migrate_pi_profile = migrated_pi_profile.is_some()
+            && Self::legacy_pi_migration_is_safe(&state, &rebind_blockers);
+        if digest_changed && (rebind_blockers.is_empty() || migrate_pi_profile) {
+            if migrate_pi_profile {
+                // Keep the old digest and descriptor intact while ordinary
+                // rebind safety is evaluated. Normalize only the exact,
+                // explicitly admitted legacy tuple after those checks pass.
+                self.normalize_migrated_pi_profile_37(&mut state)?;
+            } else {
+                state.launch_profile_digest = launch_profile_digest.clone();
+                // An upgrade may install the same launch files at a new path.
+                // The runner-owned qualified profile is authoritative for where
+                // they live now; the saved descriptor only recorded the old location.
+                let profile = self
+                    .launch_profile
+                    .as_ref()
+                    .expect("a re-bind requires the runner launch profile");
+                state.descriptor.sidecar_command = profile.command.clone();
+                state.descriptor.sidecar_args = profile.args.clone();
+            }
         }
         state.validate_restored(&self.context, &launch_profile_digest, &rebind_blockers)?;
+        if migrate_pi_profile {
+            // Validate the complete normalized state before replacing the
+            // persisted bytes. A malformed legacy-shaped record remains
+            // untouched on every refusal path.
+            self.write_state(&state)?;
+        }
         self.state = Some(state);
         Ok(())
     }

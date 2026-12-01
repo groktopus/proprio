@@ -392,6 +392,18 @@ digest, and refuse the rest. A profile identity does not establish hosted
 harness qualification. [`rules/acpx-profile-identity.mdc`](../../../rules/acpx-profile-identity.mdc)
 summarizes these practices for contributors.
 
+The Pi upstream identity refresh from `sha256:d22aeb0b…` to
+`sha256:dfe6231f…` keeps profile version 37. The complete closure remains
+materializer and image provenance, while `commandDigest` is derived only from
+the locked upstream npm graph, official Node pins, and the deliberate profile
+reset token. A narrowly verified saved Pi state from the earlier main identity
+is migrated in place; unknown or mismatched old state remains refused as
+`provider_state_incompatible` with its saved state preserved.
+The migration accepts an absolute-path relocation only when the saved descriptor
+has the exact legacy non-path tuple and a well-formed prior launch digest; that
+opaque digest is not recomputed across paths. The current launch profile and
+its artifacts are still verified before the resumed provider starts.
+
 Qualified ACPX native executables use Runner's persistent digest cache. The cache
 stores a computed SHA-256 digest under a key made from device, inode, size,
 nanosecond modification time, and nanosecond change time. Each check compares

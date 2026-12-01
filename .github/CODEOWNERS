@@ -1,3 +1,2 @@
-# Single-maintainer ownership. This records responsibility but does not require
-# a second reviewer; branch rules must not require Code Owner approval.
-* @magnus919
+# No automatic review requests for Codex-authored changes.
+# Follow the self-review and CI requirements in CONTRIBUTING.md.

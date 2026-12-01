@@ -26,8 +26,8 @@ export const ACPX_RELEASE_ATTESTATIONS = Object.freeze({
   copilot: { kind: "closure", pins: { closure: ["copilot-closure-pins.ts", "COPILOT_CLOSURE_SHA256"] } },
   pi: { kind: "closure", pins: {
     nodeVersion: ["pi-node-pins.ts", "PI_NODE_VERSION"],
-    closure: ["pi-closure-pins.ts", "PI_DISTRIBUTION_CLOSURE_SHA256"],
-  } },
+    nodeDistributions: ["pi-node-pins.ts", "PI_NODE_DISTRIBUTIONS"],
+  }, files: { lockSha256: "scripts/pi-distribution/package-lock.json" } },
   kimi: { kind: "closure", pins: {
     nodeVersion: ["kimi-closure-pins.ts", "KIMI_NODE_VERSION"],
     closure: ["kimi-closure-pins.ts", "KIMI_DISTRIBUTION_CLOSURE_SHA256"],
@@ -66,7 +66,7 @@ export async function acpxReleaseAttestation(agent, packageRoot) {
     case "closure": {
       const declaration = {
         schema: "proprio.acpx-release-attestation.v1", agent,
-        agentProfileVersion: profile.agentProfileVersion,
+        ...(attestation.includeProfileVersion === false ? {} : { agentProfileVersion: profile.agentProfileVersion }),
         agentServerPackage: profile.agentServerPackage, agentServerVersion: profile.agentServerVersion,
         agentRuntimePackage: profile.agentRuntimePackage, agentRuntimeVersion: profile.agentRuntimeVersion,
       };
@@ -74,6 +74,10 @@ export async function acpxReleaseAttestation(agent, packageRoot) {
         // Key each import on content so a process never reuses pins from edited bytes.
         const path = resolve(packageRoot, "src/drivers/acpx", file);
         declaration[field] = (await import(`${pathToFileURL(path).href}?sha256=${sha256(readFileSync(path))}`))[name];
+      }
+      for (const [field, file] of Object.entries(attestation.files ?? {})) {
+        const path = resolve(packageRoot, file);
+        declaration[field] = sha256(readFileSync(path));
       }
       return { commandDigest: `sha256:${sha256(canonicalJson(declaration))}`, declaration };
     }

@@ -1,4 +1,4 @@
-import { Router } from "express";
+import { Router, type Request, type Response } from "express";
 import { evidenceHistoryRateLimit } from "../middleware/evidence-history-rate-limit.js";
 import { z } from "zod";
 import type { Db } from "@groktopus/db";
@@ -8,13 +8,15 @@ import { activityService, normalizeActivityLimit } from "../services/activity.js
 import { assertAuthenticated, assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { accessService, heartbeatService, issueService } from "../services/index.js";
 import { sanitizeRecord } from "../redaction.js";
-import { badRequest, forbidden } from "../errors.js";
+import { badRequest, conflict, forbidden } from "../errors.js";
 import { agentActionAuditService } from "../services/agent-action-audit.js";
 import { logActivity } from "../services/activity-log.js";
 import { issueContextUsage } from "../services/issue-context-usage.js";
 import { contextCompactionService } from "../services/context-compaction.js";
 import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
 import { issueReadSqlCondition } from "../services/authorization.js";
+import { createManagedAuditExport, readManagedAuditExportPage } from "../services/managed-audit-export.js";
+import { managedAuditExportPageQuerySchema, managedAuditExportParamsSchema, managedAuditExportWindowSchema, managedAuditTimestampSchema } from "./managed-audit-export-contract.js";
 import { caseActivityReadSqlCondition } from "../services/case-activity-access.js";
 import { readNativeCompletionHistory } from "../services/native-runtime/native-completion-history.js";
 
@@ -145,6 +147,26 @@ export function activityRoutes(db: Db) {
     assertCompanyAccess(req, companyId);
     if (await hasAgentAuditPermission(req, companyId)) return;
     throw forbidden("Missing permission: audit:view_agent_actions");
+  }
+
+  async function managedAuditScope(req: Request, res: Response, companyId: string) {
+    await assertAgentAuditPermission(req, companyId);
+    if (req.actor.source === "local_implicit" || !req.actor.userId) {
+      throw forbidden("Managed audit exports require authenticated board access");
+    }
+    const epoch = z.guid().transform(value => value.toLowerCase()).safeParse(process.env.PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH);
+    const captureFrom = managedAuditTimestampSchema.safeParse(process.env.PROPRIO_MANAGED_AUDIT_CAPTURE_FROM);
+    const retainAfter = managedAuditTimestampSchema.optional()
+      .safeParse(process.env.PROPRIO_MANAGED_AUDIT_RETAIN_AFTER);
+    if (!epoch.success || !captureFrom.success || !retainAfter.success) throw forbidden("Managed audit export is unavailable");
+    const disconnect = new AbortController();
+    if (res.destroyed) disconnect.abort();
+    else res.once("close", () => disconnect.abort());
+    return {
+      companyId, sourceEpoch: epoch.data, actor: req.actor, signal: disconnect.signal,
+      captureFrom: new Date(captureFrom.data),
+      retainAfter: retainAfter.data ? new Date(retainAfter.data) : null,
+    };
   }
 
   function hasAttributionFilters(query: z.infer<typeof agentActionAuditQuerySchema>) {
@@ -290,6 +312,42 @@ export function activityRoutes(db: Db) {
       ...(canViewAttribution ? result : stripAuditAttribution(result)),
       accessTier: canViewAttribution ? "full" : "basic",
     });
+  });
+
+  router.post("/companies/:companyId/audit/managed-exports", async (req, res) => {
+    const companyId = z.guid().safeParse(req.params.companyId);
+    if (!companyId.success) throw badRequest("Company ID must be a UUID");
+    const scope = await managedAuditScope(req, res, companyId.data);
+    const window = managedAuditExportWindowSchema.safeParse(req.body);
+    if (!window.success) throw badRequest("An audit export requires from and to timestamps", window.error.issues);
+    const from = new Date(window.data.from);
+    const to = new Date(window.data.to);
+    if (from >= to || to > new Date()) throw badRequest("Invalid managed audit export window");
+    res.set("Cache-Control", "no-store");
+    res.status(201).json(await createManagedAuditExport(db, scope, { from, to }));
+  });
+
+  const readManagedExportPage = async (req: Request, res: Response, recordAccess: boolean) => {
+    const params = managedAuditExportParamsSchema.safeParse(req.params);
+    if (!params.success) throw badRequest("Company and export IDs must be UUIDs");
+    const scope = await managedAuditScope(req, res, params.data.companyId);
+    const query = managedAuditExportPageQuerySchema.safeParse(req.query);
+    if (!query.success) throw badRequest("Invalid managed audit export cursor");
+    res.set("Cache-Control", "no-store");
+    const page = await readManagedAuditExportPage(db, scope, params.data.exportId, query.data.cursor, recordAccess);
+    if (!recordAccess) {
+      res.status(200).end();
+      return;
+    }
+    // Bypass Express freshness handling: an authenticated GET must return the
+    // body whose successful release is represented by the access receipt.
+    res.type("application/json").status(200).end(JSON.stringify(page));
+  };
+  router.head("/companies/:companyId/audit/managed-exports/:exportId", async (req, res) => {
+    await readManagedExportPage(req, res, false);
+  });
+  router.get("/companies/:companyId/audit/managed-exports/:exportId", async (req, res) => {
+    await readManagedExportPage(req, res, true);
   });
 
   router.get("/companies/:companyId/audit/agent-actions.csv", async (req, res) => {

@@ -29,7 +29,7 @@
       "agentServerVersion": "0.0.33",
       "agentRuntimePackage": "@earendil-works/pi-coding-agent",
       "agentRuntimeVersion": "1.0.0",
-      "commandDigest": "sha256:d22aeb0b796f6af2a72d8856bad15f26752e77162a015012b498050686ae15ec",
+      "commandDigest": "sha256:dfe6231f72bc7cc32e7015f13429d26b36d32d2496d6e2db816ad7c0a96f1c74",
       "requiresProviderPolicy": true
     },
     "cursor": {
@@ -74,7 +74,7 @@
       "agentServerVersion": "2.3.3",
       "agentRuntimePackage": null,
       "agentRuntimeVersion": null,
-      "commandDigest": "sha256:4b62c46e21b691860895ccc38e429503f320be7d273757a4169884e65fab1a11",
+      "commandDigest": "sha256:63ad197f49222cc6b8cdcdf9d65919b21e5405d5e9b68fcff1224d9b31afa925",
       "requiresProviderPolicy": true
     }
   }

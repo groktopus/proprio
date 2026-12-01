@@ -129,8 +129,13 @@ export function storybookAuthSignal(): { status: AdapterAuthSignal } {
  * the exact defect this step exists to prevent, reproduced in the one place
  * built for catching it. A fixture that always passes cannot show a gate.
  */
-export function storybookEnvironmentTest(adapterType: string): unknown {
-  const authenticated = onboardingFixtureState.authSignal === "present";
+export function storybookEnvironmentTest(
+  adapterType: string,
+  authenticated = onboardingFixtureState.authSignal === "present",
+): unknown {
+  const probePrefix = adapterType.endsWith("_local")
+    ? adapterType.slice(0, -"_local".length)
+    : adapterType;
   return {
     adapterType,
     // `warn` rather than `fail`: the gate is the check code, and the wizard is
@@ -139,7 +144,11 @@ export function storybookEnvironmentTest(adapterType: string): unknown {
     // rule.
     status: authenticated ? "pass" : "warn",
     checks: authenticated
-      ? []
+      ? [{
+          code: `${probePrefix}_hello_probe_passed`,
+          level: "info",
+          message: "The selected model completed its hello probe.",
+        }]
       : [
           {
             code: ADAPTER_AUTH_MISSING_CHECK_CODE,
