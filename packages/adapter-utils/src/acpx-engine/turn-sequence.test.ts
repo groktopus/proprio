@@ -30,6 +30,8 @@ function baseSteps(order: string[], overrides: Partial<TurnSteps<string>> = {}):
   return {
     signal: overrides.signal,
     timeoutMs: overrides.timeoutMs,
+    deadlineTriggered: overrides.deadlineTriggered,
+    onDeadlineTriggered: overrides.onDeadlineTriggered,
     timeoutMessage: overrides.timeoutMessage ?? "timed out",
     cancelDeadlineMs: overrides.cancelDeadlineMs,
     promptBuild: overrides.promptBuild ?? (async () => {
@@ -138,8 +140,10 @@ describe("ACPX turn sequence", () => {
       let resolveRelay!: (value: string) => void;
       const relay = new Promise<string>((resolve) => { resolveRelay = resolve; });
       const finalInputs: TurnFinalizeInput<string>[] = [];
+      const deadlineTriggers = vi.fn();
       const run = runTurn(baseSteps([], {
         timeoutMs: () => Math.max(0, expiresAt - Date.now()),
+        onDeadlineTriggered: deadlineTriggers,
         cancelDeadlineMs: 5,
         promptBuild: async () => {
           await vi.advanceTimersByTimeAsync(300);
@@ -153,6 +157,7 @@ describe("ACPX turn sequence", () => {
       await vi.advanceTimersByTimeAsync(0);
       await vi.advanceTimersByTimeAsync(705);
       expect(finalInputs).toMatchObject([{ kind: "terminal", timedOut: true }]);
+      expect(deadlineTriggers).toHaveBeenCalledOnce();
       resolveRelay("late terminal");
       await expect(run).resolves.toEqual({ kind: "finalized" });
     } finally {
@@ -203,6 +208,23 @@ describe("ACPX turn sequence", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("does not start the provider when prompt preparation consumes the full shared budget", async () => {
+    const started = vi.fn(() => noopStarted());
+    const finalizeInputs: TurnFinalizeInput<string>[] = [];
+    const run = runTurn(baseSteps([], {
+      timeoutMs: () => 0,
+      turnStart: started,
+      turnFinalize: async (input) => {
+        finalizeInputs.push(input);
+        return failedTurn(input.kind === "error" ? input.error : "unexpected terminal");
+      },
+    }));
+
+    await expect(run).resolves.toMatchObject({ kind: "failed" });
+    expect(started).not.toHaveBeenCalled();
+    expect(finalizeInputs).toMatchObject([{ kind: "error", phase: "prepare_turn", timedOut: true }]);
   });
 
   it("bounds operator-stop cancellation after the relay deadline", async () => {

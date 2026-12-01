@@ -4251,9 +4251,13 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
       monotonicNow,
     );
     const deadlineController = new AbortController();
-    let deadlineTriggered = false;
+    let stopCause: "operator" | "deadline" | null = null;
     const parentSignal = ctx.signal;
-    const abortForParent = () => deadlineController.abort(parentSignal?.reason);
+    const abortForParent = () => {
+      if (deadlineController.signal.aborted) return;
+      stopCause = "operator";
+      deadlineController.abort(parentSignal?.reason);
+    };
     if (parentSignal?.aborted) abortForParent();
     else parentSignal?.addEventListener("abort", abortForParent, { once: true });
     let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
@@ -4266,7 +4270,8 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
           armDeadlineTimer();
           return;
         }
-        deadlineTriggered = true;
+        if (deadlineController.signal.aborted) return;
+        stopCause = "deadline";
         deadlineController.abort(new Error("ACP execution deadline exceeded"));
       }, Math.max(1, Math.ceil(remainingMs)));
     };
@@ -4588,6 +4593,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
       // ledger, because the inline teardown reads `prepared.*`, not the ledger, in
       // this phase.
       let capturedResult: AdapterExecutionResult | null = null;
+      let deadlineExpiredAtSettlement: boolean | null = null;
       const emptyConsumed = createRunResourceLedger().takeForSettlement();
       // Build the `settle` startup result for a pre-turn failure. The step wrapper
       // already recorded the external result and ran the inline teardown; this
@@ -5863,7 +5869,12 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         return await runTurnSequence<AcpRuntimeTurnResult>({
           signal: ctx.signal,
           timeoutMs: deadline.remainingMs,
-          deadlineTriggered: () => deadlineTriggered,
+          deadlineTriggered: () => stopCause === "deadline",
+          onDeadlineTriggered: () => {
+            if (stopCause !== null) return;
+            stopCause = "deadline";
+            deadlineController.abort(new Error("ACP execution deadline exceeded"));
+          },
           timeoutMessage: formatAdapterExecutionTimeoutErrorMessage(prepared.timeoutResolution),
           promptBuild: stepPromptBuild,
           preTurnUsage: stepPreTurnUsage,
@@ -6106,11 +6117,24 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
                 ? null
                 : reason.completion.cause;
           let report = await settleAcpRun(runResourceLedger, cause, settlementSteps);
-          if (deadline.expired() && report.records.some((record) =>
+          if (deadline.expired() && stopCause !== "operator" && report.records.some((record) =>
             record.id === "staged_runtime" && record.disposition === "transferred")) {
             // The deadline can expire in the final settlement telemetry after
             // restore returns. Revoke the cache entry only after every owner
             // callback has settled, and correct the final disposition report.
+            await discardStagedRuntime({ handles: stagedRuntimes, prepared });
+            report = {
+              records: report.records.map((record) => record.id === "staged_runtime"
+                ? { id: record.id, disposition: "finalized" }
+                : record),
+            };
+          }
+          // Take one final monotonic snapshot after all ownership callbacks and
+          // any deadline-triggered staged cleanup have settled. The result and
+          // disposition use this same decision, so neither can disagree.
+          deadlineExpiredAtSettlement = stopCause !== "operator" && deadline.expired();
+          if (deadlineExpiredAtSettlement && report.records.some((record) =>
+            record.id === "staged_runtime" && record.disposition === "transferred")) {
             await discardStagedRuntime({ handles: stagedRuntimes, prepared });
             report = {
               records: report.records.map((record) => record.id === "staged_runtime"
@@ -6182,7 +6206,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
           sessionReset: { code: "acpx_session_identity_changed", reason: "The agent configuration or execution identity changed." },
         } };
       }
-      if (deadline.expired() && !result.timedOut) {
+      if (deadlineExpiredAtSettlement && !result.timedOut) {
         // The shared budget also covers settlement. A clean turn whose close
         // or restore crossed the deadline is reported as timed out; settlement
         // above still waits for ownership callbacks before releasing the lease.

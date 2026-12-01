@@ -50,6 +50,8 @@ export interface TurnSteps<TTerminal> {
   readonly timeoutMs: number | (() => number | undefined) | undefined;
   /** True only when the shared deadline timer caused the signal abort. */
   readonly deadlineTriggered?: () => boolean;
+  /** Record a shared deadline reached by this sequence's own timer. */
+  readonly onDeadlineTriggered?: () => void;
   /** The message the timeout cancel carries. */
   readonly timeoutMessage: string;
   /** The local bound after cancellation is requested but the provider stays silent. */
@@ -131,6 +133,7 @@ export async function runTurn<TTerminal>(steps: TurnSteps<TTerminal>): Promise<T
           return;
         }
         timedOut = true;
+        steps.onDeadlineTriggered?.();
         controller.abort();
         if (started && !cancellation) {
           cancellation = started.cancel(steps.timeoutMessage);
@@ -139,8 +142,29 @@ export async function runTurn<TTerminal>(steps: TurnSteps<TTerminal>): Promise<T
         armCancelDeadline();
       }, Math.max(1, Math.ceil(timeoutMs)));
     };
+    let startTimeoutMs = readTimeoutMs();
+    if (startTimeoutMs !== undefined && startTimeoutMs <= 0) {
+      timedOut = true;
+      return await steps.turnFinalize({
+        kind: "error",
+        error: new Error(steps.timeoutMessage),
+        phase: "prepare_turn",
+        timedOut,
+      });
+    }
     armTimeout();
-    const startTimeoutMs = readTimeoutMs();
+    // Prompt preparation and timer arming are synchronous up to this point,
+    // but re-read the absolute budget immediately before starting provider work.
+    startTimeoutMs = readTimeoutMs();
+    if (startTimeoutMs !== undefined && startTimeoutMs <= 0) {
+      timedOut = true;
+      return await steps.turnFinalize({
+        kind: "error",
+        error: new Error(steps.timeoutMessage),
+        phase: "prepare_turn",
+        timedOut,
+      });
+    }
     started = steps.turnStart(controller.signal, startTimeoutMs);
     if (steps.signal?.aborted) cancel();
     turnStarted = true;

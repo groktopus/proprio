@@ -8026,6 +8026,63 @@ describe("ACPX engine run lifecycle corrections (F3: one teardown error policy)"
     expect(dispositionReports.at(-1)?.records).not.toContainEqual({ id: "staged_runtime", disposition: "transferred" });
   });
 
+  it("keeps an operator stop as the outcome when teardown crosses the later deadline", async () => {
+    const { stateDir, localCwd, executionTarget } = await setupRemoteSandbox();
+    stubBridges();
+    let monotonicMs = 0;
+    const operatorStop = new AbortController();
+    const execute = createAcpxEngineExecutor({
+      monotonicNow: () => monotonicMs,
+      stagingLocks: new Map(),
+      stagedRuntimes: new Map(),
+      warmHandles: new Map(),
+      prepareRemoteManagedHome: async (input) => ({ stagedRuntime: await input.stage([]), teardown: async () => ({ ok: true }) }),
+      createRuntime: () => ({
+        ensureSession: async () => okHandle,
+        startTurn: () => completedTurn(),
+        close: async () => {
+          monotonicMs = 9_000;
+          operatorStop.abort(new Error("operator stop"));
+          monotonicMs = 11_000;
+        },
+      }) as never,
+    });
+    const args = remoteArgs(stateDir, localCwd, executionTarget);
+    args.config = { ...(args.config as Record<string, unknown>), timeoutSec: 10 };
+    args.signal = operatorStop.signal;
+
+    const result = await execute({ runId: "operator-stop-before-deadline", ...args } as never);
+
+    expect(result.timedOut).toBe(false);
+    expect(result.errorCode).not.toBe("adapter_execution_timeout");
+  });
+
+  it("uses one settlement deadline snapshot for staged disposition and result", async () => {
+    const { stateDir, localCwd, executionTarget } = await setupRemoteSandbox();
+    stubBridges();
+    let monotonicMs = 0;
+    const dispositionReports: Array<{ records: readonly { id: string; disposition: string }[] }> = [];
+    const execute = createAcpxEngineExecutor({
+      monotonicNow: () => monotonicMs,
+      stagingLocks: new Map(),
+      stagedRuntimes: new Map(),
+      warmHandles: new Map(),
+      onSettlementDisposition: (report) => {
+        dispositionReports.push(report);
+        monotonicMs = 11_000;
+      },
+      prepareRemoteManagedHome: async (input) => ({ stagedRuntime: await input.stage([]), teardown: async () => ({ ok: true }) }),
+      createRuntime: () => ({ ensureSession: async () => okHandle, startTurn: () => completedTurn(), close: async () => {} }) as never,
+    });
+    const args = remoteArgs(stateDir, localCwd, executionTarget);
+    args.config = { ...(args.config as Record<string, unknown>), timeoutSec: 10 };
+
+    const result = await execute({ runId: "deadline-snapshot-consistency", ...args } as never);
+
+    expect(result.timedOut).toBe(false);
+    expect(dispositionReports.at(-1)?.records).toContainEqual({ id: "staged_runtime", disposition: "transferred" });
+  });
+
 
   it("test_terminal_close_reason_and_discard_persistent_state_per_outcome", async () => {
     const cases: Array<{
