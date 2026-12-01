@@ -1094,12 +1094,18 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
         checks: [{ code: "runner_hello_probe_passed", level: "info" as const, message: "Runner responded." }],
         testedAt: new Date().toISOString(),
       });
-      const { root, clickByText } = await openConnectStep();
+      const { root, clickByText } = await openConnectStep({ runner: "proprio" });
 
       await clickByText((t) => isArcPrimary(t));
 
       expect(mockAgentsApi.hire).not.toHaveBeenCalled();
-      expect(document.body.textContent).toContain("evidence for a different adapter");
+      expect(mockAgentsApi.testEnvironment).toHaveBeenCalledWith(
+        "company-new",
+        "claude_local",
+        expect.objectContaining({ runner: "proprio" }),
+        expect.anything(),
+      );
+      expect(document.body.textContent).toContain("no successful inference was recorded");
 
       await act(async () => root.unmount());
     });
