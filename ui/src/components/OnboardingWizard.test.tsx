@@ -766,7 +766,7 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
         expect(document.body.textContent?.includes("manually in this directory")).toBe(!managed);
         expect(document.body.textContent?.includes("Manual debug")).toBe(!managed);
         expect(document.body.textContent?.includes("--output-format stream-json")).toBe(!managed);
-        expect(document.body.textContent?.includes("Fix the reported checks")).toBe(!managed);
+        expect(document.body.textContent?.includes("Fix the reported checks")).toBe(true);
         expect(mockAgentsApi.hire).not.toHaveBeenCalled();
       } finally {
         await act(async () => root.unmount());
@@ -4579,7 +4579,9 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
           : [{ type: "codex_local", defaultRunner: "proprio", supportedRunners: ["legacy"] }] as import("../api/adapters").AdapterInfo[]);
         try {
           await pickSource(/OpenAI/);
-          expect(document.body.textContent).toContain("Could not confirm Codex runner availability");
+          expect(document.body.textContent).toContain(mode === "unsupported-default"
+            ? "The selected runner is not available for this harness"
+            : "Runner availability is missing for this harness");
           expect(mockEnvironmentsApi.probe).not.toHaveBeenCalled();
           expect(mockAgentsApi.testEnvironment).not.toHaveBeenCalled();
           expect(mockAgentsApi.hire).not.toHaveBeenCalled();
@@ -4595,7 +4597,7 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
           await pickSource(/OpenAI/);
           expect(mockAdaptersApi.list).toHaveBeenCalledWith({ companyId: "company-new", environmentId: "env-sandbox-1" });
           expect(mockEnvironmentsApi.probe).toHaveBeenCalledTimes(1);
-          expect(document.body.textContent).toContain("The environment changed during the probe");
+          await vi.waitFor(() => expect(document.body.textContent).toContain("The environment changed during the probe"));
           expect(mockAgentsApi.testEnvironment).not.toHaveBeenCalled();
           expect(mockAgentsApi.hire).not.toHaveBeenCalled();
         } finally { await act(async () => handles.root.unmount()); }
