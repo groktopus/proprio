@@ -329,7 +329,44 @@ function missingGitBuildCorepack(): Error {
   );
 }
 
-export async function installGitPayload(repo: string, sha: string, runCommand: CommandRunner, paths = resolveInstallStorePaths()): Promise<{ payloadPath: string; reused: boolean; version: string }> {
+const GIT_STAGING_CLEANUP_RETRY_DELAYS_MS = [100, 200, 300] as const;
+
+type GitStagingCleanupDependencies = {
+  remove?: (stagingRoot: string) => void;
+  wait?: (delayMs: number) => Promise<void>;
+};
+
+export type InstallGitPayloadDependencies = {
+  removeStagingRoot?: (stagingRoot: string) => Promise<void>;
+};
+
+export async function removeGitStagingRoot(
+  stagingRoot: string,
+  dependencies: GitStagingCleanupDependencies = {},
+): Promise<void> {
+  const remove = dependencies.remove ?? ((target: string) => fs.rmSync(target, { recursive: true, force: true }));
+  const wait = dependencies.wait ?? ((delayMs: number) => new Promise<void>((resolve) => setTimeout(resolve, delayMs)));
+
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      remove(stagingRoot);
+      return;
+    } catch (error) {
+      const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+      const delayMs = GIT_STAGING_CLEANUP_RETRY_DELAYS_MS[attempt];
+      if (code !== "ENOTEMPTY" || delayMs === undefined) throw error;
+      await wait(delayMs);
+    }
+  }
+}
+
+export async function installGitPayload(
+  repo: string,
+  sha: string,
+  runCommand: CommandRunner,
+  paths = resolveInstallStorePaths(),
+  dependencies: InstallGitPayloadDependencies = {},
+): Promise<{ payloadPath: string; reused: boolean; version: string }> {
   const payloadPath = gitPayloadPath(sha, paths);
   const identifier = path.basename(payloadPath);
   if (fs.existsSync(payloadPath)) {
@@ -365,6 +402,8 @@ export async function installGitPayload(repo: string, sha: string, runCommand: C
       GIT_CEILING_DIRECTORIES: [stagingRoot, process.env.GIT_CEILING_DIRECTORIES].filter(Boolean).join(path.delimiter),
       ...extra,
     });
+  let operationFailed = false;
+  let operationError: unknown;
   try {
     await runGitHubCurl(["--fail", "--silent", "--show-error", "--location", "--output", archivePath, `https://codeload.github.com/${repo}/tar.gz/${sha}`], runCommand, { maxBuffer: 4 * 1024 * 1024 });
     await runCommand("tar", ["-xzf", archivePath, "--strip-components=1", "-C", checkoutPath], { maxBuffer: 4 * 1024 * 1024 });
@@ -420,7 +459,24 @@ export async function installGitPayload(repo: string, sha: string, runCommand: C
     await smokePayload(stagedPayload, metadata.version, runCommand);
     fs.renameSync(stagedPayload, payloadPath);
     return { payloadPath, reused: false, version: metadata.version };
-  } finally { fs.rmSync(stagingRoot, { recursive: true, force: true }); }
+  } catch (error) {
+    operationFailed = true;
+    operationError = error;
+    throw error;
+  } finally {
+    try {
+      await (dependencies.removeStagingRoot ?? removeGitStagingRoot)(stagingRoot);
+    } catch (cleanupError) {
+      if (operationFailed) {
+        throw new AggregateError(
+          [operationError, cleanupError],
+          "Git payload build failed and staging cleanup also failed.",
+          { cause: operationError },
+        );
+      }
+      throw cleanupError;
+    }
+  }
 }
 
 function pathContains(directory: string): boolean {

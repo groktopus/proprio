@@ -6,6 +6,7 @@ import {
   type CommandRunner,
   installCommand,
   installGitPayload,
+  removeGitStagingRoot,
   resolveGitHubRef,
   resolveGitInstallRequest,
   resolveGitInstallWorkspacePackages,
@@ -193,6 +194,55 @@ describe("managed install commands", () => {
       .rejects.toThrow("Git-source installation requires Corepack on PATH");
     expect(runCommand).not.toHaveBeenCalled();
     expect(fs.existsSync(paths.proprioHome)).toBe(false);
+  });
+
+  it("retries transient ENOTEMPTY errors while removing a Git staging directory", async () => {
+    const directoryNotEmpty = Object.assign(new Error("Directory not empty"), { code: "ENOTEMPTY" });
+    const remove = vi.fn()
+      .mockImplementationOnce(() => { throw directoryNotEmpty; })
+      .mockImplementationOnce(() => { throw directoryNotEmpty; })
+      .mockImplementationOnce(() => undefined);
+    const wait = vi.fn(async () => undefined);
+
+    await removeGitStagingRoot("/tmp/git-staging", { remove, wait });
+
+    expect(remove).toHaveBeenCalledTimes(3);
+    expect(wait.mock.calls.map(([delayMs]) => delayMs)).toEqual([100, 200]);
+  });
+
+  it("stops retrying Git staging cleanup after the bounded ENOTEMPTY retries", async () => {
+    const directoryNotEmpty = Object.assign(new Error("Directory not empty"), { code: "ENOTEMPTY" });
+    const remove = vi.fn(() => { throw directoryNotEmpty; });
+    const wait = vi.fn(async () => undefined);
+
+    await expect(removeGitStagingRoot("/tmp/git-staging", { remove, wait })).rejects.toBe(directoryNotEmpty);
+
+    expect(remove).toHaveBeenCalledTimes(4);
+    expect(wait.mock.calls.map(([delayMs]) => delayMs)).toEqual([100, 200, 300]);
+  });
+
+  it("preserves both Git payload and staging cleanup errors", async () => {
+    stageFakeCorepack();
+    const primaryError = new Error("Archive extraction failed");
+    const cleanupError = Object.assign(new Error("Staging directory remains"), { code: "EACCES" });
+    const fixture = createGitCheckoutRunCommand("f".repeat(40));
+    const runCommand: CommandRunner = (file, args, options) => file === "tar"
+      ? Promise.reject(primaryError)
+      : fixture(file, args, options);
+    const removeStagingRoot = vi.fn(async () => { throw cleanupError; });
+
+    const error = await installGitPayload(
+      "groktopus/proprio",
+      "f".repeat(40),
+      runCommand,
+      resolveInstallStorePaths(),
+      { removeStagingRoot },
+    ).catch((failure: unknown) => failure);
+
+    expect(error).toBeInstanceOf(AggregateError);
+    if (!(error instanceof AggregateError)) throw error;
+    expect(error.errors).toEqual([primaryError, cleanupError]);
+    expect(removeStagingRoot).toHaveBeenCalledOnce();
   });
 
   it("preserves filesystem resolution for symlink-relative PATH components", async () => {
