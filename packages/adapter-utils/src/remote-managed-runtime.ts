@@ -1,4 +1,5 @@
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import { GIT_ARCHIVE_EXCLUDES, PROJECT_REPOSITORIES_DIR } from "./git-workspace-sync.js";
 import {
   type SshRemoteExecutionSpec,
@@ -156,29 +157,34 @@ export async function prepareRemoteManagedRuntime(input: {
       )
     : baseWorkspaceRemoteDir;
   let runtimeRootDir = path.posix.join(workspaceRemoteDir, ".proprio-runtime", input.adapterKey);
+  // In-place SSH runs share the stable runtime root. Assets and referenced
+  // projects still need an invocation-owned subtree so rollback can never
+  // delete another run's files.
+  const runOwnedRuntimeDir = !syncWorkspace && !input.privateRuntime
+    ? path.posix.join(runtimeRootDir, "runs", randomUUID())
+    : null;
   let privateRuntimeDir: string | null = null;
   const cleanupPrivateRuntime = async () => {
-    if (!privateRuntimeDir) return;
-    const remoteDir = privateRuntimeDir;
-    await runSshCommand(input.spec, `rm -rf -- ${shellQuote(remoteDir)}`, { timeoutMs: 15_000 });
-    privateRuntimeDir = null;
+    const remoteDirs = [privateRuntimeDir, runOwnedRuntimeDir].filter((dir): dir is string => Boolean(dir));
+    const errors: unknown[] = [];
+    for (const remoteDir of remoteDirs) {
+      try {
+        await runSshCommand(input.spec, `rm -rf -- ${shellQuote(remoteDir)}`, { timeoutMs: 15_000 });
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    if (privateRuntimeDir && !errors.length) privateRuntimeDir = null;
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) throw new AggregateError(errors, "SSH runtime cleanup failed");
   };
 
   const assetDirs: Record<string, string> = {};
   const additionalSourceDirs: Record<string, string> = {};
   const partialAdditionalSourceDirs: Record<string, string> = {};
-  const discardPartialRemoteStage = async (): Promise<unknown[]> => {
+  const discardRemoteDirs = async (remoteDirs: Iterable<string>): Promise<unknown[]> => {
     const errors: unknown[] = [];
-    const dirs = syncWorkspace
-      ? [workspaceRemoteDir]
-      : input.privateRuntime
-        ? []
-        : [
-            ...Object.values(assetDirs),
-            ...Object.values(additionalSourceDirs),
-            ...Object.values(partialAdditionalSourceDirs),
-          ];
-    for (const remoteDir of new Set(dirs)) {
+    for (const remoteDir of new Set(remoteDirs)) {
       try {
         await runSshCommand(input.spec, `rm -rf -- ${shellQuote(remoteDir)}`, { timeoutMs: 15_000 });
       } catch (error) {
@@ -187,12 +193,28 @@ export async function prepareRemoteManagedRuntime(input: {
     }
     return errors;
   };
+  const discardPartialRemoteStage = async (): Promise<unknown[]> => {
+    const dirs = syncWorkspace
+      ? [workspaceRemoteDir]
+      : input.privateRuntime
+        ? []
+        : runOwnedRuntimeDir
+          ? [runOwnedRuntimeDir]
+          : [
+              ...Object.values(assetDirs),
+              ...Object.values(additionalSourceDirs),
+              ...Object.values(partialAdditionalSourceDirs),
+            ];
+    return discardRemoteDirs(dirs);
+  };
   const rethrowAfterCleanup = async (stagingError: unknown): Promise<never> => {
     const cleanupErrors = await discardPartialRemoteStage();
-    try {
-      await cleanupPrivateRuntime();
-    } catch (error) {
-      cleanupErrors.push(error);
+    if (input.privateRuntime) {
+      try {
+        await cleanupPrivateRuntime();
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
     }
     if (cleanupErrors.length > 0) {
       throw new AggregateError(
@@ -266,8 +288,8 @@ export async function prepareRemoteManagedRuntime(input: {
       }
     }
     for (const asset of input.assets ?? []) {
-      if (input.privateRuntime && !/^[A-Za-z0-9_-]+$/.test(asset.key)) throw new Error("Invalid SSH runtime asset key");
-      const remoteDir = path.posix.join(runtimeRootDir, asset.key);
+      if (!/^[A-Za-z0-9_-]+$/.test(asset.key)) throw new Error("Invalid SSH runtime asset key");
+      const remoteDir = path.posix.join(runOwnedRuntimeDir ?? runtimeRootDir, asset.key);
       assetDirs[asset.key] = remoteDir;
       await syncDirectoryToSsh({
         spec: input.spec,
@@ -310,7 +332,7 @@ export async function prepareRemoteManagedRuntime(input: {
       if (ignoreResolution.kind === "failed") {
         throw new Error(`referenced project ignore resolution failed: ${ignoreResolution.reason}`);
       }
-      const remoteDir = path.posix.join(runtimeRootDir, `project-${projectId}`);
+      const remoteDir = path.posix.join(runOwnedRuntimeDir ?? runtimeRootDir, `project-${projectId}`);
       partialAdditionalSourceDirs[projectId] = remoteDir;
       const exclude = mergeExcludes(
         REMOTE_ADDITIONAL_SOURCE_HEAVY_DIR_EXCLUDES,
@@ -329,6 +351,14 @@ export async function prepareRemoteManagedRuntime(input: {
     } catch (error) {
       if (input.signal?.aborted) {
         await rethrowAfterCleanup(error);
+      }
+      const partialDir = partialAdditionalSourceDirs[projectId];
+      if (partialDir) {
+        const cleanupErrors = await discardRemoteDirs([partialDir]);
+        if (cleanupErrors.length > 0) {
+          console.warn(`[proprio] Failed to discard partial referenced project ${projectId} staging: ${String(cleanupErrors[0])}`);
+        }
+        delete partialAdditionalSourceDirs[projectId];
       }
       console.warn(
         `[proprio] Failed to stage referenced project ${projectId}; skipping it. ${String(error)}`,
@@ -360,7 +390,7 @@ export async function prepareRemoteManagedRuntime(input: {
     for (const asset of input.assets ?? []) {
       if (!asset.restore) continue;
       try { await asset.restore({
-        assetDir: path.posix.join(runtimeRootDir, asset.key),
+        assetDir: assetDirs[asset.key] ?? path.posix.join(runtimeRootDir, asset.key),
         readFile: (remotePath) => readRemoteFile(input.spec, remotePath),
       }); } catch (error) { failure ??= error; }
     }

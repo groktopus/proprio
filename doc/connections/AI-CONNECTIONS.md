@@ -574,8 +574,10 @@ partial remote state and private runtime directories. It gives SSH and tar
 children a five-second SIGTERM grace period, escalates to SIGKILL when needed,
 and waits for confirmed exit before it reports the stop; the grace period is not
 a total cancellation bound. A final signal check also runs after staging and
-before provider transport starts. This applies to Proprio-managed staging only;
-it does not cancel arbitrary provider processes.
+before provider transport starts. In-place SSH assets use a unique run-owned
+subtree under the stable runtime root, so rollback preserves prior contents.
+This applies to Proprio-managed staging only; it does not cancel arbitrary
+provider processes.
 
 Late setup responses cannot launch the agent. A cancelled sandbox cannot resume
 while its old provider requests are still settling; a retry receives an explicit
