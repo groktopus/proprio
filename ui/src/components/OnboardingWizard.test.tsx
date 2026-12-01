@@ -81,7 +81,7 @@ const mockAgentsApi = vi.hoisted(() => ({
   testEnvironment: vi.fn(
     async (_companyId: string, adapterType: string, input?: { runner?: string }): Promise<import("@groktopus/shared").AdapterEnvironmentTestResult> => {
       const lastBuild = mockAdapterBuild.buildAdapterConfig.mock.calls.at(-1)?.[0] as CreateConfigValues | undefined;
-      const native = input?.runner === "proprio" || lastBuild?.resolvedRunner === "proprio";
+      const native = input?.runner === "proprio" || (input?.runner !== "legacy" && lastBuild?.resolvedRunner === "proprio");
       const probePrefix = adapterType.endsWith("_local") ? adapterType.slice(0, -"_local".length) : adapterType;
       const checkCode = native && adapterType === "claude_local"
         ? "claude_hello_probe_passed"
@@ -443,7 +443,7 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
         : selectedAdapterType;
       const input = args[2] && typeof args[2] === "object" ? args[2] as { runner?: string } : {};
       const buildValues = mockAdapterBuild.buildAdapterConfig.mock.calls.at(-1)?.[0] as CreateConfigValues | undefined;
-      const native = input.runner === "proprio" || buildValues?.resolvedRunner === "proprio";
+      const native = input.runner === "proprio" || (input.runner !== "legacy" && buildValues?.resolvedRunner === "proprio");
       const checkCode = native && selectedAdapterType === "claude_local"
         ? "claude_hello_probe_passed"
         : `${native ? "proprio_runner_" : ""}${probePrefix}_hello_probe_passed`;
@@ -4787,6 +4787,32 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
             else expect(hired[1].adapterConfig.maxTurnsPerRun).toBe(1000);
           }
           expect(hired[1].adapterConfig).not.toHaveProperty("resolvedRunner");
+        } finally { await act(async () => root.unmount()); }
+      });
+
+      it("keeps an explicit Legacy probe and hire aligned when a stale build says native", async () => {
+        mockAdapterBuild.buildAdapterConfig.mockImplementation(values => {
+          values!.resolvedRunner = "proprio";
+          return buildClaudeLocalConfig(values!);
+        });
+        const { root, queryClient } = await openStep4({ adapterType: "claude_local", runner: "legacy" });
+        try {
+          await act(async () => queryClient.setQueryData(["ai-connections", "company-new"], {
+            currentUserId: "user-1", connections: [{ id: "saved", grantId: "grant", companyId: "company-new", provider: "anthropic", method: "subscription", ownership: "personal", ownerUserId: "user-1", status: "connected", isDefault: true }],
+          }));
+          await pickSource(/Claude/);
+          await settle();
+
+          expect(mockAgentsApi.testEnvironment).toHaveBeenCalledTimes(1);
+          expect(mockAgentsApi.testEnvironment.mock.calls[0]?.[2]).toMatchObject({ runner: "legacy" });
+          expect(mockAgentsApi.hire).toHaveBeenCalledTimes(1);
+          const tested = mockAgentsApi.testEnvironment.mock.calls[0] as unknown as [string, string, { runner: string; adapterConfig: Record<string, unknown> }];
+          const hired = mockAgentsApi.hire.mock.calls[0] as unknown as [string, { adapterType: string; runner: string; adapterConfig: Record<string, unknown> }];
+          expect(tested[2].runner).toBe("legacy");
+          expect(hired[1].adapterType).toBe("claude_local");
+          expect(hired[1].runner).toBe(tested[2].runner);
+          expect(hired[1].adapterConfig).toEqual(tested[2].adapterConfig);
+          expect(mockAdapterBuild.buildAdapterConfig.mock.calls.at(-1)?.[0]?.resolvedRunner).toBe("proprio");
         } finally { await act(async () => root.unmount()); }
       });
 
