@@ -15,12 +15,13 @@ empty to test the selected `main` revision. To test another exact commit, set
 `test_head` to its full 40-character SHA and also provide the required full
 `base_sha` for the workflow's existing source qualification validation. The
 conditional `ubuntu-24.04` job checks out and verifies `test_head` (or the
-selected `main` revision when it is empty),
-builds its local `production` Docker target with `PROPRIO_BUILD_COMMIT` set to
-that SHA, then starts the existing smoke script with the controlled Codex
-fixture and no provider mock. The image is not pushed or signed. The workflow
-uses read-only repository permissions and needs no provider or deployment
-secrets.
+selected `main` revision when it is empty), builds its local `production`
+Docker target with `PROPRIO_BUILD_COMMIT` set to that SHA, then starts the
+existing smoke script with the controlled Codex fixture and no provider mock.
+A Compose-only dispatch skips the separate source-and-runner qualification;
+the onboarding job validates its own checked-out SHA. The image is not pushed
+or signed. The workflow uses read-only repository permissions and needs no
+provider or deployment secrets.
 
 A passing run proves the onboarding and browser flow against the synthetic
 Codex command only. It does not verify OpenAI credentials or provider

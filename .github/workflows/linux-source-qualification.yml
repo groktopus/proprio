@@ -99,7 +99,7 @@ jobs:
           pnpm exec playwright test --config tests/e2e/playwright-docker-onboard.config.ts
 
   source-and-runner:
-    if: github.repository == 'groktopus/proprio'
+    if: github.repository == 'groktopus/proprio' && !(github.event_name == 'workflow_dispatch' && inputs.onboarding_compose_acceptance && !inputs.pr_number && !inputs.test_head && !inputs.base_sha)
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
