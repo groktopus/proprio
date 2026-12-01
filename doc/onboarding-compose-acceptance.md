@@ -18,6 +18,15 @@ conditional `ubuntu-24.04` job checks out and verifies `test_head` (or the
 selected `main` revision when it is empty), builds its local `production`
 Docker target with `PROPRIO_BUILD_COMMIT` set to that SHA, then starts the
 existing smoke script with the controlled Codex fixture and no provider mock.
+The job starts a pinned, disposable PostgreSQL service because authenticated
+public deployments do not allow the embedded database. The smoke script passes
+its optional `SMOKE_DATABASE_URL` into the container as `DATABASE_URL`; the
+service uses a throwaway password and is removed with the runner. Do not pass
+production database URLs to this check.
+A local authenticated/public run also needs a disposable PostgreSQL instance
+published on the Docker host at port 5432. Set `SMOKE_DATABASE_URL` to its
+`host.docker.internal` URL before running the smoke script. Omit this setting
+only when the selected deployment mode and exposure allow embedded storage.
 A Compose-only dispatch skips the separate source-and-runner qualification;
 the onboarding job validates its own checked-out SHA. The image is not pushed
 or signed. The workflow uses read-only repository permissions and needs no
@@ -31,6 +40,7 @@ availability, and is not genuine-provider acceptance.
 export DATA_DIR="$(mktemp -d)"
 export SMOKE_METADATA_FILE="$(mktemp)"
 export SMOKE_LOG_FILE="$(mktemp)"
+export SMOKE_DATABASE_URL="postgres://proprio:smoke-only-password@host.docker.internal:5432/proprio"
 SMOKE_DETACH=true \
 PROPRIO_DEPLOYMENT_MODE=authenticated \
 PROPRIO_DEPLOYMENT_EXPOSURE=public \

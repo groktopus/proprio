@@ -11,6 +11,7 @@ SMOKE_DETACH="${SMOKE_DETACH:-false}"
 SMOKE_METADATA_FILE="${SMOKE_METADATA_FILE:-}"
 PROPRIO_DEPLOYMENT_MODE="${PROPRIO_DEPLOYMENT_MODE:-authenticated}"
 PROPRIO_DEPLOYMENT_EXPOSURE="${PROPRIO_DEPLOYMENT_EXPOSURE:-private}"
+SMOKE_DATABASE_URL="${SMOKE_DATABASE_URL:-}"
 # Serve api.anthropic.com from a mock inside the harness. Connecting a model
 # is live-verified against provider endpoints that are deliberately hardcoded
 # in the product (see validateAiApiKey), so a smoke that finishes onboarding
@@ -321,6 +322,17 @@ fi
 # Extra `docker run` arguments for the app container when the provider mock is
 # on: the DNS override, the mock's CA, and the mount that carries it.
 PROVIDER_MOCK_RUN_ARGS=()
+# An explicit disposable database URL opts the container into external Postgres.
+DATABASE_RUN_ARGS=()
+
+if [[ -n "$SMOKE_DATABASE_URL" ]]; then
+  # The workflow's disposable PostgreSQL service is published on the runner
+  # host. Give the app container a stable name for that host-side service.
+  DATABASE_RUN_ARGS=(
+    --add-host "host.docker.internal:host-gateway"
+    -e "DATABASE_URL=$SMOKE_DATABASE_URL"
+  )
+fi
 CODEX_FIXTURE_RUN_ARGS=()
 
 if [[ "$SMOKE_ONBOARDING_CODEX_FIXTURE" == "true" ]]; then
@@ -444,6 +456,7 @@ docker run -d \
   -e PROPRIO_DEPLOYMENT_MODE="$PROPRIO_DEPLOYMENT_MODE" \
   -e PROPRIO_DEPLOYMENT_EXPOSURE="$PROPRIO_DEPLOYMENT_EXPOSURE" \
   -e PROPRIO_PUBLIC_URL="$PROPRIO_PUBLIC_URL" \
+  ${DATABASE_RUN_ARGS[@]+"${DATABASE_RUN_ARGS[@]}"} \
   -v "$DATA_DIR:/proprio" \
   ${PROVIDER_MOCK_RUN_ARGS[@]+"${PROVIDER_MOCK_RUN_ARGS[@]}"} \
   ${CODEX_FIXTURE_RUN_ARGS[@]+"${CODEX_FIXTURE_RUN_ARGS[@]}"} \
