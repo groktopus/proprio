@@ -1090,16 +1090,24 @@ function OnboardingWizardInner({
   // When Windows native execution is qualified, enable it in
   // proprioRunnerSupportsPlatform so Windows onboarding defaults to native too.
   const needsRunnerDiscovery = ["codex_local", "claude_local", "opencode_local", "pi_local"].includes(adapterType) && runner === "auto";
+  const discoveredAdapter = runnerDiscovery.data?.find(item => item.type === adapterType);
   const resolvedRunner = runner === "auto"
-    ? runnerDiscovery.data?.find(item => item.type === adapterType)?.defaultRunner
+    ? discoveredAdapter?.defaultRunner
     : runner;
+  const unsupportedResolvedRunner = needsRunnerDiscovery
+    && resolvedRunner !== undefined
+    && Array.isArray(discoveredAdapter?.supportedRunners)
+    && !discoveredAdapter.supportedRunners.includes(resolvedRunner);
   const runnerDiscoveryReady = !needsRunnerDiscovery
     || (loginEnvironmentSettingsReady
-      && runnerDiscovery.isSuccess && !runnerDiscovery.isFetching && resolvedRunner !== undefined);
+      && runnerDiscovery.isSuccess && !runnerDiscovery.isFetching
+      && resolvedRunner !== undefined && !unsupportedResolvedRunner);
   const runnerDiscoveryError = needsRunnerDiscovery && (loginEnvironmentsFailed || loginSettingsFailed || loginPolicyFailed)
     ? "Could not load execution environment settings. Retry setup."
     : needsRunnerDiscovery && (runnerDiscoveryView.kind === "error")
       ? "Could not load runner availability. Retry setup."
+    : unsupportedResolvedRunner
+      ? "The selected runner is not available for this harness. Retry setup."
     : needsRunnerDiscovery && runnerDiscovery.isSuccess && resolvedRunner === undefined
       ? "Runner availability is missing for this harness. Retry setup."
       : null;
@@ -2324,13 +2332,21 @@ function OnboardingWizardInner({
           if (codex.defaultRunner !== "proprio" && !codex?.disabled && !codex?.overriddenBuiltin
             && !native?.disabled && !native?.overriddenBuiltin) {
             const probe = await environmentsApi.probe(environmentId!, createdCompanyId, { signal });
-            if (!testIsCurrent()) return null;
             if (probe.ok !== true || probe.details?.platformQualificationRecorded !== true
               || typeof probe.details.leaseId !== "string" || !probe.details.leaseId) {
-              throw new Error(typeof probe.details?.platformQualificationDiagnostic === "string"
+              const diagnostic = typeof probe.details?.platformQualificationDiagnostic === "string"
                 ? probe.details.platformQualificationDiagnostic
-                : probe.summary || "The environment's platform qualification could not be confirmed. Retry the connection probe.");
+                : probe.summary || "The environment's platform qualification could not be confirmed. Retry the connection probe.";
+              if (createdCompanyIdRef.current !== createdCompanyId
+                || resolvedLoginEnvironmentId !== environmentId || step !== 4) return null;
+              // The authoritative discovery read can change the automatic
+              // runner while this platform probe is in flight. Keep the
+              // platform failure attached to the current selection so the
+              // wizard does not silently discard the only actionable result.
+              setError(diagnostic);
+              return null;
             }
+            if (!testIsCurrent()) return null;
             const refreshed = await queryClient.fetchQuery({ queryKey: availabilityKey, staleTime: 0,
               queryFn: () => adaptersApi.list({ companyId: createdCompanyId, environmentId }, { signal }) });
             if (!testIsCurrent()) return null;
