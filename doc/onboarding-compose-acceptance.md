@@ -22,7 +22,8 @@ The job starts a pinned, disposable PostgreSQL service because authenticated
 public deployments do not allow the embedded database. The smoke script passes
 its optional `SMOKE_DATABASE_URL` into the container as `DATABASE_URL`; the
 service uses a throwaway password and is removed with the runner. Do not pass
-production database URLs to this check.
+production database URLs to this check. The smoke script generates a fresh
+auth secret for each container run; it does not need a production auth secret.
 A local authenticated/public run also needs a disposable PostgreSQL instance
 published on the Docker host at port 5432. Set `SMOKE_DATABASE_URL` to its
 `host.docker.internal` URL before running the smoke script. Omit this setting

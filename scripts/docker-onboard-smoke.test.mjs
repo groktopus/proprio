@@ -58,6 +58,15 @@ test("an optional disposable database URL reaches the smoke container", () => {
   );
 });
 
+test("the smoke container gets a generated test-only auth secret", () => {
+  assert.match(
+    script,
+    /SMOKE_AUTH_SECRET="\$\{SMOKE_AUTH_SECRET:-\$\(node -e 'process\.stdout\.write\(require\("node:crypto"\)\.randomBytes\(32\)\.toString\("hex"\)\)'\)\}"/,
+  );
+  assert.match(script, /-e "BETTER_AUTH_SECRET=\$SMOKE_AUTH_SECRET"/);
+  assert.doesNotMatch(script, /BETTER_AUTH_SECRET="\$\{BETTER_AUTH_SECRET:-/);
+});
+
 test("the opt-in public onboarding job provisions disposable PostgreSQL", () => {
   const [job = "", sourceAndRunnerJob = ""] = qualificationWorkflow
     .split(/^  onboarding-compose-acceptance:$/m)[1]

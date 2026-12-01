@@ -12,6 +12,9 @@ SMOKE_METADATA_FILE="${SMOKE_METADATA_FILE:-}"
 PROPRIO_DEPLOYMENT_MODE="${PROPRIO_DEPLOYMENT_MODE:-authenticated}"
 PROPRIO_DEPLOYMENT_EXPOSURE="${PROPRIO_DEPLOYMENT_EXPOSURE:-private}"
 SMOKE_DATABASE_URL="${SMOKE_DATABASE_URL:-}"
+# Authenticated smoke runs need a secret, but must not depend on a real one.
+# Generate a fresh local-only value unless the caller supplies a smoke fixture.
+SMOKE_AUTH_SECRET="${SMOKE_AUTH_SECRET:-$(node -e 'process.stdout.write(require("node:crypto").randomBytes(32).toString("hex"))')}"
 # Serve api.anthropic.com from a mock inside the harness. Connecting a model
 # is live-verified against provider endpoints that are deliberately hardcoded
 # in the product (see validateAiApiKey), so a smoke that finishes onboarding
@@ -456,6 +459,7 @@ docker run -d \
   -e PROPRIO_DEPLOYMENT_MODE="$PROPRIO_DEPLOYMENT_MODE" \
   -e PROPRIO_DEPLOYMENT_EXPOSURE="$PROPRIO_DEPLOYMENT_EXPOSURE" \
   -e PROPRIO_PUBLIC_URL="$PROPRIO_PUBLIC_URL" \
+  -e "BETTER_AUTH_SECRET=$SMOKE_AUTH_SECRET" \
   ${DATABASE_RUN_ARGS[@]+"${DATABASE_RUN_ARGS[@]}"} \
   -v "$DATA_DIR:/proprio" \
   ${PROVIDER_MOCK_RUN_ARGS[@]+"${PROVIDER_MOCK_RUN_ARGS[@]}"} \
