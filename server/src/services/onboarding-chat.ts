@@ -1,11 +1,12 @@
-import { and, eq, inArray, isNull, ne, sql } from "drizzle-orm";
-import { agentWakeupRequests, agents, aiProviderDefaults, companies, companyOnboardingSeeds, companySecrets, connectionGrants, environments, goals, heartbeatRuns, issueComments, issues, toolConnections, withDedicatedDbConnection, type Db } from "@groktopus/db";
+import { and, eq, isNull, ne, sql } from "drizzle-orm";
+import { agentWakeupRequests, agents, companies, companyOnboardingSeeds, goals, heartbeatRuns, issueComments, issues, withDedicatedDbConnection, type Db } from "@groktopus/db";
 import { ONBOARDING_CHAT_ORIGIN_KIND } from "@groktopus/shared";
 import { conflict } from "../errors.js";
 import { evaluateAgentInvokabilityFromDb } from "./agent-invokability.js";
 import { issueService } from "./issues.js";
 import { logActivity } from "./activity-log.js";
-import { harnessRunnerRevisionHash, hasCurrentHarnessVerificationProof } from "./agent-harness-verification.js";
+import { harnessRunnerRevisionHash, harnessVerificationDependencyRevision, hasCurrentHarnessVerificationProof,
+  readHarnessVerificationDependencies } from "./agent-harness-verification.js";
 import { lockAgentOnboardingReadiness } from "../lib/agent-onboarding-readiness-lock.js";
 import type { heartbeatService } from "./heartbeat.js";
 import { ONBOARDING_CHAT_GREETING_REASON } from "./onboarding-chat-prompt.js";
@@ -43,36 +44,22 @@ export async function assertOnboardingAgentReady(db: Db, input: { companyId: str
     ? rawBinding as Record<string, unknown> : null;
   // Admission-only receipts cannot identify an ambient CLI account or detect
   // its rotation. They never authorize a host-only onboarding conversation.
-  if (!binding && agent.harnessVerifiedDigest?.startsWith("v3-admission-only:")) {
+  if (!binding && agent.harnessVerifiedDigest?.startsWith("v4-admission-only:")) {
     onboardingReadinessConflict("harness_unverified");
   }
-  const [grantRows, connectionRows] = await Promise.all([
-    db.select({ id: connectionGrants.id, updatedAt: connectionGrants.updatedAt, refs: connectionGrants.credentialSecretRefs })
-      .from(connectionGrants).where(binding?.grantId ? and(eq(connectionGrants.companyId, agent.companyId), eq(connectionGrants.id, String(binding.grantId))) : eq(connectionGrants.companyId, agent.companyId)).for("share"),
-    db.select({ id: toolConnections.id, updatedAt: toolConnections.updatedAt, refs: toolConnections.credentialSecretRefs })
-      .from(toolConnections).where(binding?.connectionId ? and(eq(toolConnections.companyId, agent.companyId), eq(toolConnections.id, String(binding.connectionId))) : eq(toolConnections.companyId, agent.companyId)).for("share"),
-  ]);
-  const secretIds = [...new Set([...grantRows, ...connectionRows].flatMap(row => row.refs.map(ref => ref.secretId)))];
-  const [secret, defaultAccount, environment] = await Promise.all([
-    secretIds.length
-      ? db.select({ updatedAt: companySecrets.updatedAt }).from(companySecrets).where(and(eq(companySecrets.companyId, agent.companyId), inArray(companySecrets.id, secretIds))).for("share")
-      : Promise.resolve([] as Array<{ updatedAt: Date }>),
-    binding?.grantId
-      ? Promise.resolve([] as Array<{ updatedAt: Date }>)
-      : db.select({ updatedAt: aiProviderDefaults.updatedAt }).from(aiProviderDefaults).where(eq(aiProviderDefaults.companyId, agent.companyId)).for("share"),
-    agent.defaultEnvironmentId
-      ? db.select({ driver: environments.driver, updatedAt: environments.updatedAt }).from(environments).where(eq(environments.id, agent.defaultEnvironmentId)).limit(1).for("share")
-      : Promise.resolve([] as Array<{ driver: string; updatedAt: Date }>),
-  ]);
-  const grant = grantRows.map(({ updatedAt }) => ({ updatedAt }));
-  const connection = connectionRows.map(({ updatedAt }) => ({ updatedAt }));
+  const dependencies = await readHarnessVerificationDependencies(db, {
+    companyId: agent.companyId, binding, environmentId: agent.defaultEnvironmentId, lockRows: true,
+  });
   // Saved harness proofs bind immutable remote runner revisions. Local runner
-  // rows have no such identity; their mutable inputs are covered by the
-  // dependency timestamp check below instead.
-  const runnerRevision = environment[0]?.driver === "local" ? null : environment[0]?.updatedAt?.toISOString() ?? null;
+  // rows have no such identity, so their mutable inputs use the dependency
+  // snapshot fingerprint below.
+  const runnerRevision = dependencies.environment?.driver === "local" ? null
+    : dependencies.environment?.updatedAt?.toISOString() ?? null;
   const currentRunnerRevisionHash = harnessRunnerRevisionHash(runnerRevision);
-  if (!hasCurrentHarnessVerificationProof(agent, currentRunnerRevisionHash)) onboardingReadinessConflict("harness_unverified");
-  const latestDependencyChange = [...secret, ...grant, ...connection, ...defaultAccount, ...environment].map(row => row.updatedAt)
+  const dependencyRevision = harnessVerificationDependencyRevision(dependencies);
+  if (!hasCurrentHarnessVerificationProof(agent, currentRunnerRevisionHash, dependencyRevision)) onboardingReadinessConflict("harness_unverified");
+  const latestDependencyChange = [...dependencies.secrets, ...dependencies.grants, ...dependencies.connections,
+    ...dependencies.defaults, ...(dependencies.environment ? [dependencies.environment] : [])].map(row => row.updatedAt)
     .filter((value): value is Date => value instanceof Date)
     .reduce((latest, value) => value > latest ? value : latest, new Date(0));
   if (latestDependencyChange > agent.harnessVerifiedAt) onboardingReadinessConflict("harness_unverified");

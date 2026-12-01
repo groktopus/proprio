@@ -6,7 +6,9 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { eq } from "drizzle-orm";
 import { agents, aiProviderDefaults, companies, companyMemberships, connectionGrants, createDb, environments, plugins } from "@groktopus/db";
 import type { AdapterEnvironmentTestResult } from "@groktopus/adapter-utils";
-import { agentHarnessVerificationService, harnessRunnerRevisionHash } from "../services/agent-harness-verification.js";
+import { agentHarnessVerificationService, harnessRunnerRevisionHash, harnessVerificationDependencyRevision,
+  readHarnessVerificationDependencies } from "../services/agent-harness-verification.js";
+import { assertOnboardingAgentReady } from "../services/onboarding-chat.js";
 import * as serverAdapters from "../adapters/index.js";
 import * as environmentTests from "../services/agent-environment-test.js";
 import { aiConnectionService } from "../services/ai-connections.js";
@@ -45,6 +47,8 @@ describePostgres("saved harness account preflight", () => {
     home = await realpath(await mkdtemp(path.join(os.tmpdir(), "proprio-harness-preflight-")));
     vi.stubEnv("PROPRIO_HOME", home);
     vi.stubEnv("PROPRIO_INSTANCE_ID", "harness-preflight-fixture");
+    vi.stubEnv("PROPRIO_CLOUD_TENANT_SERVER_TOKEN", undefined);
+    vi.stubEnv("PROPRIO_MANAGED_CONFIG", undefined);
     database = await startEmbeddedPostgresTestDatabase("proprio-harness-preflight-db-");
     db = createDb(database.connectionString);
   }, 90_000);
@@ -89,7 +93,8 @@ describePostgres("saved harness account preflight", () => {
     vi.restoreAllMocks();
     if (localEnvironmentUnderTestId) {
       if (localEnvironmentBeforeTest) {
-        await db.update(environments).set({ envVars: localEnvironmentBeforeTest.envVars, updatedAt: localEnvironmentBeforeTest.updatedAt })
+        await db.update(environments).set({ envVars: localEnvironmentBeforeTest.envVars, metadata: localEnvironmentBeforeTest.metadata,
+          updatedAt: localEnvironmentBeforeTest.updatedAt })
           .where(eq(environments.id, localEnvironmentUnderTestId));
       } else {
         await db.delete(environments).where(eq(environments.id, localEnvironmentUnderTestId));
@@ -150,7 +155,7 @@ describePostgres("saved harness account preflight", () => {
 
     const [verified] = await db.select().from(agents).where(eq(agents.id, agent.id));
     expect(verified!.harnessVerifiedDigest).toMatch(
-      new RegExp(`^v3:hmac-sha256:${agentConfigurationRevision(verified!)}:${harnessRunnerRevisionHash(null)}:[a-f0-9]{64}$`),
+      new RegExp(`^v4:hmac-sha256:${agentConfigurationRevision(verified!)}:${harnessRunnerRevisionHash(null)}:[a-f0-9]{64}:[a-f0-9]{64}$`),
     );
   });
 
@@ -179,6 +184,47 @@ describePostgres("saved harness account preflight", () => {
     await expect(verifying).resolves.toBe("complete");
     const [verified] = await db.select().from(agents).where(eq(agents.id, agent.id));
     expect(verified!.harnessVerifiedDigest).toBeNull();
+  });
+
+  it("does not admit a proof against a local-environment change at the proof-write boundary", async () => {
+    const environment = await localHarnessEnvironment();
+    await db.update(environments).set({ envVars: { FIXTURE_VALUE: "before" } }).where(eq(environments.id, environment.id));
+    vi.mocked(environmentTests.agentEnvironmentTestService).mockImplementation((database, manager) => ({
+      ...realEnvironmentTests(database, manager),
+      resolveAdapterTestEnvironmentId: vi.fn().mockResolvedValue(environment.id),
+      assertAdapterTestEnvironmentForCompany: vi.fn().mockResolvedValue(undefined),
+      resolveAdapterTestExecutionContext: allocate,
+      testManagedEnvironment: probe,
+    }));
+    [agent] = await db.update(agents).set({ defaultEnvironmentId: environment.id }).where(eq(agents.id, agent.id)).returning();
+
+    let releaseProofWrite!: () => void;
+    let signalProofReady!: () => void;
+    const proofReady = new Promise<void>(resolve => { signalProofReady = resolve; });
+    const proofGate = new Promise<void>(resolve => { releaseProofWrite = resolve; });
+    const verifying = agentHarnessVerificationService(db, {} as PluginWorkerManager, {
+      afterProofDependenciesValidated: async () => { signalProofReady(); await proofGate; },
+    }).verify(agent);
+    await proofReady;
+
+    const environmentWrite = db.update(environments).set({
+      envVars: { FIXTURE_VALUE: "after" }, updatedAt: new Date(Date.now() - 10_000),
+    }).where(eq(environments.id, environment.id));
+    const environmentWriteBeforeProof = await Promise.race([
+      environmentWrite.then(() => true),
+      new Promise<boolean>(resolve => setTimeout(() => resolve(false), 500)),
+    ]);
+    releaseProofWrite();
+    await expect(verifying).resolves.toBe("complete");
+    await environmentWrite;
+    expect(environmentWriteBeforeProof).toBe(true);
+
+    [agent] = await db.update(agents).set({ lifecycleState: "ready", status: "idle" }).where(eq(agents.id, agent.id)).returning();
+    const [verified] = await db.select().from(agents).where(eq(agents.id, agent.id));
+    expect(verified!.harnessVerifiedAt!.getTime()).toBeGreaterThan((await db.select().from(environments)
+      .where(eq(environments.id, environment.id)))[0]!.updatedAt.getTime());
+    await expect(assertOnboardingAgentReady(db, { companyId: agent.companyId, agentId: agent.id }))
+      .rejects.toMatchObject({ details: { reason: "harness_unverified" } });
   });
 
   it("checks account access again after allocation and releases on revocation", async () => {
@@ -277,7 +323,11 @@ describePostgres("saved harness account preflight", () => {
     await expect(verify()).resolves.toBe("complete");
     expect(allocate).toHaveBeenCalledOnce();
     const [verified] = await db.select().from(agents).where(eq(agents.id, agent.id));
-    expect(verified!.harnessVerifiedDigest).toMatch(new RegExp(`^v3:hmac-sha256:${agentConfigurationRevision(verified!)}:${harnessRunnerRevisionHash(null)}:[a-f0-9]{64}$`));
+    expect(verified!.harnessVerifiedDigest).toMatch(new RegExp(`^v4:hmac-sha256:${agentConfigurationRevision(verified!)}:${harnessRunnerRevisionHash(null)}:[a-f0-9]{64}:[a-f0-9]{64}$`));
+    const dependencies = await readHarnessVerificationDependencies(db, {
+      companyId: verified!.companyId, binding: binding as unknown as Record<string, unknown>, environmentId: verified!.defaultEnvironmentId,
+    });
+    expect(verified!.harnessVerifiedDigest).toContain(`:${harnessVerificationDependencyRevision(dependencies)}:`);
     // A restart, or a return to verifying, never boots another test target.
     await expect(verify()).resolves.toBe("complete");
     expect(allocate).toHaveBeenCalledOnce();

@@ -7,6 +7,7 @@ import { activityLog, agents, agentWakeupRequests, authUsers, companies, company
 import { onboardingChatRoutes } from "../routes/onboarding-chat.js";
 import { issueService } from "../services/issues.js";
 import { aiConnectionService } from "../services/ai-connections.js";
+import { environmentService } from "../services/environments.js";
 import { secretService } from "../services/secrets.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { documentService } from "../services/documents.js";
@@ -14,7 +15,7 @@ import { heartbeatService } from "../services/heartbeat.js";
 import { ONBOARDING_CHAT_GREETING_REASON } from "../services/onboarding-chat-prompt.js";
 import { lockAgentOnboardingReadiness } from "../lib/agent-onboarding-readiness-lock.js";
 import { agentConfigurationRevision } from "../lib/agent-configuration-revision.js";
-import { harnessRunnerRevisionHash } from "../services/agent-harness-verification.js";
+import { harnessRunnerRevisionHash, harnessVerificationDependencyRevision, readHarnessVerificationDependencies } from "../services/agent-harness-verification.js";
 import { prepareConversationTurn, settleConversationTurn } from "../services/agent-conversations.js";
 import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
 import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
@@ -36,15 +37,27 @@ describeEmbeddedPostgres("onboarding chat", () => {
     throw new Error("Timed out waiting for onboarding readiness lock contention");
   }
 
+  async function setCurrentProof(agentId: string, runnerRevision = harnessRunnerRevisionHash(null), verifiedAt = new Date()) {
+    const [agent] = await ctx.db.select().from(agents).where(eq(agents.id, agentId));
+    const rawBinding = agent!.runtimeConfig?.aiConnection;
+    const binding = rawBinding && typeof rawBinding === "object" && !Array.isArray(rawBinding)
+      ? rawBinding as Record<string, unknown> : null;
+    const dependencies = await readHarnessVerificationDependencies(ctx.db, {
+      companyId: agent!.companyId, binding, environmentId: agent!.defaultEnvironmentId,
+    });
+    const [verified] = await ctx.db.update(agents).set({
+      harnessVerifiedDigest: `v4:hmac-sha256:${agentConfigurationRevision(agent!)}:${runnerRevision}:${harnessVerificationDependencyRevision(dependencies)}:${"a".repeat(64)}`,
+      harnessVerifiedAt: verifiedAt,
+    }).where(eq(agents.id, agentId)).returning();
+    return verified!;
+  }
+
   async function setup() {
     const owner = await seedCompanyWithBoardAccess(ctx.db, "New company");
     await ctx.db.insert(authUsers).values({ id: owner.userId, name: "Owner", email: `${owner.userId}@example.test`,
       createdAt: new Date(), updatedAt: new Date() });
     const [insertedAgent] = await ctx.db.insert(agents).values({ companyId: owner.companyId, name: "Ada", role: "ceo", status: "idle", adapterType: "process" }).returning();
-    const [agent] = await ctx.db.update(agents).set({
-      harnessVerifiedDigest: `v3:hmac-sha256:${agentConfigurationRevision(insertedAgent)}:${harnessRunnerRevisionHash(null)}:${"a".repeat(64)}`,
-      harnessVerifiedAt: new Date(),
-    }).where(eq(agents.id, insertedAgent.id)).returning();
+    const agent = await setCurrentProof(insertedAgent.id);
     const wakeup = vi.fn(async (_agentId, options) => {
       await ctx.db.insert(agentWakeupRequests).values({ companyId: owner.companyId, agentId: agent.id,
         source: options.source, reason: options.reason, status: "pending", idempotencyKey: options.idempotencyKey });
@@ -63,10 +76,7 @@ describeEmbeddedPostgres("onboarding chat", () => {
       expect(response.body).toMatchObject({ identifier: null, issueNumber: null });
     }
     const [insertedColleague] = await ctx.db.insert(agents).values({ companyId, name: "Grace", role: "engineer", status: "idle", adapterType: "process" }).returning();
-    const [colleague] = await ctx.db.update(agents).set({
-      harnessVerifiedDigest: `v3:hmac-sha256:${agentConfigurationRevision(insertedColleague)}:${harnessRunnerRevisionHash(null)}:${"b".repeat(64)}`,
-      harnessVerifiedAt: new Date(),
-    }).where(eq(agents.id, insertedColleague.id)).returning();
+    const colleague = await setCurrentProof(insertedColleague.id);
     const secondChat = await request(app).post(`/api/companies/${companyId}/chats/${colleague.id}/onboarding`);
     expect(secondChat.status).toBe(200);
     expect(secondChat.body).toMatchObject({ identifier: null, issueNumber: null });
@@ -103,15 +113,10 @@ describeEmbeddedPostgres("onboarding chat", () => {
 
   it("accepts a current proof for a local environment without an immutable runner revision", async () => {
     const { agent, app, path, companyId } = await setup();
-    const [environment] = await ctx.db.insert(environments).values({
-      name: `Local environment ${agent.id}`, driver: "local", status: "active", config: {},
-    }).returning();
-    const [configured] = await ctx.db.update(agents).set({ defaultEnvironmentId: environment!.id })
+    const environment = await environmentService(ctx.db).ensureLocalEnvironment(companyId);
+    await ctx.db.update(agents).set({ defaultEnvironmentId: environment.id })
       .where(eq(agents.id, agent.id)).returning();
-    await ctx.db.update(agents).set({
-      harnessVerifiedDigest: `v3:hmac-sha256:${agentConfigurationRevision(configured!)}:${harnessRunnerRevisionHash(null)}:${"a".repeat(64)}`,
-      harnessVerifiedAt: new Date(Date.now() + 1_000),
-    }).where(eq(agents.id, agent.id));
+    await setCurrentProof(agent.id, harnessRunnerRevisionHash(null), new Date(Date.now() + 1_000));
 
     const response = await request(app).post(path);
 
@@ -142,9 +147,11 @@ describeEmbeddedPostgres("onboarding chat", () => {
   it("does not admit a host-only CLI probe receipt without a saved account binding", async () => {
     const { agent, companyId, app, path, wakeup } = await setup();
     const [current] = await ctx.db.select().from(agents).where(eq(agents.id, agent.id));
+    const dependencies = await readHarnessVerificationDependencies(ctx.db, {
+      companyId, binding: null, environmentId: current!.defaultEnvironmentId,
+    });
     await ctx.db.update(agents).set({
-      harnessVerifiedDigest: `v3-admission-only:${agentConfigurationRevision(current!)}:${harnessRunnerRevisionHash(null)}`,
-      harnessVerifiedAt: new Date(),
+      harnessVerifiedDigest: `v4-admission-only:${agentConfigurationRevision(current!)}:${harnessRunnerRevisionHash(null)}:${harnessVerificationDependencyRevision(dependencies)}`,
     }).where(eq(agents.id, agent.id));
 
     const response = await request(app).post(path);
@@ -179,11 +186,7 @@ describeEmbeddedPostgres("onboarding chat", () => {
     const [grant] = await ctx.db.select({ refs: connectionGrants.credentialSecretRefs }).from(connectionGrants).where(eq(connectionGrants.id, account.grantId));
     const secretId = grant!.refs[0]!.secretId;
     const verifiedAt = new Date();
-    const [current] = await ctx.db.select().from(agents).where(eq(agents.id, agent.id));
-    await ctx.db.update(agents).set({
-      harnessVerifiedDigest: `v3:hmac-sha256:${agentConfigurationRevision(current)}:${harnessRunnerRevisionHash(null)}:${"d".repeat(64)}`,
-      harnessVerifiedAt: verifiedAt,
-    }).where(eq(agents.id, agent.id));
+    await setCurrentProof(agent.id, harnessRunnerRevisionHash(null), verifiedAt);
     await secretService(ctx.db).rotate(secretId, { value: "rotated-harness-key" }, { userId });
     const response = await request(app).post(path);
     expect(response.status).toBe(409);
@@ -192,11 +195,7 @@ describeEmbeddedPostgres("onboarding chat", () => {
     // dependency and must not deny an otherwise matching receipt.
     const [unrelated] = await ctx.db.insert(companySecrets).values({ companyId, key: "unrelated-fixture", name: "Unrelated fixture" }).returning();
     const refreshedAt = new Date();
-    const [refreshed] = await ctx.db.select().from(agents).where(eq(agents.id, agent.id));
-    await ctx.db.update(agents).set({
-      harnessVerifiedDigest: `v3:hmac-sha256:${agentConfigurationRevision(refreshed)}:${harnessRunnerRevisionHash(null)}:${"f".repeat(64)}`,
-      harnessVerifiedAt: refreshedAt,
-    }).where(eq(agents.id, agent.id));
+    await setCurrentProof(agent.id, harnessRunnerRevisionHash(null), refreshedAt);
     await ctx.db.update(companySecrets).set({ updatedAt: new Date(refreshedAt.getTime() + 1000) }).where(eq(companySecrets.id, unrelated.id));
     expect((await request(app).post(path)).status).toBe(200);
   });
@@ -205,12 +204,8 @@ describeEmbeddedPostgres("onboarding chat", () => {
     const { agent, app, path } = await setup();
     const [environment] = await ctx.db.insert(environments).values({ name: `Harness runner ${agent.id}`, driver: "sandbox" }).returning();
     await ctx.db.update(agents).set({ defaultEnvironmentId: environment.id }).where(eq(agents.id, agent.id));
-    const [current] = await ctx.db.select().from(agents).where(eq(agents.id, agent.id));
     const verifiedAt = new Date();
-    await ctx.db.update(agents).set({
-      harnessVerifiedDigest: `v3:hmac-sha256:${agentConfigurationRevision(current)}:${harnessRunnerRevisionHash(environment.updatedAt.toISOString())}:${"e".repeat(64)}`,
-      harnessVerifiedAt: verifiedAt,
-    }).where(eq(agents.id, agent.id));
+    await setCurrentProof(agent.id, harnessRunnerRevisionHash(environment.updatedAt.toISOString()), verifiedAt);
     await ctx.db.update(environments).set({ config: { image: "registry.example/runner@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, updatedAt: new Date(verifiedAt.getTime() + 1000) })
       .where(eq(environments.id, environment.id));
     const response = await request(app).post(path);
@@ -334,6 +329,7 @@ describeEmbeddedPostgres("onboarding chat", () => {
     const script = `fetch("http://127.0.0.1:${port}/reply", {method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify({runId:process.env.PROPRIO_RUN_ID})}).then(r=>{if(!r.ok)process.exitCode=1})`;
     await ctx.db.update(agents).set({ adapterConfig: { command: process.execPath, args: ["-e", script] },
       runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } } }).where(eq(agents.id, agent.id));
+    await setCurrentProof(agent.id);
     const runtimeApp = routeApp(ctx.db, actor, db => onboardingChatRoutes(db, heartbeatService(db)));
     try {
     const response = await request(runtimeApp).post(`${path}/greeting`);
