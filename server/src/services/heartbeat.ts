@@ -323,7 +323,8 @@ import {
   assertManagedAiProjectAuth,
 } from "./ai-connection-runtime.js";
 import { aiConnectionBindingSchema, aiRuntimeConnectionBindingSchema, type AiConnectionRouterSelection } from "@groktopus/shared";
-import { aiConnectionRouterService, AiConnectionPoolExhausted, applyAiConnectionRouterTaskSettings } from "./ai-connection-router.js";
+import { aiConnectionRouterService, AiConnectionPoolExhausted, applyAiConnectionRouterTaskSettings, resolveAiConnectionRouterTaskKey } from "./ai-connection-router.js";
+import { ONBOARDING_CHAT_GREETING_REASON } from "./onboarding-chat-prompt.js";
 import {
   getExecutionBlocker,
 } from "./execution-blocker.js";
@@ -2761,7 +2762,11 @@ export function heartbeatService(
       const originalAiIssueOverrides = issueAssigneeOverrides;
       if (requestedAiBinding?.mode === "router") {
         try {
-          const routerTaskKey = readNonEmptyString(context.aiRouterTaskKey) ?? taskKey ?? run.id;
+          const routerTaskKey = resolveAiConnectionRouterTaskKey({
+            onboardingGreeting: context.wakeReason === ONBOARDING_CHAT_GREETING_REASON,
+            lifecycleOperationId: agent.lifecycleOperation?.id ?? null,
+            contextTaskKey: readNonEmptyString(context.aiRouterTaskKey), taskKey, runId: run.id,
+          });
           // A retry must retain the original run-key affinity even if the host
           // crashes after committing a pin but before recording its selection.
           if (routerTaskKey !== run.contextSnapshot?.aiRouterTaskKey) {

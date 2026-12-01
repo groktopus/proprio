@@ -12,6 +12,7 @@ import { conflict, notFound, unprocessable } from "../errors.js";
 
 import { preserveAgentInteractionPermissions } from "../lib/agent-interaction-permissions.js";
 import { normalizeAgentPermissions } from "../lib/agent-permissions.js";
+import { lockAgentOnboardingReadiness } from "../lib/agent-onboarding-readiness-lock.js";
 
 import {
   agentRecordQueries,
@@ -57,6 +58,7 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
       }
 
       const updated = await db.transaction(async tx => {
+        await lockAgentOnboardingReadiness(tx, id);
         await assertAgentInteraction(tx, { companyId: existing.companyId, actorAgentId: options?.actorAgentId,
           operation: "configure", targetAgentId: id, lock: "update" });
         const [current] = await tx.select().from(agents).where(eq(agents.id, id)).for("update");

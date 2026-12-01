@@ -339,6 +339,43 @@ describe("update command", () => {
     expect(readInstallManifest(paths)?.sha).toBe(currentSha);
   });
 
+  it("uses bounded child diagnostics for managed Git update failures", async () => {
+    const fixture = gitUpdateFixture(false);
+    const { runCommand: _runCommand, ...dependencies } = fixture;
+    const bin = path.join(root, "bin");
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin, "curl"), [
+      "#!/bin/sh",
+      "case \"$*\" in",
+      `  *api.github.com*) printf '{\"sha\":\"${fixture.targetSha}\"}'; exit 0 ;;`,
+      "  *) printf 'archive download failed\\n' >&2; exit 23 ;;",
+      "esac",
+      "",
+    ].join("\n"), { mode: 0o700 });
+    vi.stubEnv("PATH", `${bin}${path.delimiter}${process.env.PATH ?? ""}`);
+    const nodeVersion = Object.getOwnPropertyDescriptor(process.versions, "node")!;
+    Object.defineProperty(process.versions, "node", { ...nodeVersion, value: "24.11.0" });
+
+    try {
+      const error = await updateCommand({ yes: true, backup: false }, dependencies).then(
+        () => { throw new Error("expected managed update to fail"); },
+        (caught: unknown) => caught as Error & { code?: number; cause?: unknown },
+      );
+
+      expect(error.message).toContain("Command failed: curl --fail");
+      expect(error.message).toContain("code=23");
+      expect(error.message).toContain("archive download failed");
+      expect(error.code).toBe(23);
+      expect(error.cause).toBeUndefined();
+      expect(error.message.length).toBeLessThan(9_000);
+      expect(fs.readlinkSync(fixture.paths.currentPath)).toContain(fixture.currentSha.slice(0, 12));
+      expect(readInstallManifest(fixture.paths)?.sha).toBe(fixture.currentSha);
+      expect(process.exitCode).toBeUndefined();
+    } finally {
+      Object.defineProperty(process.versions, "node", nodeVersion);
+    }
+  });
+
   it("backs up before activation, retains both Git payloads, and permits rollback", async () => {
     const fixture = gitUpdateFixture(false);
     const { paths, currentSha, targetSha, currentPayload, targetPayload } = fixture;

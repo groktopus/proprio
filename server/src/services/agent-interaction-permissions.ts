@@ -9,6 +9,7 @@ import { conflict, forbidden, notFound } from "../errors.js";
 import { accessService } from "./access.js";
 import type { AuthorizationActor } from "./authorization.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { lockAgentOnboardingReadiness } from "../lib/agent-onboarding-readiness-lock.js";
 
 function state(agent: { id: string; companyId: string; permissions: Record<string, unknown> }): AgentInteractionPermissionsState {
   const parsed = agentInteractionPermissionsSchema.safeParse(agent.permissions.interactions ?? {});
@@ -37,6 +38,7 @@ export async function updateAgentInteractionPermissions(db: Db, actor: Authoriza
     const decision = await accessService(transactionDb).decide({ actor, action: "users:manage_permissions",
       resource: { type: "company", companyId } });
     if (!decision.allowed) throw forbidden(decision.explanation);
+    await lockAgentOnboardingReadiness(tx, agentId);
     const [agent] = await tx.select().from(agents)
       .where(and(eq(agents.id, agentId), eq(agents.companyId, companyId))).for("update");
     if (!agent) throw notFound("Agent not found");

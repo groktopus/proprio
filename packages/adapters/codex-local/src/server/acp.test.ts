@@ -640,6 +640,9 @@ describe("codex_local ACP lane", () => {
     expect(result.status).toBe("pass");
     expect(result.checks).toContainEqual(expect.objectContaining({ code: "codex_acp_hello_probe_passed", level: "info" }));
     expect(runtimes).toHaveLength(1);
+    const probeAgentEnvironment = runtimes[0]?.options.agentEnvironment as (() => Record<string, string>) | undefined;
+    const probeEnvironment = probeAgentEnvironment?.();
+    expect(JSON.parse(probeEnvironment?.CODEX_CONFIG ?? "{}")).toMatchObject({ model: "gpt-5.6-sol" });
     expect(runtimes[0]?.options).toMatchObject({
       spawnCwd: expect.stringContaining("/proprio-codex-acp-probe-"),
       permissionMode: "deny-all",

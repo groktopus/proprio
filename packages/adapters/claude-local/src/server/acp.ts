@@ -44,7 +44,6 @@ import {
   materializeRemoteClaudeConfig,
   overrideRemoteClaudeLocalPermissionMode,
   prepareClaudeConfigSeed,
-  prepareSandboxClaudeProbeRuntime,
   resolveRemoteClaudeToolShellPrefixPath,
 } from "./claude-config.js";
 import {
@@ -54,16 +53,15 @@ import {
   logSandboxProbeDiagnostic,
 } from "./probe-diagnostics.js";
 import { createWorkspaceRestoreTeardown } from "@groktopus/adapter-utils/workspace-restore-teardown";
-import { buildLocalAdapterTestProbeEnv } from "./probe-env.js";
-import { detectClaudeLoginRequired, extractClaudeRetryNotBefore, isClaudeProviderQuotaError, parseClaudeStreamJson } from "./parse.js";
-import { buildClaudeProbePermissionArgs, claudeSandboxPermissionEnv } from "./permissions.js";
+import { extractClaudeRetryNotBefore, isClaudeProviderQuotaError } from "./parse.js";
+import { claudeSandboxPermissionEnv } from "./permissions.js";
 import { ADAPTER_AUTH_MISSING_CHECK_CODE } from "./auth-check.js";
 import {
   claudeCliVersionAtLeast,
   minimumClaudeCliVersionForModel,
   readBundledClaudeCodeVersion,
 } from "./cli-capabilities.js";
-import { resolveClaudeModel, SANDBOX_INSTALL_COMMAND } from "../index.js";
+import { resolveClaudeModel } from "../index.js";
 
 const moduleDir = path.dirname(fileURLToPath(import.meta.url));
 const packageRootDir = path.resolve(moduleDir, "../..");
@@ -694,144 +692,147 @@ function buildAcpLoginProbeUnavailableCheck(
     level: "warn",
     message,
     hint: targetIsSandbox
-      ? "Verify that the environment can run `claude` and retry the Test. Set engine=cli to use the Claude CLI lane."
-      : "Verify that `claude` can run in this environment and retry the Test. Set engine=cli to use the Claude CLI lane.",
+      ? "Verify that the environment can start the configured Claude ACP bridge and retry the Test. Set engine=cli to use the Claude CLI lane."
+      : "Verify that the configured Claude ACP bridge can start in this environment and retry the Test. Set engine=cli to use the Claude CLI lane.",
   };
 }
 
 /**
- * Probe the stored Claude login for the probed target on the ACP path. The ACP
- * engine and the Claude CLI share the same stored Claude login, so the probe
- * runs the `claude` command with a short hello turn. The probe runs against any
- * target: a local host, an SSH remote, or a sandbox. On a local target the
- * probe builds the child env and the executable from the shared
- * deny-by-default builder, so a hostile caller value can neither select the
- * executable nor reach the child. On a remote target the caller passes the
- * prepared `env`, so the probe reads the managed `CLAUDE_CONFIG_DIR` the same
- * way the CLI lane does.
+ * Verify Claude inference by running a short turn through the exact ACP executor
+ * selected for agent runs. This keeps the environment check aligned with the
+ * bridge, model, credentials, and execution target the agent will use.
  *
- * When the probe reports that login is required, the function returns the
- * auth-required checks. Only a sandbox target also gets the canonical
- * `adapter_auth_missing` code, so the user interface offers login for sandbox
- * targets only.
- *
- * The function keeps two signals distinct. It returns the auth-required check
- * only when the probe ran and login is required. It returns a separate warn
- * check when the probe could not run, timed out, or did not complete. It never
- * maps "probe could not run" to a silent pass.
+ * A missing credential is distinct from an unavailable runtime. Diagnostic
+ * output from the provider is never copied into a check or server log.
  */
+type ClaudeAcpProbeExecutor = (ctx: AdapterExecutionContext) => Promise<AdapterExecutionResult>;
+
+// The probe receives the selected provider credential and model, but must not
+// let adapter-configured process controls change which executable or network
+// route the ACP child uses. The ACP engine supplies its own trusted host
+// projection (or the target's native environment) for those concerns.
+const CLAUDE_ACP_PROBE_BLOCKED_ENV_KEYS = new Set([
+  "PATH",
+  "PATHEXT",
+  "NODE_OPTIONS",
+  "NODE_PATH",
+  "LD_PRELOAD",
+  "DYLD_INSERT_LIBRARIES",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "NO_PROXY",
+]);
+
+function sanitizeClaudeAcpProbeEnv(env: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(
+    // Environment names are case-insensitive at the Windows process boundary,
+    // so normalize before filtering on every platform.
+    Object.entries(env).filter(([key]) => !CLAUDE_ACP_PROBE_BLOCKED_ENV_KEYS.has(key.toUpperCase())),
+  );
+}
+
+function buildClaudeAcpProbeContext(input: {
+  config: Record<string, unknown>;
+  target: AdapterExecutionTarget | null;
+  companyId: string;
+  cwd: string;
+  env: Record<string, string>;
+}): AdapterExecutionContext {
+  const runId = `claude-acp-envtest-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const targetIsSandbox = input.target?.kind === "remote" && input.target.transport === "sandbox";
+  const timeoutSec = Math.max(1, asNumber(input.config.helloProbeTimeoutSec, targetIsSandbox ? 90 : 45));
+  const model = resolveClaudeModel(input.config.model, input.env);
+  const config = {
+    ...input.config,
+    engine: "acp",
+    ...(model ? { model } : {}),
+    mode: "oneshot",
+    permissionMode: "deny-all",
+    nonInteractivePermissions: "deny",
+    dangerouslySkipPermissions: false,
+    timeoutSec,
+    cwd: input.cwd,
+    env: input.env,
+  };
+  return {
+    runId,
+    agent: {
+      id: "environment-test",
+      companyId: input.companyId,
+      name: "Claude ACP environment test",
+      adapterType: "claude_local",
+      adapterConfig: config,
+    },
+    runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: runId },
+    config,
+    context: {
+      issueId: runId,
+      proprioTaskMarkdown: "Reply with exactly: hello. Do not use tools or modify files.",
+      proprioWorkspace: { cwd: input.cwd, source: "project_workspace", workspaceId: runId },
+    },
+    executionTarget: input.target,
+    onLog: async () => {},
+  };
+}
+
 export async function probeClaudeAcpSandboxLogin(input: {
   config: Record<string, unknown>;
   target: AdapterExecutionTarget | null;
+  companyId?: string;
   env?: Record<string, string>;
-}): Promise<AdapterEnvironmentCheck[]> {
-  const { config, target } = input;
-  const targetIsRemote = target?.kind === "remote";
-  const targetIsSandbox = target?.kind === "remote" && target.transport === "sandbox";
-
-  // The caller-derived env. On a local target the shared builder filters it to
-  // a deny-by-default allowlist. On a remote target the prepared env is used
-  // directly, because the remote transport owns its own env sanitization.
-  let callerEnv: Record<string, string>;
-  if (input.env) {
-    callerEnv = input.env;
-  } else {
-    const envConfig = parseObject(config.env);
-    callerEnv = {};
-    for (const [key, value] of Object.entries(envConfig)) {
-      if (typeof value === "string") callerEnv[key] = value;
-    }
-  }
-
-  let command: string;
-  let env: Record<string, string>;
-  let cwd: string;
-  if (targetIsRemote && target) {
-    command = "claude";
-    env = callerEnv;
-    cwd = target.kind === "remote" ? target.remoteCwd : process.cwd();
-  } else {
-    const built = await buildLocalAdapterTestProbeEnv({
-      callerEnv,
-      trustedEnv: process.env,
-    });
-    if (!built.command) {
-      return [buildAcpLoginProbeUnavailableCheck("Claude is not installed on the Proprio host.")];
-    }
-    command = built.command;
-    env = built.env;
-    cwd = asString(config.cwd, process.cwd());
-  }
-
-  Object.assign(env, claudeSandboxPermissionEnv({
-    dangerouslySkipPermissions: asBoolean(config.dangerouslySkipPermissions, true), targetIsSandbox,
-  }));
-  const args = ["--print", "-", "--output-format", "stream-json", "--verbose"];
-  if (config.managedAiConnection) args.push("--setting-sources", "user");
-  args.push(
-    ...buildClaudeProbePermissionArgs({
-      dangerouslySkipPermissions: asBoolean(config.dangerouslySkipPermissions, true),
-      targetIsRemote,
-      localProcessUid: process.getuid?.() ?? null,
-    }),
-  );
-  const timeoutSec = Math.max(1, asNumber(config.helloProbeTimeoutSec, targetIsSandbox ? 90 : 45));
-  const runId = `claude-acp-authprobe-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-  let probe: Awaited<ReturnType<typeof runAdapterExecutionTargetProcess>>;
+}, execute: ClaudeAcpProbeExecutor = createClaudeAcpExecutor()): Promise<AdapterEnvironmentCheck[]> {
+  const targetIsRemote = input.target?.kind === "remote";
+  const targetIsSandbox = input.target?.kind === "remote" && input.target.transport === "sandbox";
+  const env = sanitizeClaudeAcpProbeEnv(input.env ?? Object.fromEntries(
+    Object.entries(parseObject(input.config.env)).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
+  ));
+  // Model selection is host configuration, independent of whether provider
+  // credentials are managed. Only inherit this one model value; managed
+  // connections must never inherit unrelated host credentials or routing.
+  const inheritedModelEnv = !targetIsRemote && isNonEmpty(process.env.ANTHROPIC_MODEL)
+    ? { ANTHROPIC_MODEL: process.env.ANTHROPIC_MODEL.trim() }
+    : {};
+  const model = resolveClaudeModel(input.config.model, { ...inheritedModelEnv, ...env });
+  if (model) env.ANTHROPIC_MODEL = model;
+  const cwd = resolveAdapterExecutionTargetCwd(input.target, asString(input.config.cwd, ""), process.cwd());
+  const probeContext = buildClaudeAcpProbeContext({
+    config: input.config,
+    target: input.target,
+    companyId: input.companyId ?? "environment-test",
+    cwd,
+    env,
+  });
+  let result: AdapterExecutionResult;
   try {
-    probe = await runAdapterExecutionTargetProcess(runId, target, command, args, {
-      cwd,
-      env,
-      timeoutSec,
-      graceSec: 5,
-      stdin: "Respond with hello.",
-      onLog: async () => {},
-    });
+    result = await execute(probeContext);
   } catch (err) {
-    // Keep the raw error out of the Test-result check and the server log. Log
-    // only the fixed context, the allowlisted classification, and a safe error
-    // class name.
-    logSandboxProbeDiagnostic("Claude ACP login probe could not run", "spawn_error", {
+    logSandboxProbeDiagnostic("Claude ACP inference probe could not run", "spawn_error", {
       errorClass: classifyThrownErrorClass(err),
     });
-    return [
-      buildAcpLoginProbeUnavailableCheck(
-        targetIsSandbox
-          ? "The Claude login probe could not run in the sandbox."
-          : "The Claude login probe could not run.",
-        targetIsSandbox,
-      ),
-    ];
+    return [buildAcpLoginProbeUnavailableCheck(
+      targetIsSandbox ? "The Claude ACP inference probe could not run in the sandbox." : "The Claude ACP inference probe could not run.",
+      targetIsSandbox,
+    )];
   }
-  if (probe.timedOut) {
-    return [buildAcpLoginProbeUnavailableCheck("The Claude login probe timed out.", targetIsSandbox)];
+  if (result.timedOut) {
+    return [buildAcpLoginProbeUnavailableCheck("The Claude ACP inference probe timed out.", targetIsSandbox)];
   }
-  const parsedStream = parseClaudeStreamJson(probe.stdout);
-  const loginMeta = detectClaudeLoginRequired({
-    parsed: parsedStream.resultJson,
-    stdout: probe.stdout,
-    stderr: probe.stderr,
+  if (result.errorCode === CLAUDE_AUTH_REQUIRED_ERROR_CODE || result.errorCode === ACPX_AUTH_REQUIRED_ERROR_CODE) {
+    return buildAcpAuthMissingChecks({ targetIsSandbox, loginUrl: null });
+  }
+  if (result.exitCode === 0 && /\bhello\b/i.test(result.summary ?? "")) {
+    return [{ code: "claude_hello_probe_passed", level: "info", message: "Claude ACP inference probe succeeded." }];
+  }
+  logSandboxProbeDiagnostic("Claude ACP inference probe did not complete", "nonzero_exit", {
+    exitCode: result.exitCode ?? null,
   });
-  if (loginMeta.requiresLogin) {
-    return buildAcpAuthMissingChecks({ targetIsSandbox, loginUrl: loginMeta.loginUrl });
-  }
-  if ((probe.exitCode ?? 1) !== 0) {
-    // Keep the raw stderr and stdout out of the Test-result check and the
-    // server log. Log only the fixed context, the allowlisted classification,
-    // and the safe exit code.
-    logSandboxProbeDiagnostic("Claude ACP login probe did not complete", "nonzero_exit", {
-      exitCode: probe.exitCode ?? null,
-    });
-    return [buildAcpLoginProbeUnavailableCheck("The Claude login probe did not complete.", targetIsSandbox)];
-  }
-  if (!/\bhello\b/i.test(parsedStream.summary)) {
-    return [buildAcpLoginProbeUnavailableCheck("The Claude login probe did not return hello.", targetIsSandbox)];
-  }
-  return [{ code: "claude_hello_probe_passed", level: "info", message: "Claude login probe succeeded." }];
+  return [buildAcpLoginProbeUnavailableCheck("The Claude ACP inference probe did not complete.", targetIsSandbox)];
 }
 
 export async function testClaudeAcpEnvironment(
   ctx: AdapterEnvironmentTestContext,
+  options: { executeAcpProbe?: ClaudeAcpProbeExecutor } = {},
 ): Promise<AdapterEnvironmentTestResult> {
   const checks: AdapterEnvironmentCheck[] = [];
   const config = parseObject(ctx.config);
@@ -962,77 +963,46 @@ export async function testClaudeAcpEnvironment(
     });
   }
 
-  // Run a real hello probe for every target when Bedrock and a config API key
-  // are both absent. A local target inherits the host environment, so the real
-  // ACP run authenticates with a host ANTHROPIC_API_KEY. The probe seeds the
-  // same host key below when the config sets none, so the probe uses the
-  // credential the real run receives and does not report a false auth-required.
-  // A remote target does not inherit the host env, so considerHostEnv is false
-  // and the probe never reads the host key. The CLI lane already probes every
-  // target; the ACP lane now matches it, so a local or SSH target no longer
-  // reports a pass without a credential check. Prepare the sandbox the same way
-  // the CLI lane does — install the Claude CLI when it is absent and materialize
-  // the managed CLAUDE_CONFIG_DIR. The preparation is a no-op for a local or SSH
-  // target. The probe returns the canonical adapter_auth_missing signal only for
-  // a sandbox target, and a distinct warn check when the probe cannot run. The
-  // user interface reads the canonical signal to offer login on the sandbox ACP
-  // path.
-  if (!hasBedrock && !isNonEmpty(configApiKey)) {
+  const hasCallerSelectedClaudeExecutable = Object.entries(envConfig).some(([key, value]) =>
+    key.toUpperCase() === "CLAUDE_CODE_EXECUTABLE" && typeof value === "string" && isNonEmpty(value),
+  );
+
+  // The ACP executor owns bridge startup, managed config, and the actual
+  // provider turn. A saved key reaches that selected inference process only;
+  // no CLI detection, install, or config preparation receives it.
+  if (!hasBedrock) {
     const probeEnv: Record<string, string> = {};
     for (const [key, value] of Object.entries(envConfig)) {
       if (typeof value === "string") probeEnv[key] = value;
     }
-    // Seed the host ANTHROPIC_API_KEY when the config sets no key, so the probe
-    // env matches the credential the real local run inherits from the host.
+    if (!targetIsRemote && isNonEmpty(process.env.ANTHROPIC_MODEL) && !isNonEmpty(probeEnv.ANTHROPIC_MODEL)) {
+      probeEnv.ANTHROPIC_MODEL = process.env.ANTHROPIC_MODEL.trim();
+    }
     if (isNonEmpty(hostApiKey) && !isNonEmpty(probeEnv.ANTHROPIC_API_KEY)) {
       probeEnv.ANTHROPIC_API_KEY = hostApiKey.trim();
     }
-    // Seed the host CLAUDE_CODE_OAUTH_TOKEN the same way. A local ACP run
-    // inherits a host subscription OAuth token, so the probe must receive the
-    // same token. Without this seed a valid host OAuth-token setup reports a
-    // false claude_hello_probe_auth_required and fails the Test lane.
     if (isNonEmpty(hostOauthToken) && !isNonEmpty(probeEnv.CLAUDE_CODE_OAUTH_TOKEN)) {
       probeEnv.CLAUDE_CODE_OAUTH_TOKEN = hostOauthToken.trim();
     }
-    // Seed the host ANTHROPIC_AUTH_TOKEN the same way. A local ACP run inherits
-    // a host bearer auth token, so the probe must receive the same token.
-    // Without this seed a valid host ANTHROPIC_AUTH_TOKEN setup reports a false
-    // claude_hello_probe_auth_required and fails the Test lane.
     if (isNonEmpty(hostAuthToken) && !isNonEmpty(probeEnv.ANTHROPIC_AUTH_TOKEN)) {
       probeEnv.ANTHROPIC_AUTH_TOKEN = hostAuthToken.trim();
     }
-    // Seed the host CLAUDE_CONFIG_DIR the same way. A local ACP run reads the
-    // stored Claude login from the host CLAUDE_CONFIG_DIR, so the probe must
-    // read the same stored login. Without this seed a valid host stored login
-    // reports a false claude_hello_probe_auth_required and fails the Test lane.
     if (isNonEmpty(hostConfigDir) && !isNonEmpty(probeEnv.CLAUDE_CONFIG_DIR)) {
       probeEnv.CLAUDE_CONFIG_DIR = hostConfigDir.trim();
     }
-    const runId = `claude-acp-envtest-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    let cleanupManagedProbe: (() => Promise<void>) | undefined;
-    try {
-      checks.push(
-        ...(await prepareSandboxClaudeProbeRuntime({
-          registerCleanup: (cleanup) => { cleanupManagedProbe = cleanup; },
-          managedAiConnection: Boolean(config.managedAiConnection),
-          runId,
-          target,
-          cwd,
-          companyId: ctx.companyId,
-          env: probeEnv,
-          installCommand: SANDBOX_INSTALL_COMMAND,
-          detectCommand: "claude",
-          targetIsRemote,
-          targetIsSandbox,
-          helloProbeTimeoutSec: asNumber(config.helloProbeTimeoutSec, targetIsSandbox ? 90 : 45),
-        })),
-      );
-      const canProbe = !checks.some((check) => check.code === "claude_managed_config_dir_failed");
-      if (canProbe) {
-        checks.push(...(await probeClaudeAcpSandboxLogin({ config, target, env: probeEnv })));
-      }
-    } finally {
-      await cleanupManagedProbe?.();
+    if (hasCallerSelectedClaudeExecutable) {
+      // The configured Claude executable is caller-controlled and setup tests
+      // may be authorized by an agents:create key. Do not send selected provider
+      // credentials to an executable that this request selected.
+      checks.push(buildAcpLoginProbeUnavailableCheck(
+        "The configured CLAUDE_CODE_EXECUTABLE cannot be authorized by a setup test.",
+        targetIsSandbox,
+      ));
+    } else {
+      checks.push(...(await probeClaudeAcpSandboxLogin(
+        { config, target, companyId: ctx.companyId, env: probeEnv },
+        options.executeAcpProbe,
+      )));
     }
   }
 

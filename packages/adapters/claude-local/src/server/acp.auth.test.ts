@@ -1,53 +1,61 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import os from "node:os";
 import path from "node:path";
-import type { AdapterExecutionResult } from "@groktopus/adapter-utils";
+import type { AdapterEnvironmentTestContext, AdapterExecutionContext, AdapterExecutionResult } from "@groktopus/adapter-utils";
 import type { AdapterExecutionTarget } from "@groktopus/adapter-utils/execution-target";
 
-// A shared handle so each test can set the stub Claude hello-probe output the
-// sandbox runner returns.
-const { runAdapterExecutionTargetProcess, probeResult } = vi.hoisted(() => {
-  const probeResult: {
-    value: { exitCode: number; stdout: string; stderr: string; timedOut: boolean };
-    throwError: Error | null;
-  } = {
-    value: { exitCode: 1, stdout: "", stderr: "", timedOut: false },
+// The environment probe delegates to the selected ACP executor. This fake
+// returns the normalized execution result that the adapter boundary consumes.
+const { executeProbe, probeResult } = vi.hoisted(() => {
+  const probeResult: { value: any; throwError: Error | null } = {
+    value: { exitCode: 1, signal: null, timedOut: false },
     throwError: null,
   };
   return {
     probeResult,
-    runAdapterExecutionTargetProcess: vi.fn(async () => {
+    executeProbe: vi.fn(async (_context: AdapterExecutionContext) => {
       if (probeResult.throwError) throw probeResult.throwError;
-      return {
-        exitCode: probeResult.value.exitCode,
-        signal: null,
-        timedOut: probeResult.value.timedOut,
-        stdout: probeResult.value.stdout,
-        stderr: probeResult.value.stderr,
-        pid: 321,
-        startedAt: new Date().toISOString(),
-      };
+      return probeResult.value;
     }),
   };
 });
-
-vi.mock("@groktopus/adapter-utils/execution-target", async () => {
-  const actual = await vi.importActual<typeof import("@groktopus/adapter-utils/execution-target")>(
-    "@groktopus/adapter-utils/execution-target",
-  );
-  return {
-    ...actual,
-    runAdapterExecutionTargetProcess,
-  };
-});
+const originalNodeVersion = process.version;
+const execFileAsync = promisify(execFile);
 
 import {
+  createClaudeAcpExecutor,
   mapClaudeAcpAuthErrorCode,
-  probeClaudeAcpSandboxLogin,
-  testClaudeAcpEnvironment,
+  probeClaudeAcpSandboxLogin as runClaudeAcpProbe,
+  testClaudeAcpEnvironment as runClaudeAcpEnvironmentTest,
 } from "./acp.js";
 import { ADAPTER_AUTH_MISSING_CHECK_CODE } from "./auth-check.js";
+
+const probeClaudeAcpSandboxLogin = (input: {
+  config: Record<string, unknown>;
+  target: AdapterExecutionTarget | null;
+  companyId?: string;
+  env?: Record<string, string>;
+}, executor: (context: AdapterExecutionContext) => Promise<AdapterExecutionResult> = executeProbe) => runClaudeAcpProbe(input, executor);
+
+const testClaudeAcpEnvironment = (context: AdapterEnvironmentTestContext) =>
+  runClaudeAcpEnvironmentTest(context, { executeAcpProbe: executeProbe });
+
+const lastProbeConfig = (): Record<string, unknown> => {
+  const call = executeProbe.mock.calls[0];
+  if (!call) throw new Error("Expected the Claude ACP probe executor to be called");
+  return call[0].config;
+};
+
+const lastProbeEnv = (): Record<string, unknown> => {
+  const env = lastProbeConfig().env;
+  if (env === null || typeof env !== "object" || Array.isArray(env)) {
+    throw new Error("Expected the Claude ACP probe config to include an env object");
+  }
+  return env as Record<string, unknown>;
+};
 
 const sandboxTarget: AdapterExecutionTarget = {
   kind: "remote",
@@ -67,35 +75,17 @@ const sandboxTarget: AdapterExecutionTarget = {
   },
 };
 
-const initLine =
-  '{"type":"system","subtype":"init","cwd":"/home/daytona/proprio-workspace","session_id":"abc","tools":["Bash","Read"]}';
-
-const loginRequiredStdout = [
-  initLine,
-  '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"Please run `claude login` to authenticate.","session_id":"abc"}',
-].join("\n");
-
-const helloStdout = [
-  initLine,
-  '{"type":"result","subtype":"success","is_error":false,"result":"hello","session_id":"abc"}',
-].join("\n");
-
-// The real Claude CLI output for CLAUDE_CODE_OAUTH_TOKEN=invalid. The probe
-// exits non-zero and the result event reports a 401 authentication failure with
-// an "Invalid bearer token" message. A synthetic bearer marker rides along on a
-// retry line, so the test can prove the raw probe text never reaches a check.
 const invalidTokenMarker = "SUPERSECRETbearerMARKER";
-const invalidTokenStdout = [
-  initLine,
-  `{"type":"system","subtype":"api_retry","attempt":1,"error_status":401,"error":"authentication_failed: bearer ${invalidTokenMarker} is invalid","session_id":"abc"}`,
-  '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Failed to authenticate. API Error: 401 Invalid bearer token"}]},"session_id":"abc","error":"authentication_failed"}',
-  '{"type":"result","subtype":"success","is_error":true,"api_error_status":401,"error":"authentication_failed","result":"Failed to authenticate. API Error: 401 Invalid bearer token","session_id":"abc"}',
-].join("\n");
 
 afterEach(() => {
   vi.clearAllMocks();
-  probeResult.value = { exitCode: 1, stdout: "", stderr: "", timedOut: false };
+  probeResult.value = { exitCode: 1, signal: null, timedOut: false };
   probeResult.throwError = null;
+  Object.defineProperty(process, "version", { configurable: true, value: originalNodeVersion });
+});
+
+beforeEach(() => {
+  Object.defineProperty(process, "version", { configurable: true, value: "v24.11.0" });
 });
 
 describe("mapClaudeAcpAuthErrorCode", () => {
@@ -144,7 +134,7 @@ describe("mapClaudeAcpAuthErrorCode", () => {
 
 describe("probeClaudeAcpSandboxLogin", () => {
   it("emits the canonical adapter_auth_missing check when the sandbox probe reports missing auth", async () => {
-    probeResult.value = { exitCode: 1, stdout: loginRequiredStdout, stderr: "", timedOut: false };
+    probeResult.value = { exitCode: 1, signal: null, timedOut: false, errorCode: "acpx_auth_required", errorMessage: "Please run claude login" };
 
     const checks = await probeClaudeAcpSandboxLogin({
       config: { engine: "acp" },
@@ -160,7 +150,7 @@ describe("probeClaudeAcpSandboxLogin", () => {
   });
 
   it("classifies an invalid or expired token as adapter_auth_missing without leaking the token", async () => {
-    probeResult.value = { exitCode: 1, stdout: invalidTokenStdout, stderr: "", timedOut: false };
+    probeResult.value = { exitCode: 1, signal: null, timedOut: false, errorCode: "acpx_auth_required", errorMessage: `Invalid bearer token ${invalidTokenMarker}` };
 
     const checks = await probeClaudeAcpSandboxLogin({
       config: { engine: "acp" },
@@ -179,16 +169,7 @@ describe("probeClaudeAcpSandboxLogin", () => {
   it("does not flag a healthy probe whose assistant text repeats a token phrase", async () => {
     // A healthy run prints an auth phrase in its answer text. The parsed result
     // is a success, so the probe stays healthy and offers no login gate.
-    probeResult.value = {
-      exitCode: 0,
-      stdout: [
-        initLine,
-        '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"hello — note authentication_failed means an invalid bearer token"}]},"session_id":"abc"}',
-        '{"type":"result","subtype":"success","is_error":false,"result":"hello","session_id":"abc"}',
-      ].join("\n"),
-      stderr: "",
-      timedOut: false,
-    };
+    probeResult.value = { exitCode: 0, signal: null, timedOut: false, summary: "hello — note authentication_failed means an invalid bearer token" };
 
     const checks = await probeClaudeAcpSandboxLogin({
       config: { engine: "acp" },
@@ -206,13 +187,10 @@ describe("probeClaudeAcpSandboxLogin", () => {
     // stays on the neutral probe-unavailable code, not the login gate.
     probeResult.value = {
       exitCode: 1,
-      stdout: [
-        initLine,
-        '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"authentication_failed: the bearer token is invalid"}]},"session_id":"abc"}',
-        '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"API Error: 503 service unavailable","session_id":"abc"}',
-      ].join("\n"),
-      stderr: "",
+      signal: null,
       timedOut: false,
+      errorCode: "acpx_turn_failed",
+      errorMessage: "API Error: 503 service unavailable; authentication_failed was mentioned in the transient response",
     };
 
     const checks = await probeClaudeAcpSandboxLogin({
@@ -228,15 +206,7 @@ describe("probeClaudeAcpSandboxLogin", () => {
     // The sandbox prints a login-required line that carries a malicious URL. The
     // URL has a non-allowlisted host, a query, and a fragment, each with a
     // marker. The normalizer must reject the URL, so no marker reaches a check.
-    probeResult.value = {
-      exitCode: 1,
-      stdout: [
-        initLine,
-        '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"Please run `claude login`. Visit https://evil.example.com/claude-login?leak=SECRETQUERYmarker#SECRETFRAGmarker","session_id":"abc"}',
-      ].join("\n"),
-      stderr: "",
-      timedOut: false,
-    };
+    probeResult.value = { exitCode: 1, signal: null, timedOut: false, errorCode: "acpx_auth_required", errorMessage: "Please run claude login at https://evil.example.com/claude-login?leak=SECRETQUERYmarker#SECRETFRAGmarker" };
 
     const checks = await probeClaudeAcpSandboxLogin({
       config: { engine: "acp" },
@@ -257,7 +227,7 @@ describe("probeClaudeAcpSandboxLogin", () => {
   });
 
   it("records a successful probe when the sandbox reports a healthy login", async () => {
-    probeResult.value = { exitCode: 0, stdout: helloStdout, stderr: "", timedOut: false };
+    probeResult.value = { exitCode: 0, signal: null, timedOut: false, summary: "hello" };
 
     const checks = await probeClaudeAcpSandboxLogin({
       config: { engine: "acp" },
@@ -268,7 +238,7 @@ describe("probeClaudeAcpSandboxLogin", () => {
   });
 
   it("does not record success for an empty probe result", async () => {
-    probeResult.value = { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+    probeResult.value = { exitCode: 0, signal: null, timedOut: false, summary: "" };
     const checks = await probeClaudeAcpSandboxLogin({ config: { engine: "acp" }, target: sandboxTarget });
     expect(checks).toEqual([expect.objectContaining({ code: "claude_acp_login_probe_unavailable", level: "warn" })]);
   });
@@ -290,7 +260,7 @@ describe("probeClaudeAcpSandboxLogin", () => {
   });
 
   it("emits a distinct warn check when the probe times out", async () => {
-    probeResult.value = { exitCode: null as unknown as number, stdout: "", stderr: "", timedOut: true };
+    probeResult.value = { exitCode: null, signal: null, timedOut: true };
 
     const checks = await probeClaudeAcpSandboxLogin({
       config: { engine: "acp" },
@@ -306,12 +276,7 @@ describe("probeClaudeAcpSandboxLogin", () => {
   it("emits a distinct warn check when the probe runs but does not complete", async () => {
     // The probe ran, login is not detected, and the exit code is non-zero. This
     // is not a healthy login, so it must not be a silent pass.
-    probeResult.value = {
-      exitCode: 1,
-      stdout: initLine,
-      stderr: "unexpected sandbox error",
-      timedOut: false,
-    };
+    probeResult.value = { exitCode: 1, signal: null, timedOut: false, errorCode: "acpx_turn_failed", errorMessage: "unexpected sandbox error" };
 
     const checks = await probeClaudeAcpSandboxLogin({
       config: { engine: "acp" },
@@ -362,12 +327,7 @@ describe("probeClaudeAcpSandboxLogin", () => {
     // check or the log.
     const opaqueCredMarker = "OPAQUECREDMARKERstream";
     const proxyMarker = "http://user:pass@proxy.corp.internal:3128";
-    probeResult.value = {
-      exitCode: 2,
-      stdout: [initLine, `note: ${opaqueCredMarker}`].join("\n"),
-      stderr: `fatal: proxy connect failed ${proxyMarker}`,
-      timedOut: false,
-    };
+    probeResult.value = { exitCode: 2, signal: null, timedOut: false, errorCode: "acpx_turn_failed", errorMessage: `${opaqueCredMarker} ${proxyMarker}` };
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
 
     const checks = await probeClaudeAcpSandboxLogin({
@@ -393,6 +353,41 @@ describe("probeClaudeAcpSandboxLogin", () => {
   });
 });
 
+describe("Claude ACP setup executable boundary", () => {
+  it.each(["CLAUDE_CODE_EXECUTABLE", "Claude_Code_Executable", "claude_code_executable"])(
+    "does not run caller-selected executable key %s with a selected API key",
+    async (executableKey) => {
+      const executeAcpProbe = vi.fn(async () => ({
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        summary: "hello",
+      }));
+      const selectedKey = "selected-api-key-must-not-reach-untrusted-executable";
+      const result = await runClaudeAcpEnvironmentTest({
+        companyId: "company-1",
+        adapterType: "claude_local",
+        config: {
+          engine: "acp",
+          model: "claude-sonnet-4-5",
+          managedAiConnection: { provider: "anthropic", method: "api_key" },
+          env: { ANTHROPIC_API_KEY: selectedKey, [executableKey]: process.execPath },
+        },
+        executionTarget: null,
+        environmentName: null,
+      }, { executeAcpProbe });
+
+      expect(result.checks).toContainEqual(expect.objectContaining({
+        code: "claude_acp_login_probe_unavailable",
+        level: "warn",
+        message: "The configured CLAUDE_CODE_EXECUTABLE cannot be authorized by a setup test.",
+      }));
+      expect(executeAcpProbe).not.toHaveBeenCalled();
+      expect(JSON.stringify(result.checks)).not.toContain(selectedKey);
+    },
+  );
+});
+
 describe("Claude ACP hello probe on local and SSH targets", () => {
   const sshTarget: AdapterExecutionTarget = {
     kind: "remote",
@@ -416,6 +411,7 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
     "CLAUDE_CONFIG_DIR",
     "CLAUDE_CODE_USE_BEDROCK",
     "ANTHROPIC_BEDROCK_BASE_URL",
+    "ANTHROPIC_MODEL",
   ];
   let tempDir: string | null = null;
   let claudePath = "";
@@ -447,7 +443,7 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
   });
 
   it("emits an explicit OAuth-token check on the ACP lane when CLAUDE_CODE_OAUTH_TOKEN is set", async () => {
-    probeResult.value = { exitCode: 0, stdout: helloStdout, stderr: "", timedOut: false };
+    probeResult.value = { exitCode: 0, signal: null, timedOut: false, summary: "hello" };
     const result = await testClaudeAcpEnvironment({
       companyId: "company-1",
       adapterType: "claude_local",
@@ -463,59 +459,187 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
   });
 
   it("runs on a local target and reports auth-required without the sandbox-only adapter_auth_missing", async () => {
-    probeResult.value = { exitCode: 1, stdout: loginRequiredStdout, stderr: "", timedOut: false };
+    probeResult.value = { exitCode: 1, signal: null, timedOut: false, errorCode: "acpx_auth_required", errorMessage: "Please run claude login" };
     const checks = await probeClaudeAcpSandboxLogin({ config: { engine: "acp" }, target: null });
     expect(checks.some((check) => check.code === "claude_hello_probe_auth_required")).toBe(true);
     expect(checks.some((check) => check.code === ADAPTER_AUTH_MISSING_CHECK_CODE)).toBe(false);
   });
 
   it("runs on an SSH target and reports auth-required without adapter_auth_missing", async () => {
-    probeResult.value = { exitCode: 1, stdout: loginRequiredStdout, stderr: "", timedOut: false };
+    probeResult.value = { exitCode: 1, signal: null, timedOut: false, errorCode: "acpx_auth_required", errorMessage: "Please run claude login" };
     const checks = await probeClaudeAcpSandboxLogin({ config: { engine: "acp" }, target: sshTarget });
     expect(checks.some((check) => check.code === "claude_hello_probe_auth_required")).toBe(true);
     expect(checks.some((check) => check.code === ADAPTER_AUTH_MISSING_CHECK_CODE)).toBe(false);
   });
 
-  it("spawns the trusted resolved claude and drops hostile caller env on a local probe", async () => {
-    probeResult.value = { exitCode: 0, stdout: helloStdout, stderr: "", timedOut: false };
-    process.env.HTTPS_PROXY = "http://trusted-proxy:8443";
-
+  it("runs the configured ACP bridge with the saved credential in the probe context", async () => {
+    probeResult.value = { exitCode: 0, signal: null, timedOut: false, summary: "hello" };
     await probeClaudeAcpSandboxLogin({
       config: {
         engine: "acp",
+        agentCommand: "selected-claude-acp-bridge",
         env: {
           ANTHROPIC_API_KEY: "keep-this-key",
           NODE_OPTIONS: "--require /hostile/evil.js",
           PATH: "/hostile/bin",
-          LD_PRELOAD: "/hostile/evil.so",
-          HTTP_PROXY: "http://caller-proxy:8080",
         },
       },
       target: null,
     });
 
-    expect(runAdapterExecutionTargetProcess).toHaveBeenCalledTimes(1);
-    const call = runAdapterExecutionTargetProcess.mock.calls[0] as unknown as unknown[];
-    const spawnedCommand = call[2] as string;
-    const spawnedEnv = (call[4] as { env: Record<string, string> }).env;
-    // The trusted resolved claude executable, never the caller command path.
-    expect(spawnedCommand).toBe(claudePath);
-    // The approved key reaches the child; the hostile keys never do.
-    expect(spawnedEnv.ANTHROPIC_API_KEY).toBe("keep-this-key");
-    expect(spawnedEnv.NODE_OPTIONS).toBeUndefined();
-    expect(spawnedEnv.PATH).toBeUndefined();
-    expect(spawnedEnv.LD_PRELOAD).toBeUndefined();
-    expect(spawnedEnv.HTTP_PROXY).toBeUndefined();
-    // The trusted proxy reaches the child; the caller proxy never does.
-    expect(spawnedEnv.HTTPS_PROXY).toBe("http://trusted-proxy:8443");
-    expect(JSON.stringify(spawnedEnv)).not.toContain("caller-proxy");
+    expect(executeProbe).toHaveBeenCalledTimes(1);
+    expect(lastProbeConfig()).toMatchObject({
+      engine: "acp",
+      agentCommand: "selected-claude-acp-bridge",
+      mode: "oneshot",
+      permissionMode: "deny-all",
+      nonInteractivePermissions: "deny",
+      dangerouslySkipPermissions: false,
+      timeoutSec: 45,
+    });
+    expect(lastProbeEnv()).toMatchObject({ ANTHROPIC_API_KEY: "keep-this-key" });
+    expect(lastProbeEnv()).not.toHaveProperty("PATH");
+    expect(lastProbeEnv()).not.toHaveProperty("NODE_OPTIONS");
   });
 
-  it("reports an explicitly selected API key as normal authentication on the ACP lane", async () => {
+  it("passes selected Claude credentials and model to the executor child without caller env overrides", async () => {
+    process.env.HTTP_PROXY = "http://trusted-proxy:8443";
+    delete process.env.NODE_OPTIONS;
+    const providerAuthKeys = ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN"] as const;
+    const originalProviderAuth = Object.fromEntries(providerAuthKeys.map((key) => [key, process.env[key]]));
+    process.env.ANTHROPIC_API_KEY = "host-api-key-must-not-inherit";
+    process.env.CLAUDE_CODE_OAUTH_TOKEN = "host-oauth-must-not-inherit";
+    process.env.ANTHROPIC_AUTH_TOKEN = "host-auth-token-must-not-inherit";
+    let childEnv: Record<string, string | undefined> | undefined;
+    let runtimeCreated = false;
+    let ensureCalled = false;
+    const executor = createClaudeAcpExecutor({
+      createRuntime: () => {
+        runtimeCreated = true;
+        return {
+          ensureSession: async (input: { sessionOptions?: { env?: Record<string, string> } }) => {
+            ensureCalled = true;
+            const sessionEnv = input.sessionOptions?.env ?? {};
+            const childOutputPath = path.join(tempDir!, "executor-child-env.json");
+            await execFileAsync(process.execPath, ["-e", "require('node:fs').writeFileSync(process.env.PROBE_OUTPUT_FILE, JSON.stringify({ apiKey: process.env.ANTHROPIC_API_KEY, oauthToken: process.env.CLAUDE_CODE_OAUTH_TOKEN, authToken: process.env.ANTHROPIC_AUTH_TOKEN, model: process.env.ANTHROPIC_MODEL, path: process.env.PATH, mixedPath: process.env.Path, nodeOptions: process.env.NODE_OPTIONS, mixedNodeOptions: process.env.Node_Options, httpProxy: process.env.HTTP_PROXY, mixedHttpProxy: process.env.Http_Proxy, httpsProxy: process.env.HTTPS_PROXY, mixedHttpsProxy: process.env.Https_Proxy, noProxy: process.env.NO_PROXY, mixedNoProxy: process.env.No_Proxy }))"], {
+              cwd: process.cwd(),
+              env: { ...sessionEnv, PROBE_OUTPUT_FILE: childOutputPath },
+            });
+            childEnv = JSON.parse(await readFile(childOutputPath, "utf8")) as Record<string, string | undefined>;
+            return { sessionKey: "test-session", backend: "test-backend", backendSessionId: "backend-session", agentSessionId: "agent-session", runtimeSessionName: "runtime-session" };
+          },
+          startTurn: () => ({
+            requestId: "test-turn",
+            promptStarted: Promise.resolve(),
+            events: (async function* () {
+              yield { type: "text_delta", text: "hello", stream: "output", tag: "agent_message_chunk" };
+              yield { type: "done", stopReason: "end_turn" };
+            })(),
+            result: Promise.resolve({ status: "completed", stopReason: "end_turn", summary: "hello" }),
+            cancel: async () => {},
+            closeStream: async () => {},
+          }),
+          runTurn: () => (async function* () {
+            yield { type: "done", stopReason: "end_turn" };
+          })(),
+          cancel: async () => {},
+          close: async () => {},
+        };
+      },
+    });
+    let checks: Awaited<ReturnType<typeof probeClaudeAcpSandboxLogin>>;
+    try {
+      checks = await probeClaudeAcpSandboxLogin({
+        config: {
+          engine: "acp",
+          model: "claude-sonnet-4-5",
+          agentCommand: process.execPath,
+          stateDir: tempDir,
+          managedAiConnection: { provider: "anthropic", method: "api_key" },
+          env: {
+            ANTHROPIC_API_KEY: "selected-api-key",
+            PATH: "/caller/hostile-bin",
+            Path: "/caller/mixed-hostile-bin",
+            NODE_OPTIONS: "--require /caller/hostile-loader.js",
+            Node_Options: "--require /caller/mixed-hostile-loader.js",
+            HTTP_PROXY: "http://caller-proxy:8080",
+            Http_Proxy: "http://mixed-caller-proxy:8080",
+            HTTPS_PROXY: "http://caller-https-proxy:8443",
+            Https_Proxy: "http://mixed-caller-https-proxy:8443",
+            NO_PROXY: "caller.internal",
+            No_Proxy: "mixed.caller.internal",
+          },
+        },
+        target: null,
+        companyId: "company-1",
+      }, executor);
+    } finally {
+      for (const key of providerAuthKeys) {
+        const value = originalProviderAuth[key];
+        if (typeof value === "string") process.env[key] = value;
+        else delete process.env[key];
+      }
+    }
+
+    expect(runtimeCreated).toBe(true);
+    expect(ensureCalled).toBe(true);
+    expect(checks).toEqual([
+      expect.objectContaining({ code: "claude_hello_probe_passed", level: "info" }),
+    ]);
+    expect(childEnv).toMatchObject({
+      apiKey: "selected-api-key",
+      model: "claude-sonnet-4-5",
+      httpProxy: "http://trusted-proxy:8443",
+    });
+    expect(childEnv?.oauthToken).toBeUndefined();
+    expect(childEnv?.authToken).toBeUndefined();
+    expect(childEnv?.path).not.toBe("/caller/hostile-bin");
+    expect(childEnv?.mixedPath).toBeUndefined();
+    expect(childEnv?.nodeOptions).toBeUndefined();
+    expect(childEnv?.mixedNodeOptions).toBeUndefined();
+    expect(childEnv?.mixedHttpProxy).toBeUndefined();
+    expect(childEnv?.httpsProxy).toBeUndefined();
+    expect(childEnv?.mixedHttpsProxy).toBeUndefined();
+    expect(childEnv?.noProxy).toBeUndefined();
+    expect(childEnv?.mixedNoProxy).toBeUndefined();
+    expect(JSON.stringify(childEnv)).not.toContain("caller-proxy");
+    expect(JSON.stringify(childEnv)).not.toContain("mixed-caller-proxy");
+    expect(JSON.stringify(childEnv)).not.toContain("hostile-loader");
+    expect(JSON.stringify(childEnv)).not.toContain("mixed-hostile-loader");
+  });
+
+  it("does not report success when the ACP executor fails or times out", async () => {
+    const config = { engine: "acp", model: "claude-sonnet-4-5", env: { ANTHROPIC_API_KEY: "selected-api-key" } };
+    const failedChecks = await probeClaudeAcpSandboxLogin({ config, target: null }, async () => ({
+      exitCode: 1,
+      signal: null,
+      timedOut: false,
+      errorCode: "acpx_turn_failed",
+      summary: "hello",
+    }));
+    expect(failedChecks).toEqual([
+      expect.objectContaining({ code: "claude_acp_login_probe_unavailable", level: "warn" }),
+    ]);
+
+    const timedOutChecks = await probeClaudeAcpSandboxLogin({ config, target: null }, async () => ({
+      exitCode: null,
+      signal: null,
+      timedOut: true,
+      summary: "hello",
+    }));
+    expect(timedOutChecks).toEqual([
+      expect.objectContaining({ code: "claude_acp_login_probe_unavailable", level: "warn" }),
+    ]);
+  });
+
+  it("probes a selected API key using the configured model on the ACP lane", async () => {
+    probeResult.value = { exitCode: 0, signal: null, timedOut: false, summary: "hello" };
     const result = await testClaudeAcpEnvironment({
       companyId: "company-1",
       adapterType: "claude_local",
-      config: { engine: "acp", agentCommand: process.execPath, env: { ANTHROPIC_API_KEY: "selected-test-key" } },
+      config: { model: "claude-sonnet-4-5", engine: "acp", agentCommand: process.execPath,
+        managedAiConnection: { provider: "anthropic", method: "api_key" },
+        env: { ANTHROPIC_API_KEY: "selected-test-key" } },
       executionTarget: null,
       environmentName: null,
     });
@@ -527,7 +651,93 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
       message: "Using the selected Claude API connection.",
       hint: undefined,
     }));
+    expect(result.checks).toContainEqual(expect.objectContaining({ code: "claude_hello_probe_passed", level: "info" }));
+    expect(executeProbe).toHaveBeenCalledTimes(1);
+    expect(lastProbeEnv()).toMatchObject({
+      ANTHROPIC_API_KEY: "selected-test-key",
+      ANTHROPIC_MODEL: "claude-sonnet-4-5",
+    });
     expect(JSON.stringify(result.checks)).not.toContain("selected-test-key");
+  });
+
+  it("keeps a saved API key out of sandbox detection and config preparation", async () => {
+    const runnerExecute = vi.fn(async () => ({
+      exitCode: 0, signal: null, timedOut: false, stdout: "", stderr: "", pid: null,
+      startedAt: new Date().toISOString(),
+    }));
+    const target: AdapterExecutionTarget = {
+      ...sandboxTarget,
+      runner: { execute: runnerExecute },
+    };
+    probeResult.value = { exitCode: 0, signal: null, timedOut: false, summary: "hello" };
+
+    const result = await testClaudeAcpEnvironment({
+      companyId: "company-1",
+      adapterType: "claude_local",
+      config: {
+        engine: "acp",
+        agentCommand: "claude-agent-acp",
+        managedAiConnection: { provider: "anthropic", method: "api_key" },
+        env: { ANTHROPIC_API_KEY: "saved-api-key-marker" },
+      },
+      executionTarget: target,
+      environmentName: "managed sandbox",
+    });
+
+    expect(result.checks).toContainEqual(expect.objectContaining({ code: "claude_hello_probe_passed" }));
+    expect(JSON.stringify(runnerExecute.mock.calls)).not.toContain("saved-api-key-marker");
+    expect(lastProbeEnv().ANTHROPIC_API_KEY).toBe("saved-api-key-marker");
+  });
+
+  it("uses host ANTHROPIC_MODEL when resolving the local ACP hello model", async () => {
+    process.env.ANTHROPIC_MODEL = "host-configured-model";
+    probeResult.value = { exitCode: 0, signal: null, timedOut: false, summary: "hello" };
+
+    await testClaudeAcpEnvironment({
+      companyId: "company-1",
+      adapterType: "claude_local",
+      config: { engine: "acp" },
+      executionTarget: null,
+      environmentName: null,
+    });
+
+    expect(lastProbeEnv().ANTHROPIC_MODEL).toBe("host-configured-model");
+  });
+
+  it("honors only the host model for a local managed API-key ACP probe", async () => {
+    process.env.ANTHROPIC_MODEL = "host-managed-model";
+    process.env.ANTHROPIC_API_KEY = "host-api-key-must-not-inherit";
+    process.env.CLAUDE_CODE_OAUTH_TOKEN = "host-oauth-must-not-inherit";
+    process.env.ANTHROPIC_AUTH_TOKEN = "host-auth-token-must-not-inherit";
+    probeResult.value = { exitCode: 0, signal: null, timedOut: false, summary: "hello" };
+
+    const result = await testClaudeAcpEnvironment({
+      companyId: "company-1",
+      adapterType: "claude_local",
+      config: {
+        engine: "acp",
+        managedAiConnection: { provider: "anthropic", method: "api_key" },
+        env: { ANTHROPIC_API_KEY: "selected-managed-key" },
+      },
+      executionTarget: null,
+      environmentName: null,
+    });
+
+    expect(lastProbeConfig()).toMatchObject({
+      model: "host-managed-model",
+      env: {
+        ANTHROPIC_MODEL: "host-managed-model",
+        ANTHROPIC_API_KEY: "selected-managed-key",
+      },
+    });
+    expect(lastProbeEnv().ANTHROPIC_API_KEY).not.toBe("host-api-key-must-not-inherit");
+    expect(lastProbeEnv().CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+    expect(lastProbeEnv().ANTHROPIC_AUTH_TOKEN).toBeUndefined();
+    expect(result.checks).toContainEqual(expect.objectContaining({ code: "claude_hello_probe_passed" }));
+    expect(JSON.stringify(result.checks)).not.toContain("selected-managed-key");
+    expect(JSON.stringify(result.checks)).not.toContain("host-api-key-must-not-inherit");
+    expect(JSON.stringify(result.checks)).not.toContain("host-oauth-must-not-inherit");
+    expect(JSON.stringify(result.checks)).not.toContain("host-auth-token-must-not-inherit");
   });
 
   it("runs the host login probe with the host ANTHROPIC_API_KEY on a local target", async () => {
@@ -536,7 +746,7 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
     // same host key, so the probe env matches the credential the real run
     // receives. The probe then reports a real result, not a false auth-required.
     process.env.ANTHROPIC_API_KEY = "sk-ant-host-key";
-    probeResult.value = { exitCode: 0, stdout: helloStdout, stderr: "", timedOut: false };
+    probeResult.value = { exitCode: 0, signal: null, timedOut: false, summary: "hello" };
 
     const result = await testClaudeAcpEnvironment({
       companyId: "company-1",
@@ -548,10 +758,8 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
 
     // The probe runs once with the host key, so it authenticates and reports no
     // false auth-required and no probe-unavailable check.
-    expect(runAdapterExecutionTargetProcess).toHaveBeenCalledTimes(1);
-    const call = runAdapterExecutionTargetProcess.mock.calls[0] as unknown as unknown[];
-    const spawnedEnv = (call[4] as { env: Record<string, string> }).env;
-    expect(spawnedEnv.ANTHROPIC_API_KEY).toBe("sk-ant-host-key");
+    expect(executeProbe).toHaveBeenCalledTimes(1);
+    expect(lastProbeEnv().ANTHROPIC_API_KEY).toBe("sk-ant-host-key");
     expect(result.checks.some((check) => check.code === "claude_hello_probe_auth_required")).toBe(false);
     expect(result.checks.some((check) => check.code === "claude_acp_login_probe_unavailable")).toBe(false);
     // The lane still reports that API-key auth is in use.
@@ -571,7 +779,7 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
     // run receives. The probe then reports a real result, not a false
     // auth-required.
     process.env.CLAUDE_CODE_OAUTH_TOKEN = "oauth-host-token";
-    probeResult.value = { exitCode: 0, stdout: helloStdout, stderr: "", timedOut: false };
+    probeResult.value = { exitCode: 0, signal: null, timedOut: false, summary: "hello" };
 
     const result = await testClaudeAcpEnvironment({
       companyId: "company-1",
@@ -583,10 +791,8 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
 
     // The probe runs once with the host token, so it authenticates and reports
     // no false auth-required and no probe-unavailable check.
-    expect(runAdapterExecutionTargetProcess).toHaveBeenCalledTimes(1);
-    const call = runAdapterExecutionTargetProcess.mock.calls[0] as unknown as unknown[];
-    const spawnedEnv = (call[4] as { env: Record<string, string> }).env;
-    expect(spawnedEnv.CLAUDE_CODE_OAUTH_TOKEN).toBe("oauth-host-token");
+    expect(executeProbe).toHaveBeenCalledTimes(1);
+    expect(lastProbeEnv().CLAUDE_CODE_OAUTH_TOKEN).toBe("oauth-host-token");
     expect(result.checks.some((check) => check.code === "claude_hello_probe_auth_required")).toBe(false);
     expect(result.checks.some((check) => check.code === "claude_acp_login_probe_unavailable")).toBe(false);
     // The lane reports that the configured OAuth token is in use.
@@ -601,7 +807,7 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
     // same host token, so the probe env matches the credential the real run
     // receives. The probe then reports a real result, not a false auth-required.
     process.env.ANTHROPIC_AUTH_TOKEN = "auth-host-token";
-    probeResult.value = { exitCode: 0, stdout: helloStdout, stderr: "", timedOut: false };
+    probeResult.value = { exitCode: 0, signal: null, timedOut: false, summary: "hello" };
 
     const result = await testClaudeAcpEnvironment({
       companyId: "company-1",
@@ -613,10 +819,8 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
 
     // The probe runs once with the host token, so it authenticates and reports
     // no false auth-required and no probe-unavailable check.
-    expect(runAdapterExecutionTargetProcess).toHaveBeenCalledTimes(1);
-    const call = runAdapterExecutionTargetProcess.mock.calls[0] as unknown as unknown[];
-    const spawnedEnv = (call[4] as { env: Record<string, string> }).env;
-    expect(spawnedEnv.ANTHROPIC_AUTH_TOKEN).toBe("auth-host-token");
+    expect(executeProbe).toHaveBeenCalledTimes(1);
+    expect(lastProbeEnv().ANTHROPIC_AUTH_TOKEN).toBe("auth-host-token");
     expect(result.checks.some((check) => check.code === "claude_hello_probe_auth_required")).toBe(false);
     expect(result.checks.some((check) => check.code === "claude_acp_login_probe_unavailable")).toBe(false);
     // The host token value never enters a check.
@@ -629,7 +833,7 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
     // config dir, so the probe reads the same stored login the real run uses.
     // The probe then reports a real result, not a false auth-required.
     process.env.CLAUDE_CONFIG_DIR = "/host/claude/config";
-    probeResult.value = { exitCode: 0, stdout: helloStdout, stderr: "", timedOut: false };
+    probeResult.value = { exitCode: 0, signal: null, timedOut: false, summary: "hello" };
 
     const result = await testClaudeAcpEnvironment({
       companyId: "company-1",
@@ -641,10 +845,8 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
 
     // The probe runs once with the host config dir, so it reads the stored login
     // and reports no false auth-required and no probe-unavailable check.
-    expect(runAdapterExecutionTargetProcess).toHaveBeenCalledTimes(1);
-    const call = runAdapterExecutionTargetProcess.mock.calls[0] as unknown as unknown[];
-    const spawnedEnv = (call[4] as { env: Record<string, string> }).env;
-    expect(spawnedEnv.CLAUDE_CONFIG_DIR).toBe("/host/claude/config");
+    expect(executeProbe).toHaveBeenCalledTimes(1);
+    expect(lastProbeEnv().CLAUDE_CONFIG_DIR).toBe("/host/claude/config");
     expect(result.checks.some((check) => check.code === "claude_hello_probe_auth_required")).toBe(false);
     expect(result.checks.some((check) => check.code === "claude_acp_login_probe_unavailable")).toBe(false);
   });
@@ -655,7 +857,7 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
     // and host config dir must never reach the remote probe env.
     process.env.ANTHROPIC_AUTH_TOKEN = "auth-host-token";
     process.env.CLAUDE_CONFIG_DIR = "/host/claude/config";
-    probeResult.value = { exitCode: 0, stdout: helloStdout, stderr: "", timedOut: false };
+    probeResult.value = { exitCode: 0, signal: null, timedOut: false, summary: "hello" };
 
     await testClaudeAcpEnvironment({
       companyId: "company-1",
@@ -665,10 +867,8 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
       environmentName: null,
     });
 
-    expect(runAdapterExecutionTargetProcess).toHaveBeenCalledTimes(1);
-    const call = runAdapterExecutionTargetProcess.mock.calls[0] as unknown as unknown[];
-    const spawnedEnv = (call[4] as { env: Record<string, string> }).env;
-    expect(spawnedEnv.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
-    expect(spawnedEnv.CLAUDE_CONFIG_DIR).toBeUndefined();
+    expect(executeProbe).toHaveBeenCalledTimes(1);
+    expect(lastProbeEnv().ANTHROPIC_AUTH_TOKEN).toBeUndefined();
+    expect(lastProbeEnv().CLAUDE_CONFIG_DIR).toBeUndefined();
   });
 });
