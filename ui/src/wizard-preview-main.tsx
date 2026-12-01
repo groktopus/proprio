@@ -6,6 +6,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { CompanyProvider } from "./context/CompanyContext";
 import { DialogProvider, useDialog } from "./context/DialogContext";
 import { OnboardingWizard } from "./components/OnboardingWizard";
+import { wizardPreviewTestEvidence } from "./wizard-preview-evidence";
 import "./index.css";
 
 /**
@@ -47,7 +48,7 @@ const json = (body: unknown, status = 200) =>
  * an empty object rather than a 404: an unhandled call should not be the reason
  * a preview looks broken, and the console still shows what was asked for.
  */
-function respond(pathname: string, method: string): Response {
+function respond(pathname: string, method: string, body?: unknown): Response {
   const has = (p: string) => pathname.includes(p);
 
   /*
@@ -108,6 +109,8 @@ function respond(pathname: string, method: string): Response {
       ].map(([type, label, panelMode, timeoutPolicy]) => ({
         type,
         label,
+        defaultRunner: "proprio",
+        supportedRunners: ["proprio", "legacy"],
         source: "builtin",
         modelsCount: 0,
         loaded: true,
@@ -170,15 +173,8 @@ function respond(pathname: string, method: string): Response {
   const testEnvironmentMatch = pathname.match(/\/adapters\/([^/]+)\/test-environment$/);
   if (testEnvironmentMatch) {
     const adapterType = testEnvironmentMatch[1] ?? "claude_local";
-    const probePrefix = adapterType.endsWith("_local")
-      ? adapterType.slice(0, -"_local".length)
-      : adapterType;
-    return json({
-      adapterType,
-      status: "pass",
-      checks: [{ code: `${probePrefix}_hello_probe_passed`, level: "info", message: "The selected model completed its hello probe." }],
-      testedAt: new Date().toISOString(),
-    });
+    const request = body && typeof body === "object" ? body as { runner?: unknown } : {};
+    return json(wizardPreviewTestEvidence(adapterType, request.runner, "proprio"));
   }
   if (has("/agent-hires")) return json({ agent: { id: "agent-preview" }, approval: null });
   if (has("/goals")) return json([]);
@@ -192,13 +188,17 @@ const realFetch = window.fetch.bind(window);
 window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
   const method = (init?.method ?? "GET").toUpperCase();
+  let body: unknown;
+  if (typeof init?.body === "string") {
+    try { body = JSON.parse(init.body); } catch { body = undefined; }
+  }
   // Only the app's own API is stood in for; anything else (fonts, assets) goes
   // to the network as normal.
   if (!url.includes("/api/")) return realFetch(input as RequestInfo, init);
   const { pathname } = new URL(url, window.location.origin);
   // eslint-disable-next-line no-console
   console.debug("[preview]", method, pathname);
-  return respond(pathname, method);
+  return respond(pathname, method, body);
 }) as typeof window.fetch;
 
 /** Opens the wizard on the connect step, which is what this page is for. */
