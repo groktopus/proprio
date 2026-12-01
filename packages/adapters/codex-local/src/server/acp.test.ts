@@ -720,7 +720,7 @@ describe("codex_local ACP lane", () => {
     });
 
     expect(result.status).toBe("fail");
-    expect(result.checks).toContainEqual(expect.objectContaining({ code: "codex_acp_command_missing", level: "error" }));
+    expect(result.checks).toContainEqual(expect.objectContaining({ code: "adapter_engine_unavailable", level: "error" }));
     expect(mockCreateAcpxEngineExecutor.mock.calls.length).toBe(before);
   });
 
