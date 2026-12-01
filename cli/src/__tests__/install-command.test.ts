@@ -596,6 +596,53 @@ describe("managed install commands", () => {
   });
 
   it.each([
+    { label: "--netrc", args: ["--netrc"] },
+    { label: "-n", args: ["-n"] },
+    { label: "--netrc-optional", args: ["--netrc-optional"] },
+    { label: "separate --netrc-file", args: ["--netrc-file", "/tmp/proprio-netrc"] },
+    { label: "assigned --netrc-file", args: ["--netrc-file=/tmp/proprio-netrc"] },
+  ])("omits stderr for curl $label credential sources", async ({ args: credentialArgs }) => {
+    const secret = "diagnostic-netrc-secret";
+    const error = await runCommandWithDiagnostics(process.execPath, [
+      "-e",
+      `const fs = require('node:fs'); fs.writeSync(2, ${JSON.stringify(secret)}); process.exit(30)`,
+      "--",
+      ...credentialArgs,
+      "https://example.invalid",
+    ]).then(
+      () => { throw new Error("expected netrc-bearing command to fail"); },
+      (caught: unknown) => caught as Error & { stderr?: string },
+    );
+
+    expect(error.message).not.toContain(secret);
+    expect(error.stderr).toBe("[omitted for opaque credential source]");
+  });
+
+  it.each([
+    { label: "empty password", url: "https://diagnostic-uri-user:@host", secrets: ["diagnostic-uri-user"] },
+    { label: "absent password", url: "https://diagnostic-uri-user@host", secrets: ["diagnostic-uri-user"] },
+    { label: "SOCKS user and password", url: "socks5h://diagnostic-socks-user:diagnostic-socks-pass@host", secrets: ["diagnostic-socks-user", "diagnostic-socks-pass"] },
+    { label: "percent-encoded SOCKS userinfo", url: "socks5h://diagnostic%2Buser:diagnostic%40pass@host", secrets: ["diagnostic+user", "diagnostic@pass"] },
+  ])("redacts URI credentials from bare stderr and command context ($label)", async ({ url, secrets }) => {
+    const echoed = secrets.join(" ");
+    const error = await runCommandWithDiagnostics(process.execPath, [
+      "-e",
+      `const fs = require('node:fs'); fs.writeSync(2, ${JSON.stringify(echoed)}); process.exit(31)`,
+      "--",
+      url,
+    ]).then(
+      () => { throw new Error("expected URI credential command to fail"); },
+      (caught: unknown) => caught as Error & { stderr?: string },
+    );
+
+    for (const secret of secrets) {
+      expect(error.message).not.toContain(secret);
+      expect(error.stderr).not.toContain(secret);
+    }
+    expect(error.message).toContain(url.replace(/:\/\/[^/@\s]*@/, "://[REDACTED]@"));
+  });
+
+  it.each([
     ["--header=Authorization: Basic diagnostic-inline-header-secret", "diagnostic-inline-header-secret"],
     ["--proxy-header=Cookie: session=diagnostic-inline-cookie-secret", "diagnostic-inline-cookie-secret"],
   ])("redacts bare credentials from inline header argument %s", async (headerArg, secret) => {

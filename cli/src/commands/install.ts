@@ -105,6 +105,25 @@ export async function runCommandWithDiagnostics(
         }
       }
     };
+    const addUriUserinfoSecrets = (value: string): void => {
+      const match = /\b[A-Za-z][A-Za-z0-9+.-]*:\/\/([^\/?#\s]*)@/.exec(value);
+      if (!match) return;
+      const userinfo = match[1] ?? "";
+      addKnownSecret(userinfo);
+      const separator = userinfo.indexOf(":");
+      const components = separator < 0
+        ? [userinfo]
+        : [userinfo.slice(0, separator), userinfo.slice(separator + 1)];
+      for (const component of components) {
+        addKnownSecret(component);
+        try {
+          addKnownSecret(decodeURIComponent(component));
+        } catch {
+          // Keep the raw component secret even when malformed percent escapes
+          // prevent decoding it.
+        }
+      }
+    };
     const sensitiveFlag = /^--?(?:api[-_]?key|access[-_]?token|refresh[-_]?token|auth(?:orization)?|password|passwd|pass|proxy[-_]?(?:user|password|passwd|pass)|oauth2[-_]?bearer|secret|credential|cookie|private[-_]?key|client[-_]?secret|token|user|u)$/i;
     const assignedSecretFlag = /^(--?(?:api[-_]?key|access[-_]?token|refresh[-_]?token|auth(?:orization)?|password|passwd|pass|proxy[-_]?(?:user|password|passwd|pass)|oauth2[-_]?bearer|secret|credential|cookie|private[-_]?key|client[-_]?secret|token|user|u))=(.*)$/i;
     let collectNextArg = false;
@@ -161,6 +180,7 @@ export async function runCommandWithDiagnostics(
       }
     };
     for (const arg of args) {
+      addUriUserinfoSecrets(arg);
       if (collectNextArg) {
         if (collectHeaderValue) addHeaderSecrets(arg);
         else addSensitiveValue(collectSensitiveFlag, arg);
@@ -187,6 +207,9 @@ export async function runCommandWithDiagnostics(
       }
       const opaqueConfigArg = /^(?:--config(?:=.*)?|-K(?:.*)?)$/i.test(arg);
       if (opaqueConfigArg && !(diagnosticOptions?.credentialSourceKnown && diagnosticOptions.knownSecrets?.length)) {
+        unknownCredentialSource = true;
+      }
+      if (/^(?:--netrc|-n|--netrc-optional|--netrc-file(?:=.*)?)$/i.test(arg)) {
         unknownCredentialSource = true;
       }
       if (/^(?:--?(?:header|proxy-header)|-H)$/i.test(arg)) {
@@ -250,7 +273,7 @@ export async function runCommandWithDiagnostics(
       .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, "$1[REDACTED]")
       .replace(/(^|\r?\n)([^\r\n]*?\b(?:proxy-authorization|authorization|set-cookie|cookie)\s*:\s*)[^\r\n]*/gi, "$1$2[REDACTED]")
       .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,}|glpat-[A-Za-z0-9_-]{12,}|xox[baprs]-[A-Za-z0-9-]{12,}|AIza[A-Za-z0-9_-]{35}|AKIA[A-Z0-9]{16})\b/g, "[REDACTED]")
-      .replace(/\b(https?:\/\/)[^\s/@:]+:[^\s/@]+@/gi, "$1[REDACTED]@")
+      .replace(/\b([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^/?#\s]*@/gi, "$1[REDACTED]@")
       .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "");
       text = redactAssignments(text);
       for (const secret of knownSecrets) text = text.split(secret).join("[REDACTED]");
