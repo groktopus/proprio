@@ -56,8 +56,8 @@ export function harnessRunnerRevisionHash(revision: string | null) {
   return createHash("sha256").update(revision ?? "none").digest("hex");
 }
 
-/** A successful probe without an immutable runner cannot be reused, but it can
- * still authorize onboarding until the bound agent revision changes. */
+/** A saved-account probe without an immutable runner is checked through the
+ * dependency timestamps at the onboarding boundary. */
 export function harnessVerificationAdmissionReceipt(configurationRevision: string, runnerRevision: string | null) {
   return `v3-admission-only:${configurationRevision}:${harnessRunnerRevisionHash(runnerRevision)}`;
 }
@@ -193,6 +193,7 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
     // credentials (environment variables, a CLI login) that no saved
     // configuration names, so such a pass is never reused.
     if (runner?.kind === "local" && !binding) runner = null;
+    const unboundHostProbe = !binding && runner === null;
     const runnerRevision = resolvedEnvironmentRevision?.toISOString() ?? null;
     const configurationRevision = agentConfigurationRevision(agent);
     const digest = harnessVerificationDigest({ adapterType: agent.adapterType, config, account: accountWith(credentialVersions), environmentId, runner, configurationRevision, runnerRevision });
@@ -254,7 +255,7 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
       const environmentStable = !environmentId
         || (environmentRowRevision !== null && latestRunnerRevisionRow?.updatedAt?.toISOString() === environmentRowRevision);
       const configurationStable = latestAgent !== undefined && agentConfigurationRevision(latestAgent) === configurationRevision;
-      const verifiedDigest = sameEpochs && sameAccount && sameBindingRevision && runnerStable && environmentStable && configurationStable
+      const verifiedDigest = !unboundHostProbe && sameEpochs && sameAccount && sameBindingRevision && runnerStable && environmentStable && configurationStable
         ? digest
           ? harnessVerificationDigest({ adapterType: agent.adapterType, config, account: accountWith(verifiedVersions), environmentId, runner, configurationRevision, runnerRevision })
           : harnessVerificationAdmissionReceipt(configurationRevision, runnerRevision)
@@ -263,7 +264,10 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
       // between reuses it instead of testing again.
       if (verifiedDigest) await db.update(agents).set({ harnessVerifiedDigest: verifiedDigest, harnessVerifiedAt: new Date() })
         .where(and(eq(agents.id, agent.id), eq(agents.lifecycleVersion, snapshot.lifecycleVersion)));
-      return "complete";
+      // A host-only CLI may have authenticated as any account and exposes no
+      // persisted identity or rotation revision. Keep onboarding in verification
+      // until it has a saved binding whose dependencies can be fenced.
+      return unboundHostProbe ? "waiting" : "complete";
     } finally { await target.release(status); }
   }
   return { async verify(snapshot: LifecycleAgent) {

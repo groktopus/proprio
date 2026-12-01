@@ -10,6 +10,7 @@ import { agentHarnessVerificationService, harnessRunnerRevisionHash } from "../s
 import * as serverAdapters from "../adapters/index.js";
 import * as environmentTests from "../services/agent-environment-test.js";
 import { aiConnectionService } from "../services/ai-connections.js";
+import { environmentService } from "../services/environments.js";
 import { secretService } from "../services/secrets.js";
 import { readAiConnectionConfigurationFailure } from "../services/ai-connection-configuration-failure.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -27,6 +28,8 @@ describePostgres("saved harness account preflight", () => {
   let agent: typeof agents.$inferSelect;
   let userId: string;
   let account: { connectionId: string; grantId: string };
+  let localEnvironmentBeforeTest: typeof environments.$inferSelect | null = null;
+  let localEnvironmentUnderTestId: string | null = null;
   let fixtureNumber = 0;
   const binding = { provider: "openrouter", method: "api_key", mode: "responsible_user" } as const;
   const passed: AdapterEnvironmentTestResult = {
@@ -74,7 +77,27 @@ describePostgres("saved harness account preflight", () => {
     await aiConnectionService(db).setDefault(companyId, userId, account.grantId);
   });
 
-  afterEach(() => { vi.restoreAllMocks(); });
+  async function localHarnessEnvironment() {
+    const [existing] = await db.select().from(environments).where(eq(environments.driver, "local")).limit(1);
+    localEnvironmentBeforeTest = existing ?? null;
+    const environment = await environmentService(db).ensureLocalEnvironment(agent.companyId);
+    localEnvironmentUnderTestId = environment.id;
+    return environment;
+  }
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    if (localEnvironmentUnderTestId) {
+      if (localEnvironmentBeforeTest) {
+        await db.update(environments).set({ envVars: localEnvironmentBeforeTest.envVars, updatedAt: localEnvironmentBeforeTest.updatedAt })
+          .where(eq(environments.id, localEnvironmentUnderTestId));
+      } else {
+        await db.delete(environments).where(eq(environments.id, localEnvironmentUnderTestId));
+      }
+    }
+    localEnvironmentBeforeTest = null;
+    localEnvironmentUnderTestId = null;
+  });
   afterAll(async () => {
     await database?.cleanup();
     vi.unstubAllEnvs();
@@ -113,17 +136,15 @@ describePostgres("saved harness account preflight", () => {
   });
 
   it("records reusable proof when a local environment row has no runner revision", async () => {
-    const [environment] = await db.insert(environments).values({
-      name: "Local harness environment", driver: "local", status: "active", config: {},
-    }).returning();
+    const environment = await localHarnessEnvironment();
     vi.mocked(environmentTests.agentEnvironmentTestService).mockImplementation((database, manager) => ({
       ...realEnvironmentTests(database, manager),
-      resolveAdapterTestEnvironmentId: vi.fn().mockResolvedValue(environment!.id),
+      resolveAdapterTestEnvironmentId: vi.fn().mockResolvedValue(environment.id),
       assertAdapterTestEnvironmentForCompany: vi.fn().mockResolvedValue(undefined),
       resolveAdapterTestExecutionContext: allocate,
       testManagedEnvironment: probe,
     }));
-    [agent] = await db.update(agents).set({ defaultEnvironmentId: environment!.id }).where(eq(agents.id, agent.id)).returning();
+    [agent] = await db.update(agents).set({ defaultEnvironmentId: environment.id }).where(eq(agents.id, agent.id)).returning();
 
     await expect(verify()).resolves.toBe("complete");
 
@@ -134,17 +155,16 @@ describePostgres("saved harness account preflight", () => {
   });
 
   it("does not record local-environment proof when its row changes during the probe", async () => {
-    const [environment] = await db.insert(environments).values({
-      name: "Mutable local harness environment", driver: "local", status: "active", config: {}, envVars: { FIXTURE_VALUE: "before" },
-    }).returning();
+    const environment = await localHarnessEnvironment();
+    await db.update(environments).set({ envVars: { FIXTURE_VALUE: "before" } }).where(eq(environments.id, environment.id));
     vi.mocked(environmentTests.agentEnvironmentTestService).mockImplementation((database, manager) => ({
       ...realEnvironmentTests(database, manager),
-      resolveAdapterTestEnvironmentId: vi.fn().mockResolvedValue(environment!.id),
+      resolveAdapterTestEnvironmentId: vi.fn().mockResolvedValue(environment.id),
       assertAdapterTestEnvironmentForCompany: vi.fn().mockResolvedValue(undefined),
       resolveAdapterTestExecutionContext: allocate,
       testManagedEnvironment: probe,
     }));
-    [agent] = await db.update(agents).set({ defaultEnvironmentId: environment!.id }).where(eq(agents.id, agent.id)).returning();
+    [agent] = await db.update(agents).set({ defaultEnvironmentId: environment.id }).where(eq(agents.id, agent.id)).returning();
 
     let releaseProbe!: () => void;
     let signalProbeStarted!: () => void;
@@ -154,7 +174,7 @@ describePostgres("saved harness account preflight", () => {
     const verifying = verify();
     await probeStarted;
     await db.update(environments).set({ envVars: { FIXTURE_VALUE: "after" }, updatedAt: new Date(Date.now() + 60_000) })
-      .where(eq(environments.id, environment!.id));
+      .where(eq(environments.id, environment.id));
     releaseProbe();
     await expect(verifying).resolves.toBe("complete");
     const [verified] = await db.select().from(agents).where(eq(agents.id, agent.id));
@@ -338,11 +358,12 @@ describePostgres("saved harness account preflight", () => {
     const localProbe = vi.fn().mockResolvedValue(passed);
     vi.spyOn(serverAdapters, "requireServerAdapter").mockReturnValue({ testEnvironment: localProbe } as never);
     await db.update(agents).set({ runtimeConfig: {} }).where(eq(agents.id, agent.id));
-    await expect(verify()).resolves.toBe("complete");
-    await expect(verify()).resolves.toBe("complete");
+    await expect(verify()).resolves.toBe("waiting");
+    await expect(verify()).resolves.toBe("waiting");
     expect(localProbe).toHaveBeenCalledTimes(2);
     const [verified] = await db.select().from(agents).where(eq(agents.id, agent.id));
-    expect(verified!.harnessVerifiedDigest).toBe(`v3-admission-only:${agentConfigurationRevision(verified!)}:${harnessRunnerRevisionHash(null)}`);
+    expect(verified!.harnessVerifiedDigest).toBeNull();
+    expect(verified!.harnessVerifiedAt).toBeNull();
   });
 
   it("does not record a failed verification", async () => {

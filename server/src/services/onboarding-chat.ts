@@ -41,6 +41,11 @@ export async function assertOnboardingAgentReady(db: Db, input: { companyId: str
   const rawBinding = agent.runtimeConfig?.aiConnection;
   const binding = rawBinding && typeof rawBinding === "object" && !Array.isArray(rawBinding)
     ? rawBinding as Record<string, unknown> : null;
+  // Admission-only receipts cannot identify an ambient CLI account or detect
+  // its rotation. They never authorize a host-only onboarding conversation.
+  if (!binding && agent.harnessVerifiedDigest?.startsWith("v3-admission-only:")) {
+    onboardingReadinessConflict("harness_unverified");
+  }
   const [grantRows, connectionRows] = await Promise.all([
     db.select({ id: connectionGrants.id, updatedAt: connectionGrants.updatedAt, refs: connectionGrants.credentialSecretRefs })
       .from(connectionGrants).where(binding?.grantId ? and(eq(connectionGrants.companyId, agent.companyId), eq(connectionGrants.id, String(binding.grantId))) : eq(connectionGrants.companyId, agent.companyId)).for("share"),

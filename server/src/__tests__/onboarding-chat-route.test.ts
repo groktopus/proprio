@@ -139,6 +139,23 @@ describeEmbeddedPostgres("onboarding chat", () => {
     expect(wakeup).not.toHaveBeenCalled();
   });
 
+  it("does not admit a host-only CLI probe receipt without a saved account binding", async () => {
+    const { agent, companyId, app, path, wakeup } = await setup();
+    const [current] = await ctx.db.select().from(agents).where(eq(agents.id, agent.id));
+    await ctx.db.update(agents).set({
+      harnessVerifiedDigest: `v3-admission-only:${agentConfigurationRevision(current!)}:${harnessRunnerRevisionHash(null)}`,
+      harnessVerifiedAt: new Date(),
+    }).where(eq(agents.id, agent.id));
+
+    const response = await request(app).post(path);
+
+    expect(response.status).toBe(409);
+    expect(response.body).toMatchObject({ details: { reason: "harness_unverified" } });
+    expect(await ctx.db.select().from(issues).where(eq(issues.companyId, companyId))).toHaveLength(0);
+    expect(await ctx.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId))).toHaveLength(0);
+    expect(wakeup).not.toHaveBeenCalled();
+  });
+
   it("rejects a nonempty proof after an agent configuration revision changes", async () => {
     const { agent, app, path, companyId } = await setup();
     await ctx.db.update(agents).set({
