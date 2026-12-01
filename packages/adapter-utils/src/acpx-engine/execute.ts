@@ -3223,7 +3223,11 @@ function guardEnsureSession(params: {
     sessionPromise.then(
       (handle) => {
         if (settled) return;
-        if (params.deadline.expired()) {
+        // The effective guard expires at the earlier of the shared run
+        // deadline and the handshake-specific cap. The timeout callback may
+        // itself be delayed by a busy event loop, so enforce that absolute
+        // cutoff on fulfillment too before promoting the handle.
+        if (params.monotonicNow() >= timeoutAt) {
           settled = true;
           outcome = "guard";
           clearTimeout(timer);

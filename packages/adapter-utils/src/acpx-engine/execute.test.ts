@@ -9262,6 +9262,54 @@ describe("ACPX startup handshake guard and late-completion fence", () => {
     }
   }, 10_000);
 
+  it("fences a handshake handle that fulfills after the handshake cap but before its timer callback", async () => {
+    const root = await makeTempRoot();
+    let resolveEnsure!: (handle: unknown) => void;
+    let monotonicMs = 0;
+    const ensureSession = trackEnsureSessionCall(() => new Promise((resolve) => { resolveEnsure = resolve; }));
+    const handle = {
+      backendSessionId: "late-handshake-cap-session",
+      agentSessionId: "late-handshake-cap-agent-session",
+      runtimeSessionName: "late-handshake-cap-runtime-session",
+    };
+    const close = vi.fn(async () => {});
+    const startTurn = vi.fn(() => completedTurn());
+    const execute = createAcpxEngineExecutor({
+      monotonicNow: () => monotonicMs,
+      createRuntime: () => ({ ensureSession: ensureSession.call, startTurn, close }) as never,
+    });
+
+    try {
+      vi.useFakeTimers();
+      const resultPromise = execute({
+        runId: "run-late-handshake-after-cap",
+        agent: { id: "agent-1", companyId: "company-1" },
+        runtime: {},
+        config: { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir: path.join(root, "state"), timeoutSec: 300 },
+        context: {},
+        onLog: async () => {},
+        onMeta: async () => {},
+      } as never);
+      await ensureSession.started;
+
+      // Keep the shared run deadline live while the handshake's own shorter
+      // guard expires. The fake timer callback stays queued so fulfillment
+      // must reject the handle from the absolute monotonic cutoff itself.
+      monotonicMs = ACPX_HANDSHAKE_TIMEOUT_MS + 1;
+      resolveEnsure(handle);
+
+      const result = await resultPromise;
+
+      expect(result.exitCode).not.toBe(0);
+      expect(result.errorCode).toBe("acpx_handshake_timeout");
+      expect(startTurn).not.toHaveBeenCalled();
+      expect(close).toHaveBeenCalledTimes(1);
+      expect(close).toHaveBeenCalledWith(expect.objectContaining({ handle }));
+    } finally {
+      vi.useRealTimers();
+    }
+  }, 10_000);
+
   it("never promotes a late ensureSession resolution into the live handle after a guard rejection", async () => {
     const root = await makeTempRoot();
     let resolveEnsure!: (handle: unknown) => void;
