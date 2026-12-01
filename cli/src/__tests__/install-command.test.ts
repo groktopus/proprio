@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { inspect } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   type CommandRunner,
@@ -134,6 +135,39 @@ describe("managed install commands", () => {
     process.env.GH_TOKEN = "credential-present";
     await expect(resolveGitHubRef("groktopus/proprio", "d".repeat(40), runCommand)).rejects.toThrow("returned error: 403");
     expect(runCommand).toHaveBeenCalledTimes(2);
+  });
+
+  it("redacts the bearer token from the GitHub curl config when the request fails", async () => {
+    const token = "diagnostic-github-token-secret";
+    vi.stubEnv("GH_TOKEN", token);
+    let configFile = "";
+    const runCommand = vi.fn<CommandRunner>(async (file, args, options, diagnosticOptions) => {
+      expect(file).toBe("curl");
+      const configIndex = args.indexOf("--config");
+      expect(configIndex).toBeGreaterThanOrEqual(0);
+      configFile = args[configIndex + 1] ?? "";
+      const config = fs.readFileSync(configFile, "utf8");
+      expect(config).toContain(`Authorization: Bearer ${token}`);
+      return runCommandWithDiagnostics(process.execPath, [
+        "-e",
+        "const fs = require('node:fs'); fs.writeSync(2, process.env.GH_TOKEN); fs.writeSync(2, fs.readFileSync(process.argv[1], 'utf8')); process.exit(23)",
+        configFile,
+      ], options, diagnosticOptions);
+    });
+
+    const error = await resolveGitHubRef("groktopus/proprio", "main", runCommand).then(
+      () => { throw new Error("expected GitHub request to fail"); },
+      (caught: unknown) => caught as Error & { stderr?: string },
+    );
+
+    expect(error.message).toContain("[REDACTED]");
+    expect(error.message).not.toContain(token);
+    expect(error.message).toContain("code=23");
+    expect(error.stderr).not.toContain(token);
+    expect(error.stderr).toContain("[REDACTED]");
+    expect(JSON.stringify(error)).not.toContain(token);
+    expect(inspect(error)).not.toContain(token);
+    expect(fs.existsSync(configFile)).toBe(false);
   });
 
   it("supports fork overrides and classifies SHA refs as pinned", () => {
@@ -415,10 +449,389 @@ describe("managed install commands", () => {
     ]);
   });
 
-  it("includes child-process stderr in command failures", async () => {
-    await expect(runCommandWithDiagnostics(process.execPath, ["-e", "process.stderr.write('unsupported workspace dependency\\n'); process.exit(1)"]))
-      .rejects.toThrow("unsupported workspace dependency");
+  it("reports bounded, redacted child-process diagnostics with safe child status", async () => {
+    const error = await runCommandWithDiagnostics(process.execPath, [
+      "-e",
+      "const fs = require('node:fs'); fs.writeSync(1, 'large-output-prefix'); fs.writeSync(1, 'x'.repeat(6000)); fs.writeSync(1, 'stdout-tail-marker'); fs.writeSync(2, 'API_TOKEN=diagnostic-secret\\nstderr-tail-marker'); process.exit(23)",
+    ]).then(() => { throw new Error("expected command to fail"); }, (caught: unknown) => caught as Error & { code?: number; cause?: unknown });
+
+    expect(error.message).toContain(`Command failed: ${path.basename(process.execPath)} -e`);
+    expect(error.message).toContain("code=23");
+    expect(error.message).toContain("stdout-tail-marker");
+    expect(error.message).toContain("stderr-tail-marker");
+    expect(error.message).not.toContain("large-output-prefix");
+    expect(error.message).not.toContain("diagnostic-secret");
+    expect(error.message.length).toBeLessThan(9_000);
+    expect(error.code).toBe(23);
+    expect(error.cause).toBeUndefined();
+    expect(JSON.stringify(error)).not.toContain("diagnostic-secret");
+    expect(inspect(error)).not.toContain("diagnostic-secret");
+
+    const signaled = await runCommandWithDiagnostics(process.execPath, ["-e", "process.kill(process.pid, 'SIGTERM')"]).then(
+      () => { throw new Error("expected signaled command to fail"); },
+      (caught: unknown) => caught as Error & { signal?: string; cause?: unknown },
+    );
+    expect(signaled.message).toContain(`Command failed: ${path.basename(process.execPath)} -e`);
+    expect(signaled.message).toContain("signal=SIGTERM");
+    expect(signaled.message).toContain("code=unavailable");
+    expect(signaled.signal).toBe("SIGTERM");
+    expect(signaled.cause).toBeUndefined();
   });
+
+  it("bounds credential assignment parsing for large delimiter-free output", async () => {
+    const error = await runCommandWithDiagnostics(process.execPath, [
+      "-e",
+      "const fs = require('node:fs'); fs.writeSync(1, 'x'.repeat(2_000_000)); process.exit(19)",
+    ]).then(
+      () => { throw new Error("expected large-output command to fail"); },
+      (caught: unknown) => caught as Error,
+    );
+
+    expect(error.message).toContain("[truncated to last 4000 characters]");
+    expect(error.message.length).toBeLessThan(9_000);
+  });
+
+  it("redacts known secrets before taking a bounded output tail", async () => {
+    const secret = "cross-cutoff-secret-token";
+    const leakedSuffix = secret.slice(10);
+    const suffixLength = 4_000 + 10 - secret.length;
+    const error = await runCommandWithDiagnostics(process.execPath, [
+      "-e",
+      `const fs = require('node:fs'); fs.writeSync(2, 'x'.repeat(100) + ${JSON.stringify(secret)} + 'y'.repeat(${suffixLength})); process.exit(21)`,
+    ], undefined, { knownSecrets: [secret] }).then(
+      () => { throw new Error("expected command to fail"); },
+      (caught: unknown) => caught as Error & { stderr?: string },
+    );
+
+    expect(error.message).not.toContain(secret);
+    expect(error.message).not.toContain(leakedSuffix);
+    expect(error.stderr).not.toContain(secret);
+    expect(error.stderr).not.toContain(leakedSuffix);
+  });
+
+  it("redacts complete Cookie and Set-Cookie header values", async () => {
+    const cookieValues = ["session=alpha", "theme=dark", "csrf=omega", "sid=delta"];
+    const error = await runCommandWithDiagnostics(process.execPath, [
+      "-e",
+      `const fs = require('node:fs'); fs.writeSync(2, 'Cookie: ${cookieValues[0]}; ${cookieValues[1]}\\nSet-Cookie: ${cookieValues[2]}; ${cookieValues[3]}\\n'); process.exit(22)`,
+    ]).then(
+      () => { throw new Error("expected command to fail"); },
+      (caught: unknown) => caught as Error & { stderr?: string },
+    );
+
+    for (const cookie of cookieValues) {
+      expect(error.message).not.toContain(cookie);
+      expect(error.stderr).not.toContain(cookie);
+    }
+    expect(error.stderr).toContain("Cookie: [REDACTED]");
+    expect(error.stderr).toContain("Set-Cookie: [REDACTED]");
+  });
+
+  it.each([
+    ["Authorization: Basic diagnostic-header-basic-secret", "diagnostic-header-basic-secret"],
+    ["Cookie: session=diagnostic-header-cookie-secret; theme=dark", "diagnostic-header-cookie-secret"],
+  ])("redacts credential values printed without their header name", async (header, secret) => {
+    vi.stubEnv("HEADER_OUTPUT_SECRET", secret);
+    const error = await runCommandWithDiagnostics(process.execPath, [
+      "-e",
+      "const fs = require('node:fs'); fs.writeSync(2, process.env.HEADER_OUTPUT_SECRET); process.exit(26)",
+      "--",
+      "--header",
+      header,
+    ]).then(
+      () => { throw new Error("expected header-bearing command to fail"); },
+      (caught: unknown) => caught as Error & { stderr?: string },
+    );
+
+    expect(error.message).not.toContain(secret);
+    expect(error.stderr).not.toContain(secret);
+    expect(error.stderr).toContain("[REDACTED]");
+  });
+
+  it.each([
+    ["Digest", "username=alice, realm=example, nonce=n, uri=/, response=diagnostic-digest-response-secret", "diagnostic-digest-response-secret"],
+    ["Custom", "diagnostic-custom-scheme-token", "diagnostic-custom-scheme-token"],
+  ])("omits stderr for Authorization %s components that may be echoed independently", async (scheme, value, secret) => {
+    vi.stubEnv("HEADER_OUTPUT_SECRET", secret);
+    const error = await runCommandWithDiagnostics(process.execPath, [
+      "-e",
+      "const fs = require('node:fs'); fs.writeSync(2, process.env.HEADER_OUTPUT_SECRET); process.exit(26)",
+      "--",
+      "--header",
+      `Authorization: ${scheme} ${value}`,
+    ]).then(
+      () => { throw new Error("expected header-bearing command to fail"); },
+      (caught: unknown) => caught as Error & { stderr?: string },
+    );
+
+    expect(error.message).not.toContain(secret);
+    expect(error.stderr).not.toContain(secret);
+    expect(error.stderr).toBe("[omitted for opaque credential source]");
+  });
+
+  it.each([
+    { label: "separate --proxy-user", args: ["--proxy-user", "diagnostic-proxy-user:diagnostic-proxy-password"], secret: "diagnostic-proxy-password" },
+    { label: "assigned --proxy-user", args: ["--proxy-user=diagnostic-proxy-user:diagnostic-proxy-password"], secret: "diagnostic-proxy-password" },
+    { label: "separate --oauth2-bearer", args: ["--oauth2-bearer", "diagnostic-oauth2-bearer-secret"], secret: "diagnostic-oauth2-bearer-secret" },
+    { label: "assigned --oauth2-bearer", args: ["--oauth2-bearer=diagnostic-oauth2-bearer-secret"], secret: "diagnostic-oauth2-bearer-secret" },
+    { label: "separate --pass", args: ["--pass", "diagnostic-pass-secret"], secret: "diagnostic-pass-secret" },
+    { label: "assigned --pass", args: ["--pass=diagnostic-pass-secret"], secret: "diagnostic-pass-secret" },
+    { label: "separate --proxy-pass", args: ["--proxy-pass", "diagnostic-proxy-pass-secret"], secret: "diagnostic-proxy-pass-secret" },
+    { label: "assigned --proxy-pass", args: ["--proxy-pass=diagnostic-proxy-pass-secret"], secret: "diagnostic-proxy-pass-secret" },
+  ])("redacts bare credentials from curl $label diagnostics", async ({ args: credentialArgs, secret }) => {
+    vi.stubEnv("FLAG_OUTPUT_SECRET", secret);
+    const error = await runCommandWithDiagnostics(process.execPath, [
+      "-e",
+      "const fs = require('node:fs'); fs.writeSync(2, process.env.FLAG_OUTPUT_SECRET); process.exit(26)",
+      "--",
+      ...credentialArgs,
+    ]).then(
+      () => { throw new Error("expected credential-bearing command to fail"); },
+      (caught: unknown) => caught as Error & { stderr?: string },
+    );
+
+    expect(error.message).not.toContain(secret);
+    expect(error.stderr).not.toContain(secret);
+    expect(error.stderr).toContain("[REDACTED]");
+  });
+
+  it.each([
+    { label: "--netrc", args: ["--netrc"] },
+    { label: "-n", args: ["-n"] },
+    { label: "--netrc-optional", args: ["--netrc-optional"] },
+    { label: "separate --netrc-file", args: ["--netrc-file", "/tmp/proprio-netrc"] },
+    { label: "assigned --netrc-file", args: ["--netrc-file=/tmp/proprio-netrc"] },
+  ])("omits stderr for curl $label credential sources", async ({ args: credentialArgs }) => {
+    const secret = "diagnostic-netrc-secret";
+    const error = await runCommandWithDiagnostics(process.execPath, [
+      "-e",
+      `const fs = require('node:fs'); fs.writeSync(2, ${JSON.stringify(secret)}); process.exit(30)`,
+      "--",
+      ...credentialArgs,
+      "https://example.invalid",
+    ]).then(
+      () => { throw new Error("expected netrc-bearing command to fail"); },
+      (caught: unknown) => caught as Error & { stderr?: string },
+    );
+
+    expect(error.message).not.toContain(secret);
+    expect(error.stderr).toBe("[omitted for opaque credential source]");
+  });
+
+  it("does not treat curl -N as the netrc option", async () => {
+    const diagnostic = "diagnostic-no-buffer-output";
+    const error = await runCommandWithDiagnostics(process.execPath, [
+      "-e",
+      `const fs = require('node:fs'); fs.writeSync(2, ${JSON.stringify(diagnostic)}); process.exit(32)`,
+      "--",
+      "-N",
+    ]).then(
+      () => { throw new Error("expected -N command to fail"); },
+      (caught: unknown) => caught as Error & { stderr?: string },
+    );
+
+    expect(error.stderr).toBe(diagnostic);
+  });
+
+  it.each([
+    { label: "empty password", url: "https://diagnostic-uri-user:@host", secrets: ["diagnostic-uri-user"] },
+    { label: "absent password", url: "https://diagnostic-uri-user@host", secrets: ["diagnostic-uri-user"] },
+    { label: "SOCKS user and password", url: "socks5h://diagnostic-socks-user:diagnostic-socks-pass@host", secrets: ["diagnostic-socks-user", "diagnostic-socks-pass"] },
+    { label: "percent-encoded SOCKS userinfo", url: "socks5h://diagnostic%2Buser:diagnostic%40pass@host", secrets: ["diagnostic+user", "diagnostic@pass"] },
+  ])("redacts URI credentials from bare stderr and command context ($label)", async ({ url, secrets }) => {
+    const echoed = secrets.join(" ");
+    const error = await runCommandWithDiagnostics(process.execPath, [
+      "-e",
+      `const fs = require('node:fs'); fs.writeSync(2, ${JSON.stringify(echoed)}); process.exit(31)`,
+      "--",
+      url,
+    ]).then(
+      () => { throw new Error("expected URI credential command to fail"); },
+      (caught: unknown) => caught as Error & { stderr?: string },
+    );
+
+    for (const secret of secrets) {
+      expect(error.message).not.toContain(secret);
+      expect(error.stderr).not.toContain(secret);
+    }
+    expect(error.message).toContain(url.replace(/:\/\/[^/@\s]*@/, "://[REDACTED]@"));
+  });
+
+  it.each([
+    ["--header=Authorization: Basic diagnostic-inline-header-secret", "diagnostic-inline-header-secret"],
+    ["--proxy-header=Cookie: session=diagnostic-inline-cookie-secret", "diagnostic-inline-cookie-secret"],
+  ])("redacts bare credentials from inline header argument %s", async (headerArg, secret) => {
+    vi.stubEnv("HEADER_OUTPUT_SECRET", secret);
+    const error = await runCommandWithDiagnostics(process.execPath, [
+      "-e",
+      "const fs = require('node:fs'); fs.writeSync(2, process.env.HEADER_OUTPUT_SECRET); process.exit(27)",
+      "--",
+      headerArg,
+    ]).then(
+      () => { throw new Error("expected inline header command to fail"); },
+      (caught: unknown) => caught as Error & { stderr?: string },
+    );
+
+    expect(error.message).not.toContain(secret);
+    expect(error.stderr).not.toContain(secret);
+    expect(error.stderr).toContain("[REDACTED]");
+  });
+
+  it("redacts a bare cookie printed to stderr when curl uses attached -H syntax", async () => {
+    const secret = "diagnostic-attached-cookie-secret";
+    vi.stubEnv("HEADER_OUTPUT_SECRET", secret);
+    const error = await runCommandWithDiagnostics(process.execPath, [
+      "-e",
+      "const fs = require('node:fs'); fs.writeSync(2, process.env.HEADER_OUTPUT_SECRET); process.exit(28)",
+      "--",
+      `-HCookie: session=${secret}`,
+    ]).then(
+      () => { throw new Error("expected attached-header command to fail"); },
+      (caught: unknown) => caught as Error & { stderr?: string },
+    );
+
+    expect(error.message).not.toContain(secret);
+    expect(error.stderr).not.toContain(secret);
+    expect(error.stderr).toContain("[REDACTED]");
+  });
+
+  it.each([
+    { label: "separated --header", args: ["--header", "@/tmp/proprio-header-file"] },
+    { label: "separated -H", args: ["-H", "@/tmp/proprio-header-file"] },
+    { label: "inline --header", args: ["--header=@/tmp/proprio-header-file"] },
+    { label: "inline --proxy-header", args: ["--proxy-header=@/tmp/proprio-header-file"] },
+    { label: "attached -H", args: ["-H@/tmp/proprio-header-file"] },
+  ])("omits stderr for curl $label file-backed headers", async ({ args: headerArgs }) => {
+    const secret = "diagnostic-header-file-secret";
+    vi.stubEnv("HEADER_OUTPUT_SECRET", secret);
+    const error = await runCommandWithDiagnostics(process.execPath, [
+      "-e",
+      "const fs = require('node:fs'); fs.writeSync(2, process.env.HEADER_OUTPUT_SECRET); process.exit(29)",
+      "--",
+      ...headerArgs,
+    ]).then(
+      () => { throw new Error("expected file-backed header command to fail"); },
+      (caught: unknown) => caught as Error & { stderr?: string },
+    );
+
+    expect(error.message).not.toContain(secret);
+    expect(error.stderr).not.toContain(secret);
+    expect(error.stderr).toBe("[omitted for opaque credential source]");
+  });
+
+  it("caps redaction expansion in the final diagnostic and attached streams", async () => {
+    const error = await runCommandWithDiagnostics(
+      process.execPath,
+      ["-e", "const fs = require('node:fs'); fs.writeSync(2, 'x'.repeat(6000)); process.exit(24)", "--token", "x"],
+      undefined,
+      { knownSecrets: ["x"] },
+    ).then(
+      () => { throw new Error("expected command to fail"); },
+      (caught: unknown) => caught as Error & { stdout?: string; stderr?: string },
+    );
+
+    expect(error.message.length).toBeLessThanOrEqual(10_000);
+    expect(error.stderr?.length).toBeLessThanOrEqual(4_080);
+  });
+
+  it("redacts secret flag values before and after their flag and omits credential-bearing stdout", async () => {
+    const flagSecret = "opaque-option-secret";
+    const bareSecret = "opaque-bare-secret-value";
+    vi.stubEnv("BARE_OUTPUT_SECRET", bareSecret);
+    vi.stubEnv("FLAG_OUTPUT_SECRET", flagSecret);
+    const error = await runCommandWithDiagnostics(process.execPath, [
+      "-e",
+      "const fs = require('node:fs'); fs.writeSync(1, process.env.BARE_OUTPUT_SECRET); fs.writeSync(2, process.env.FLAG_OUTPUT_SECRET); process.exit(17)",
+      "--",
+      flagSecret,
+      "--token",
+      flagSecret,
+      `-u=${flagSecret}`,
+    ]).then(
+      () => { throw new Error("expected credential-bearing command to fail"); },
+      (caught: unknown) => caught as Error & { code?: number; stderr?: string },
+    );
+
+    expect(error.message).toContain("--token [REDACTED]");
+    expect(error.message).toContain("-u=[REDACTED]");
+    expect(error.message).toContain("-- [REDACTED] --token [REDACTED]");
+    expect(error.message).toContain("stdout tail:\n[omitted for credential-bearing command]");
+    expect(error.message).not.toContain(flagSecret);
+    expect(error.message).not.toContain(bareSecret);
+    expect(error.code).toBe(17);
+    expect(error.stderr).toContain("[REDACTED]");
+    expect(JSON.stringify(error)).not.toContain(bareSecret);
+    expect(JSON.stringify(error)).not.toContain(flagSecret);
+    expect(inspect(error)).not.toContain(bareSecret);
+    expect(inspect(error)).not.toContain(flagSecret);
+  });
+
+  it("omits command arguments if collecting known secrets exceeds the safety limit", async () => {
+    const repeatedSecret = "repeated-secret-before-overflow";
+    const tokenFlags = Array.from({ length: 64 }, (_, index) => ["--token", `opaque-overflow-secret-${index}`]).flat();
+    const error = await runCommandWithDiagnostics(process.execPath, [
+      "-e",
+      "process.exit(20)",
+      "--",
+      repeatedSecret,
+      ...tokenFlags,
+      "--token",
+      repeatedSecret,
+    ]).then(
+      () => { throw new Error("expected secret overflow command to fail"); },
+      (caught: unknown) => caught as Error,
+    );
+
+    expect(error.message).toContain("[argument context omitted: sensitive argument limit exceeded]");
+    expect(error.message).not.toContain(repeatedSecret);
+    expect(JSON.stringify(error)).not.toContain(repeatedSecret);
+    expect(inspect(error)).not.toContain(repeatedSecret);
+  });
+
+  it("omits both output streams when a credential config is opaque to the runner", async () => {
+    const bareSecret = "opaque-config-secret-value";
+    vi.stubEnv("OPAQUE_CONFIG_SECRET", bareSecret);
+    const error = await runCommandWithDiagnostics(process.execPath, [
+      "-e",
+      "const fs = require('node:fs'); fs.writeSync(1, process.env.OPAQUE_CONFIG_SECRET); fs.writeSync(2, process.env.OPAQUE_CONFIG_SECRET); process.exit(18)",
+      "--",
+      "--config",
+      "/tmp/opaque-credential-config",
+    ]).then(
+      () => { throw new Error("expected opaque credential command to fail"); },
+      (caught: unknown) => caught as Error & { stdout?: string; stderr?: string },
+    );
+
+    expect(error.message).toContain("stdout tail:\n[omitted for credential-bearing command]");
+    expect(error.message).toContain("stderr tail:\n[omitted for opaque credential source]");
+    expect(error.message).not.toContain(bareSecret);
+    expect(error.stdout).toBe("[omitted for credential-bearing command]");
+    expect(error.stderr).toBe("[omitted for opaque credential source]");
+    expect(inspect(error)).not.toContain(bareSecret);
+  });
+
+  it.each(["--config=/tmp/opaque-credential-config", "-K", "-K/tmp/opaque-credential-config"])(
+    "omits output streams for opaque curl config argument %s",
+    async (configArg) => {
+      const bareSecret = "opaque-curl-config-secret";
+      vi.stubEnv("OPAQUE_CURL_CONFIG_SECRET", bareSecret);
+      const args = [
+        "-e",
+        "const fs = require('node:fs'); fs.writeSync(1, process.env.OPAQUE_CURL_CONFIG_SECRET); fs.writeSync(2, process.env.OPAQUE_CURL_CONFIG_SECRET); process.exit(25)",
+        "--",
+        configArg,
+      ];
+      if (configArg === "-K") args.push("/tmp/opaque-credential-config");
+      const error = await runCommandWithDiagnostics(process.execPath, args).then(
+        () => { throw new Error("expected opaque curl config command to fail"); },
+        (caught: unknown) => caught as Error & { stdout?: string; stderr?: string },
+      );
+
+      expect(error.stdout).toBe("[omitted for credential-bearing command]");
+      expect(error.stderr).toBe("[omitted for opaque credential source]");
+      expect(error.message).not.toContain(bareSecret);
+    },
+  );
 
   it("installs through the shim, reports provenance, and uninstalls without deleting user data", async () => {
     stageFakeCorepack();
