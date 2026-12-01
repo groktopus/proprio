@@ -4251,13 +4251,26 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
       monotonicNow,
     );
     const deadlineController = new AbortController();
+    let deadlineTriggered = false;
     const parentSignal = ctx.signal;
     const abortForParent = () => deadlineController.abort(parentSignal?.reason);
     if (parentSignal?.aborted) abortForParent();
     else parentSignal?.addEventListener("abort", abortForParent, { once: true });
-    const deadlineTimer = deadline.remainingMs() === undefined
-      ? undefined
-      : setTimeout(() => deadlineController.abort(new Error("ACP execution deadline exceeded")), deadline.remainingMs());
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+    const armDeadlineTimer = (): void => {
+      const remainingMs = deadline.remainingMs();
+      if (remainingMs === undefined) return;
+      deadlineTimer = setTimeout(() => {
+        const remainingAfterWake = deadline.remainingMs();
+        if (remainingAfterWake !== undefined && remainingAfterWake > 0) {
+          armDeadlineTimer();
+          return;
+        }
+        deadlineTriggered = true;
+        deadlineController.abort(new Error("ACP execution deadline exceeded"));
+      }, Math.max(1, Math.ceil(remainingMs)));
+    };
+    armDeadlineTimer();
     // Every phase observes the same signal. Startup can stop its sandbox before
     // abandoning RPCs; the turn can cancel its provider; settlement still owns
     // resources until close, bridge stop, and restore have actually settled.
@@ -4525,12 +4538,13 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
       const timedPhase = async <T>(phase: AdapterExecutionPhase, run: () => Promise<T> | T): Promise<T> => {
         const start = now();
         try {
-          await withAdapterExecutionPhase(ctx, phase, run);
+          const result = await withAdapterExecutionPhase(ctx, phase, run);
+          await withAdapterExecutionPhase(ctx, "phase_reporting", () => emitPhase(phase, start, "ok"));
+          return result;
         } catch (error) {
           await withAdapterExecutionPhase(ctx, "phase_reporting", () => emitPhase(phase, start, "failed"));
           throw error;
         }
-        await withAdapterExecutionPhase(ctx, "phase_reporting", () => emitPhase(phase, start, "ok"));
       };
       // The turn the run started. It is hoisted to the run scope so the settlement
       // `endSession` step can cancel a running turn before it closes the runtime
@@ -5849,7 +5863,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         return await runTurnSequence<AcpRuntimeTurnResult>({
           signal: ctx.signal,
           timeoutMs: deadline.remainingMs,
-          deadlineExpired: deadline.expired,
+          deadlineTriggered: () => deadlineTriggered,
           timeoutMessage: formatAdapterExecutionTimeoutErrorMessage(prepared.timeoutResolution),
           promptBuild: stepPromptBuild,
           preTurnUsage: stepPreTurnUsage,
@@ -6174,7 +6188,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         // above still waits for ownership callbacks before releasing the lease.
         return {
           ...result,
-          exitCode: result.exitCode ?? 1,
+          exitCode: result.exitCode === 0 ? 1 : result.exitCode ?? 1,
           signal: result.signal ?? "SIGTERM",
           timedOut: true,
           errorCode: result.errorCode ?? "adapter_execution_timeout",

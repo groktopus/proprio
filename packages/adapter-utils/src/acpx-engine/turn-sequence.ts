@@ -48,8 +48,8 @@ export interface TurnSteps<TTerminal> {
   readonly signal?: AbortSignal;
   /** The wall-clock timeout, in milliseconds, or undefined for no timeout. */
   readonly timeoutMs: number | (() => number | undefined) | undefined;
-  /** True when the shared run budget, rather than an operator stop, expired. */
-  readonly deadlineExpired?: () => boolean;
+  /** True only when the shared deadline timer caused the signal abort. */
+  readonly deadlineTriggered?: () => boolean;
   /** The message the timeout cancel carries. */
   readonly timeoutMessage: string;
   /** The local bound after cancellation is requested but the provider stays silent. */
@@ -90,11 +90,11 @@ export async function runTurn<TTerminal>(steps: TurnSteps<TTerminal>): Promise<T
     cancelDeadlineTimer = setTimeout(() => resolveCancelDeadline?.(), steps.cancelDeadlineMs);
   };
   const cancel = () => {
-    const deadlineExpired = steps.deadlineExpired?.() === true;
-    if (deadlineExpired) timedOut = true;
+    const deadlineTriggered = steps.deadlineTriggered?.() === true;
+    if (deadlineTriggered) timedOut = true;
     controller.abort(steps.signal?.reason);
     if (started && !cancellation) {
-      cancellation = started.cancel(deadlineExpired ? steps.timeoutMessage : "Proprio operator stop");
+      cancellation = started.cancel(deadlineTriggered ? steps.timeoutMessage : "Proprio operator stop");
       // The result is observed below; do not create an unhandled rejection
       // while the runtime drains its event stream.
       void cancellation.catch(() => {});
@@ -112,9 +112,24 @@ export async function runTurn<TTerminal>(steps: TurnSteps<TTerminal>): Promise<T
     // The sequence owns the wall-clock timer. On a timeout it marks the run timed
     // out, aborts the shared signal, and cancels the started turn. The cancel
     // no-ops before `turnStart` returns, because `started` is still null.
-    const timeoutMs = typeof steps.timeoutMs === "function" ? steps.timeoutMs() : steps.timeoutMs;
-    if (timeoutMs !== undefined) {
+    const readTimeoutMs = () => typeof steps.timeoutMs === "function" ? steps.timeoutMs() : steps.timeoutMs;
+    const armTimeout = (): void => {
+      const timeoutMs = readTimeoutMs();
+      if (timeoutMs === undefined) return;
       timeout = setTimeout(() => {
+        // Node can truncate fractional timer delays. Recheck the monotonic
+        // remaining budget so an early wake cannot turn an operator stop into
+        // a timeout or cancel the provider before the shared expiry.
+        const remainingMs = typeof steps.timeoutMs === "function" ? steps.timeoutMs() : undefined;
+        if (remainingMs !== undefined && remainingMs > 0) {
+          armTimeout();
+          return;
+        }
+        if (steps.signal?.aborted && steps.deadlineTriggered?.() !== true) {
+          // An operator abort won the race with the deadline timer. Preserve
+          // that source even if the monotonic clock crossed the expiry first.
+          return;
+        }
         timedOut = true;
         controller.abort();
         if (started && !cancellation) {
@@ -122,9 +137,11 @@ export async function runTurn<TTerminal>(steps: TurnSteps<TTerminal>): Promise<T
           void cancellation.catch(() => {});
         }
         armCancelDeadline();
-      }, timeoutMs);
-    }
-    started = steps.turnStart(controller.signal, timeoutMs);
+      }, Math.max(1, Math.ceil(timeoutMs)));
+    };
+    armTimeout();
+    const startTimeoutMs = readTimeoutMs();
+    started = steps.turnStart(controller.signal, startTimeoutMs);
     if (steps.signal?.aborted) cancel();
     turnStarted = true;
     const terminal = await steps.eventRelay(started, cancelDeadline);

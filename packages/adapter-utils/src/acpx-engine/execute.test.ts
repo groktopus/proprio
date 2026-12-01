@@ -7993,6 +7993,39 @@ describe("ACPX engine run lifecycle corrections (F3: one teardown error policy)"
     expect(stagingLocks.size).toBe(0);
   });
 
+  it("marks a clean turn timed out and finalizes staged reuse when close crosses the shared deadline", async () => {
+    const { stateDir, localCwd, executionTarget } = await setupRemoteSandbox();
+    stubBridges();
+    let monotonicMs = 0;
+    const dispositionReports: Array<{ records: readonly { id: string; disposition: string }[] }> = [];
+    const stagingLocks = new Map<string, Promise<unknown>>();
+    const execute = createAcpxEngineExecutor({
+      monotonicNow: () => monotonicMs,
+      stagingLocks,
+      stagedRuntimes: new Map(),
+      warmHandles: new Map(),
+      onSettlementDisposition: (report) => dispositionReports.push(report),
+      prepareRemoteManagedHome: async (input) => ({
+        stagedRuntime: await input.stage([]),
+        teardown: async () => ({ ok: true }),
+      }),
+      createRuntime: () => ({
+        ensureSession: async () => okHandle,
+        startTurn: () => completedTurn(),
+        close: async () => { monotonicMs = 11_000; },
+      }) as never,
+    });
+    const args = remoteArgs(stateDir, localCwd, executionTarget);
+    args.config = { ...(args.config as Record<string, unknown>), timeoutSec: 10 };
+
+    const result = await execute({ runId: "deadline-during-close", ...args } as never);
+
+    expect(result.timedOut).toBe(true);
+    expect(result.exitCode).not.toBe(0);
+    expect(dispositionReports.at(-1)?.records).toContainEqual({ id: "staged_runtime", disposition: "finalized" });
+    expect(dispositionReports.at(-1)?.records).not.toContainEqual({ id: "staged_runtime", disposition: "transferred" });
+  });
+
 
   it("test_terminal_close_reason_and_discard_persistent_state_per_outcome", async () => {
     const cases: Array<{
