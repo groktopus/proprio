@@ -532,6 +532,20 @@ describePostgres("saved harness account preflight", () => {
     expect(verified!.harnessVerifiedAt).toBeNull();
   });
 
+  it("admits an unbound process command without waiting for an AI account", async () => {
+    [agent] = await db.update(agents).set({
+      adapterType: "process",
+      adapterConfig: { command: process.execPath, cwd: process.cwd() },
+      runtimeConfig: {},
+    }).where(eq(agents.id, agent.id)).returning();
+
+    await expect(verify()).resolves.toBe("complete");
+
+    const [verified] = await db.select().from(agents).where(eq(agents.id, agent.id));
+    expect(verified!.harnessVerifiedDigest).toMatch(/^v4-admission-only:/);
+    expect(verified!.harnessVerifiedAt).toBeInstanceOf(Date);
+  });
+
   it("does not record a failed verification", async () => {
     probe.mockResolvedValueOnce({ ...passed, status: "fail", checks: [{ code: "opencode_hello_probe_timed_out", level: "error", message: "timed out" }] });
     await expect(verify()).rejects.toMatchObject({ code: "harness_probe_timed_out" });
@@ -541,3 +555,4 @@ describePostgres("saved harness account preflight", () => {
     expect(allocate).toHaveBeenCalledTimes(2);
   });
 });
+
