@@ -95,7 +95,7 @@ export async function runCommandWithDiagnostics(
       knownSecrets.add(secret);
     };
     const sensitiveFlag = /^--?(?:api[-_]?key|access[-_]?token|refresh[-_]?token|auth(?:orization)?|password|passwd|secret|credential|cookie|private[-_]?key|client[-_]?secret|token|user|u)$/i;
-    const assignedSecretFlag = /^(--?(?:api[-_]?key|access[-_]?token|refresh[-_]?token|auth(?:orization)?|password|passwd|secret|credential|cookie|private[-_]?key|client[-_]?secret|token|user))=(.*)$/i;
+    const assignedSecretFlag = /^(--?(?:api[-_]?key|access[-_]?token|refresh[-_]?token|auth(?:orization)?|password|passwd|secret|credential|cookie|private[-_]?key|client[-_]?secret|token|user|u))=(.*)$/i;
     let collectNextArg = false;
     for (const arg of args) {
       if (collectNextArg) {
@@ -208,9 +208,11 @@ export async function runCommandWithDiagnostics(
       if (/(?:authorization|proxy-authorization|cookie)\s*:\s*(?:bearer|basic)?\s*\S/i.test(arg)) credentialBearingCommand = true;
       displayArgs.push(arg.length > 120 ? `[argument (${arg.length} characters)]` : redact(arg));
     }
-    const command = [path.basename(file), ...displayArgs].join(" ")
-      .replace(/[\r\n\u0000-\u001f\u007f]/g, " ")
-      .slice(0, MAX_COMMAND_CONTEXT_LENGTH);
+    const command = secretOverflow
+      ? `${path.basename(file)} [argument context omitted: sensitive argument limit exceeded]`
+      : [path.basename(file), ...displayArgs].join(" ")
+        .replace(/[\r\n\u0000-\u001f\u007f]/g, " ")
+        .slice(0, MAX_COMMAND_CONTEXT_LENGTH);
     const display = (value: unknown): string => value === undefined || value === null || value === ""
       ? "unavailable"
       : redact(value).replace(/[\r\n\u0000-\u001f\u007f]/g, " ").slice(0, 120);

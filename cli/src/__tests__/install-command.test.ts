@@ -503,12 +503,14 @@ describe("managed install commands", () => {
       flagSecret,
       "--token",
       flagSecret,
+      `-u=${flagSecret}`,
     ]).then(
       () => { throw new Error("expected credential-bearing command to fail"); },
       (caught: unknown) => caught as Error & { code?: number; stderr?: string },
     );
 
     expect(error.message).toContain("--token [REDACTED]");
+    expect(error.message).toContain("-u=[REDACTED]");
     expect(error.message).toContain("-- [REDACTED] --token [REDACTED]");
     expect(error.message).toContain("stdout tail:\n[omitted for credential-bearing command]");
     expect(error.message).not.toContain(flagSecret);
@@ -519,6 +521,28 @@ describe("managed install commands", () => {
     expect(JSON.stringify(error)).not.toContain(flagSecret);
     expect(inspect(error)).not.toContain(bareSecret);
     expect(inspect(error)).not.toContain(flagSecret);
+  });
+
+  it("omits command arguments if collecting known secrets exceeds the safety limit", async () => {
+    const repeatedSecret = "repeated-secret-before-overflow";
+    const tokenFlags = Array.from({ length: 64 }, (_, index) => ["--token", `opaque-overflow-secret-${index}`]).flat();
+    const error = await runCommandWithDiagnostics(process.execPath, [
+      "-e",
+      "process.exit(20)",
+      "--",
+      repeatedSecret,
+      ...tokenFlags,
+      "--token",
+      repeatedSecret,
+    ]).then(
+      () => { throw new Error("expected secret overflow command to fail"); },
+      (caught: unknown) => caught as Error,
+    );
+
+    expect(error.message).toContain("[argument context omitted: sensitive argument limit exceeded]");
+    expect(error.message).not.toContain(repeatedSecret);
+    expect(JSON.stringify(error)).not.toContain(repeatedSecret);
+    expect(inspect(error)).not.toContain(repeatedSecret);
   });
 
   it("omits both output streams when a credential config is opaque to the runner", async () => {
