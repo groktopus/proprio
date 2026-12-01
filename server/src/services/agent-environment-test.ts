@@ -608,23 +608,22 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
     const nativeClaudeHelloPassed = adapterType === "proprio_runner" && context.config.provider === "acpx"
       && context.config.acpxAgent === "claude"
       && result.status === "pass" && result.checks.some(check => check.code === "claude_hello_probe_passed" && check.level === "info");
-    // An api_key account does not take the CLI hello probe below: a key
-    // travels as an env var any engine understands, and the engine's own test
-    // above judged whether this runtime can execute with it — the ACP lane
-    // deliberately runs no hello probe when a key is configured. Demanding one
-    // anyway forced the CLI lane, whose probe needs a provider CLI on PATH,
-    // and a clean install has none: that walled off onboarding's API-key path
-    // on exactly the machines the release smoke exists to guard. The account
-    // is still verified live here — the same provider-endpoint check the save
-    // performed — so a key revoked since its save fails adoption rather than
-    // producing an agent that cannot authenticate at runtime. The hello-probe
-    // requirement stays for subscriptions: a stored login is a file layout
-    // only a provider CLI reads, so proving the runtime lane can consume it
-    // takes a real hello turn.
+    const directNativeClaudeApiKey = adapterType === "proprio_runner" && binding.provider === "anthropic"
+      && context.config.provider === "acpx" && context.config.acpxAgent === "claude"
+      && resolvedMethod === "api_key" && !context.config.managedAiRouting;
+    // A direct native Claude API key takes its hello probe through the selected
+    // native ACPX runtime below; never substitute the CLI lane. Other direct
+    // API-key accounts still use live provider-endpoint revalidation because
+    // their adapter test already establishes runtime readiness and some clean
+    // environments do not have the provider CLI installed. That catches keys
+    // revoked since save without blocking those setups on a second harness.
+    // Subscription bindings still need a hello probe because proving that the
+    // runtime can consume a stored login takes a real turn.
     const nativePiOpenRouter = adapterType === "proprio_runner" && context.config.provider === "acpx"
       && context.config.acpxAgent === "pi" && binding.provider === "openrouter"
       && asRecord(context.config.managedAiRouting)?.kind === "openrouter";
-    if (resolvedMethod === "api_key" && !nativeClaudeHelloPassed && (!context.config.managedAiRouting || nativePiOpenRouter)) {
+    if (resolvedMethod === "api_key" && (!nativeClaudeHelloPassed || directNativeClaudeApiKey)
+      && (!context.config.managedAiRouting || nativePiOpenRouter)) {
       const envKey = AI_CONNECTION_CAPABILITIES[binding.provider].methods.api_key?.envKey;
       const key = envKey ? parseObject(context.config.env)[envKey] : undefined;
       try {
@@ -635,6 +634,29 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
         result.status = "fail";
         const rejected = error instanceof HttpError && asRecord(error.details)?.code === "ai_connection_api_key_rejected";
         result.checks.push({ code: rejected ? "ai_connection_api_key_rejected" : "ai_connection_verification_failed", level: "error", message: error instanceof HttpError ? error.message : "Could not verify the account. Try again." });
+      }
+      if (result.status !== "fail" && directNativeClaudeApiKey) {
+        const selectedModel = typeof context.config.model === "string" ? context.config.model.trim() || null : null;
+        try {
+          const { testNativeAcpxClaudeAuthentication } = await import("./native-runtime/setup-readiness.js");
+          const probe = await testNativeAcpxClaudeAuthentication(context, selectedModel);
+          const nativeHelloPassed = probe.adapterType === "proprio_runner" && probe.status !== "fail"
+            && probe.checks.some(check => check.code === "claude_hello_probe_passed" && check.level === "info");
+          result.checks.push(...probe.checks);
+          if (!nativeHelloPassed) {
+            result.status = "fail";
+            if (!probe.checks.some(check => check.level === "error")) {
+              result.checks.push({ code: "ai_connection_validation_incomplete", level: "error",
+                message: "The selected native Claude account has not completed a hello test with the configured model. Retry before adopting it." });
+            }
+          } else if (probe.status === "warn") {
+            result.status = "warn";
+          }
+        } catch {
+          result.status = "fail";
+          result.checks.push({ code: "ai_connection_validation_incomplete", level: "error",
+            message: "The selected native Claude hello test could not be completed. Retry before adopting this account." });
+        }
       }
       return finishManagedConnectionTest(adapterType, context, result);
     }

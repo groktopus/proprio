@@ -42,6 +42,29 @@ describe("sandbox startup cancellation boundary", () => {
     expect(f.execute).toHaveBeenCalledOnce();
   });
 
+  it("does not abandon a hanging stage RPC when the shared deadline fires before stop acknowledgement", async () => {
+    vi.useFakeTimers();
+    try {
+      const receipt = deferred<void>();
+      const command = deferred<typeof result>();
+      const f = fixture(vi.fn(() => receipt.promise));
+      f.execute.mockReturnValue(command.promise);
+      let settled = false;
+      const outcome = f.runner.execute({ command: "deadline-bound stage" }).catch(error => error).finally(() => { settled = true; });
+      await vi.waitFor(() => expect(f.execute).toHaveBeenCalledOnce());
+      const deadline = setTimeout(() => f.controller.abort(new Error("run deadline")), 25);
+      await vi.advanceTimersByTimeAsync(25);
+      await vi.waitFor(() => expect(f.stop).toHaveBeenCalledOnce());
+      expect(settled).toBe(false);
+      receipt.resolve();
+      expect(await outcome).toEqual(new Error("run deadline"));
+      await expect(f.startup.finish()).rejects.toThrow("run deadline");
+      clearTimeout(deadline);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("does not abandon a hung command when the provider cannot confirm stop", async () => {
     const command = deferred<typeof result>();
     const f = fixture(vi.fn(async () => { throw new Error("stop unverified"); }));
