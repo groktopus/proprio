@@ -277,6 +277,25 @@ describeEmbeddedPostgres("onboarding chat", () => {
     expect(await ctx.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agent.id))).toHaveLength(0);
   });
 
+  it.each([
+    { name: "setup hold", patch: { lifecycleHolds: ["setup"] as string[] }, reason: "lifecycle_held" },
+    { name: "verification lifecycle", patch: { lifecycleState: "verifying" as const }, reason: "lifecycle_in_progress" },
+  ])("does not queue the onboarding greeting while $name is active", async ({ patch, reason }) => {
+    const { agent, app, path, wakeup, companyId } = await setup();
+    await request(app).post(path);
+    await ctx.db.update(agents).set(patch).where(eq(agents.id, agent.id));
+
+    const response = await request(app).post(`${path}/greeting`);
+
+    expect(response.status).toBe(409);
+    expect(response.body).toMatchObject({
+      code: "onboarding_agent_not_ready",
+      details: { code: "onboarding_agent_not_ready", reason },
+    });
+    expect(wakeup).not.toHaveBeenCalled();
+    expect(await ctx.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId))).toHaveLength(0);
+  });
+
   it("respects company access, keeps another person's chat private, and skips a welcome after a user reply", async () => {
     const { companyId, app, path, wakeup, actor } = await setup();
     const opened = await request(app).post(path);
