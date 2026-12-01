@@ -145,6 +145,7 @@ export async function runTurn<TTerminal>(steps: TurnSteps<TTerminal>): Promise<T
     };
     let startTimeoutMs = readTimeoutMs();
     if (startTimeoutMs !== undefined && startTimeoutMs <= 0) {
+      if (steps.signal?.aborted) steps.signal.throwIfAborted();
       timedOut = true;
       return await steps.turnFinalize({
         kind: "error",
@@ -158,6 +159,7 @@ export async function runTurn<TTerminal>(steps: TurnSteps<TTerminal>): Promise<T
     // but re-read the absolute budget immediately before starting provider work.
     startTimeoutMs = readTimeoutMs();
     if (startTimeoutMs !== undefined && startTimeoutMs <= 0) {
+      if (steps.signal?.aborted) steps.signal.throwIfAborted();
       timedOut = true;
       return await steps.turnFinalize({
         kind: "error",

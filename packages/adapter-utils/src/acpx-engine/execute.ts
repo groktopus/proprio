@@ -3223,6 +3223,16 @@ function guardEnsureSession(params: {
     sessionPromise.then(
       (handle) => {
         if (settled) return;
+        if (params.deadline.expired()) {
+          settled = true;
+          outcome = "guard";
+          clearTimeout(timer);
+          clearInterval(poll);
+          if (params.fence.isSealed) params.onLateHandleAfterSeal(handle);
+          else params.fence.storeLateHandle(handle);
+          reject(new AcpxHandshakeTimeoutError());
+          return;
+        }
         settled = true;
         outcome = "session";
         clearTimeout(timer);

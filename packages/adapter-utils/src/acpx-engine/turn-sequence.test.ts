@@ -227,6 +227,30 @@ describe("ACPX turn sequence", () => {
     expect(finalizeInputs).toMatchObject([{ kind: "error", phase: "prepare_turn", timedOut: true }]);
   });
 
+  it("keeps an operator stop during preparation distinct from a later deadline", async () => {
+    const operatorStop = new AbortController();
+    let remainingMs = 100;
+    const startTurn = vi.fn(() => noopStarted());
+    const finalizeInputs: TurnFinalizeInput<string>[] = [];
+    await runTurn(baseSteps([], {
+      signal: operatorStop.signal,
+      timeoutMs: () => remainingMs,
+      deadlineTriggered: () => false,
+      promptBuild: async () => {
+        operatorStop.abort(new Error("operator stop"));
+        remainingMs = 0;
+      },
+      turnStart: startTurn,
+      turnFinalize: async (input) => {
+        finalizeInputs.push(input);
+        return failedTurn(input.kind === "error" ? input.error : "unexpected terminal");
+      },
+    }));
+
+    expect(startTurn).not.toHaveBeenCalled();
+    expect(finalizeInputs).toMatchObject([{ kind: "error", phase: "prepare_turn", timedOut: false }]);
+  });
+
   it("bounds operator-stop cancellation after the relay deadline", async () => {
     const operatorStop = new AbortController();
     let cancelCalls = 0;

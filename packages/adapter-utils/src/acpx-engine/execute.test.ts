@@ -8088,6 +8088,42 @@ describe("ACPX engine run lifecycle corrections (F3: one teardown error policy)"
     expect(dispositionReports.at(-1)?.records).toContainEqual({ id: "staged_runtime", disposition: "transferred" });
   });
 
+  it("closes rather than caching a host ACP runtime when settlement crosses the deadline", async () => {
+    const root = await makeTempRoot();
+    let monotonicMs = 0;
+    const warmHandles = new Map();
+    const dispositionReports: Array<{ records: readonly { id: string; disposition: string }[] }> = [];
+    const close = vi.fn(async () => { monotonicMs = 11_000; });
+    const execute = createAcpxEngineExecutor({
+      monotonicNow: () => monotonicMs,
+      warmHandles,
+      onSettlementDisposition: (report) => dispositionReports.push(report),
+      createRuntime: () => ({ ensureSession: async () => okHandle, startTurn: () => completedTurn(), close }) as never,
+    });
+
+    const result = await execute({
+      runId: "deadline-during-host-settlement",
+      agent: { id: "agent-1", companyId: "company-1" },
+      runtime: {},
+      config: {
+        agent: "custom",
+        agentCommand: "node ./fake-acp.js",
+        stateDir: path.join(root, "state"),
+        timeoutSec: 10,
+        warmHandleIdleMs: 60_000,
+      },
+      context: {},
+      onLog: async () => {},
+      onMeta: async () => {},
+    } as never);
+
+    expect(result.timedOut).toBe(true);
+    expect(result.exitCode).not.toBe(0);
+    expect(close).toHaveBeenCalledOnce();
+    expect(warmHandles.size).toBe(0);
+    expect(dispositionReports.at(-1)?.records).toContainEqual({ id: "acp_runtime", disposition: "finalized" });
+  });
+
 
   it("test_terminal_close_reason_and_discard_persistent_state_per_outcome", async () => {
     const cases: Array<{
@@ -9179,6 +9215,48 @@ describe("ACPX startup handshake guard and late-completion fence", () => {
       const result = await resultPromise;
       expect(result.timedOut).toBe(true);
       expect(result.errorCode).toBe("acpx_handshake_timeout");
+    } finally {
+      vi.useRealTimers();
+    }
+  }, 10_000);
+
+  it("fences a handshake handle that fulfills after expiry before timer callbacks run", async () => {
+    const root = await makeTempRoot();
+    let resolveEnsure!: (handle: unknown) => void;
+    let monotonicMs = 0;
+    const ensureSession = trackEnsureSessionCall(() => new Promise((resolve) => { resolveEnsure = resolve; }));
+    const handle = {
+      backendSessionId: "late-backend-session",
+      agentSessionId: "late-agent-session",
+      runtimeSessionName: "late-runtime-session",
+    };
+    const close = vi.fn(async () => {});
+    const execute = createAcpxEngineExecutor({
+      monotonicNow: () => monotonicMs,
+      createRuntime: () => ({ ensureSession: ensureSession.call, close }) as never,
+    });
+
+    try {
+      vi.useFakeTimers();
+      const resultPromise = execute({
+        runId: "run-late-handshake-after-expiry",
+        agent: { id: "agent-1", companyId: "company-1" },
+        runtime: {},
+        config: { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir: path.join(root, "state"), timeoutSec: 0.01 },
+        context: {},
+        onLog: async () => {},
+        onMeta: async () => {},
+      } as never);
+      await ensureSession.started;
+      monotonicMs = 11;
+      resolveEnsure(handle);
+
+      const result = await resultPromise;
+
+      expect(result.timedOut).toBe(true);
+      expect(result.errorCode).toBe("acpx_handshake_timeout");
+      expect(close).toHaveBeenCalledTimes(1);
+      expect(close).toHaveBeenCalledWith(expect.objectContaining({ handle }));
     } finally {
       vi.useRealTimers();
     }
