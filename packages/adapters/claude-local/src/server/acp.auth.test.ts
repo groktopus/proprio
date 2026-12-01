@@ -462,7 +462,7 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
             ensureCalled = true;
             const sessionEnv = input.sessionOptions?.env ?? {};
             const childOutputPath = path.join(tempDir!, "executor-child-env.json");
-            await execFileAsync(process.execPath, ["-e", "require('node:fs').writeFileSync(process.env.PROBE_OUTPUT_FILE, JSON.stringify({ apiKey: process.env.ANTHROPIC_API_KEY, model: process.env.ANTHROPIC_MODEL, path: process.env.PATH, nodeOptions: process.env.NODE_OPTIONS, httpProxy: process.env.HTTP_PROXY, httpsProxy: process.env.HTTPS_PROXY, noProxy: process.env.NO_PROXY }))"], {
+            await execFileAsync(process.execPath, ["-e", "require('node:fs').writeFileSync(process.env.PROBE_OUTPUT_FILE, JSON.stringify({ apiKey: process.env.ANTHROPIC_API_KEY, model: process.env.ANTHROPIC_MODEL, path: process.env.PATH, mixedPath: process.env.Path, nodeOptions: process.env.NODE_OPTIONS, mixedNodeOptions: process.env.Node_Options, httpProxy: process.env.HTTP_PROXY, mixedHttpProxy: process.env.Http_Proxy, httpsProxy: process.env.HTTPS_PROXY, mixedHttpsProxy: process.env.Https_Proxy, noProxy: process.env.NO_PROXY, mixedNoProxy: process.env.No_Proxy }))"], {
               cwd: process.cwd(),
               env: { ...sessionEnv, PROBE_OUTPUT_FILE: childOutputPath },
             });
@@ -491,10 +491,15 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
         env: {
           ANTHROPIC_API_KEY: "selected-api-key",
           PATH: "/caller/hostile-bin",
+          Path: "/caller/mixed-hostile-bin",
           NODE_OPTIONS: "--require /caller/hostile-loader.js",
+          Node_Options: "--require /caller/mixed-hostile-loader.js",
           HTTP_PROXY: "http://caller-proxy:8080",
+          Http_Proxy: "http://mixed-caller-proxy:8080",
           HTTPS_PROXY: "http://caller-https-proxy:8443",
+          Https_Proxy: "http://mixed-caller-https-proxy:8443",
           NO_PROXY: "caller.internal",
+          No_Proxy: "mixed.caller.internal",
         },
       },
       target: null,
@@ -509,11 +514,18 @@ describe("Claude ACP hello probe on local and SSH targets", () => {
       httpProxy: "http://trusted-proxy:8443",
     });
     expect(childEnv?.path).not.toBe("/caller/hostile-bin");
+    expect(childEnv?.mixedPath).toBeUndefined();
     expect(childEnv?.nodeOptions).toBeUndefined();
+    expect(childEnv?.mixedNodeOptions).toBeUndefined();
+    expect(childEnv?.mixedHttpProxy).toBeUndefined();
     expect(childEnv?.httpsProxy).toBeUndefined();
+    expect(childEnv?.mixedHttpsProxy).toBeUndefined();
     expect(childEnv?.noProxy).toBeUndefined();
+    expect(childEnv?.mixedNoProxy).toBeUndefined();
     expect(JSON.stringify(childEnv)).not.toContain("caller-proxy");
+    expect(JSON.stringify(childEnv)).not.toContain("mixed-caller-proxy");
     expect(JSON.stringify(childEnv)).not.toContain("hostile-loader");
+    expect(JSON.stringify(childEnv)).not.toContain("mixed-hostile-loader");
   });
 
   it("probes a selected API key using the configured model on the ACP lane", async () => {

@@ -722,15 +722,13 @@ const CLAUDE_ACP_PROBE_BLOCKED_ENV_KEYS = new Set([
   "HTTPS_PROXY",
   "ALL_PROXY",
   "NO_PROXY",
-  "http_proxy",
-  "https_proxy",
-  "all_proxy",
-  "no_proxy",
 ]);
 
 function sanitizeClaudeAcpProbeEnv(env: Record<string, string>): Record<string, string> {
   return Object.fromEntries(
-    Object.entries(env).filter(([key]) => !CLAUDE_ACP_PROBE_BLOCKED_ENV_KEYS.has(key)),
+    // Environment names are case-insensitive at the Windows process boundary,
+    // so normalize before filtering on every platform.
+    Object.entries(env).filter(([key]) => !CLAUDE_ACP_PROBE_BLOCKED_ENV_KEYS.has(key.toUpperCase())),
   );
 }
 
