@@ -7811,7 +7811,7 @@ describe("ACPX engine run lifecycle corrections (F3: one teardown error policy)"
     localCwd: string,
     executionTarget: unknown,
     overrides: Record<string, unknown> = {},
-  ) {
+  ): Record<string, unknown> {
     return {
       agent: { id: "agent-1", companyId: "company-1" },
       runtime: {},
@@ -9273,7 +9273,11 @@ describe("ACPX startup handshake guard and late-completion fence", () => {
       runtimeSessionName: "late-handshake-cap-runtime-session",
     };
     const close = vi.fn(async () => {});
-    const startTurn = vi.fn(() => completedTurn());
+    const startTurn = vi.fn(() => ({
+      events: (async function* () {})(),
+      result: Promise.resolve({ status: "completed", stopReason: "end_turn" }),
+      cancel: async () => {},
+    }));
     const execute = createAcpxEngineExecutor({
       monotonicNow: () => monotonicMs,
       createRuntime: () => ({ ensureSession: ensureSession.call, startTurn, close }) as never,
