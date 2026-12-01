@@ -41,7 +41,7 @@ export const QUALIFIED_ACPX_PROFILE_DATA = {
     "agentServerVersion": "0.0.33",
     "agentRuntimePackage": "@earendil-works/pi-coding-agent",
     "agentRuntimeVersion": "1.0.0",
-    "commandDigest": "sha256:d22aeb0b796f6af2a72d8856bad15f26752e77162a015012b498050686ae15ec",
+    "commandDigest": "sha256:dfe6231f72bc7cc32e7015f13429d26b36d32d2496d6e2db816ad7c0a96f1c74",
     "permissionPolicy": "interactive"
   },
   "cursor": {
@@ -106,24 +106,24 @@ export const QUALIFIED_ACPX_PROFILE_DATA = {
     "agentServerVersion": "2.3.3",
     "agentRuntimePackage": null,
     "agentRuntimeVersion": null,
-    "commandDigest": "sha256:4b62c46e21b691860895ccc38e429503f320be7d273757a4169884e65fab1a11",
+    "commandDigest": "sha256:63ad197f49222cc6b8cdcdf9d65919b21e5405d5e9b68fcff1224d9b31afa925",
     "permissionPolicy": "interactive"
   }
 } as const;
 
 export const CURSOR_DISTRIBUTION_PINS = {
   "darwin-arm64": {
-    "closureSha256": "257424bd48e35412091c6adfc61e4648e836757ec1d240d890bba81a24918c30",
+    "closureSha256": "09ee142455eda62c60796db29dfe9c179517268f3c82acf599b547c25354240a",
     "executable": "node",
     "entrypoint": "index.js"
   },
   "darwin-x64": {
-    "closureSha256": "6f28c799c5afdc64fbdff8a2157f565f17ae7615efe014ac389d63bf70cf2be2",
+    "closureSha256": "557925840019738d024582e6302dc57470a121cf420d3c66db198d13798856a5",
     "executable": "node",
     "entrypoint": "index.js"
   },
   "linux-x64": {
-    "closureSha256": "eadb8bb8ffb0450455b15b88c9b230307a9e149958a0c452d16dd157b4633d74",
+    "closureSha256": "bb8cb7dcbb1c9412023c3bb54b159570d979401c31cea59bdd79d2095087a221",
     "executable": "node",
     "entrypoint": "index.js"
   }

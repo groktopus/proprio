@@ -7,7 +7,8 @@ import type { ToolConnectionActivityResponse, ToolRunDecision, ToolRunDecisionLo
 import { notFound } from "../../../errors.js";
 import { issueReadSqlCondition, type AuthorizationActor } from "../../authorization.js";
 import { listConnectionLifecycleEvents } from "../../tool-connection-activity.js";
-import { toToolInvocation, toToolActionRequest, toToolCallEvent, userFallbackName, denialReasonForDecision } from "./projection.js";
+import { managedAuditRuntimeProvenance } from "../../native-runtime/managed-audit-runtime-provenance.js";
+import { toToolInvocation, toToolActionRequest, toToolCallEvent, toToolPolicyRunProvenance, userFallbackName, denialReasonForDecision } from "./projection.js";
 type ConnectionLookup = (idOrUid: string, companyId?: string) => Promise<typeof toolConnections.$inferSelect>;
 
 /** A timeline can link evidence to a task other than the run's own task. */
@@ -277,9 +278,19 @@ listConnectionActivity: async (
     getRunDecisionLookup: async (
       companyId: string,
       runId: string,
+      actor: AuthorizationActor = { type: "none" },
     ): Promise<ToolRunDecisionLookup> => {
       const [run] = await db
-        .select({ id: heartbeatRuns.id })
+        .select({
+          id: heartbeatRuns.id,
+          companyId: heartbeatRuns.companyId,
+          agentId: heartbeatRuns.agentId,
+          issueId: heartbeatRuns.nativeIssueId,
+          runtimeMode: heartbeatRuns.runtimeMode,
+          driverKind: heartbeatRuns.driverKind,
+          driverVersion: heartbeatRuns.driverVersion,
+          runnerProfileJson: heartbeatRuns.runnerProfileJson,
+        })
         .from(heartbeatRuns)
         .where(
           and(
@@ -289,6 +300,7 @@ listConnectionActivity: async (
         )
         .limit(1);
       if (!run) throw notFound("Run not found");
+      const runtimeProvenance = await managedAuditRuntimeProvenance(db, actor, run);
 
       const invocationRows = await db
         .select()
@@ -367,6 +379,7 @@ listConnectionActivity: async (
             : null;
         return {
           invocation: apiInvocation,
+          policyProvenance: toToolPolicyRunProvenance(invocation),
           actionRequest: apiActionRequest,
           auditEvents: apiAuditEvents,
           latestAuditEvent: apiLatestAuditEvent,
@@ -378,7 +391,7 @@ listConnectionActivity: async (
         } satisfies ToolRunDecision;
       });
 
-      return { runId, decisions };
+      return { runId, runtimeProvenance, decisions };
     }
   };
 }

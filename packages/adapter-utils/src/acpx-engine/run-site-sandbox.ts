@@ -124,6 +124,8 @@ export interface SandboxRunSiteOptions {
    * compatible resume may reuse the already-staged runtime.
    */
   readonly isCompatibleResume: boolean;
+  /** Run-scoped cancellation for the initial stage/lease acquisition only. */
+  readonly signal?: AbortSignal;
   /** Process configuration compatibility; deliberately separate from conversation identity. */
   readonly observabilityCompatibilityKey?: string;
   /** Ship the workspace (and, via the seam, the managed home) into the sandbox. */
@@ -309,7 +311,7 @@ export function createSandboxRunSite(options: SandboxRunSiteOptions): SandboxRun
           envDelta,
           reused: false,
         };
-      });
+      }, options.signal);
       leaseRelease = lease.release;
       staged = lease.value;
       // Publish the referenced-project workspace hints (known only after staging).
@@ -348,6 +350,9 @@ export function createSandboxRunSite(options: SandboxRunSiteOptions): SandboxRun
     },
 
     async startTransport(): Promise<SandboxRunSiteTransport> {
+      // A run can be canceled after the final transfer and before the engine
+      // asks for the provider transport. Do not start either bridge in that gap.
+      options.signal?.throwIfAborted();
       // Bring up both host-side bridges concurrently. Their remote subtrees are
       // disjoint, so their env-independent setup overlaps. The one real
       // dependency — the proprio bridge's returned env must reach the
@@ -456,6 +461,7 @@ async function withStagingLease<T>(
   locks: Map<string, Promise<unknown>>,
   key: string,
   fn: () => Promise<T>,
+  signal?: AbortSignal,
 ): Promise<{ value: T; release: () => void }> {
   const prev = locks.get(key) ?? Promise.resolve();
   let releaseGate!: () => void;
@@ -464,18 +470,43 @@ async function withStagingLease<T>(
   });
   const mine: Promise<unknown> = prev.then(() => gate);
   locks.set(key, mine);
-  await prev.catch(() => {});
+  // Keep a canceled tail in the chain until its predecessor settles. Deleting
+  // it synchronously would let a new waiter bypass an active owner.
+  void mine.then(() => {
+    if (locks.get(key) === mine) locks.delete(key);
+  });
   let released = false;
   const release = () => {
     if (released) return;
     released = true;
     releaseGate();
-    if (locks.get(key) === mine) locks.delete(key);
   };
+  if (signal?.aborted) {
+    release();
+    signal.throwIfAborted();
+  }
   try {
+    if (signal) {
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = () => reject(signal.reason ?? new DOMException("The operation was aborted", "AbortError"));
+        signal.addEventListener("abort", onAbort, { once: true });
+        prev.catch(() => {}).then(() => {
+          signal.removeEventListener("abort", onAbort);
+          resolve();
+        }, reject);
+      });
+    } else {
+      await prev.catch(() => {});
+    }
+    // The signal may have fired after `prev` settled but before the caller's
+    // staging function was entered. Release this gate before propagating it.
+    if (signal?.aborted) {
+      release();
+      signal.throwIfAborted();
+    }
     return { value: await fn(), release };
   } catch (error) {
-    if (!released) release();
+    release();
     throw error;
   }
 }

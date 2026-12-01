@@ -51,7 +51,11 @@ import {
   ACPX_STALLED_TOOL_TIMEOUT_MS,
 } from "./constants.js";
 import { sessionCodec } from "./session-codec.js";
-import { resolveProprioInstanceRootForAdapter, runChildProcess } from "../server-utils.js";
+import {
+  AGENT_IDENTITY_ENV_KEYS,
+  resolveProprioInstanceRootForAdapter,
+  runChildProcess,
+} from "../server-utils.js";
 import { createPromptContextFixture } from "../test-fixtures/prompt-context.js";
 import { setExpensiveWorkspaceGitExecutor } from "../git-workspace-sync.js";
 import { createWorkspaceRestoreTeardown } from "../workspace-restore-teardown.js";
@@ -198,6 +202,7 @@ async function runExecutor(
     executionTarget?: Record<string, unknown>;
     runtimeMcp?: AdapterRuntimeMcpAccess;
     prepareRemoteManagedHome?: AcpxEngineExecutorOptions["prepareRemoteManagedHome"];
+    skipProprioCallbackBridgeForRemoteProcessSession?: AcpxEngineExecutorOptions["skipProprioCallbackBridgeForRemoteProcessSession"];
     startupTraceContext?: AdapterExecutionContext["startupTraceContext"];
   } = {},
 ) {
@@ -220,6 +225,9 @@ async function runExecutor(
     ...(options.stagedRuntimes ? { stagedRuntimes: options.stagedRuntimes } : {}),
     ...(options.prepareRemoteManagedHome
       ? { prepareRemoteManagedHome: options.prepareRemoteManagedHome }
+      : {}),
+    ...(options.skipProprioCallbackBridgeForRemoteProcessSession
+      ? { skipProprioCallbackBridgeForRemoteProcessSession: true }
       : {}),
     createRuntime: (runtimeInput) => {
       runtimeOptions.push(runtimeInput as unknown as Record<string, unknown>);
@@ -1814,7 +1822,7 @@ describe("shared ACPX engine runtime behavior", () => {
     expect(String(meta[0]?.prompt ?? "")).toContain(`Skill root: ${skillsHome}`);
   });
 
-  it.skipIf(process.platform === "win32")("revokes removed ACPX Codex skills and skips symlinked descendants", async () => {
+  it.skipIf(process.platform === "win32")("revokes ordinary removed ACPX Codex skills but retains shared commentary", async () => {
     const root = await makeTempRoot();
     const skillRoot = path.join(root, "skills");
     const outsideRoot = path.join(root, "outside");
@@ -1823,6 +1831,7 @@ describe("shared ACPX engine runtime behavior", () => {
     await fs.writeFile(path.join(outsideRoot, "secret.txt"), "do not expose", "utf8");
     const keep = await createSkill(skillRoot, "keep");
     const remove = await createSkill(skillRoot, "remove");
+    const feedback = { ...await createSkill(skillRoot, "complain"), key: "groktopus/proprio/complain" };
     await fs.symlink(path.join(outsideRoot, "secret.txt"), path.join(keep.source, "leak.txt"));
     await fs.symlink(outsideRoot, path.join(keep.source, "leak-dir"));
 
@@ -1830,12 +1839,12 @@ describe("shared ACPX engine runtime behavior", () => {
       agent: "codex",
       stateDir: path.join(root, "state"),
       env: { CODEX_HOME: codexHome },
-      proprioRuntimeSkills: [keep, remove],
+      proprioRuntimeSkills: [keep, remove, feedback],
     };
 
     await runExecutor({
       ...baseConfig,
-      proprioSkillSync: { desiredSkills: [keep.key, remove.key] },
+      proprioSkillSync: { desiredSkills: [keep.key, remove.key, feedback.key] },
     });
     expect(await pathExists(path.join(codexHome, "skills", remove.runtimeName, "SKILL.md"))).toBe(true);
 
@@ -1848,6 +1857,7 @@ describe("shared ACPX engine runtime behavior", () => {
     expect(await pathExists(path.join(codexHome, "skills", keep.runtimeName, "leak.txt"))).toBe(false);
     expect(await pathExists(path.join(codexHome, "skills", keep.runtimeName, "leak-dir"))).toBe(false);
     expect(await pathExists(path.join(codexHome, "skills", remove.runtimeName))).toBe(false);
+    expect(await pathExists(path.join(codexHome, "skills", feedback.runtimeName, "SKILL.md"))).toBe(true);
   });
 
   it.skipIf(process.platform === "win32")("keeps the operational skill in an ACPX Codex home after an empty replacement", async () => {
@@ -3563,6 +3573,97 @@ describe("gemini ACP flag selection", () => {
     expect(result.resultJson).toMatchObject({ acpObservedEventCount: 0, acpPendingToolCount: 0, acpToolInventoryComplete: true });
     expect(result.resultJson).not.toHaveProperty("acpLastEventAgeMs");
   }, 15_000);
+
+  it("bounds a timeout relay when the provider ignores cooperative cancellation", async () => {
+    const root = await makeTempRoot();
+    const stateDir = path.join(root, "state");
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+
+    const cancelReasons: string[] = [];
+    const closeStreamReasons: string[] = [];
+    let releaseEvents: (() => void) | null = null;
+    const eventsEnded = new Promise<void>((resolve) => { releaseEvents = resolve; });
+    const execute = createAcpxEngineExecutor({
+      duplexLossCancelDeadlineMs: 25,
+      createRuntime: () => ({
+        ensureSession: async () => ({
+          backendSessionId: "backend-session",
+          agentSessionId: "agent-session",
+          runtimeSessionName: "runtime-session",
+        }),
+        startTurn: () => ({
+          events: (async function* () {
+            await eventsEnded;
+          })(),
+          result: new Promise<never>(() => {}),
+          cancel: async ({ reason }: { reason: string }) => {
+            cancelReasons.push(reason);
+          },
+          closeStream: async ({ reason }: { reason?: string }) => {
+            closeStreamReasons.push(reason ?? "");
+            releaseEvents?.();
+          },
+        }),
+        close: async () => {},
+      }) as never,
+    });
+
+    const result = await execute({
+      runId: "run-timeout-unresponsive-provider",
+      agent: { id: "agent-1", companyId: "company-1" },
+      runtime: {},
+      config: {
+        agent: "custom",
+        agentCommand: "node ./fake-acp.js",
+        stateDir,
+        cwd,
+        timeoutSec: 1,
+      },
+      context: {},
+      onLog: async () => {},
+      onMeta: async () => {},
+    } as never);
+
+    expect(cancelReasons).toHaveLength(1);
+    expect(closeStreamReasons).toEqual(["proprio turn cancel deadline"]);
+    expect(result.timedOut).toBe(true);
+    expect(result.errorCode).toBe("acpx_timeout");
+  }, 5_000);
+
+  it("arms stop cleanup from the effective turn signal", async () => {
+    const root = await makeTempRoot();
+    const stateDir = path.join(root, "state");
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    let releaseTurn: (() => void) | null = null;
+    const turnWaiting = new Promise<void>(resolve => { releaseTurn = resolve; });
+    let closeCalls = 0;
+    const execute = createAcpxEngineExecutor({
+      createRuntime: () => ({
+        ensureSession: async () => ({ backendSessionId: "backend-session", agentSessionId: "agent-session", runtimeSessionName: "runtime-session" }),
+        startTurn: () => ({
+          events: (async function* () { await turnWaiting; })(),
+          result: turnWaiting.then(() => ({ status: "cancelled", stopReason: "cancelled" })),
+          // The provider ignores the cooperative cancellation. The effective
+          // turn signal must still arm the stop deadline and close the runtime.
+          cancel: async () => {},
+        }),
+        close: async () => { closeCalls += 1; releaseTurn?.(); },
+      }) as never,
+    });
+
+    const result = await execute({
+      runId: "run-effective-turn-signal",
+      agent: { id: "agent-1", companyId: "company-1" },
+      runtime: {},
+      config: { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir, cwd, timeoutSec: 1, graceSec: 1 },
+      context: {}, onLog: async () => {}, onMeta: async () => {},
+    } as never);
+
+    expect(result.timedOut).toBe(true);
+    expect(closeCalls).toBeGreaterThan(0);
+  }, 10_000);
 });
 
 describe("ACP activity diagnostics", () => {
@@ -4337,6 +4438,71 @@ describe("ACPX engine remote sandbox staging seam (PR 1: workspace + cwd)", () =
     expect(bridgeExecEnv?.PROPRIO_API_KEY).toBeUndefined();
   });
 
+  it("can skip the unused Proprio bridge while keeping the remote process-session bridge", async () => {
+    const { stateDir, localCwd, executionTarget } = await setupRemoteSandbox();
+    let launchEnv: Record<string, string> | undefined;
+    vi.mocked(startAdapterExecutionTargetProcessSessionBridge).mockImplementationOnce(async (input) => {
+      const launchEnvSource = input.env;
+      launchEnv = await (typeof launchEnvSource === "function" ? launchEnvSource() : launchEnvSource);
+      return { agentCommand: "/fixture/agent-proxy.cjs", stop: async () => {} } as never;
+    });
+
+    const { result } = await runExecutor(
+      {
+        agent: "custom",
+        agentCommand: "node ./fake-acp.js",
+        stateDir,
+        cwd: localCwd,
+        env: {
+          OPENAI_API_KEY: "provider-inference-key",
+          PROPRIO_API_BRIDGE_MODE: "stale-bridge-mode",
+          PROPRIO_BRIDGE_TOKEN: "stale-bridge-token",
+          PROPRIO_RUNTIME_API_URL: "stale-runtime-url",
+        },
+      },
+      {
+        authToken: "real-run-jwt",
+        agentIdentity: {
+          keyId: "identity-key-id",
+          publicKeyPem: "identity-public-key",
+          privateKeyPem: "identity-private-key",
+        },
+        context: {
+          taskId: "task-1",
+          proprioWorkspace: {
+            cwd: localCwd,
+            source: "fixture",
+            strategy: "worktree",
+            workspaceId: "workspace-1",
+          },
+        },
+        executionTarget,
+        skipProprioCallbackBridgeForRemoteProcessSession: true,
+      },
+    );
+
+    expect(result.exitCode).toBe(0);
+    expect(startAdapterExecutionTargetProprioBridge).not.toHaveBeenCalled();
+    expect(startAdapterExecutionTargetProcessSessionBridge).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(startAdapterExecutionTargetProcessSessionBridge).mock.calls[0]![0].env).toBeTypeOf("function");
+    expect(launchEnv).toMatchObject({ OPENAI_API_KEY: "provider-inference-key" });
+    expect(launchEnv?.PROPRIO_API_URL).toBeUndefined();
+    expect(launchEnv?.PROPRIO_API_KEY).toBeUndefined();
+    expect(launchEnv?.PROPRIO_API_BRIDGE_MODE).toBeUndefined();
+    expect(launchEnv?.PROPRIO_BRIDGE_TOKEN).toBeUndefined();
+    expect(launchEnv?.PROPRIO_RUNTIME_API_URL).toBeUndefined();
+    for (const key of AGENT_IDENTITY_ENV_KEYS) {
+      expect(launchEnv?.[key]).toBeUndefined();
+    }
+    expect(launchEnv).toMatchObject({
+      PROPRIO_TASK_ID: "task-1",
+      PROPRIO_WORKSPACE_CWD: executionTarget.remoteCwd,
+      PROPRIO_WORKSPACE_SOURCE: "fixture",
+      PROPRIO_WORKSPACE_STRATEGY: "worktree",
+      PROPRIO_WORKSPACE_ID: "workspace-1",
+    });
+  });
+
   it("publishes referenced-project workspace hints repointed at their staged sandbox directories", async () => {
     const { root, stateDir, localCwd, executionTarget } = await setupRemoteSandbox();
     // A referenced project with a real host tree, so the sandbox transport stages it and returns a
@@ -4530,7 +4696,7 @@ describe("ACPX engine remote sandbox staging seam (PR 1: workspace + cwd)", () =
       agentCommand: "node ./fake-acp.js",
       stateDir: path.join(root, "state"),
       cwd: localCwd,
-    });
+    }, { skipProprioCallbackBridgeForRemoteProcessSession: true });
 
     // A local (non-remote) run never crosses the staging seam or starts a
     // bridge, and session/new stays on the HOST cwd — byte-identical to today.
@@ -5269,6 +5435,39 @@ describe("ACPX engine Claude skill bundle staging (remote ACP lane)", () => {
     const hostSkillsHome = path.join(hostBundleDir, ".claude", "skills");
     await expect(pathExists(path.join(hostSkillsHome, "symlinked-skill-md"))).resolves.toBe(false);
     await expect(pathExists(path.join(hostSkillsHome, "no-skill-md"))).resolves.toBe(false);
+  });
+
+  it("stages only this Gemini run's authorized skills, leaving old and operator links out", async () => {
+    const { root, stateDir, localCwd, executionTarget } = await setupRemoteSandbox();
+    const home = path.join(root, "gemini-home");
+    const selected = await createSkill(path.join(root, "sources"), "selected-gemini", "# SELECTED_GEMINI\n");
+    const revoked = await createSkill(path.join(root, "sources"), "revoked-gemini", "# REVOKED_GEMINI\n");
+    const skillsHome = path.join(home, ".gemini", "skills");
+    await fs.mkdir(skillsHome, { recursive: true });
+    await fs.symlink(revoked.source, path.join(skillsHome, revoked.runtimeName));
+    const operator = path.join(root, "operator", "skills", "operator-skill");
+    await fs.mkdir(operator, { recursive: true });
+    await fs.writeFile(path.join(operator, "SKILL.md"), "# OPERATOR_SKILL\n");
+    await fs.symlink(operator, path.join(skillsHome, "operator-skill"));
+
+    const runId = "gemini-selected-run";
+    const { meta, result } = await runExecutor({
+      agent: "gemini", agentCommand: "node ./fake-acp.js", stateDir, cwd: localCwd,
+      env: { HOME: home }, proprioRuntimeSkills: [selected],
+      proprioSkillSync: { desiredSkills: [selected.key] },
+    }, {
+      runId, authToken: "real-run-jwt", executionTarget,
+      prepareRemoteManagedHome: stagingClaudeSeam(),
+    });
+
+    const bundle = path.join(stateDir, "runtime-skills", "gemini", runId, "skills");
+    expect(await fs.readdir(bundle)).toEqual([selected.runtimeName]);
+    await expect(fs.readFile(path.join(bundle, selected.runtimeName, "SKILL.md"), "utf8")).resolves.toContain("SELECTED_GEMINI");
+    await expect(fs.readFile(path.join(bundle, revoked.runtimeName, "SKILL.md"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(fs.readFile(path.join(bundle, "operator-skill", "SKILL.md"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+    expect(String(meta[0]?.prompt ?? "")).toContain("Skill root for this run:");
+    expect(String(meta[0]?.prompt ?? "")).not.toContain(home);
+    expect(result.sessionParams?.skills).toMatchObject({ selectedSkills: [selected.runtimeName] });
   });
 });
 
@@ -7612,7 +7811,7 @@ describe("ACPX engine run lifecycle corrections (F3: one teardown error policy)"
     localCwd: string,
     executionTarget: unknown,
     overrides: Record<string, unknown> = {},
-  ) {
+  ): Record<string, unknown> {
     return {
       agent: { id: "agent-1", companyId: "company-1" },
       runtime: {},
@@ -7792,6 +7991,137 @@ describe("ACPX engine run lifecycle corrections (F3: one teardown error policy)"
     expect(leaseSizeDuringSyncBack).toBe(1);
     // ...and released last, so the lock map never strands the next run.
     expect(stagingLocks.size).toBe(0);
+  });
+
+  it("marks a clean turn timed out and finalizes staged reuse when close crosses the shared deadline", async () => {
+    const { stateDir, localCwd, executionTarget } = await setupRemoteSandbox();
+    stubBridges();
+    let monotonicMs = 0;
+    const parentStop = new AbortController();
+    const dispositionReports: Array<{ records: readonly { id: string; disposition: string }[] }> = [];
+    const stagingLocks = new Map<string, Promise<unknown>>();
+    const execute = createAcpxEngineExecutor({
+      monotonicNow: () => monotonicMs,
+      stagingLocks,
+      stagedRuntimes: new Map(),
+      warmHandles: new Map(),
+      onSettlementDisposition: (report) => dispositionReports.push(report),
+      prepareRemoteManagedHome: async (input) => ({
+        stagedRuntime: await input.stage([]),
+        teardown: async () => ({ ok: true }),
+      }),
+      createRuntime: () => ({
+        ensureSession: async () => okHandle,
+        startTurn: () => completedTurn(),
+        close: async () => {
+          monotonicMs = 11_000;
+          parentStop.abort(new Error("operator stop arrived after expiry"));
+        },
+      }) as never,
+    });
+    const args = remoteArgs(stateDir, localCwd, executionTarget);
+    args.config = { ...(args.config as Record<string, unknown>), timeoutSec: 10 };
+    args.signal = parentStop.signal;
+
+    const result = await execute({ runId: "deadline-during-close", ...args } as never);
+
+    expect(result.timedOut).toBe(true);
+    expect(result.exitCode).not.toBe(0);
+    expect(dispositionReports.at(-1)?.records).toContainEqual({ id: "staged_runtime", disposition: "finalized" });
+    expect(dispositionReports.at(-1)?.records).not.toContainEqual({ id: "staged_runtime", disposition: "transferred" });
+  });
+
+  it("keeps an operator stop as the outcome when teardown crosses the later deadline", async () => {
+    const { stateDir, localCwd, executionTarget } = await setupRemoteSandbox();
+    stubBridges();
+    let monotonicMs = 0;
+    const operatorStop = new AbortController();
+    const execute = createAcpxEngineExecutor({
+      monotonicNow: () => monotonicMs,
+      stagingLocks: new Map(),
+      stagedRuntimes: new Map(),
+      warmHandles: new Map(),
+      prepareRemoteManagedHome: async (input) => ({ stagedRuntime: await input.stage([]), teardown: async () => ({ ok: true }) }),
+      createRuntime: () => ({
+        ensureSession: async () => okHandle,
+        startTurn: () => completedTurn(),
+        close: async () => {
+          monotonicMs = 9_000;
+          operatorStop.abort(new Error("operator stop"));
+          monotonicMs = 11_000;
+        },
+      }) as never,
+    });
+    const args = remoteArgs(stateDir, localCwd, executionTarget);
+    args.config = { ...(args.config as Record<string, unknown>), timeoutSec: 10 };
+    args.signal = operatorStop.signal;
+
+    const result = await execute({ runId: "operator-stop-before-deadline", ...args } as never);
+
+    expect(result.timedOut).toBe(false);
+    expect(result.errorCode).not.toBe("adapter_execution_timeout");
+  });
+
+  it("uses one settlement deadline snapshot for staged disposition and result", async () => {
+    const { stateDir, localCwd, executionTarget } = await setupRemoteSandbox();
+    stubBridges();
+    let monotonicMs = 0;
+    const dispositionReports: Array<{ records: readonly { id: string; disposition: string }[] }> = [];
+    const execute = createAcpxEngineExecutor({
+      monotonicNow: () => monotonicMs,
+      stagingLocks: new Map(),
+      stagedRuntimes: new Map(),
+      warmHandles: new Map(),
+      onSettlementDisposition: (report) => {
+        dispositionReports.push(report);
+        monotonicMs = 11_000;
+      },
+      prepareRemoteManagedHome: async (input) => ({ stagedRuntime: await input.stage([]), teardown: async () => ({ ok: true }) }),
+      createRuntime: () => ({ ensureSession: async () => okHandle, startTurn: () => completedTurn(), close: async () => {} }) as never,
+    });
+    const args = remoteArgs(stateDir, localCwd, executionTarget);
+    args.config = { ...(args.config as Record<string, unknown>), timeoutSec: 10 };
+
+    const result = await execute({ runId: "deadline-snapshot-consistency", ...args } as never);
+
+    expect(result.timedOut).toBe(false);
+    expect(dispositionReports.at(-1)?.records).toContainEqual({ id: "staged_runtime", disposition: "transferred" });
+  });
+
+  it("closes rather than caching a host ACP runtime when settlement crosses the deadline", async () => {
+    const root = await makeTempRoot();
+    let monotonicMs = 0;
+    const warmHandles = new Map();
+    const dispositionReports: Array<{ records: readonly { id: string; disposition: string }[] }> = [];
+    const close = vi.fn(async () => { monotonicMs = 11_000; });
+    const execute = createAcpxEngineExecutor({
+      monotonicNow: () => monotonicMs,
+      warmHandles,
+      onSettlementDisposition: (report) => dispositionReports.push(report),
+      createRuntime: () => ({ ensureSession: async () => okHandle, startTurn: () => completedTurn(), close }) as never,
+    });
+
+    const result = await execute({
+      runId: "deadline-during-host-settlement",
+      agent: { id: "agent-1", companyId: "company-1" },
+      runtime: {},
+      config: {
+        agent: "custom",
+        agentCommand: "node ./fake-acp.js",
+        stateDir: path.join(root, "state"),
+        timeoutSec: 10,
+        warmHandleIdleMs: 60_000,
+      },
+      context: {},
+      onLog: async () => {},
+      onMeta: async () => {},
+    } as never);
+
+    expect(result.timedOut).toBe(true);
+    expect(result.exitCode).not.toBe(0);
+    expect(close).toHaveBeenCalledOnce();
+    expect(warmHandles.size).toBe(0);
+    expect(dispositionReports.at(-1)?.records).toContainEqual({ id: "acp_runtime", disposition: "finalized" });
   });
 
 
@@ -8857,6 +9187,132 @@ describe("ACPX startup handshake guard and late-completion fence", () => {
       vi.useRealTimers();
     }
   });
+
+  it("uses the run's remaining budget for a pending handshake", async () => {
+    const root = await makeTempRoot();
+    const ensureSession = trackEnsureSessionCall(() => new Promise<never>(() => {}));
+    const execute = createAcpxEngineExecutor({
+      createRuntime: () => ({ ensureSession: ensureSession.call, close: async () => {} }) as never,
+    });
+    try {
+      vi.useFakeTimers();
+      const resultPromise = execute({
+        runId: "run-shared-handshake-deadline",
+        agent: { id: "agent-1", companyId: "company-1" },
+        runtime: {},
+        config: { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir: path.join(root, "state"), timeoutSec: 0.0019 },
+        context: {},
+        onLog: async () => {},
+        onMeta: async () => {},
+      } as never);
+      let settled = false;
+      void resultPromise.finally(() => { settled = true; });
+      await ensureSession.started;
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(2);
+      await advanceHandshakeGuardAfterStart(ensureSession.started, 100);
+      const result = await resultPromise;
+      expect(result.timedOut).toBe(true);
+      expect(result.errorCode).toBe("acpx_handshake_timeout");
+    } finally {
+      vi.useRealTimers();
+    }
+  }, 10_000);
+
+  it("fences a handshake handle that fulfills after expiry before timer callbacks run", async () => {
+    const root = await makeTempRoot();
+    let resolveEnsure!: (handle: unknown) => void;
+    let monotonicMs = 0;
+    const ensureSession = trackEnsureSessionCall(() => new Promise((resolve) => { resolveEnsure = resolve; }));
+    const handle = {
+      backendSessionId: "late-backend-session",
+      agentSessionId: "late-agent-session",
+      runtimeSessionName: "late-runtime-session",
+    };
+    const close = vi.fn(async () => {});
+    const execute = createAcpxEngineExecutor({
+      monotonicNow: () => monotonicMs,
+      createRuntime: () => ({ ensureSession: ensureSession.call, close }) as never,
+    });
+
+    try {
+      vi.useFakeTimers();
+      const resultPromise = execute({
+        runId: "run-late-handshake-after-expiry",
+        agent: { id: "agent-1", companyId: "company-1" },
+        runtime: {},
+        config: { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir: path.join(root, "state"), timeoutSec: 0.01 },
+        context: {},
+        onLog: async () => {},
+        onMeta: async () => {},
+      } as never);
+      await ensureSession.started;
+      monotonicMs = 11;
+      resolveEnsure(handle);
+
+      const result = await resultPromise;
+
+      expect(result.timedOut).toBe(true);
+      expect(result.errorCode).toBe("acpx_handshake_timeout");
+      expect(close).toHaveBeenCalledTimes(1);
+      expect(close).toHaveBeenCalledWith(expect.objectContaining({ handle }));
+    } finally {
+      vi.useRealTimers();
+    }
+  }, 10_000);
+
+  it("fences a handshake handle that fulfills after the handshake cap but before its timer callback", async () => {
+    const root = await makeTempRoot();
+    let resolveEnsure!: (handle: unknown) => void;
+    let monotonicMs = 0;
+    const ensureSession = trackEnsureSessionCall(() => new Promise((resolve) => { resolveEnsure = resolve; }));
+    const handle = {
+      backendSessionId: "late-handshake-cap-session",
+      agentSessionId: "late-handshake-cap-agent-session",
+      runtimeSessionName: "late-handshake-cap-runtime-session",
+    };
+    const close = vi.fn(async () => {});
+    const startTurn = vi.fn(() => ({
+      events: (async function* () {})(),
+      result: Promise.resolve({ status: "completed", stopReason: "end_turn" }),
+      cancel: async () => {},
+    }));
+    const execute = createAcpxEngineExecutor({
+      monotonicNow: () => monotonicMs,
+      createRuntime: () => ({ ensureSession: ensureSession.call, startTurn, close }) as never,
+    });
+
+    try {
+      vi.useFakeTimers();
+      const resultPromise = execute({
+        runId: "run-late-handshake-after-cap",
+        agent: { id: "agent-1", companyId: "company-1" },
+        runtime: {},
+        config: { agent: "custom", agentCommand: "node ./fake-acp.js", stateDir: path.join(root, "state"), timeoutSec: 300 },
+        context: {},
+        onLog: async () => {},
+        onMeta: async () => {},
+      } as never);
+      await ensureSession.started;
+
+      // Keep the shared run deadline live while the handshake's own shorter
+      // guard expires. The fake timer callback stays queued so fulfillment
+      // must reject the handle from the absolute monotonic cutoff itself.
+      monotonicMs = ACPX_HANDSHAKE_TIMEOUT_MS + 1;
+      resolveEnsure(handle);
+
+      const result = await resultPromise;
+
+      expect(result.exitCode).not.toBe(0);
+      expect(result.errorCode).toBe("acpx_handshake_timeout");
+      expect(startTurn).not.toHaveBeenCalled();
+      expect(close).toHaveBeenCalledTimes(1);
+      expect(close).toHaveBeenCalledWith(expect.objectContaining({ handle }));
+    } finally {
+      vi.useRealTimers();
+    }
+  }, 10_000);
 
   it("never promotes a late ensureSession resolution into the live handle after a guard rejection", async () => {
     const root = await makeTempRoot();

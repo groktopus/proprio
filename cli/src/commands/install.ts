@@ -25,6 +25,9 @@ import {
 } from "../install-store.js";
 
 const execFileAsync = promisify(execFile);
+const MAX_COMMAND_DIAGNOSTIC_TAIL_LENGTH = 4_000;
+const MAX_COMMAND_CONTEXT_LENGTH = 500;
+const MAX_COMMAND_DIAGNOSTIC_LENGTH = 10_000;
 export const PUBLIC_NPM_REGISTRY = "https://registry.npmjs.org";
 const DEFAULT_GITHUB_REPO = "groktopus/proprio";
 const RELEASE_RUNTIME_SKILLS_PACKAGES = new Set([
@@ -40,7 +43,12 @@ export type CommandRunner = (
   file: string,
   args: string[],
   options?: Parameters<typeof execFileAsync>[2],
+  diagnosticOptions?: CommandDiagnosticOptions,
 ) => Promise<{ stdout: string; stderr: string }>;
+export type CommandDiagnosticOptions = {
+  knownSecrets?: readonly string[];
+  credentialSourceKnown?: boolean;
+};
 
 type ReleasePackageEntry = { dir: string; name: string };
 
@@ -56,15 +64,301 @@ export async function runCommandWithDiagnostics(
   file: string,
   args: string[],
   options?: Parameters<typeof execFileAsync>[2],
+  diagnosticOptions?: CommandDiagnosticOptions,
 ): Promise<{ stdout: string; stderr: string }> {
   try {
     return await execFileAsync(file, args, { ...options, encoding: "utf8" });
   } catch (error) {
-    const stderr = error && typeof error === "object" && "stderr" in error && typeof error.stderr === "string"
-      ? error.stderr.trim()
-      : "";
-    if (!stderr || (error instanceof Error && error.message.includes(stderr))) throw error;
-    throw new Error(`${error instanceof Error ? error.message : String(error)}\n${stderr}`, { cause: error });
+    if (!error || typeof error !== "object") throw error;
+    const child = error as NodeJS.ErrnoException & { stdout?: unknown; stderr?: unknown; killed?: unknown };
+    if (!("code" in child || "signal" in child || "stdout" in child || "stderr" in child || "killed" in child)) throw error;
+
+    const maxKnownSecrets = 64;
+    const maxKnownSecretLength = 4_096;
+    const knownSecrets = new Set<string>();
+    let secretOverflow = false;
+    let unknownCredentialSource = false;
+    for (const secret of diagnosticOptions?.knownSecrets ?? []) {
+      if (!secret) continue;
+      if (secret.length > maxKnownSecretLength || (knownSecrets.size >= maxKnownSecrets && !knownSecrets.has(secret))) {
+        secretOverflow = true;
+        continue;
+      }
+      knownSecrets.add(secret);
+    }
+    const addKnownSecret = (secret: string): void => {
+      if (!secret) return;
+      if (secret.length > maxKnownSecretLength || (knownSecrets.size >= maxKnownSecrets && !knownSecrets.has(secret))) {
+        secretOverflow = true;
+        unknownCredentialSource = true;
+        return;
+      }
+      knownSecrets.add(secret);
+    };
+    const addSensitiveValue = (flag: string, value: string): void => {
+      addKnownSecret(value);
+      if (/^(?:--?(?:proxy[-_]?user|user)|-u)$/i.test(flag)) {
+        const separator = value.indexOf(":");
+        if (separator >= 0) {
+          addKnownSecret(value.slice(0, separator));
+          addKnownSecret(value.slice(separator + 1));
+        }
+      }
+    };
+    const addUriUserinfoSecrets = (value: string): void => {
+      const match = /\b[A-Za-z][A-Za-z0-9+.-]*:\/\/([^\/?#\s]*)@/.exec(value);
+      if (!match) return;
+      const userinfo = match[1] ?? "";
+      addKnownSecret(userinfo);
+      const separator = userinfo.indexOf(":");
+      const components = separator < 0
+        ? [userinfo]
+        : [userinfo.slice(0, separator), userinfo.slice(separator + 1)];
+      for (const component of components) {
+        addKnownSecret(component);
+        try {
+          addKnownSecret(decodeURIComponent(component));
+        } catch {
+          // Keep the raw component secret even when malformed percent escapes
+          // prevent decoding it.
+        }
+      }
+    };
+    const sensitiveFlag = /^--?(?:api[-_]?key|access[-_]?token|refresh[-_]?token|auth(?:orization)?|password|passwd|pass|proxy[-_]?(?:user|password|passwd|pass)|oauth2[-_]?bearer|secret|credential|cookie|private[-_]?key|client[-_]?secret|token|user|u)$/i;
+    const assignedSecretFlag = /^(--?(?:api[-_]?key|access[-_]?token|refresh[-_]?token|auth(?:orization)?|password|passwd|pass|proxy[-_]?(?:user|password|passwd|pass)|oauth2[-_]?bearer|secret|credential|cookie|private[-_]?key|client[-_]?secret|token|user|u))=(.*)$/i;
+    let collectNextArg = false;
+    let collectHeaderValue = false;
+    let collectSensitiveFlag = "";
+    const addHeaderSecrets = (header: string, sensitiveOnly = false): void => {
+      if (/^\s*@/.test(header)) {
+        // curl reads header contents from this file (or stdin for @-), so the
+        // values cannot be inspected here. Do not expose child stderr that may
+        // echo those credentials.
+        unknownCredentialSource = true;
+        return;
+      }
+      const match = /^\s*(authorization|proxy-authorization|cookie|set-cookie)\s*:\s*(.*?)\s*$/i.exec(header);
+      if (sensitiveOnly && !match) return;
+      addKnownSecret(header);
+      if (!match) return;
+
+      const name = (match[1] ?? "").toLowerCase();
+      const value = match[2] ?? "";
+      addKnownSecret(value);
+      if (name === "authorization" || name === "proxy-authorization") {
+        const schemeMatch = /^([^\s]+)\s+(.+)$/i.exec(value);
+        const scheme = (schemeMatch?.[1] ?? "").toLowerCase();
+        const schemeValue = schemeMatch?.[2];
+        if (schemeValue !== undefined) {
+          if (scheme === "basic" || scheme === "bearer" || scheme === "token") {
+            addKnownSecret(schemeValue);
+          } else {
+            // Digest parameters and provider-defined schemes may contain
+            // independently echoed credential components. The whole value
+            // cannot safely redact a component printed on its own.
+            unknownCredentialSource = true;
+            addKnownSecret(schemeValue);
+          }
+          if (scheme === "basic") {
+            const [username, password] = schemeValue.split(":", 2);
+            addKnownSecret(username ?? "");
+            addKnownSecret(password ?? "");
+          }
+        } else {
+          // An Authorization value without a parseable scheme payload may be
+          // malformed or provider-specific, so its stderr cannot be inspected
+          // safely either.
+          unknownCredentialSource = true;
+        }
+        return;
+      }
+
+      for (const cookie of value.split(";")) {
+        const cookieValue = /^\s*[^=;]+\s*=\s*(.*?)\s*$/.exec(cookie)?.[1];
+        if (cookieValue === undefined) continue;
+        addKnownSecret(cookieValue.replace(/^(["'])(.*)\1$/, "$2"));
+      }
+    };
+    for (const arg of args) {
+      addUriUserinfoSecrets(arg);
+      if (collectNextArg) {
+        if (collectHeaderValue) addHeaderSecrets(arg);
+        else addSensitiveValue(collectSensitiveFlag, arg);
+        collectNextArg = false;
+        collectHeaderValue = false;
+        collectSensitiveFlag = "";
+        continue;
+      }
+      const assignedHeader = /^(--(?:header|proxy-header))=(.*)$/i.exec(arg);
+      if (assignedHeader) {
+        addHeaderSecrets(assignedHeader[2] ?? "", true);
+        continue;
+      }
+      const attachedShortHeader = /^-H(.+)$/i.exec(arg);
+      if (attachedShortHeader) {
+        addHeaderSecrets(attachedShortHeader[1] ?? "");
+        continue;
+      }
+      const assigned = assignedSecretFlag.exec(arg);
+      if (assigned) addSensitiveValue(assigned[1], assigned[2] ?? "");
+      else if (sensitiveFlag.test(arg)) {
+        collectNextArg = true;
+        collectSensitiveFlag = arg;
+      }
+      const opaqueConfigArg = /^(?:--config(?:=.*)?|-K(?:.*)?)$/i.test(arg);
+      if (opaqueConfigArg && !(diagnosticOptions?.credentialSourceKnown && diagnosticOptions.knownSecrets?.length)) {
+        unknownCredentialSource = true;
+      }
+      if (arg === "-n" || /^--(?:netrc|netrc-optional|netrc-file(?:=.*)?)$/i.test(arg)) {
+        unknownCredentialSource = true;
+      }
+      if (/^(?:--?(?:header|proxy-header)|-H)$/i.test(arg)) {
+        collectNextArg = true;
+        collectHeaderValue = true;
+      }
+    }
+    if (collectNextArg) unknownCredentialSource = true;
+    if (secretOverflow) unknownCredentialSource = true;
+
+    const redactAssignments = (value: string): string => {
+      let result = "";
+      let index = 0;
+      let copiedThrough = 0;
+      while (index < value.length) {
+        const start = index;
+        const quote = value[index] === "'" || value[index] === '"' ? value[index] : "";
+        const keyStart = start + (quote ? 1 : 0);
+        let keyEnd = keyStart;
+        while (keyEnd < value.length && /[A-Za-z0-9_.-]/.test(value[keyEnd] ?? "") && keyEnd - keyStart < 128) keyEnd += 1;
+        if (keyEnd === keyStart || keyEnd - keyStart === 128 && /[A-Za-z0-9_.-]/.test(value[keyEnd] ?? "")) {
+          index += 1;
+          continue;
+        }
+        const key = value.slice(keyStart, keyEnd);
+        if (quote && value[keyEnd] !== quote) {
+          index += 1;
+          continue;
+        }
+        let separatorEnd = keyEnd + (quote ? 1 : 0);
+        while (separatorEnd < value.length && /\s/.test(value[separatorEnd] ?? "")) separatorEnd += 1;
+        if (!/(?:api[_-]?key|private[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|authorization|password|passwd|secret|credential|cookie|token)/i.test(key)
+          || (value[separatorEnd] !== "=" && value[separatorEnd] !== ":")) {
+          index = Math.max(start + 1, separatorEnd);
+          continue;
+        }
+        let valueStart = separatorEnd + 1;
+        while (valueStart < value.length && /\s/.test(value[valueStart] ?? "")) valueStart += 1;
+        const valueQuote = value[valueStart] === "'" || value[valueStart] === '"' ? value[valueStart] : "";
+        let valueEnd = valueStart;
+        if (valueQuote) {
+          valueEnd += 1;
+          while (valueEnd < value.length && value[valueEnd] !== valueQuote) valueEnd += 1;
+          if (valueEnd < value.length) valueEnd += 1;
+        } else {
+          while (valueEnd < value.length && !/[\s,;]/.test(value[valueEnd] ?? "")) valueEnd += 1;
+        }
+        if (valueEnd === valueStart) {
+          index = valueStart + 1;
+          continue;
+        }
+        result += value.slice(copiedThrough, valueStart) + "[REDACTED]";
+        index = valueEnd;
+        copiedThrough = valueEnd;
+      }
+      return result + value.slice(copiedThrough);
+    };
+    const redact = (input: unknown): string => {
+      let text = String(input ?? "")
+      .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
+      .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, "$1[REDACTED]")
+      .replace(/(^|\r?\n)([^\r\n]*?\b(?:proxy-authorization|authorization|set-cookie|cookie)\s*:\s*)[^\r\n]*/gi, "$1$2[REDACTED]")
+      .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,}|glpat-[A-Za-z0-9_-]{12,}|xox[baprs]-[A-Za-z0-9-]{12,}|AIza[A-Za-z0-9_-]{35}|AKIA[A-Z0-9]{16})\b/g, "[REDACTED]")
+      .replace(/\b([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^/?#\s]*@/gi, "$1[REDACTED]@")
+      .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "");
+      text = redactAssignments(text);
+      for (const secret of knownSecrets) text = text.split(secret).join("[REDACTED]");
+      return text;
+    };
+    const tail = (value: unknown): string => {
+      const raw = String(value ?? "");
+      const truncated = raw.length > MAX_COMMAND_DIAGNOSTIC_TAIL_LENGTH;
+      const safe = redact(raw);
+      const bounded = truncated ? safe.slice(-MAX_COMMAND_DIAGNOSTIC_TAIL_LENGTH) : safe;
+      return `${truncated ? `[truncated to last ${MAX_COMMAND_DIAGNOSTIC_TAIL_LENGTH} characters]\n` : ""}${bounded}`;
+    };
+    const capDiagnosticText = (value: string, limit: number): string => value.length <= limit
+      ? value
+      : `${value.slice(0, limit - 24)}\n[diagnostic truncated]`;
+    const displayArgs: string[] = [];
+    let credentialBearingCommand = knownSecrets.size > 0 || diagnosticOptions?.credentialSourceKnown === true;
+    let redactNextArg = false;
+    for (const arg of args) {
+      if (redactNextArg) {
+        displayArgs.push("[REDACTED]");
+        redactNextArg = false;
+        continue;
+      }
+      const assignedSecret = assignedSecretFlag.exec(arg);
+      if (assignedSecret) {
+        displayArgs.push(`${assignedSecret[1]}=[REDACTED]`);
+        credentialBearingCommand = true;
+        continue;
+      }
+      if (sensitiveFlag.test(arg)) {
+        displayArgs.push(arg);
+        redactNextArg = true;
+        credentialBearingCommand = true;
+        continue;
+      }
+      if (/^--?(?:config|user)$/i.test(arg)) credentialBearingCommand = true;
+      if (/^(?:--?(?:header|proxy-header)|-H)$/i.test(arg)) {
+        redactNextArg = true;
+        credentialBearingCommand = true;
+      }
+      if (/(?:authorization|proxy-authorization|cookie)\s*:\s*(?:bearer|basic)?\s*\S/i.test(arg)) credentialBearingCommand = true;
+      displayArgs.push(arg.length > 120 ? `[argument (${arg.length} characters)]` : redact(arg));
+    }
+    const command = secretOverflow
+      ? `${path.basename(file)} [argument context omitted: sensitive argument limit exceeded]`
+      : [path.basename(file), ...displayArgs].join(" ")
+        .replace(/[\r\n\u0000-\u001f\u007f]/g, " ")
+        .slice(0, MAX_COMMAND_CONTEXT_LENGTH);
+    const display = (value: unknown): string => value === undefined || value === null || value === ""
+      ? "unavailable"
+      : redact(value).replace(/[\r\n\u0000-\u001f\u007f]/g, " ").slice(0, 120);
+    const stdoutTail = capDiagnosticText(credentialBearingCommand || unknownCredentialSource
+      ? "[omitted for credential-bearing command]"
+      : tail(child.stdout), MAX_COMMAND_DIAGNOSTIC_TAIL_LENGTH + 80);
+    const stderrTail = capDiagnosticText(unknownCredentialSource
+      ? "[omitted for opaque credential source]"
+      : tail(child.stderr), MAX_COMMAND_DIAGNOSTIC_TAIL_LENGTH + 80);
+    const diagnostic = capDiagnosticText([
+      `Command failed: ${command}`,
+      `Child process: code=${display(child.code)} signal=${display(child.signal)} killed=${display(child.killed)}`,
+      `stdout tail:\n${stdoutTail || "(empty)"}`,
+      `stderr tail:\n${stderrTail || "(empty)"}`,
+    ].join("\n"), MAX_COMMAND_DIAGNOSTIC_LENGTH);
+    const diagnosticError = new Error(diagnostic) as Error & {
+      code?: number | string;
+      signal?: string | null;
+      killed?: boolean;
+      stdout?: string;
+      stderr?: string;
+    };
+    if (typeof child.code === "number") {
+      diagnosticError.code = child.code;
+    } else if (typeof child.code === "string") {
+      diagnosticError.code = redact(child.code).replace(/[\r\n\u0000-\u001f\u007f]/g, " ").slice(0, 120);
+    }
+    if (typeof child.signal === "string") {
+      diagnosticError.signal = redact(child.signal).replace(/[\r\n\u0000-\u001f\u007f]/g, " ").slice(0, 120);
+    } else if (child.signal === null) {
+      diagnosticError.signal = null;
+    }
+    if (typeof child.killed === "boolean") diagnosticError.killed = child.killed;
+    diagnosticError.stdout = stdoutTail;
+    diagnosticError.stderr = stderrTail;
+    throw diagnosticError;
   }
 }
 
@@ -174,7 +468,10 @@ async function runGitHubCurl(
   const configFile = path.join(configDir, "headers");
   try {
     fs.writeFileSync(configFile, `header = "Authorization: Bearer ${token}"\n`, { mode: 0o600 });
-    return await runCommand("curl", ["--config", configFile, ...args], options);
+    return await runCommand("curl", ["--config", configFile, ...args], options, {
+      knownSecrets: [token],
+      credentialSourceKnown: true,
+    });
   } finally {
     fs.rmSync(configDir, { recursive: true, force: true });
   }
@@ -329,7 +626,44 @@ function missingGitBuildCorepack(): Error {
   );
 }
 
-export async function installGitPayload(repo: string, sha: string, runCommand: CommandRunner, paths = resolveInstallStorePaths()): Promise<{ payloadPath: string; reused: boolean; version: string }> {
+const GIT_STAGING_CLEANUP_RETRY_DELAYS_MS = [100, 200, 300] as const;
+
+type GitStagingCleanupDependencies = {
+  remove?: (stagingRoot: string) => void;
+  wait?: (delayMs: number) => Promise<void>;
+};
+
+export type InstallGitPayloadDependencies = {
+  removeStagingRoot?: (stagingRoot: string) => Promise<void>;
+};
+
+export async function removeGitStagingRoot(
+  stagingRoot: string,
+  dependencies: GitStagingCleanupDependencies = {},
+): Promise<void> {
+  const remove = dependencies.remove ?? ((target: string) => fs.rmSync(target, { recursive: true, force: true }));
+  const wait = dependencies.wait ?? ((delayMs: number) => new Promise<void>((resolve) => setTimeout(resolve, delayMs)));
+
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      remove(stagingRoot);
+      return;
+    } catch (error) {
+      const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+      const delayMs = GIT_STAGING_CLEANUP_RETRY_DELAYS_MS[attempt];
+      if (code !== "ENOTEMPTY" || delayMs === undefined) throw error;
+      await wait(delayMs);
+    }
+  }
+}
+
+export async function installGitPayload(
+  repo: string,
+  sha: string,
+  runCommand: CommandRunner,
+  paths = resolveInstallStorePaths(),
+  dependencies: InstallGitPayloadDependencies = {},
+): Promise<{ payloadPath: string; reused: boolean; version: string }> {
   const payloadPath = gitPayloadPath(sha, paths);
   const identifier = path.basename(payloadPath);
   if (fs.existsSync(payloadPath)) {
@@ -365,6 +699,8 @@ export async function installGitPayload(repo: string, sha: string, runCommand: C
       GIT_CEILING_DIRECTORIES: [stagingRoot, process.env.GIT_CEILING_DIRECTORIES].filter(Boolean).join(path.delimiter),
       ...extra,
     });
+  let operationFailed = false;
+  let operationError: unknown;
   try {
     await runGitHubCurl(["--fail", "--silent", "--show-error", "--location", "--output", archivePath, `https://codeload.github.com/${repo}/tar.gz/${sha}`], runCommand, { maxBuffer: 4 * 1024 * 1024 });
     await runCommand("tar", ["-xzf", archivePath, "--strip-components=1", "-C", checkoutPath], { maxBuffer: 4 * 1024 * 1024 });
@@ -420,7 +756,24 @@ export async function installGitPayload(repo: string, sha: string, runCommand: C
     await smokePayload(stagedPayload, metadata.version, runCommand);
     fs.renameSync(stagedPayload, payloadPath);
     return { payloadPath, reused: false, version: metadata.version };
-  } finally { fs.rmSync(stagingRoot, { recursive: true, force: true }); }
+  } catch (error) {
+    operationFailed = true;
+    operationError = error;
+    throw error;
+  } finally {
+    try {
+      await (dependencies.removeStagingRoot ?? removeGitStagingRoot)(stagingRoot);
+    } catch (cleanupError) {
+      if (operationFailed) {
+        throw new AggregateError(
+          [operationError, cleanupError],
+          "Git payload build failed and staging cleanup also failed.",
+          { cause: operationError },
+        );
+      }
+      throw cleanupError;
+    }
+  }
 }
 
 function pathContains(directory: string): boolean {

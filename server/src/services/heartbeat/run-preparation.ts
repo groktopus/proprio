@@ -116,6 +116,7 @@ import {
 import { redactSensitiveText } from "../../redaction.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import {
+  PROPRIO_FEEDBACK_SKILL_KEYS,
   readProprioSkillSyncPreference,
   writeProprioSkillSyncPreference,
 } from "@groktopus/adapter-utils/server-utils";
@@ -696,6 +697,13 @@ export function applyRunScopedMentionedSkillKeys(
     ...existingPreference.desiredSkillEntries,
     ...normalizedSkillKeys,
   ]);
+}
+
+export function filterRunScopedSkillKeysByAgentOptIn(skillKeys: string[], agentSelectedSkillKeys: Iterable<string>): string[] {
+  const optedIn = new Set(agentSelectedSkillKeys);
+  const feedbackKeys = new Set<string>(PROPRIO_FEEDBACK_SKILL_KEYS);
+  return [...new Set(skillKeys.map(key => key.trim()).filter(Boolean))]
+    .filter(key => !feedbackKeys.has(key) || optedIn.has(key));
 }
 
 export async function resolveRunScopedMentionedSkillKeys(input: {
@@ -1424,6 +1432,9 @@ export async function createManagedMcpRunConfig(input: {
       enabled: toolConnections.enabled,
       status: toolConnections.status,
       healthStatus: toolConnections.healthStatus,
+      authKind: toolConnections.authKind,
+      transport: toolConnections.transport,
+      credentialPolicy: toolConnections.credentialPolicy,
       config: toolConnections.config,
       transportConfig: toolConnections.transportConfig,
     })
@@ -1475,6 +1486,9 @@ export async function createManagedMcpRunConfig(input: {
           )
           .map((install) => ({
             id: install.connectionId,
+            authKind: install.authKind,
+            transport: install.transport,
+            credentialPolicy: install.credentialPolicy,
             config: install.config,
             transportConfig: install.transportConfig,
           })),

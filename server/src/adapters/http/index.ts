@@ -4,6 +4,7 @@ import { testEnvironment } from "./test.js";
 
 export const httpAdapter: ServerAdapterModule = {
   type: "http",
+  environmentTestCapabilities: { providerApi: true },
   runtimeToolDelivery: "invocation_context",
   execute,
   testEnvironment,

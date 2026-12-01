@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { constants as fsConstants, createReadStream, createWriteStream, promises as fs } from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -277,9 +278,11 @@ async function spawnText(
     stdin?: string;
     timeout?: number;
     maxBuffer?: number;
+    signal?: AbortSignal;
   } = {},
 ): Promise<SshCommandResult> {
   return await new Promise<SshCommandResult>((resolve, reject) => {
+    options.signal?.throwIfAborted();
     const child = spawn(file, args, {
       stdio: [options.stdin != null ? "pipe" : "ignore", "pipe", "pipe"],
     });
@@ -289,10 +292,21 @@ async function spawnText(
     let stderr = "";
     let settled = false;
     let timedOut = false;
+    let aborting = false;
+    let killEscalation: NodeJS.Timeout | null = null;
+    let timeout: NodeJS.Timeout | null = null;
+
+    const clearAbortListener = () => options.signal?.removeEventListener("abort", onAbort);
+    const clearTimers = () => {
+      if (timeout) clearTimeout(timeout);
+      if (killEscalation) clearTimeout(killEscalation);
+    };
 
     const finishReject = (error: Error & { stdout?: string; stderr?: string; code?: number | null; killed?: boolean }) => {
       if (settled) return;
       settled = true;
+      clearTimers();
+      clearAbortListener();
       error.stdout = stdout;
       error.stderr = stderr;
       error.killed = timedOut;
@@ -317,8 +331,7 @@ async function spawnText(
       }
     };
 
-    let killEscalation: NodeJS.Timeout | null = null;
-    const timeout = options.timeout && options.timeout > 0
+    timeout = options.timeout && options.timeout > 0
       ? setTimeout(() => {
           timedOut = true;
           child.kill("SIGTERM");
@@ -337,9 +350,14 @@ async function spawnText(
         }, options.timeout)
       : null;
 
-    const clearTimers = () => {
-      if (timeout) clearTimeout(timeout);
-      if (killEscalation) clearTimeout(killEscalation);
+    const onAbort = () => {
+      if (aborting || settled) return;
+      aborting = true;
+      child.stdout?.destroy(); child.stderr?.destroy(); child.stdin?.destroy();
+      const reason = options.signal?.reason instanceof Error
+        ? options.signal.reason
+        : new DOMException("The operation was aborted", "AbortError");
+      void terminateChild(child).then(() => finishReject(reason), error => finishReject(error instanceof Error ? error : new Error(String(error))));
     };
 
     child.stdout?.on("data", (chunk) => {
@@ -351,13 +369,15 @@ async function spawnText(
 
     child.on("error", (error) => {
       clearTimers();
+      if (aborting) return;
       finishReject(Object.assign(error, { code: null }));
     });
 
     child.on("close", (code, signal) => {
       clearTimers();
-      if (settled) return;
+      if (settled || aborting) return;
       settled = true;
+      clearAbortListener();
       if (code === 0) {
         resolve({ stdout, stderr });
         return;
@@ -370,6 +390,8 @@ async function spawnText(
         killed: timedOut,
       }));
     });
+
+    options.signal?.addEventListener("abort", onAbort, { once: true });
 
     if (options.stdin != null && child.stdin) {
       child.stdin.on("error", (error) => {
@@ -483,6 +505,28 @@ function tarSpawnEnv(): NodeJS.ProcessEnv {
     // Prevent macOS bsdtar from emitting AppleDouble metadata files like ._README.md.
     COPYFILE_DISABLE: "1",
   };
+}
+
+function waitForChildExit(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  return new Promise(resolve => child.once("close", () => resolve()));
+}
+
+const SSH_CHILD_ABORT_GRACE_MS = 5_000;
+
+async function terminateChild(child: ChildProcess): Promise<void> {
+  child.kill("SIGTERM");
+  let graceTimer: NodeJS.Timeout | undefined;
+  await Promise.race([
+    waitForChildExit(child),
+    new Promise<void>(resolve => {
+      graceTimer = setTimeout(resolve, SSH_CHILD_ABORT_GRACE_MS);
+      graceTimer.unref?.();
+    }),
+  ]);
+  if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  if (graceTimer) clearTimeout(graceTimer);
+  await waitForChildExit(child);
 }
 
 // Converts a tar `--exclude` pattern into a regexp for the local-size estimate.
@@ -637,6 +681,7 @@ async function runSshScript(
   options: {
     timeoutMs?: number;
     maxBuffer?: number;
+    signal?: AbortSignal;
   } = {},
 ): Promise<SshCommandResult> {
   return await runSshCommand(
@@ -717,7 +762,9 @@ async function streamLocalFileToSsh(input: {
   remoteScript: string;
   progress?: TransferProgress;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }): Promise<void> {
+  input.signal?.throwIfAborted();
   const auth = await createSshAuthArgs(input.spec);
   const sshArgs = [
     ...auth.args,
@@ -729,6 +776,7 @@ async function streamLocalFileToSsh(input: {
 
   let timer: ReturnType<typeof setTimeout> | undefined;
   await new Promise<void>((resolve, reject) => {
+    input.signal?.throwIfAborted();
     const source = createReadStream(input.localFile);
     const ssh = spawn("ssh", sshArgs, {
       stdio: ["pipe", "ignore", "pipe"],
@@ -737,23 +785,28 @@ async function streamLocalFileToSsh(input: {
     let sshStderr = "";
     let settled = false;
 
-    const fail = (error: Error) => {
+    const fail = async (error: Error) => {
       if (settled) return;
       settled = true;
+      input.signal?.removeEventListener("abort", onAbort);
       source.destroy();
-      ssh.kill("SIGTERM");
+      input.progress?.counter.destroy();
+      ssh.stdin?.destroy();
+      await terminateChild(ssh);
       reject(error);
     };
+    const onAbort = () => { void fail(input.signal?.reason instanceof Error ? input.signal.reason : new DOMException("The operation was aborted", "AbortError")); };
+    input.signal?.addEventListener("abort", onAbort, { once: true });
 
     if (input.timeoutMs) timer = setTimeout(() => fail(new Error("SSH archive upload timed out")), input.timeoutMs);
 
     ssh.stderr?.on("data", (chunk) => {
       sshStderr += String(chunk);
     });
-    source.on("error", fail);
-    ssh.on("error", fail);
+    source.on("error", error => { void fail(error); });
+    ssh.on("error", error => { void fail(error); });
     if (input.progress) {
-      input.progress.counter.on("error", fail);
+      input.progress.counter.on("error", error => { void fail(error); });
       source.pipe(input.progress.counter).pipe(ssh.stdin ?? null);
     } else {
       source.pipe(ssh.stdin ?? null);
@@ -761,6 +814,7 @@ async function streamLocalFileToSsh(input: {
     ssh.on("close", (code) => {
       if (settled) return;
       settled = true;
+      input.signal?.removeEventListener("abort", onAbort);
       if ((code ?? 0) !== 0) {
         reject(new Error(sshStderr.trim() || `ssh exited with code ${code ?? -1}`));
         return;
@@ -777,7 +831,9 @@ async function streamSshToLocalFile(input: {
   progress?: TransferProgress;
   timeoutMs?: number;
   exclusive?: boolean;
+  signal?: AbortSignal;
 }): Promise<void> {
+  input.signal?.throwIfAborted();
   const auth = await createSshAuthArgs(input.spec);
   const sshArgs = [
     ...auth.args,
@@ -789,6 +845,7 @@ async function streamSshToLocalFile(input: {
 
   let timer: ReturnType<typeof setTimeout> | undefined;
   await new Promise<void>((resolve, reject) => {
+    input.signal?.throwIfAborted();
     const ssh = spawn("ssh", sshArgs, {
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -805,21 +862,25 @@ async function streamSshToLocalFile(input: {
       resolve();
     };
 
-    const fail = (error: Error) => {
+    const fail = async (error: Error) => {
       if (settled) return;
       settled = true;
+      input.signal?.removeEventListener("abort", onAbort);
       ssh.kill("SIGTERM");
       ssh.stdout.destroy();
       input.progress?.counter.destroy();
       sink.destroy();
+      await terminateChild(ssh);
       reject(error);
     };
+    const onAbort = () => { void fail(input.signal?.reason instanceof Error ? input.signal.reason : new DOMException("The operation was aborted", "AbortError")); };
+    input.signal?.addEventListener("abort", onAbort, { once: true });
 
     if (input.timeoutMs) timer = setTimeout(() => fail(new Error("SSH archive download timed out")), input.timeoutMs);
 
     const onStreamFinished = (error: NodeJS.ErrnoException | null) => {
       if (error) {
-        fail(error);
+        void fail(error);
         return;
       }
       streamFinished = true;
@@ -833,13 +894,14 @@ async function streamSshToLocalFile(input: {
     ssh.stderr?.on("data", (chunk) => {
       sshStderr += String(chunk);
     });
-    ssh.on("error", fail);
+    ssh.on("error", error => { void fail(error); });
     ssh.on("close", (code) => {
       if ((code ?? 0) !== 0) {
-        fail(new Error(sshStderr.trim() || `ssh exited with code ${code ?? -1}`));
+        void fail(new Error(sshStderr.trim() || `ssh exited with code ${code ?? -1}`));
         return;
       }
       sshClosed = true;
+      input.signal?.removeEventListener("abort", onAbort);
       settle();
     });
   }).finally(async () => { clearTimeout(timer); await auth.cleanup(); });
@@ -851,7 +913,9 @@ async function importGitWorkspaceToSsh(input: {
   remoteDir: string;
   snapshot: LocalGitWorkspaceSnapshot;
   onProgress?: RuntimeProgressSink;
+  signal?: AbortSignal;
 }): Promise<void> {
+  input.signal?.throwIfAborted();
   const bundleDir = await fs.mkdtemp(path.join(os.tmpdir(), "proprio-ssh-bundle-"));
   const bundlePath = path.join(bundleDir, "workspace.bundle");
   // Per-import unique ref so concurrent imports against the same local repo
@@ -914,6 +978,7 @@ async function importGitWorkspaceToSsh(input: {
         localFile: bundlePath,
         remoteScript: remoteSetupScript,
         progress: progress ?? undefined,
+        signal: input.signal,
       });
       await progress?.finish();
     } catch (error) {
@@ -1128,6 +1193,7 @@ async function clearRemoteDirectory(input: {
   spec: SshConnectionConfig;
   remoteDir: string;
   preserveEntries?: string[];
+  signal?: AbortSignal;
 }): Promise<void> {
   const preservePatterns = (input.preserveEntries ?? [])
     .map((entry) => `! -name ${shellQuote(entry)}`)
@@ -1140,6 +1206,7 @@ async function clearRemoteDirectory(input: {
   await runSshScript(input.spec, script, {
     timeoutMs: 30_000,
     maxBuffer: 256 * 1024,
+    signal: input.signal,
   });
 }
 
@@ -1147,6 +1214,7 @@ async function removeDeletedPathsOnSsh(input: {
   spec: SshConnectionConfig;
   remoteDir: string;
   deletedPaths: string[];
+  signal?: AbortSignal;
 }): Promise<void> {
   if (input.deletedPaths.length === 0) return;
   const quotedPaths = input.deletedPaths.map((entry) => shellQuote(entry)).join(" ");
@@ -1154,6 +1222,7 @@ async function removeDeletedPathsOnSsh(input: {
   await runSshScript(input.spec, script, {
     timeoutMs: 30_000,
     maxBuffer: 256 * 1024,
+    signal: input.signal,
   });
 }
 
@@ -1208,6 +1277,7 @@ async function transportGitWorkspaceToSsh(input: {
   exclude?: string[];
   onProgress?: RuntimeProgressSink;
   progressLabel: string;
+  signal?: AbortSignal;
 }): Promise<void> {
   await importGitWorkspaceToSsh({
     spec: input.spec,
@@ -1215,6 +1285,7 @@ async function transportGitWorkspaceToSsh(input: {
     remoteDir: input.remoteDir,
     snapshot: input.snapshot,
     onProgress: input.onProgress,
+    signal: input.signal,
   });
   await syncDirectoryToSsh({
     spec: input.spec,
@@ -1223,15 +1294,17 @@ async function transportGitWorkspaceToSsh(input: {
     exclude: [".git", ".proprio-runtime", ...(input.exclude ?? [])],
     onProgress: input.onProgress,
     progressLabel: input.progressLabel,
+    signal: input.signal,
   });
   await removeDeletedPathsOnSsh({
     spec: input.spec,
     remoteDir: input.remoteDir,
     deletedPaths: input.snapshot.deletedPaths,
+    signal: input.signal,
   });
 }
 
-async function excludeProjectRepositoriesOnSsh(spec: SshConnectionConfig, remoteDir: string): Promise<void> {
+async function excludeProjectRepositoriesOnSsh(spec: SshConnectionConfig, remoteDir: string, signal?: AbortSignal): Promise<void> {
   const pattern = `/${PROJECT_REPOSITORIES_DIR}/`;
   const excludeFile = path.posix.join(remoteDir, ".git", "info", "exclude");
   await runSshScript(
@@ -1239,7 +1312,7 @@ async function excludeProjectRepositoriesOnSsh(spec: SshConnectionConfig, remote
     `mkdir -p ${shellQuote(path.posix.dirname(excludeFile))} && ` +
       `{ grep -qxF ${shellQuote(pattern)} ${shellQuote(excludeFile)} 2>/dev/null || ` +
       `printf '\\n%s\\n' ${shellQuote(pattern)} >> ${shellQuote(excludeFile)}; }`,
-    { timeoutMs: 30_000 },
+    { timeoutMs: 30_000, signal },
   );
 }
 
@@ -1369,8 +1442,10 @@ export async function runSshCommand(
     stdin?: string;
     timeoutMs?: number;
     maxBuffer?: number;
+    signal?: AbortSignal;
   } = {},
 ): Promise<SshCommandResult> {
+  options.signal?.throwIfAborted();
   let cleanup: () => Promise<void> = () => Promise.resolve();
   try {
     const auth = await createSshAuthArgs(config);
@@ -1417,6 +1492,7 @@ export async function runSshCommand(
       stdin: Buffer.from(remoteScript).toString("base64") + "\n" + (options.stdin ?? ""),
       timeout: options.timeoutMs ?? 15_000,
       maxBuffer: options.maxBuffer ?? 1024 * 128,
+      signal: options.signal,
     });
   } finally {
     await cleanup();
@@ -1490,7 +1566,9 @@ export async function syncDirectoryToSsh(input: {
   followSymlinks?: boolean;
   onProgress?: RuntimeProgressSink;
   progressLabel?: string;
+  signal?: AbortSignal;
 }): Promise<void> {
+  input.signal?.throwIfAborted();
   const auth = await createSshAuthArgs(input.spec);
   const sshArgs = [
     ...auth.args,
@@ -1521,6 +1599,7 @@ export async function syncDirectoryToSsh(input: {
 
   try {
     await new Promise<void>((resolve, reject) => {
+    input.signal?.throwIfAborted();
     const tarArgs = [
       ...(input.followSymlinks ? ["-h"] : []),
       "-C",
@@ -1551,6 +1630,7 @@ export async function syncDirectoryToSsh(input: {
         return;
       }
       settled = true;
+      input.signal?.removeEventListener("abort", onAbort);
       if ((tarExitCode ?? 0) !== 0) {
         reject(new Error(tarStderr.trim() || `tar exited with code ${tarExitCode ?? -1}`));
         return;
@@ -1562,18 +1642,23 @@ export async function syncDirectoryToSsh(input: {
       resolve();
     };
 
-    const fail = (error: Error) => {
+    const fail = async (error: Error) => {
       if (settled) {
         return;
       }
       settled = true;
-      tar.kill("SIGTERM");
-      ssh.kill("SIGTERM");
+      input.signal?.removeEventListener("abort", onAbort);
+      tar.stdout?.destroy();
+      ssh.stdin?.destroy();
+      progress?.counter.destroy();
+      await Promise.all([terminateChild(tar), terminateChild(ssh)]);
       reject(error);
     };
+    const onAbort = () => { void fail(input.signal?.reason instanceof Error ? input.signal.reason : new DOMException("The operation was aborted", "AbortError")); };
+    input.signal?.addEventListener("abort", onAbort, { once: true });
 
     if (progress) {
-      progress.counter.on("error", fail);
+      progress.counter.on("error", error => { void fail(error); });
       tar.stdout?.pipe(progress.counter).pipe(ssh.stdin ?? null);
     } else {
       tar.stdout?.pipe(ssh.stdin ?? null);
@@ -1585,8 +1670,8 @@ export async function syncDirectoryToSsh(input: {
       sshStderr += String(chunk);
     });
 
-    tar.on("error", fail);
-    ssh.on("error", fail);
+    tar.on("error", error => { void fail(error); });
+    ssh.on("error", error => { void fail(error); });
     tar.on("close", (code) => {
       tarExited = true;
       tarExitCode = code;
@@ -1613,7 +1698,9 @@ export async function syncDirectoryFromSsh(input: {
   preserveLocalEntries?: string[];
   onProgress?: RuntimeProgressSink;
   progressLabel?: string;
+  signal?: AbortSignal;
 }): Promise<void> {
+  input.signal?.throwIfAborted();
   const auth = await createSshAuthArgs(input.spec);
   const stagingDir = await fs.mkdtemp(path.join(os.tmpdir(), "proprio-ssh-sync-back-"));
   const remoteTarScript = [
@@ -1645,6 +1732,7 @@ export async function syncDirectoryFromSsh(input: {
 
   try {
     await new Promise<void>((resolve, reject) => {
+      input.signal?.throwIfAborted();
       const ssh = spawn("ssh", sshArgs, {
         stdio: ["ignore", "pipe", "pipe"],
       });
@@ -1664,6 +1752,7 @@ export async function syncDirectoryFromSsh(input: {
       const maybeFinish = () => {
         if (settled || !sshExited || !tarExited) return;
         settled = true;
+        input.signal?.removeEventListener("abort", onAbort);
         if ((sshExitCode ?? 0) !== 0) {
           reject(new Error(sshStderr.trim() || `ssh exited with code ${sshExitCode ?? -1}`));
           return;
@@ -1675,16 +1764,21 @@ export async function syncDirectoryFromSsh(input: {
         resolve();
       };
 
-      const fail = (error: Error) => {
+      const fail = async (error: Error) => {
         if (settled) return;
         settled = true;
-        ssh.kill("SIGTERM");
-        tar.kill("SIGTERM");
+        input.signal?.removeEventListener("abort", onAbort);
+        ssh.stdout?.destroy();
+        tar.stdin?.destroy();
+        progress?.counter.destroy();
+        await Promise.all([terminateChild(ssh), terminateChild(tar)]);
         reject(error);
       };
+      const onAbort = () => { void fail(input.signal?.reason instanceof Error ? input.signal.reason : new DOMException("The operation was aborted", "AbortError")); };
+      input.signal?.addEventListener("abort", onAbort, { once: true });
 
       if (progress) {
-        progress.counter.on("error", fail);
+        progress.counter.on("error", error => { void fail(error); });
         ssh.stdout?.pipe(progress.counter).pipe(tar.stdin ?? null);
       } else {
         ssh.stdout?.pipe(tar.stdin ?? null);
@@ -1696,8 +1790,8 @@ export async function syncDirectoryFromSsh(input: {
         tarStderr += String(chunk);
       });
 
-      ssh.on("error", fail);
-      tar.on("error", fail);
+      ssh.on("error", error => { void fail(error); });
+      tar.on("error", error => { void fail(error); });
       ssh.on("close", (code) => {
         sshExited = true;
         sshExitCode = code;
@@ -1729,7 +1823,9 @@ export async function prepareWorkspaceForSshExecution(input: {
   onProgress?: RuntimeProgressSink;
   workspaceFileMode?: "all";
   workspaceExclude?: string[];
+  signal?: AbortSignal;
 }): Promise<{ gitBacked: boolean; repositories?: string[]; excludedPaths?: string[] }> {
+  input.signal?.throwIfAborted();
   const remoteDir = input.remoteDir ?? input.spec.remoteCwd;
   const gitSnapshot = input.workspaceFileMode === "all" ? null : await readLocalGitWorkspaceSnapshot(input.localDir);
   const excludedPaths = await listProjectRepositoryStagingPaths(input.localDir);
@@ -1745,9 +1841,10 @@ export async function prepareWorkspaceForSshExecution(input: {
       exclude: repositories.length > 0 ? [PROJECT_REPOSITORIES_DIR] : excludedPaths,
       onProgress: input.onProgress,
       progressLabel: "workspace",
+      signal: input.signal,
     });
     if (repositories.length > 0) {
-      await excludeProjectRepositoriesOnSsh(input.spec, remoteDir);
+      await excludeProjectRepositoriesOnSsh(input.spec, remoteDir, input.signal);
     }
     for (const relative of repositories) {
       const localDir = path.join(input.localDir, relative);
@@ -1760,6 +1857,7 @@ export async function prepareWorkspaceForSshExecution(input: {
         snapshot,
         onProgress: input.onProgress,
         progressLabel: relative,
+        signal: input.signal,
       });
     }
     return { gitBacked: true, ...(repositories.length > 0 ? { repositories } : {}), ...excludedResult };
@@ -1769,6 +1867,7 @@ export async function prepareWorkspaceForSshExecution(input: {
     spec: input.spec,
     remoteDir,
     preserveEntries: [".proprio-runtime"],
+    signal: input.signal,
   });
   await syncDirectoryToSsh({
     spec: input.spec,
@@ -1777,6 +1876,7 @@ export async function prepareWorkspaceForSshExecution(input: {
     exclude: [".proprio-runtime", ...excludedPaths, ...(input.workspaceFileMode === "all" ? input.workspaceExclude ?? [] : [])],
     onProgress: input.onProgress,
     progressLabel: "workspace",
+    signal: input.signal,
   });
   return { gitBacked: false, ...excludedResult };
 }

@@ -79,12 +79,20 @@ const mockAgentsApi = vi.hoisted(() => ({
   update: vi.fn(async (_id: string, input: Record<string, unknown>) => input),
   adapterModels: vi.fn(async () => [] as Array<{ id: string; label: string }>),
   testEnvironment: vi.fn(
-    async (): Promise<import("@groktopus/shared").AdapterEnvironmentTestResult> => ({
-      adapterType: "claude_local",
-      status: "pass",
-      checks: [{ code: "claude_hello_probe_passed", level: "info", message: "Claude login probe succeeded." }],
-      testedAt: new Date().toISOString(),
-    }),
+    async (_companyId: string, adapterType: string, input?: { runner?: string }): Promise<import("@groktopus/shared").AdapterEnvironmentTestResult> => {
+      const lastBuild = mockAdapterBuild.buildAdapterConfig.mock.calls.at(-1)?.[0] as CreateConfigValues | undefined;
+      const native = input?.runner === "proprio" || (input?.runner !== "legacy" && lastBuild?.resolvedRunner === "proprio");
+      const probePrefix = adapterType.endsWith("_local") ? adapterType.slice(0, -"_local".length) : adapterType;
+      const checkCode = native && adapterType === "claude_local"
+        ? "claude_hello_probe_passed"
+        : `${native ? "proprio_runner_" : ""}${probePrefix}_hello_probe_passed`;
+      return {
+        adapterType: native ? "proprio_runner" : adapterType,
+        status: "pass",
+        checks: [{ code: checkCode, level: "info", message: `${probePrefix} hello probe succeeded.` }],
+        testedAt: new Date().toISOString(),
+      };
+    },
   ),
   hire: vi.fn(async () => ({ agent: { id: "agent-1" }, approval: null })),
   // The hire step lists the company's agents first and adopts one that already
@@ -428,11 +436,23 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
     // its override into the next test.
     mockAgentsApi.testEnvironment.mockReset();
     mockAgentsApi.adapterModels.mockReset().mockResolvedValue([]);
-    mockAgentsApi.testEnvironment.mockResolvedValue({
-      adapterType: "claude_local",
-      status: "pass" as const,
-      checks: [{ code: "claude_hello_probe_passed", level: "info", message: "Claude login probe succeeded." }],
-      testedAt: new Date().toISOString(),
+    mockAgentsApi.testEnvironment.mockImplementation(async (...args: unknown[]) => {
+      const selectedAdapterType = typeof args[1] === "string" ? args[1] : "claude_local";
+      const probePrefix = selectedAdapterType.endsWith("_local")
+        ? selectedAdapterType.slice(0, -"_local".length)
+        : selectedAdapterType;
+      const input = args[2] && typeof args[2] === "object" ? args[2] as { runner?: string } : {};
+      const buildValues = mockAdapterBuild.buildAdapterConfig.mock.calls.at(-1)?.[0] as CreateConfigValues | undefined;
+      const native = input.runner === "proprio" || (input.runner !== "legacy" && buildValues?.resolvedRunner === "proprio");
+      const checkCode = native && selectedAdapterType === "claude_local"
+        ? "claude_hello_probe_passed"
+        : `${native ? "proprio_runner_" : ""}${probePrefix}_hello_probe_passed`;
+      return {
+        adapterType: native ? "proprio_runner" : selectedAdapterType,
+        status: "pass" as const,
+        checks: [{ code: checkCode, level: "info" as const, message: `${probePrefix} hello probe succeeded.` }],
+        testedAt: new Date().toISOString(),
+      };
     });
     mockAgentsApi.hire.mockReset();
     mockAgentsApi.get.mockReset();
@@ -752,7 +772,7 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
         expect(document.body.textContent?.includes("manually in this directory")).toBe(!managed);
         expect(document.body.textContent?.includes("Manual debug")).toBe(!managed);
         expect(document.body.textContent?.includes("--output-format stream-json")).toBe(!managed);
-        expect(document.body.textContent?.includes("Fix the reported checks")).toBe(!managed);
+        expect(document.body.textContent?.includes("Fix the reported checks")).toBe(true);
         expect(mockAgentsApi.hire).not.toHaveBeenCalled();
       } finally {
         await act(async () => root.unmount());
@@ -937,7 +957,7 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
 
   describe("hire gate: adapter authentication (claude_local, the default onboarding adapter)", () => {
     /** Drives the wizard to the Connect step, agent name already filled in. */
-    async function openConnectStep({ useApiKeys = false } = {}) {
+    async function openConnectStep({ useApiKeys = false, runner }: { useApiKeys?: boolean; runner?: "auto" | "proprio" | "legacy" } = {}) {
       // The tile row is built from this registry, and the suite's default is
       // empty. That was survivable while the step preselected a source; now that
       // nothing is chosen until a tile is pressed, a step with no tiles is a step
@@ -946,7 +966,7 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
       mockCompaniesApi.create.mockResolvedValue({ id: "company-new", issuePrefix: "INI" });
       window.localStorage.setItem(
         ONBOARDING_STORAGE_KEY,
-        JSON.stringify({ step: 1, companyName: "Initech" }),
+        JSON.stringify({ step: 1, companyName: "Initech", ...(runner ? { runner } : {}) }),
       );
       mockDialog.onboardingOptions = {};
       mockCompany.companies = [];
@@ -993,7 +1013,7 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
       // happens *after* that choice, so the helper makes it.
       await pickFirstSource(clickByText);
 
-      return { root, clickByText };
+      return { root, queryClient, clickByText };
     }
 
     it("blocks the hire on a warn result that holds adapter_auth_missing, and shows the returned checks", async () => {
@@ -1048,9 +1068,9 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
 
     it("does not treat a pass without a hello-probe check as inference verification", async () => {
       mockAgentsApi.testEnvironment.mockResolvedValue({
-        adapterType: "codex_local",
+        adapterType: "claude_local",
         status: "pass" as const,
-        checks: [{ code: "codex_hello_probe_skipped_cli_version", level: "info" as const, message: "Probe skipped." }],
+        checks: [{ code: "claude_hello_probe_skipped_cli_version", level: "info" as const, message: "Probe skipped." }],
         testedAt: new Date().toISOString(),
       });
       const { root, clickByText } = await openConnectStep();
@@ -1059,6 +1079,147 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
 
       expect(mockAgentsApi.hire).not.toHaveBeenCalled();
       expect(document.body.textContent).toContain("couldn't verify that this setup can run the selected model");
+      expect(document.body.textContent).toContain("Probe skipped.");
+
+      await act(async () => root.unmount());
+    });
+
+    it("does not hire when a successful inference belongs to another adapter", async () => {
+      mockAgentsApi.testEnvironment.mockResolvedValue({
+        adapterType: "codex_local",
+        status: "pass" as const,
+        checks: [{ code: "codex_hello_probe_passed", level: "info" as const, message: "Codex login probe succeeded." }],
+        testedAt: new Date().toISOString(),
+      });
+      const { root, clickByText } = await openConnectStep();
+
+      await clickByText((t) => isArcPrimary(t));
+
+      expect(mockAgentsApi.hire).not.toHaveBeenCalled();
+      expect(document.body.textContent).toContain("evidence for a different adapter");
+
+      await act(async () => root.unmount());
+    });
+
+    it("does not treat generic runner success as provider inference", async () => {
+      mockAgentsApi.testEnvironment.mockResolvedValue({
+        adapterType: "proprio_runner",
+        status: "pass" as const,
+        checks: [{ code: "runner_hello_probe_passed", level: "info" as const, message: "Runner responded." }],
+        testedAt: new Date().toISOString(),
+      });
+      const { root, clickByText } = await openConnectStep({ runner: "proprio" });
+
+      await clickByText((t) => isArcPrimary(t));
+
+      expect(mockAgentsApi.hire).not.toHaveBeenCalled();
+      expect(mockAgentsApi.testEnvironment).toHaveBeenCalledWith(
+        "company-new",
+        "claude_local",
+        expect.objectContaining({ runner: "proprio" }),
+        expect.anything(),
+      );
+      expect(document.body.textContent).toContain("no successful inference was recorded");
+
+      await act(async () => root.unmount());
+    });
+
+    it("does not accept native Runner evidence after auto resolves Legacy", async () => {
+      mockAgentsApi.testEnvironment.mockResolvedValue({
+        adapterType: "proprio_runner",
+        status: "pass" as const,
+        checks: [{ code: "claude_hello_probe_passed", level: "info" as const, message: "CLI Claude responded." }],
+        testedAt: new Date().toISOString(),
+      });
+      const { root, clickByText } = await openConnectStep();
+
+      await clickByText((t) => isArcPrimary(t));
+
+      expect(mockAgentsApi.hire).not.toHaveBeenCalled();
+      expect(document.body.textContent).toContain("evidence for a different adapter");
+
+      await act(async () => root.unmount());
+    });
+
+    it("accepts the native Claude hello result from the selected native ACPX harness", async () => {
+      mockAgentsApi.testEnvironment.mockResolvedValue({
+        adapterType: "proprio_runner",
+        status: "pass" as const,
+        checks: [{ code: "claude_hello_probe_passed", level: "info" as const, message: "The native Claude runtime completed a read-only hello turn with the selected model." }],
+        testedAt: new Date().toISOString(),
+      });
+      const { root, clickByText } = await openConnectStep({ runner: "proprio" });
+
+      await clickByText((t) => isArcPrimary(t));
+
+      expect(mockAgentsApi.testEnvironment).toHaveBeenCalledWith(
+        "company-new",
+        "claude_local",
+        expect.objectContaining({ runner: "proprio" }),
+        expect.anything(),
+      );
+      expect(mockAgentsApi.hire).toHaveBeenCalled();
+
+      await act(async () => root.unmount());
+    });
+
+    it.each([
+      "proprio_runner_claude_local_hello_probe_passed",
+      "proprio_runner_claude_hello_probe_passed",
+    ])("rejects native Claude inference alias %s", async code => {
+      mockAgentsApi.testEnvironment.mockResolvedValue({
+        adapterType: "proprio_runner",
+        status: "pass" as const,
+        checks: [{ code, level: "info" as const, message: "Alias evidence is not the provider-authored native check." }],
+        testedAt: new Date().toISOString(),
+      });
+      const { root, clickByText } = await openConnectStep({ runner: "proprio" });
+
+      await clickByText((t) => isArcPrimary(t));
+
+      expect(mockAgentsApi.hire).not.toHaveBeenCalled();
+      expect(document.body.textContent).toContain("no successful inference was recorded");
+
+      await act(async () => root.unmount());
+    });
+
+    it("does not accept Legacy Claude evidence for a selected native ACPX harness", async () => {
+      mockAgentsApi.testEnvironment.mockResolvedValue({
+        adapterType: "claude_local",
+        status: "pass" as const,
+        checks: [{ code: "claude_hello_probe_passed", level: "info" as const, message: "CLI Claude responded." }],
+        testedAt: new Date().toISOString(),
+      });
+      const { root, clickByText } = await openConnectStep({ runner: "proprio" });
+
+      await clickByText((t) => isArcPrimary(t));
+
+      expect(mockAgentsApi.hire).not.toHaveBeenCalled();
+      expect(document.body.textContent).toContain("evidence for a different adapter");
+
+      await act(async () => root.unmount());
+    });
+
+    it.each([
+      ["fail", "claude_hello_probe_auth_required", "authentication is missing or was rejected"],
+      ["warn", "adapter_auth_missing", "authentication is missing or was rejected"],
+      ["pass", "claude_hello_probe_skipped_cli_version", "the inference probe was skipped"],
+      ["fail", "claude_cli_version_probe_mismatch", "the installed CLI version cannot verify it"],
+      ["pass", "codex_cli_version_compatible", "no successful inference was recorded"],
+      ["fail", "claude_hello_probe_timed_out", "its inference timed out in the selected environment"],
+    ] as const)("gives recovery guidance for a %s/%s adapter result", async (status, code, message) => {
+      mockAgentsApi.testEnvironment.mockResolvedValue({
+        adapterType: "claude_local",
+        status,
+        checks: [{ code, level: status === "fail" ? "error" : "warn", message: "The selected probe did not qualify." }],
+        testedAt: new Date().toISOString(),
+      });
+      const { root, clickByText } = await openConnectStep();
+
+      await clickByText((t) => isArcPrimary(t));
+
+      expect(mockAgentsApi.hire).not.toHaveBeenCalled();
+      expect(document.body.textContent).toContain(message);
 
       await act(async () => root.unmount());
     });
@@ -1430,23 +1591,31 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
 
     ;
 
-    it("reads the stored-login status once for each create attempt", async () => {
+    it("re-probes after the saved Claude credential version rotates", async () => {
       mockAgentsApi.getClaudeOAuthTokenStatus.mockReset();
-      mockAgentsApi.getClaudeOAuthTokenStatus.mockResolvedValue({
+      let latestVersion = 1;
+      mockAgentsApi.getClaudeOAuthTokenStatus.mockImplementation(async () => ({
         secretId: "11111111-1111-1111-1111-111111111111",
-        latestVersion: 1,
-      });
-      // Fails after the gate opens, so the button stays clickable for a
-      // second attempt instead of advancing past step 4.
+        latestVersion,
+      }));
       mockAgentsApi.hire.mockRejectedValue(new Error("hire failed"));
       const { root, clickByText } = await openConnectStep();
 
       const discoveryReads = mockAgentsApi.getClaudeOAuthTokenStatus.mock.calls.length;
+      const probesBeforeFirstAttempt = mockAgentsApi.testEnvironment.mock.calls.length;
+      const hiresBeforeFirstAttempt = mockAgentsApi.hire.mock.calls.length;
       await clickByText((t) => isArcPrimary(t));
       expect(mockAgentsApi.getClaudeOAuthTokenStatus).toHaveBeenCalledTimes(discoveryReads + 1);
+      expect(mockAgentsApi.testEnvironment).toHaveBeenCalledTimes(probesBeforeFirstAttempt + 1);
+      expect(mockAgentsApi.hire).toHaveBeenCalledTimes(hiresBeforeFirstAttempt + 1);
 
+      latestVersion = 2;
+      const probesBeforeRotatedAttempt = mockAgentsApi.testEnvironment.mock.calls.length;
+      const hiresBeforeRotatedAttempt = mockAgentsApi.hire.mock.calls.length;
       await clickByText((t) => isArcPrimary(t));
       expect(mockAgentsApi.getClaudeOAuthTokenStatus).toHaveBeenCalledTimes(discoveryReads + 2);
+      expect(mockAgentsApi.testEnvironment).toHaveBeenCalledTimes(probesBeforeRotatedAttempt + 1);
+      expect(mockAgentsApi.hire).toHaveBeenCalledTimes(hiresBeforeRotatedAttempt + 1);
 
       await act(async () => root.unmount());
     });
@@ -4400,7 +4569,7 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
         });
         mockAgentsApi.testEnvironment.mockImplementation(async () => {
           calls.push("adapter");
-          return { adapterType: defaultRunner === "proprio" ? "proprio_runner" : "codex_local", status: "pass", checks: [{ code: "codex_hello_probe_passed", level: "info", message: "Codex hello probe succeeded." }], testedAt: "2026-10-13T00:00:00Z" };
+          return { adapterType: defaultRunner === "proprio" ? "proprio_runner" : "codex_local", status: "pass", checks: [{ code: defaultRunner === "proprio" ? "proprio_runner_codex_hello_probe_passed" : "codex_hello_probe_passed", level: "info", message: "Codex hello probe succeeded." }], testedAt: "2026-10-13T00:00:00Z" };
         });
         mockAgentsApi.hire.mockImplementation(async () => { calls.push("hire"); return { agent: { id: "agent-1" }, approval: null }; });
         try {
@@ -4460,7 +4629,9 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
           : [{ type: "codex_local", defaultRunner: "proprio", supportedRunners: ["legacy"] }] as import("../api/adapters").AdapterInfo[]);
         try {
           await pickSource(/OpenAI/);
-          expect(document.body.textContent).toContain("Could not confirm Codex runner availability");
+          expect(document.body.textContent).toContain(mode === "unsupported-default"
+            ? "The selected runner is not available for this harness"
+            : "Runner availability is missing for this harness");
           expect(mockEnvironmentsApi.probe).not.toHaveBeenCalled();
           expect(mockAgentsApi.testEnvironment).not.toHaveBeenCalled();
           expect(mockAgentsApi.hire).not.toHaveBeenCalled();
@@ -4476,7 +4647,7 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
           await pickSource(/OpenAI/);
           expect(mockAdaptersApi.list).toHaveBeenCalledWith({ companyId: "company-new", environmentId: "env-sandbox-1" });
           expect(mockEnvironmentsApi.probe).toHaveBeenCalledTimes(1);
-          expect(document.body.textContent).toContain("The environment changed during the probe");
+          await vi.waitFor(() => expect(document.body.textContent).toContain("The environment changed during the probe"));
           expect(mockAgentsApi.testEnvironment).not.toHaveBeenCalled();
           expect(mockAgentsApi.hire).not.toHaveBeenCalled();
         } finally { await act(async () => handles.root.unmount()); }
@@ -4523,6 +4694,31 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
           expect(mockAgentsApi.hire).not.toHaveBeenCalled();
         } finally { await act(async () => handles.root.unmount()); }
       });
+
+      it("does not show a stale platform-probe failure after the selected image changes", async () => {
+        let finish!: (value: import("@groktopus/shared").EnvironmentProbeResult) => void;
+        const handles = await openManaged();
+        mockEnvironmentsApi.probe.mockReturnValue(new Promise(resolve => { finish = resolve; }));
+        const diagnostic = "The environment changed during the probe. Probe its current configuration again.";
+        try {
+          await pickSource(/OpenAI/);
+          expect(mockEnvironmentsApi.probe).toHaveBeenCalledTimes(1);
+          await act(async () => handles.queryClient.setQueryData(queryKeys.environments.list("company-new"), [{
+            ...SANDBOX_ENVIRONMENT,
+            config: { provider: "daytona", image: `registry.example.test/runtime@sha256:${"b".repeat(64)}` },
+          }]));
+          await flushReact();
+          await act(async () => finish({ ok: false, driver: "sandbox", summary: diagnostic, details: {
+            platformQualificationRecorded: false,
+            leaseId: "platform-lease",
+            platformQualificationDiagnostic: diagnostic,
+          } }));
+          for (let i = 0; i < 8; i++) await flushReact();
+          expect(document.body.textContent).not.toContain(diagnostic);
+          expect(mockAgentsApi.testEnvironment).not.toHaveBeenCalled();
+          expect(mockAgentsApi.hire).not.toHaveBeenCalled();
+        } finally { await act(async () => handles.root.unmount()); }
+      });
     });
 
     describe("automatic subscription verification", () => {
@@ -4530,7 +4726,23 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
         ["claude_local", "anthropic", /Claude/],
         ["codex_local", "openai", /OpenAI/],
       ] as const;
-      const passed = { adapterType: "codex_local", status: "pass" as const, checks: [{ code: "codex_hello_probe_passed", level: "info" as const, message: "Codex hello probe succeeded." }], testedAt: new Date().toISOString() };
+      const passedFor = (selectedAdapterType: string, runner: "proprio" | "legacy" = "legacy") => {
+        const probePrefix = selectedAdapterType.endsWith("_local")
+          ? selectedAdapterType.slice(0, -"_local".length)
+          : selectedAdapterType;
+        const checkCode = runner === "proprio" && selectedAdapterType === "claude_local"
+          ? "claude_hello_probe_passed"
+          : runner === "proprio"
+            ? `proprio_runner_${probePrefix}_hello_probe_passed`
+            : `${probePrefix}_hello_probe_passed`;
+        return {
+          adapterType: runner === "proprio" ? "proprio_runner" : selectedAdapterType,
+          status: "pass" as const,
+          checks: [{ code: checkCode, level: "info" as const, message: `${probePrefix} hello probe succeeded.` }],
+          testedAt: new Date().toISOString(),
+        };
+      };
+      type Passed = ReturnType<typeof passedFor>;
 
       beforeEach(() => {
         localHealth.get.mockResolvedValue({ deploymentMode: "local_trusted" });
@@ -4605,6 +4817,32 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
         } finally { await act(async () => root.unmount()); }
       });
 
+      it("keeps an explicit Legacy probe and hire aligned when a stale build says native", async () => {
+        mockAdapterBuild.buildAdapterConfig.mockImplementation(values => {
+          values!.resolvedRunner = "proprio";
+          return buildClaudeLocalConfig(values!);
+        });
+        const { root, queryClient } = await openStep4({ adapterType: "claude_local", runner: "legacy" });
+        try {
+          await act(async () => queryClient.setQueryData(["ai-connections", "company-new"], {
+            currentUserId: "user-1", connections: [{ id: "saved", grantId: "grant", companyId: "company-new", provider: "anthropic", method: "subscription", ownership: "personal", ownerUserId: "user-1", status: "connected", isDefault: true }],
+          }));
+          await pickSource(/Claude/);
+          await settle();
+
+          expect(mockAgentsApi.testEnvironment).toHaveBeenCalledTimes(1);
+          expect(mockAgentsApi.testEnvironment.mock.calls[0]?.[2]).toMatchObject({ runner: "legacy" });
+          expect(mockAgentsApi.hire).toHaveBeenCalledTimes(1);
+          const tested = mockAgentsApi.testEnvironment.mock.calls[0] as unknown as [string, string, { runner: string; adapterConfig: Record<string, unknown> }];
+          const hired = mockAgentsApi.hire.mock.calls[0] as unknown as [string, { adapterType: string; runner: string; adapterConfig: Record<string, unknown> }];
+          expect(tested[2].runner).toBe("legacy");
+          expect(hired[1].adapterType).toBe("claude_local");
+          expect(hired[1].runner).toBe(tested[2].runner);
+          expect(hired[1].adapterConfig).toEqual(tested[2].adapterConfig);
+          expect(mockAdapterBuild.buildAdapterConfig.mock.calls.at(-1)?.[0]?.resolvedRunner).toBe("proprio");
+        } finally { await act(async () => root.unmount()); }
+      });
+
       it.each(["claude_local", "codex_local"])("clears a stale Claude model when choosing an OpenAI subscription from %s", async adapterType => {
         mockAdapterBuild.buildAdapterConfig.mockImplementation(values => buildCodexRunnerConfig(values!));
         managedApi.list.mockResolvedValue({ currentUserId: "user-1", connections: [{
@@ -4675,7 +4913,7 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
       it("does not hire from obsolete Claude discovery after the target changes during verification", async () => {
         mockAdapterBuild.buildAdapterConfig.mockImplementation(values => buildClaudeLocalConfig(values!));
         mockAdaptersApi.list.mockImplementation(async context => [setupAdapterInfo({ type: "claude_local", defaultRunner: context?.environmentId === "new-local-default" ? "proprio" : "legacy" })]);
-        const finishes: Array<(value: typeof passed) => void> = [];
+        const finishes: Array<(value: Passed) => void> = [];
         mockAgentsApi.testEnvironment.mockImplementation(() => new Promise(resolve => finishes.push(resolve)));
         const { root, queryClient } = await openStep4({ adapterType: "claude_local" });
         try {
@@ -4685,14 +4923,14 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
           await act(async () => queryClient.setQueryData(queryKeys.environments.list("company-new"), [{ ...LOCAL_ENVIRONMENT, id: "new-local-default" }]));
           await settle();
           expect(mockAgentsApi.testEnvironment).toHaveBeenCalledTimes(1);
-          await act(async () => finishes[0](passed));
+          await act(async () => finishes[0](passedFor("claude_local", "legacy")));
           await settle();
           expect(mockAgentsApi.hire).not.toHaveBeenCalled();
           expect(mockAgentsApi.testEnvironment).toHaveBeenCalledTimes(1);
           expect(document.body.textContent).toContain("Configuration changed during setup");
           await click("Connect");
           expect(mockAgentsApi.testEnvironment).toHaveBeenCalledTimes(2);
-          await act(async () => finishes[1](passed));
+          await act(async () => finishes[1](passedFor("claude_local", "proprio")));
           await settle();
           expect(mockAgentsApi.hire).toHaveBeenCalledTimes(1);
           const tested = mockAgentsApi.testEnvironment.mock.calls as unknown as Array<[string, string, { environmentId: string; adapterConfig: Record<string, unknown> }]>;
@@ -4707,7 +4945,7 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
       it("unlocks Claude setup when automatic runner availability changes during verification", async () => {
         mockAdapterBuild.buildAdapterConfig.mockImplementation(values => buildClaudeLocalConfig(values!));
         mockAdaptersApi.list.mockResolvedValue([setupAdapterInfo({ type: "claude_local", defaultRunner: "proprio" })]);
-        const finishes: Array<(value: typeof passed) => void> = [];
+        const finishes: Array<(value: Passed) => void> = [];
         mockAgentsApi.testEnvironment.mockImplementation(() => new Promise(resolve => finishes.push(resolve)));
         const { root, queryClient } = await openStep4({ adapterType: "claude_local" });
         try {
@@ -4721,12 +4959,12 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
           expect(document.body.textContent).toContain("Configuration changed during setup");
           expect(button("Connect").disabled).toBe(false);
           expect(mockAgentsApi.testEnvironment).toHaveBeenCalledTimes(1);
-          await act(async () => finishes[0](passed));
+          await act(async () => finishes[0](passedFor("claude_local", "proprio")));
           await settle();
           expect(mockAgentsApi.hire).not.toHaveBeenCalled();
           await click("Connect");
           expect(mockAgentsApi.testEnvironment).toHaveBeenCalledTimes(2);
-          await act(async () => finishes[1](passed));
+          await act(async () => finishes[1](passedFor("claude_local", "legacy")));
           await settle();
           expect(mockAgentsApi.hire).toHaveBeenCalledTimes(1);
           const hired = mockAgentsApi.hire.mock.calls[0] as unknown as [string, { adapterConfig: Record<string, unknown> }];
@@ -4754,7 +4992,7 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
       });
 
       it.each(providers)("automatically verifies detected %s once through connection refreshes and advances", async (adapterType, provider, label) => {
-        let finish!: (result: typeof passed) => void;
+        let finish!: (result: Passed) => void;
         mockAgentsApi.testEnvironment.mockReturnValue(new Promise(resolve => { finish = resolve; }));
         const { root, queryClient } = await openStep4({ adapterType });
         try {
@@ -4777,7 +5015,7 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
           expect(managedApi.connectLocal).toHaveBeenCalledTimes(1);
           expect(mockAgentsApi.testEnvironment).toHaveBeenCalledTimes(1);
           expect(mockAgentsApi.hire).not.toHaveBeenCalled();
-          await act(async () => finish(passed));
+          await act(async () => finish(passedFor(adapterType)));
           await settle();
           expect(document.body.textContent).toContain("is ready to work!");
           expect(mockAgentsApi.hire).toHaveBeenCalledTimes(1);
@@ -4838,7 +5076,7 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
       });
 
       it.each(providers)("keeps %s verification pending through environment query updates", async (adapterType, _provider, label) => {
-        let finish!: (result: typeof passed) => void;
+        let finish!: (result: Passed) => void;
         mockAgentsApi.testEnvironment.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
         const { root, queryClient } = await openStep4({ adapterType });
         try {
@@ -4852,10 +5090,59 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
           expectTesting();
           expect(mockAgentsApi.testEnvironment).toHaveBeenCalledTimes(1);
           expect(mockAgentsApi.hire).not.toHaveBeenCalled();
-          await act(async () => finish(passed));
+          await act(async () => finish(passedFor(adapterType)));
           await settle();
           expect(mockAgentsApi.hire).toHaveBeenCalledTimes(1);
           expect(document.body.textContent).toContain("is ready to work!");
+        } finally { await act(async () => root.unmount()); }
+      });
+
+      it.each(["sandbox", "ssh"] as const)("re-probes after a completed pass when the same environment changes to %s", async driver => {
+        mockAgentsApi.hire.mockRejectedValueOnce(new Error("network went away"));
+        const { root, queryClient } = await openStep4({ adapterType: "claude_local" });
+        try {
+          await pickSource(/Claude/);
+          await detected();
+          expect(mockAgentsApi.testEnvironment).toHaveBeenCalledTimes(1);
+          expect(mockAgentsApi.hire).toHaveBeenCalledTimes(1);
+          expect(document.body.textContent).toContain("network went away");
+
+          await act(async () => queryClient.setQueryData(queryKeys.environments.list("company-new"), [
+            { ...LOCAL_ENVIRONMENT, driver, config: { ...LOCAL_ENVIRONMENT.config, revision: driver } },
+          ]));
+          await settle();
+          await click("Connect");
+
+          expect(mockAgentsApi.testEnvironment).toHaveBeenCalledTimes(2);
+          expect(mockAgentsApi.hire).toHaveBeenCalledTimes(2);
+        } finally { await act(async () => root.unmount()); }
+      });
+
+      it("re-probes after a saved subscription binding rotates", async () => {
+        mockAgentsApi.hire.mockRejectedValueOnce(new Error("network went away"));
+        const account = (grantId: string) => ({
+          id: "shared-anthropic", grantId, companyId: "company-new", provider: "anthropic",
+          method: "subscription", name: "Shared Claude", ownership: "shared", status: "connected",
+        });
+        const { root, queryClient } = await openStep4({ adapterType: "claude_local" });
+        try {
+          await act(async () => queryClient.setQueryData(["ai-connections", "company-new"], {
+            currentUserId: "user-1", connections: [account("grant-v1")],
+          }));
+          await pickSource(/Claude/);
+          await settle();
+          expect(mockAgentsApi.testEnvironment).toHaveBeenCalledTimes(1);
+          expect(mockAgentsApi.hire).toHaveBeenCalledTimes(1);
+          expect(document.body.textContent).toContain("network went away");
+
+          await act(async () => queryClient.setQueryData(["ai-connections", "company-new"], {
+            currentUserId: "user-1", connections: [account("grant-v2")],
+          }));
+          await settle();
+          await click("Connect");
+
+          expect(mockAgentsApi.testEnvironment).toHaveBeenCalledTimes(2);
+          expect(mockAgentsApi.hire).toHaveBeenCalledTimes(2);
         } finally { await act(async () => root.unmount()); }
       });
 
@@ -4899,7 +5186,7 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
       });
 
       it("releases a hung test, ignores its late result, and retries with the saved login", async () => {
-        let finish!: (result: typeof passed) => void;
+        let finish!: (result: Passed) => void;
         mockAgentsApi.testEnvironment.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
         const timerSpy = vi.spyOn(globalThis, "setTimeout");
         const { root } = await openStep4({ adapterType: "claude_local" });
@@ -4915,7 +5202,7 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
           expect(options.signal.aborted).toBe(true);
           expect(document.body.textContent).toContain("The connection test took too long.");
           expect(button("Connect").disabled).toBe(false);
-          await act(async () => finish(passed));
+          await act(async () => finish(passedFor("claude_local")));
           await settle();
           expect(mockAgentsApi.hire).not.toHaveBeenCalled();
           await click("Connect");
@@ -4963,7 +5250,7 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
       });
 
       it.each(["back", "provider", "company", "unmount"] as const)("ignores verification completion after %s navigation", async navigation => {
-        let finish!: (result: typeof passed) => void;
+        let finish!: (result: Passed) => void;
         mockAgentsApi.testEnvironment.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
         const { root, queryClient } = await openStep4({ adapterType: "codex_local" });
         let mounted = true;
@@ -4987,7 +5274,7 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
               await pickSource(/Claude/);
             }
           }
-          await act(async () => finish(passed));
+          await act(async () => finish(passedFor("codex_local")));
           await settle();
           expect(mockAgentsApi.hire).not.toHaveBeenCalled();
           expect(document.body.textContent).not.toContain("is ready to work!");

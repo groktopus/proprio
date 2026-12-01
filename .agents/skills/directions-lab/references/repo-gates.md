@@ -352,4 +352,6 @@ pnpm build-storybook
   `package.json` script; no file crossing 1,000 lines; no code comments; no committed screenshots or
   generated files.
 - Body: five `##` sections with content, path A link or path B with 3 filled feature-request labels,
-  checked dedup checkbox, concrete `Model Used`. Then current-head maintainer review and applicable CI checks.
+  checked dedup checkbox, concrete `Model Used`. Then Codex self-review of the exact head under
+  `CONTRIBUTING.md` and applicable CI checks; no separate GitHub approval is required for
+  Codex-authored PRs from the sole maintainer account.

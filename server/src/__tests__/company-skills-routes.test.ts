@@ -1622,6 +1622,39 @@ describe("company skill mutation permissions", () => {
     }));
   });
 
+  it("reads historical skill versions through the company-scoped HTTP routes", async () => {
+    const app = await createApp({ type: "board", source: "local_implicit", userId: "user-1" });
+    const historicalVersion = {
+      id: "33333333-3333-4333-8333-333333333333",
+      companyId: "company-1",
+      companySkillId: "skill-1",
+      revisionNumber: 1,
+      label: "before policy update",
+      fileInventory: [{ path: "SKILL.md", kind: "skill", content: "# Historical policy" }],
+      authorAgentId: null,
+      authorUserId: "user-1",
+      createdAt: "2026-05-26T00:00:00.000Z",
+    };
+    mockCompanySkillService.listVersions.mockResolvedValue([historicalVersion]);
+    mockCompanySkillService.getVersion.mockResolvedValue(historicalVersion);
+
+    const list = await request(app)
+      .get("/api/companies/company-1/skills/skill-1/versions")
+      .expect(200);
+    expect(list.body).toEqual([historicalVersion]);
+    expect(mockCompanySkillService.listVersions).toHaveBeenCalledWith("company-1", "skill-1");
+
+    const detail = await request(app)
+      .get(`/api/companies/company-1/skills/skill-1/versions/${historicalVersion.id}`)
+      .expect(200);
+    expect(detail.body).toEqual(historicalVersion);
+    expect(mockCompanySkillService.getVersion).toHaveBeenCalledWith(
+      "company-1",
+      "skill-1",
+      historicalVersion.id,
+    );
+  });
+
   it("deletes skill files and logs the mutation", async () => {
     const app = await createApp({ type: "board", source: "local_implicit", userId: "user-1" });
 

@@ -74,7 +74,7 @@ type FakeRuntimeHandle = {
   backendSessionId: string;
   agentSessionId: string;
 };
-type FakeRuntimeTurnResult = { status: "completed" | "failed" | "cancelled"; stopReason?: string };
+type FakeRuntimeTurnResult = { status: "completed" | "failed" | "cancelled"; stopReason?: string; _meta?: Record<string, unknown> };
 type FakeRuntimeTurn = {
   requestId: string;
   events: AsyncIterable<FakeRuntimeEvent>;
@@ -273,6 +273,39 @@ function buildContext(root: string, overrides: Partial<AdapterExecutionContext> 
 }
 
 describe("claude_local ACP lane", () => {
+  it("normalizes a raw ACP 401 access event to Claude auth-required at the executor boundary", async () => {
+    const root = await makeTempRoot("proprio-claude-acp-auth-event-");
+    const accessEvent = {
+      status: "completed",
+      stopReason: "end_turn",
+      _meta: {
+        jetbrains: {
+          air: {
+            version: 1,
+            sessionFailure: {
+              severity: "error",
+              category: "access",
+              title: "HTTP 401 Unauthorized",
+              details: "Invalid API key; authentication failed.",
+            },
+          },
+        },
+      },
+    } as unknown as FakeRuntimeTurnResult;
+    const execute = createClaudeAcpExecutor({
+      createRuntime: (options: FakeRuntimeOptions) => new FakeRuntime(options, undefined, accessEvent) as never,
+    });
+
+    const result = await execute(buildContext(root));
+
+    expect(result).toMatchObject({ exitCode: 1, errorCode: "claude_auth_required" });
+    expect(result.resultJson?.terminalSessionFailure).toMatchObject({
+      category: "access",
+      title: "HTTP 401 Unauthorized",
+      details: "Invalid API key; authentication failed.",
+    });
+  });
+
   it("uses the same default model in ACP startup and session identity", async () => {
     const root = await makeTempRoot("proprio-claude-acp-default-");
     const meta: AdapterInvocationMeta[] = [];
@@ -472,24 +505,43 @@ describe("claude_local ACP lane", () => {
   });
 
   it.each([undefined, "/sandbox/configured-workspace"])("checks sandbox directories on the sandbox (configured cwd=%s)", async (configuredCwd) => {
+    setNodeVersion("v24.11.0");
     const remoteCwd = "/sandbox/workspace";
     const mkdir = vi.spyOn(fs, "mkdir").mockRejectedValue(new Error("Host filesystem must not be used"));
     const execute = vi.fn(async () => ({
       exitCode: 0, signal: null, timedOut: false, stdout: "", stderr: "",
       pid: null, startedAt: new Date().toISOString(),
     }));
+    const executeAcpProbe = vi.fn(async (_context: AdapterExecutionContext) => ({
+      exitCode: 0, signal: null, timedOut: false, summary: "hello",
+    }));
     try {
       const result = await testClaudeAcpEnvironment({
         companyId: "company-1", adapterType: "claude_local",
         config: { cwd: configuredCwd, agentCommand: "claude-agent-acp", env: { ANTHROPIC_API_KEY: "fixture" } },
         executionTarget: { kind: "remote", transport: "sandbox", remoteCwd, runner: { execute } },
-      });
+      }, { executeAcpProbe });
       expect(result.status, JSON.stringify(result.checks)).toBe("pass");
       expect(result.checks).toContainEqual(expect.objectContaining({
         code: "claude_acp_cwd_valid", message: `Working directory is valid: ${configuredCwd ?? remoteCwd}`,
       }));
       expect(mkdir).not.toHaveBeenCalled();
       expect(JSON.stringify(execute.mock.calls)).toContain(`mkdir -p '${configuredCwd ?? remoteCwd}'`);
+      expect(JSON.stringify(execute.mock.calls)).not.toContain("fixture");
+      expect(executeAcpProbe).toHaveBeenCalledTimes(1);
+      expect(executeAcpProbe.mock.calls[0]?.[0]).toMatchObject({
+        config: {
+          engine: "acp",
+          agentCommand: "claude-agent-acp",
+          model: "claude-opus-5-5",
+          mode: "oneshot",
+          permissionMode: "deny-all",
+          nonInteractivePermissions: "deny",
+          dangerouslySkipPermissions: false,
+          timeoutSec: 90,
+          env: { ANTHROPIC_API_KEY: "fixture" },
+        },
+      });
     } finally { mkdir.mockRestore(); }
   });
 

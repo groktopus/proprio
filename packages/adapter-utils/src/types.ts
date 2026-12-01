@@ -516,6 +516,19 @@ export interface ServerAdapterModule {
   type: string;
   execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult>;
   testEnvironment(ctx: AdapterEnvironmentTestContext): Promise<AdapterEnvironmentTestResult>;
+  /**
+   * Explicitly proves which execution boundary the environment test honors.
+   * Missing capabilities fail closed for agent callers; a remote-shaped target
+   * or process-like adapter method is not evidence that the probe uses it.
+   */
+  environmentTestCapabilities?: {
+    /** The test starts a process on the Proprio control-plane host. */
+    localHostProcess?: boolean;
+    /** The test executes through the supplied remote execution target. */
+    remote?: boolean;
+    /** The test only contacts a provider/gateway API and launches no process. */
+    providerApi?: boolean;
+  };
   acp?: AcpTargetDescriptor;
   listSkills?: (ctx: AdapterSkillContext) => Promise<AdapterSkillSnapshot>;
   syncSkills?: (ctx: AdapterSkillContext, desiredSkills: string[]) => Promise<AdapterSkillSnapshot>;

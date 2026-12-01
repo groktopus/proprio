@@ -1517,6 +1517,7 @@ export interface ToolCallEvent {
 
 export interface ToolRunDecision {
   invocation: ToolInvocation;
+  policyProvenance: ToolPolicyRunProvenance;
   actionRequest: ToolActionRequest | null;
   auditEvents: ToolCallEvent[];
   latestAuditEvent: ToolCallEvent | null;
@@ -1534,8 +1535,46 @@ export interface ToolRunDecision {
   } | null;
 }
 
+export interface ToolPolicyEvaluationSnapshot {
+  policyId: string;
+  policyType: ToolPolicyType;
+  priority: number;
+  revisionUpdatedAt: string;
+  /** Keyed digest of decision-relevant rule fields. Selectors and conditions are never projected. */
+  revisionFingerprint: string;
+  decisionReason: string;
+  evaluatedAt: string;
+  principalRole: "actor" | "caller" | "target";
+  selected: boolean;
+}
+
+export interface ToolPolicyRunProvenance {
+  /** Historical invocations or incomplete captures are explicitly unknown. */
+  captureStatus: "recorded" | "unknown";
+  matchedPolicyIds: string[];
+  policies: ToolPolicyEvaluationSnapshot[];
+}
+
+export type ToolRunRuntimeProvenance =
+  | { source: "unknown" }
+  | {
+      source: "native_admission";
+      provider: string;
+      /** Selected ACPX harness (for example `claude`); null for other providers. */
+      providerAgent: string | null;
+      model: string | null;
+      /** Whether model comes from the admitted execution descriptor or a server-resolved compatibility fallback. */
+      modelSource: "admission" | "compatibility_fallback";
+      driverKind: string | null;
+      driverVersion: string | null;
+      runtimeContextDigest: string | null;
+      mcpAssignmentDigest: string | null;
+      skills: Array<{ key: string; versionId: string | null; bundleDigest: string | null }> | null;
+    };
+
 export interface ToolRunDecisionLookup {
   runId: string;
+  runtimeProvenance: ToolRunRuntimeProvenance;
   decisions: ToolRunDecision[];
 }
 

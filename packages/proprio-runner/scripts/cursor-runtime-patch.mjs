@@ -7,9 +7,9 @@ import cursorNativeUsageSource from "./cursor-native-usage-source.json" with { t
 // Cursor adapter and the vendor's interactive CLI are not changed.
 export const CURSOR_RUNTIME_PATCH_VERSION = "proprio-cursor-usage-v4";
 export const CURSOR_RUNTIME_PATCH_PINS = Object.freeze({
-  "darwin-arm64": { file: "5672.index.js", before: "7784c8b16d4e639814c13b12be2a687f5dc2cd98cbf29ed0a10820778ab1bf62", after: "35c5bf13b261ea884bb0e7b26ae7bd4c4999b0b4b08ab338bc22f2ccce2b8108" },
-  "darwin-x64": { file: "9841.index.js", before: "3c0aaf6ecc4fceb0f95e1731deec75384984570d14d0871cecec11972b948ac4", after: "5b2510248429febe1c9aead6ad43d35d89cdedc4dd057d4f07495efa33c7da55" },
-  "linux-x64": { file: "1699.index.js", before: "2de420f1b31e70ca74b083a1ce5b519c2abffa5789d71cc06e84d2c38acb7c07", after: "38fe96fa71463372bffdd9efa3e5608293ff075d079149fe20a1625783c4eb39" },
+  "darwin-arm64": { file: "5672.index.js", before: "7784c8b16d4e639814c13b12be2a687f5dc2cd98cbf29ed0a10820778ab1bf62", after: "f05b18d4fcd61e3a46e05fb46f1453b2235ef17a0f0a8e8537e7b878ab0647cd" },
+  "darwin-x64": { file: "9841.index.js", before: "3c0aaf6ecc4fceb0f95e1731deec75384984570d14d0871cecec11972b948ac4", after: "00baae1e30fbb3f9f176e14736fc546e0902016a47e875d7ec5d5a5e4cad8948" },
+  "linux-x64": { file: "1699.index.js", before: "2de420f1b31e70ca74b083a1ce5b519c2abffa5789d71cc06e84d2c38acb7c07", after: "e6c770f6dc8b6cb9abd8696d7d883b97ddacfc08fe2b0e63fc742b923aec6cf7" },
 });
 const digest = value => createHash("sha256").update(value).digest("hex");
 

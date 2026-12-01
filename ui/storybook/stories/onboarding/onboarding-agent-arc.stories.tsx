@@ -605,10 +605,11 @@ export const LocalClaudeSuccess = localSubscriptionStory("Claude", "success");
 export const LocalCodexSuccess = localSubscriptionStory("OpenAI", "success");
 
 
-type CodexPlatformFixtureOutcome = "native" | "legacy" | "permission" | "cleanup";
+type CodexPlatformFixtureOutcome = "native" | "native-auth-missing" | "legacy" | "permission" | "cleanup";
 interface CodexPlatformFixtureReceipt {
   calls: string[];
   testRequests: Record<string, unknown>[];
+  testResults: Record<string, unknown>[];
   hireRequests: Record<string, unknown>[];
   createdAdapterType: string | null;
 }
@@ -617,9 +618,10 @@ let codexPlatformFixtureReceipt: CodexPlatformFixtureReceipt | null = null;
 function installCodexPlatformFixture(outcome: CodexPlatformFixtureOutcome) {
   clearOnboardingDraft();
   resetOnboardingFixtureState();
-  setOnboardingFixtureState({ environments: "managed-sandbox", authSignal: "present", savedManagedSubscription: "openai" });
+  setOnboardingFixtureState({ environments: "managed-sandbox", authSignal: outcome === "native-auth-missing" ? "absent" : "present",
+    savedManagedSubscription: outcome === "native-auth-missing" ? null : "openai" });
   const previous = window.fetch;
-  const receipt: CodexPlatformFixtureReceipt = { calls: [], testRequests: [], hireRequests: [], createdAdapterType: null };
+  const receipt: CodexPlatformFixtureReceipt = { calls: [], testRequests: [], testResults: [], hireRequests: [], createdAdapterType: null };
   codexPlatformFixtureReceipt = receipt;
   let qualified = false;
   const diagnostic = outcome === "permission"
@@ -641,8 +643,8 @@ function installCodexPlatformFixture(outcome: CodexPlatformFixtureOutcome) {
       receipt.calls.push(qualified ? "discovery-after" : "discovery-before");
       const response = await previous(input, init);
       const adapters = (await response.json()).map((adapter: { type: string }) => adapter.type === "codex_local" ? { ...adapter,
-        defaultRunner: qualified && outcome === "native" ? "proprio" : "legacy",
-        supportedRunners: qualified && outcome === "native" ? ["proprio", "legacy"] : ["legacy"],
+        defaultRunner: qualified && (outcome === "native" || outcome === "native-auth-missing") ? "proprio" : "legacy",
+        supportedRunners: qualified && (outcome === "native" || outcome === "native-auth-missing") ? ["proprio", "legacy"] : ["legacy"],
       } : adapter);
       return Response.json([...adapters, { type: "proprio_runner", loaded: true, disabled: false, source: "builtin", label: "Proprio Runner", modelsCount: 0 }]);
     }
@@ -661,13 +663,19 @@ function installCodexPlatformFixture(outcome: CodexPlatformFixtureOutcome) {
       receipt.testRequests.push(await payload());
       const response = await previous(input, init);
       const result = await response.json();
-      return Response.json({ ...result, adapterType: outcome === "native" && qualified ? "proprio_runner" : "codex_local" });
+      const native = (outcome === "native" || outcome === "native-auth-missing") && qualified;
+      const checks = result.checks.map((check: { code: string }) => native && check.code === "codex_hello_probe_passed"
+        ? { ...check, code: "proprio_runner_codex_hello_probe_passed" }
+        : check);
+      const testedResult = { ...result, adapterType: native ? "proprio_runner" : "codex_local", checks };
+      receipt.testResults.push(testedResult);
+      return Response.json(testedResult);
     }
     if (url.pathname === `/api/companies/${STORYBOOK_COMPANY_ID}/agent-hires` && method === "POST") {
       receipt.calls.push("hire");
       const request = await payload();
       receipt.hireRequests.push(request);
-      const native = outcome === "native" && qualified;
+      const native = (outcome === "native" || outcome === "native-auth-missing") && qualified;
       receipt.createdAdapterType = native ? "proprio_runner" : "codex_local";
       const adapterConfig = request.adapterConfig as Record<string, unknown>;
       return Response.json({ agent: { ...storybookHiredAgent, ...request, adapterType: receipt.createdAdapterType,
@@ -695,6 +703,9 @@ function managedCodexQualificationStory(outcome: CodexPlatformFixtureOutcome): S
       const success = outcome === "native" || outcome === "legacy";
       if (success) {
         await screen.findByRole("heading", { name: "Let's get started..." }, { timeout: STEP_TIMEOUT_MS });
+      } else if (outcome === "native-auth-missing") {
+        await screen.findByText(/couldn't verify that this setup can run the selected model/, {}, { timeout: STEP_TIMEOUT_MS });
+        await expect(screen.queryByRole("heading", { name: "Let's get started..." })).not.toBeInTheDocument();
       } else {
         await screen.findByText(outcome === "permission"
           ? "Instance admin access is required to qualify this environment. Ask an instance admin to qualify this environment."
@@ -705,8 +716,15 @@ function managedCodexQualificationStory(outcome: CodexPlatformFixtureOutcome): S
       }
       const receipt = codexPlatformFixtureReceipt!;
       await expect(receipt.calls.filter(call => call === "platform")).toHaveLength(1);
-      await expect(receipt.testRequests).toHaveLength(success ? 1 : 0);
+      const tested = success || outcome === "native-auth-missing";
+      await expect(receipt.testRequests).toHaveLength(tested ? 1 : 0);
       await expect(receipt.hireRequests).toHaveLength(success ? 1 : 0);
+      if (outcome === "native-auth-missing") {
+        await expect(screen.queryByRole("heading", { name: "Let's get started..." })).not.toBeInTheDocument();
+        await expect(document.body.textContent).toContain("couldn't verify that this setup can run the selected model");
+        await expect(receipt.testResults[0]?.checks).toContainEqual(expect.objectContaining({ code: "adapter_auth_missing" }));
+        await expect(receipt.createdAdapterType).toBeNull();
+      }
       if (success) {
         await expect(receipt.calls.indexOf("discovery-after")).toBeGreaterThan(receipt.calls.indexOf("platform"));
         await expect(receipt.calls.indexOf("adapter")).toBeGreaterThan(receipt.calls.indexOf("discovery-after"));
@@ -715,12 +733,17 @@ function managedCodexQualificationStory(outcome: CodexPlatformFixtureOutcome): S
         await expect(receipt.testRequests[0]).toHaveProperty("environmentId", "environment-storybook-sandbox");
         await expect(receipt.hireRequests[0]).not.toHaveProperty("runner");
         await expect(receipt.createdAdapterType).toBe(outcome === "native" ? "proprio_runner" : "codex_local");
+        await expect(receipt.testResults[0]?.adapterType).toBe(outcome === "native" ? "proprio_runner" : "codex_local");
+        await expect(receipt.testResults[0]?.checks).toContainEqual(expect.objectContaining({
+          code: outcome === "native" ? "proprio_runner_codex_hello_probe_passed" : "codex_hello_probe_passed",
+        }));
       }
     },
   };
 }
 
 export const ManagedCodexQualifiesOnConnect = managedCodexQualificationStory("native");
+export const ManagedCodexNativeAuthenticationMissing = managedCodexQualificationStory("native-auth-missing");
 export const ManagedCodexMeasuredLegacy = managedCodexQualificationStory("legacy");
 export const ManagedCodexQualificationRefused = managedCodexQualificationStory("permission");
 export const ManagedCodexCleanupUnconfirmed = managedCodexQualificationStory("cleanup");

@@ -44,6 +44,16 @@ export function removeControllerArtifactsFromProviderPack(packRoot) {
   }
 }
 
+/** Remove pnpm's workspace self-link from the immutable deployed pack. */
+export function removeWorkspaceSelfLink(packRoot, packageName) {
+  const parts = packageName.split("/");
+  if (parts.length !== 2 || !parts[0].startsWith("@") || !parts[1]
+    || parts.some(part => part === "." || part === "..")) {
+    throw new Error(`Invalid workspace package name: ${packageName}`);
+  }
+  rmSync(join(packRoot, "node_modules", ".pnpm", "node_modules", ...parts), { recursive: true, force: true });
+}
+
 /** libc family of the Node copied into the pack; undefined where npm has no libc field. */
 export function providerPackLibc(platform = process.platform, report = () => process.report.getReport()) {
   if (platform !== "linux") return undefined;

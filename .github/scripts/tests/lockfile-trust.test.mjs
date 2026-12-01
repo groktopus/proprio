@@ -268,8 +268,12 @@ test('pr command blocks a contributor lockfile change', () => {
 
 test('workflows run the trust policy from trusted code and pass the verified hash to the proof refresh', () => {
   const pr = readFileSync('.github/workflows/pr-trusted.yml', 'utf8');
-  assert.match(pr, /git show "\$trusted_base:\.github\/scripts\/lockfile-trust\.mjs" > "\$policy"/);
-  assert.match(pr, /BASE_SHA="\$trusted_base" node "\$policy" pr/);
+  assert.match(pr, /git show "\$BASE_SHA:\.github\/scripts\/lockfile-trust\.mjs" > "\$policy"/);
+  assert.match(pr, /BASE_SHA="\$BASE_SHA" node "\$policy" pr/);
+  assert.match(pr, /git fetch --no-tags origin "\$BASE_SHA" "\$HEAD_SHA"/);
+  assert.match(pr, /GH_TOKEN: \$\{\{ github\.token \}\}/);
+  assert.match(pr, /ref: \$\{\{ github\.event\.pull_request\.base\.sha \}\}/);
+  assert.doesNotMatch(pr, /ref: \$\{\{ github\.event\.pull_request\.head\.sha \}\}/);
   assert.match(pr, /PROPRIO_CI_PR_AUTHOR: \$\{\{ github\.event\.pull_request\.user\.login \}\}/);
   assert.doesNotMatch(pr, /github\.head_ref != 'chore\/refresh-lockfile'/);
 
@@ -279,7 +283,7 @@ test('workflows run the trust policy from trusted code and pass the verified has
   assert.ok(refresh.indexOf('lockfile-trust.mjs merged') < refresh.indexOf('--trusted-lock-sha256'));
 });
 
-// Run the policy job's step script, as GitHub would, against a merge commit.
+// Run the policy job's step script, as GitHub would, against the exact PR head.
 // RUNNER_TEMP is a symlink, so the policy must still recognize itself as the entry point.
 function runPolicyStep({ staleBase, githubSha, headSha, author, headRef, root }) {
   const workflow = readFileSync('.github/workflows/pr-trusted.yml', 'utf8');
@@ -288,6 +292,13 @@ function runPolicyStep({ staleBase, githubSha, headSha, author, headRef, root })
   const start = lines.findIndex((line) => line === '        run: |') + 1;
   const end = lines.findIndex((line, index) => index >= start && line.trim() !== '' && !line.startsWith('          '));
   const script = lines.slice(start, end).map((line) => line.slice(10)).join('\n');
+  const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
+  if (spawnSync('git', ['remote', 'get-url', 'origin'], { cwd: root, stdio: 'ignore' }).status === 0) {
+    git('remote', 'set-url', 'origin', root);
+  } else {
+    git('remote', 'add', 'origin', root);
+  }
+  git('checkout', '-q', staleBase);
   const output = path.join(root, '.output');
   writeFileSync(output, '');
   const runnerTemp = path.join(mkdtempSync(path.join(tmpdir(), 'policy-runner-')), 'temp');
@@ -301,7 +312,7 @@ function runPolicyStep({ staleBase, githubSha, headSha, author, headRef, root })
   return { status: result.status, stdout: result.stdout + result.stderr, output: readFileSync(output, 'utf8') };
 }
 
-test('the policy step loads the policy from the merge commit when the recorded base is stale', () => {
+test('the policy step ignores absent or stale merge metadata and uses the exact event base and head', () => {
   const root = mkdtempSync(path.join(tmpdir(), 'lockfile-policy-step-'));
   try {
     const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
@@ -312,19 +323,17 @@ test('the policy step loads the policy from the merge commit when the recorded b
     };
     git('init', '-q', '-b', 'master');
     writeFileSync(path.join(root, 'pnpm-lock.yaml'), 'lock: base\n');
+    execFileSync('mkdir', ['-p', path.join(root, '.github/scripts')]);
+    writeFileSync(path.join(root, '.github/scripts/lockfile-trust.mjs'), readFileSync('.github/scripts/lockfile-trust.mjs'));
     const staleBase = commit('base before the policy');
     // A contributor branch named like the refresh branch, from the stale base. The earlier rule exempts it.
     git('checkout', '-q', '-b', 'chore/refresh-lockfile');
     writeFileSync(path.join(root, 'pnpm-lock.yaml'), 'lock: contributor\n');
     const head = commit('contributor lockfile');
     git('checkout', '-q', 'master');
-    execFileSync('mkdir', ['-p', path.join(root, '.github/scripts')]);
-    writeFileSync(path.join(root, '.github/scripts/lockfile-trust.mjs'), readFileSync('.github/scripts/lockfile-trust.mjs'));
-    commit('add the policy');
     git('-c', 'user.name=GitHub', '-c', 'user.email=noreply@github.com', 'merge', '-q', '--no-ff', '-X', 'theirs', '-m', 'merge', head);
-    const merge = git('rev-parse', 'HEAD');
 
-    const blocked = runPolicyStep({ root, staleBase, githubSha: merge, headSha: head, author: 'someuser', headRef: 'chore/refresh-lockfile' });
+    const blocked = runPolicyStep({ root, staleBase, githubSha: '0'.repeat(40), headSha: head, author: 'someuser', headRef: 'chore/refresh-lockfile' });
     assert.equal(blocked.status, 1, blocked.stdout);
     assert.match(blocked.stdout, /Untrusted lockfile change/);
 
@@ -339,10 +348,10 @@ test('the policy step loads the policy from the merge commit when the recorded b
     assert.match(allowed.stdout, /does not change lock content/);
     assert.match(allowed.output, /^writer=none$/m);
 
-    // Without GitHub's merge commit, the step keeps the recorded base, which predates the policy.
-    const fallback = runPolicyStep({ root, staleBase, githubSha: head, headSha: head, author: 'someuser', headRef: 'chore/refresh-lockfile' });
-    assert.equal(fallback.status, 0, fallback.stdout);
-    assert.match(fallback.output, /^writer=none$/m);
+    // A missing or stale merge_commit_sha is irrelevant: the event head remains authoritative.
+    const fallback = runPolicyStep({ root, staleBase, githubSha: 'f'.repeat(40), headSha: head, author: 'someuser', headRef: 'chore/refresh-lockfile' });
+    assert.equal(fallback.status, 1, fallback.stdout);
+    assert.match(fallback.stdout, /Untrusted lockfile change/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -5,6 +5,7 @@ import { requiresDurableWorkAcceptance } from "./durable-work-acceptance.mjs";
 
 const smokeWorkflow = ".github/workflows/stability-smoke.yml";
 const linuxWorkflow = ".github/workflows/linux-source-qualification.yml";
+const acceptanceContext = "trusted durable-work acceptance";
 const protectedInputs = new Set([
   smokeWorkflow, linuxWorkflow, ".github/workflows/durable-work-policy.yml", ".github/scripts/ci-diff.mjs",
   "scripts/ci/durable-work-acceptance.mjs", "scripts/ci/assert-required-vitest-tests.mjs",
@@ -28,7 +29,7 @@ export function evidenceSubject(run) {
   return null;
 }
 
-export function qualificationDecision(changed, subject, jobs) {
+export function qualificationDecision(changed, subject, jobs, previousStatuses = []) {
   if (!requiresDurableWorkAcceptance(changed)) {
     return { state: "success", description: "Durable-work qualification does not apply" };
   }
@@ -39,6 +40,12 @@ export function qualificationDecision(changed, subject, jobs) {
 
   const name = subject.manual ? "source-and-runner" : "durable-work / source-and-runner";
   const evidence = jobs.filter(job => job.name === name);
+  if (evidence.length === 0 || (evidence.length === 1 && evidence[0].conclusion === "skipped")) {
+    const previousAcceptance = previousStatuses.find(status => status.context === acceptanceContext);
+    if (previousAcceptance?.state === "success") {
+      return { state: "success", description: "Existing exact-head Linux durable-work qualification preserved" };
+    }
+  }
   if (evidence.length === 1 && evidence[0].conclusion === "success") {
     return { state: "success", description: "Exact-head Linux durable-work qualification passed" };
   }
@@ -70,14 +77,15 @@ function evaluate(repository, run) {
     const files = readApi(`repos/${repository}/pulls/${number}/files?per_page=100`, true);
     if (files.length !== pr.changed_files) throw new Error("GitHub did not return the full pull request diff");
     const jobs = readApi(`repos/${repository}/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100`);
-    const decision = qualificationDecision(changedPaths(files), subject, jobs.jobs);
+    const statuses = readApi(`repos/${repository}/commits/${subject.head}/status`);
+    const decision = qualificationDecision(changedPaths(files), subject, jobs.jobs, statuses.statuses);
     if (!decision) {
       console.log(`PR ${number} needs default-branch qualification for its changed workflow inputs`);
       continue;
     }
     execFileSync("gh", [
       "api", `repos/${repository}/statuses/${subject.head}`, "--method", "POST",
-      "-f", "context=trusted durable-work acceptance", "-f", `state=${decision.state}`,
+      "-f", `context=${acceptanceContext}`, "-f", `state=${decision.state}`,
       "-f", `description=${decision.description}`, "-f", `target_url=${run.html_url}`,
     ], { stdio: "ignore" });
     console.log(`PR ${number} at ${subject.head}: ${decision.description}`);

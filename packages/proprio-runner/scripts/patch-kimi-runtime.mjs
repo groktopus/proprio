@@ -6,7 +6,7 @@ import { KIMI_INSTRUCTION_RUNTIME_SOURCE } from "./kimi-instructions-runtime.mjs
 export const KIMI_RUNTIME_PATCH = Object.freeze({
   version: "proprio-kimi-2.3.3-instructions-v6",
   vendorSha256: "f18b711e22947d473175126d0c2da437d641187963a3bc300d66e183060703e3",
-  patchedSha256: "79980aa95c54f325a05cbdf883f74443705db28f3e412a1b5ae22929d939eb66",
+  patchedSha256: "0ca70d34e27f9b5a11c60bc4d5d8f105d1b36435754f698f10af85c148210487",
 });
 
 const sha256 = value => createHash("sha256").update(value).digest("hex");

@@ -1,8 +1,10 @@
+import { githubNativeSetupSchema } from "@groktopus/shared";
 import { BUDGET_POLICY_EXISTS_ERROR_CODE, nativeCompletionHistorySchema } from "@groktopus/shared";
 import { catalogTeamInstallSchema, catalogTeamPreviewSchema, updateWorkspacePreferenceSchema, issueDocumentBatchQuerySchema } from "@groktopus/shared";
 import { MUSE_ASSET_VERSION, museStopBoundarySchema, museDetectorCleanupAttestationSchema, createGrokInvitationSchema, configureGrokRoutineSchema, verifyGrokRoutineSchema, recoverGrokRoutineSchema, pairGrokBindingSchema, stopGrokWorkSchema, retryGrokDeliverySchema, updateFastResponseSchema } from "@groktopus/shared";
 import { slackTestMessageSchema, slackTestMessageResultSchema, slackManagerAuthorizationSchema, slackSetupOptionsSchema, slackManagedProvisionSchema, slackManagedResultSchema, slackRegistrationSchema, slackSetupActionSchema, slackInstallAuthorizationSchema, slackRegistrationStateSchema, slackAppConfigurationSchema, slackAvatarStateSchema, slackAccountStateSchema } from "@groktopus/shared";
 import { experimentalApiMetadata } from "./experimental-api-metadata.js";
+import { managedAuditExportErrorSchema, managedAuditExportPageQuerySchema, managedAuditExportPageSchema, managedAuditExportParamsSchema, managedAuditExportReceiptSchema, managedAuditExportWindowSchema } from "./managed-audit-export-contract.js";
 import { LINK_PREVIEW_BATCH_LIMIT, ATTENTION_SOURCE_KINDS } from "@groktopus/shared";
 import { agentCaseHandoffSchema, caseHandoffRecoveryHistorySchema, caseHandoffRecipientDecisionSchema, caseHandoffWithdrawalSchema, caseWorkflowDocumentTextSchema, doneCaseHandoffSchema, createWorkflowSchema, updateWorkflowSchema, listWorkflowsSchema, readWorkflowQuerySchema } from "@groktopus/shared";
 import {
@@ -335,6 +337,7 @@ import {
   toolPolicyTestRequestSchema,
   createToolMcpGatewaySchema,
   completeConnectionIntentSchema,
+  adoptAiConnectionIntentSchema,
   connectionIntentPayloadSchema,
   connectionRequestInputSchema,
   connectionsSearchInputSchema,
@@ -1476,9 +1479,16 @@ const mcpSkillsBoardOperations = [
 ] as const;
 
 const BOARD_ONLY_OPERATIONS = new Set([
+  "GET /api/companies/{companyId}/github-native-git",
+  "GET /api/companies/{companyId}/github-native-git/eligible-agents",
+  "POST /api/companies/{companyId}/github-native-git",
+  "DELETE /api/companies/{companyId}/github-native-git/{grantId}",
   // Workload identity status and key rotation are board-only (assertBoard in routes/workload-identity.ts).
   "GET /api/companies/{companyId}/workload-identity",
   "POST /api/companies/{companyId}/workload-identity/rotation",
+  "POST /api/companies/{companyId}/audit/managed-exports",
+  "GET /api/companies/{companyId}/audit/managed-exports/{exportId}",
+  "HEAD /api/companies/{companyId}/audit/managed-exports/{exportId}",
   "POST /api/companies/{companyId}/chats/{agentRef}/onboarding",
   "POST /api/companies/{companyId}/chats/{agentRef}/onboarding/greeting",
   "PATCH /api/agents/{id}/permission-grants",
@@ -4343,7 +4353,29 @@ registry.registerPath({
     params: z.object({ companyId: z.string(), type: z.string() }),
     body: jsonBody(testAdapterEnvironmentSchema),
   },
-  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+  responses: {
+    200: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    429: {
+      description: "Adapter environment test rate limit exceeded",
+      content: {
+        "application/json": {
+          schema: z.object({
+            error: z.string(),
+            retryAfterSeconds: z.number().int().min(1),
+          }),
+        },
+      },
+      headers: {
+        "Retry-After": {
+          description: "Seconds before retrying the adapter environment test",
+          schema: { type: "integer", minimum: 1 },
+        },
+      },
+    },
+  },
 });
 
 registry.registerPath({
@@ -6494,6 +6526,73 @@ registry.registerPath({
     400: r.badRequest,
     401: r.unauthorized,
     403: r.forbidden,
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/audit/managed-exports",
+  tags: ["activity"],
+  summary: "Create a minimized managed audit export snapshot",
+  description: "Detects retained events with missing task/run bindings before snapshot creation. This cannot detect decisions a producer never persisted.",
+  request: {
+    params: managedAuditExportParamsSchema.pick({ companyId: true }),
+    body: jsonBody(managedAuditExportWindowSchema),
+  },
+  responses: {
+    201: { description: "Managed audit export receipt", content: { "application/json": { schema: managedAuditExportReceiptSchema } } },
+    400: { description: "Invalid window", content: { "application/json": { schema: managedAuditExportErrorSchema } } },
+    401: { description: "Unauthorized", content: { "application/json": { schema: managedAuditExportErrorSchema } } },
+    403: { description: "Forbidden", content: { "application/json": { schema: managedAuditExportErrorSchema } } },
+    409: { description: "Export cannot be created for this window or source state. For retention_window_expired, start the window at or after the configured retention cutoff.", content: { "application/json": { schema: managedAuditExportErrorSchema } } },
+    413: { description: "Snapshot exceeds the 20,000-event limit. Use a narrower time window.", content: { "application/json": { schema: managedAuditExportErrorSchema } } },
+    429: { description: "For export_busy, retry with backoff. For principal_snapshot_limit or active_snapshot_limit, resume a snapshot you own or retry after one expires.", content: { "application/json": { schema: managedAuditExportErrorSchema } } },
+    503: { description: "Export connection capacity or query time limit was reached, or the database could not complete the request. Retry the request.", content: { "application/json": { schema: managedAuditExportErrorSchema } } },
+  },
+});
+
+registry.registerPath({
+  method: "head",
+  path: "/api/companies/{companyId}/audit/managed-exports/{exportId}",
+  tags: ["activity"],
+  summary: "Validate a managed audit export page without releasing it",
+  description: "Validates the snapshot and cursor without a response body or page-access record.",
+  request: {
+    params: managedAuditExportParamsSchema,
+    query: managedAuditExportPageQuerySchema,
+  },
+  responses: {
+    200: { description: "The managed audit page is available; no body is returned" },
+    400: { description: "Invalid cursor or identifiers" },
+    401: { description: "Unauthorized" },
+    403: { description: "Forbidden" },
+    404: { description: "Export not found" },
+    409: { description: "Export requires reconciliation" },
+    429: { description: "Export admission is busy. Retry with backoff." },
+    503: { description: "Export connection capacity or query time limit was reached, or the database could not complete the request. Retry the request." },
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/audit/managed-exports/{exportId}",
+  tags: ["activity"],
+  summary: "Read a managed audit export page",
+  description: "Responses are no-store. Each successful GET records a page release before returning its body, even when conditional request headers are supplied. HEAD validates the page without recording a release.",
+  request: {
+    params: managedAuditExportParamsSchema,
+    query: managedAuditExportPageQuerySchema,
+  },
+  responses: {
+    200: { description: "Managed audit export page. While any replica still runs the older reader, during rollout or rollback and after rollback, it can return an empty page as complete after membership is cleared. Before advancing the checkpoint, compare the archived export response metadata and membership with the saved creation receipt.", content: { "application/json": { schema: managedAuditExportPageSchema } } },
+    400: { description: "Invalid cursor or identifiers", content: { "application/json": { schema: managedAuditExportErrorSchema } } },
+    401: { description: "Unauthorized", content: { "application/json": { schema: managedAuditExportErrorSchema } } },
+    403: { description: "Forbidden", content: { "application/json": { schema: managedAuditExportErrorSchema } } },
+    404: { description: "Export not found. For snapshot_missing, reconcile the checkpoint. An older replica can delete a marker early during rollout or rollback, and it stays missing after the rollout completes.", content: { "application/json": { schema: managedAuditExportErrorSchema } } },
+    409: { description: "Export requires reconciliation. For retired checkpoints, source_epoch_changed and retention_window_expired take precedence over expiry and invalidation responses. After those checks and expiry, a retired checkpoint matching the current source epoch and retention window returns snapshot_incomplete. An upgraded reader that still considers a cleared snapshot live returns the same response. That response permanently invalidates the snapshot. With a retained marker in the current source epoch and retention window, an expired snapshot returns snapshot_expired. Marker-aware cleanup retains existing markers for at least 24 hours after expiry once every export-serving replica uses that cleanup. For retention_window_expired, open a new export beginning at or after the configured cutoff. For snapshot_membership_limit, open a narrower export and reconcile any interval that cannot be split.", content: { "application/json": { schema: managedAuditExportErrorSchema } } },
+    429: { description: "Export admission is busy. Retry the same cursor with backoff.", content: { "application/json": { schema: managedAuditExportErrorSchema } } },
+    500: { description: "Page access could not be recorded; no page is released", content: { "application/json": { schema: managedAuditExportErrorSchema } } },
+    503: { description: "Export connection capacity or query time limit was reached, or the database could not complete the request. Retry the same cursor.", content: { "application/json": { schema: managedAuditExportErrorSchema } } },
   },
 });
 
@@ -11997,6 +12096,23 @@ for (const route of [
   });
 }
 
+const githubNativeGrantSummarySchema = z.object({
+  id: z.string().guid(), agentId: z.string().guid(), repository: z.string(), appSlug: z.string(),
+  push: z.boolean(), pullRequests: z.boolean(), verifiedAt: z.iso.datetime(), revokedAt: z.iso.datetime().nullable(),
+});
+for (const { response, ...operation } of [
+  { method: "get", path: "/api/companies/{companyId}/github-native-git", summary: "List terminal GitHub App grants", response: z.array(githubNativeGrantSummarySchema) },
+  { method: "get", path: "/api/companies/{companyId}/github-native-git/eligible-agents", summary: "List agent IDs eligible for a terminal GitHub App grant", response: z.array(z.string().guid()) },
+  { method: "post", path: "/api/companies/{companyId}/github-native-git", summary: "Verify and save a terminal GitHub App grant", body: githubNativeSetupSchema, response: githubNativeGrantSummarySchema },
+  { method: "delete", path: "/api/companies/{companyId}/github-native-git/{grantId}", summary: "Revoke a terminal GitHub App grant", response: githubNativeGrantSummarySchema },
+] as const) {
+  registerCurrentRoute({ ...operation, tags: ["connection-intents"],
+    responses: { 200: r.ok(response), 401: r.unauthorized, 403: r.forbidden,
+      ...(operation.method === "delete" ? { 404: r.notFound } : {}),
+      ...(operation.method === "post" ? { 400: r.badRequest, 409: r.conflict, 422: r.unprocessable } : {}),
+    } });
+}
+
 // --- Connection intents ------------------------------------------------------
 
 registerCurrentRoute({
@@ -12105,8 +12221,9 @@ registerCurrentRoute({
   path: "/api/connection-intents/{interactionId}/complete",
   tags: ["connection-intents"],
   summary: "Complete an addressed connection request",
-  description: ADDRESSED_CONNECTION_REQUEST,
+  description: `${ADDRESSED_CONNECTION_REQUEST} For terminal Git, submit the grant ID and exact verifiedAt from setup-options. A change to the grant requires a fresh selection.`,
   body: completeConnectionIntentSchema,
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
 });
 
 registerCurrentRoute({
@@ -12114,7 +12231,7 @@ registerCurrentRoute({
   path: "/api/agents/{id}/connection-intents/{interactionId}/adopt",
   tags: ["connection-intents", "agents"],
   summary: "Validate and atomically adopt an AI connection for a legacy agent",
-  body: completeConnectionIntentSchema,
+  body: adoptAiConnectionIntentSchema,
   responses: {
     200: r.ok(),
     400: r.badRequest,
@@ -13337,7 +13454,7 @@ registerCurrentRoute({
   path: "/api/companies/{companyId}/tools/runs/{runId}/decisions",
   tags: ["tool-access"],
   summary: "Get governed tool decisions for a run transcript",
-  description: "Requires connection audit authority and visibility of the run's task. An unreadable run returns the same 404 as a missing run. Decisions linked to unreadable tasks are excluded.",
+  description: "Requires connection audit authority and visibility of the run's task. An unreadable run returns the same 404 as a missing run. Decisions linked to unreadable tasks are excluded. Each decision includes minimized historical policy provenance when the evaluation captured it; older or incomplete records report unknown. runtimeProvenance is either native_admission (validated native descriptor fields, including the selected ACPX harness when applicable, server-recorded Codex compatibility fallback when present, and only skill versions visible to the requesting actor) or unknown. A fallback is projected only when its server-owned selection record matches the admitted effective model; otherwise modelSource is admission. unknown covers unsupported/missing descriptors and runs with no visible decisions; it does not distinguish those cases.",
 });
 
 registerCurrentRoute({

@@ -18,6 +18,14 @@ to the full preceding tag SHA. Record the run attempt and retain the
 run for those exact revisions. Publication requires that evidence even for a
 docs-only diff.
 
+For a Linux image paired with this source release, dispatch the image
+qualification workflow from `main` after selecting the candidate and record
+the workflow run's exact `head_sha`, candidate digest, run ID, and attempt.
+If another commit reaches `main` before promotion, do not dispatch from the
+source tag or silently substitute the new tip: publish the source release at
+the recorded candidate SHA and pass that SHA and the retained qualification
+evidence to the image promotion dispatch.
+
 Review the [release checklist](RELEASE-CHECKLIST.md) with the CI and Linux
 deployment owners. Record the exact candidate and predecessor SHAs, passing
 run and artifact links, verified architecture and database topology, and
@@ -26,12 +34,27 @@ known gaps in `releases/v0.0.x-qualification.md`. Link the record from the
 retained-record and rollback results, recovery time, and observed data loss.
 Identify which results use synthetic tasks and which cover provider-backed runs.
 
-Write the public notes for operators using the
-[release changelog skill](../.agents/skills/release-changelog/SKILL.md).
-Lead with what changed in the workflows they use. State supported scope and
-required upgrade or backup steps. Link the installation guide and the
-qualification record for technical evidence. The publisher uses the reviewed
-notes file as the public body. The dry run reports the verification evidence.
+## Draft and review release notes
+
+Use the [release notes skill](../.agents/skills/release-changelog/SKILL.md).
+Collect Git evidence for the exact candidate and preceding published source tag:
+
+```sh
+node scripts/release-notes-evidence.mjs --source "$candidate" --previous "$previous_tag"
+```
+
+The helper lists the resolved SHAs, the candidate-only commits, and the net
+changed paths. Inspect the diff between the two commits for what ships.
+
+Write the public Markdown outside the source checkout. Lead with required
+upgrade actions or the most relevant change for operators. State the scope of
+the prerelease and link the installation guide and qualification record. Give
+the reviewer the two SHAs, evidence for material claims, and any open
+questions. Resolve upgrade and compatibility questions before publication.
+Recheck the notes when the candidate or release metadata changes.
+
+Use the reviewed Markdown for the preview, the GitHub Release body, and
+announcement drafts.
 
 ## Preview and publish
 

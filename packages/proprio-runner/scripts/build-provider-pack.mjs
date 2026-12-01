@@ -23,7 +23,7 @@ import { parseProviderPackArguments, materializeCandidateProviderPack, providerP
 import { smokeKimiProviderPack } from "./kimi-provider-pack-smoke.mjs";
 import { buildNodeStartupTimeout } from "./build-node-startup-timeout.mjs";
 import { writePortableExecutableShim, writePortableCopilotShims } from "./provider-pack-executable-shims.mjs";
-import { providerPackLibc, removeControllerArtifactsFromProviderPack, removeForeignLibcPackagesFromProviderPack, sha256Tree } from "./provider-pack-runtime-tree.mjs";
+import { providerPackLibc, removeControllerArtifactsFromProviderPack, removeForeignLibcPackagesFromProviderPack, removeWorkspaceSelfLink, sha256Tree } from "./provider-pack-runtime-tree.mjs";
 import { packContractDigest } from "./contracts/contract-fingerprints.mjs";
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -198,17 +198,7 @@ try {
   // pnpm deploy may retain a workspace self-link under its virtual store. It
   // points outside the immutable pack and is not needed by the deployed
   // package, so it must not be staged or captured.
-  rmSync(
-    join(
-      temporaryRoot,
-      "node_modules",
-      ".pnpm",
-      "node_modules",
-      "@proprio",
-      "proprio-runner",
-    ),
-    { recursive: true, force: true },
-  );
+  removeWorkspaceSelfLink(temporaryRoot, JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8")).name);
 
   for (const shimName of readdirSync(
     join(temporaryRoot, "node_modules", ".bin"),

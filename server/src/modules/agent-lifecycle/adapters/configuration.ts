@@ -8,10 +8,12 @@ import { agentRecordQueries, AGENT_CONFIGURATION_FIELDS, jsonEqual, type AgentCo
 import type { ActivityPublication } from "../../../types/activity-publication.js";
 import { AgentLifecycleConflict, canConfigureAgentConnection } from "../domain/policy.js";
 import type { LifecycleEffects } from "./effects.js";
+import { lockAgentOnboardingReadiness } from "../../../lib/agent-onboarding-readiness-lock.js";
 
 export async function updateAgentConfiguration(tx: Db, effects: LifecycleEffects, id: string, data: AgentConfigurationPatch, options?: UpdateAgentOptions, publications: ActivityPublication[] = []) {
   if (!("nestedIndex" in tx)) throw new AgentLifecycleConflict("Configuration integration requires a database transaction");
   assertConfigurationFields(data);
+  await lockAgentOnboardingReadiness(tx, id);
   options = await effects.lockConfigurationInteractions(tx, id, data, options);
   const [current] = await tx.select().from(agents).where(eq(agents.id, id)).for("no key update");
   if (!current) return null;
@@ -31,6 +33,7 @@ export async function updateAgentConfiguration(tx: Db, effects: LifecycleEffects
     && patch.defaultEnvironmentId !== current.defaultEnvironmentId
     && await effects.environmentRequiresNewPlugin(tx, patch.defaultEnvironmentId, current.lifecycleRequiredPluginIds);
   const pauseForEnvironment = needsNewPlugin && current.lifecycleState === "ready";
+  const reverifyReady = changed && current.lifecycleState === "ready" && !pauseForEnvironment;
   const prepareEnvironment = needsNewPlugin && !current.lifecycleHolds.includes("setup");
   const prepareSetup = changed && current.lifecycleHolds.length === 1 && current.lifecycleHolds[0] === "setup"
     && ["paused", "preparing", "verifying"].includes(current.lifecycleState)
@@ -38,14 +41,20 @@ export async function updateAgentConfiguration(tx: Db, effects: LifecycleEffects
       Object.prototype.hasOwnProperty.call(patch, "defaultEnvironmentId") ? patch.defaultEnvironmentId : current.defaultEnvironmentId,
       { adapterType: patch.adapterType ?? current.adapterType,
         adapterConfig: Object.prototype.hasOwnProperty.call(patch, "adapterConfig") ? patch.adapterConfig : current.adapterConfig });
-  const invalidate = changed && (["preparing", "verifying", "resuming"].includes(current.lifecycleState) || prepareSetup || pauseForEnvironment);
+  const verifyOnResume = changed && !prepareSetup && !prepareEnvironment
+    && ["paused", "pausing", "resuming"].includes(current.lifecycleState);
+  const invalidate = changed && (["preparing", "verifying", "resuming"].includes(current.lifecycleState)
+    || prepareSetup || pauseForEnvironment || reverifyReady || current.lifecycleState === "pausing" || verifyOnResume);
   if(prepareSetup&&!canConfigureAgentConnection(current))await effects.beforeConnectionEligibilityRestore?.(tx,current.companyId,current.id);
-  if (pauseForEnvironment) await effects.beforeStatusChange(tx, current.companyId, id, current.status, "paused");
+  if (pauseForEnvironment || reverifyReady) await effects.beforeStatusChange(tx, current.companyId, id, current.status, "paused");
   if (invalidate) await effects.notifyWork(tx);
-  const [updated] = await tx.update(agents).set({ ...patch, updatedAt: new Date(), ...(invalidate ? {
+  const [updated] = await tx.update(agents).set({ ...patch,
+    ...(changed ? { harnessVerifiedDigest: null, harnessVerifiedAt: null } : {}),
+    updatedAt: new Date(), ...(invalidate ? {
     lifecycleVersion: current.lifecycleVersion + 1, lifecycleError: null,
     ...(prepareSetup || prepareEnvironment ? { lifecycleState: "preparing" as const } : {}),
     ...(pauseForEnvironment ? { lifecycleState: "pausing" as const, status: "paused", pausedAt: new Date() } : {}),
+    ...(reverifyReady ? { lifecycleState: "pausing" as const, status: "paused", pausedAt: new Date() } : {}),
     ...(!prepareSetup && current.lifecycleHolds.includes("setup") && ["preparing", "verifying"].includes(current.lifecycleState)
       ? { lifecycleState: "pausing" as const } : {}),
     lifecycleOperation: { ...current.lifecycleOperation!, id: randomUUID(), hostComplete: false,
@@ -53,10 +62,10 @@ export async function updateAgentConfiguration(tx: Db, effects: LifecycleEffects
       retryAt: undefined, retryRequired: undefined, verificationFailures: undefined,
       waitingForSignal: undefined, recheckRequested: undefined,
       // With no new hold, completed pause work resumes automatically, then verifies the new environment.
-      ...(pauseForEnvironment ? { resumeState: "verifying" as const,
-        pauseCause: { holds: current.lifecycleHolds, companyPauseReason: null } } : {}) },
+      ...(pauseForEnvironment || reverifyReady || verifyOnResume ? { resumeState: "verifying" as const,
+        ...((pauseForEnvironment || reverifyReady) ? { pauseCause: { holds: current.lifecycleHolds, companyPauseReason: null } } : {}) } : {}) },
   } : {}) }).where(eq(agents.id, id)).returning();
-  if (pauseForEnvironment) await effects.recordStatus(tx, current.companyId, id, "idle", "paused");
+  if (pauseForEnvironment || reverifyReady) await effects.recordStatus(tx, current.companyId, id, current.status, "paused");
   await effects.completeConfiguration(tx, current, updated, patch, options, publications);
   return agentRecordQueries(tx).getById(id);
 }

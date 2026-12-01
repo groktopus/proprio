@@ -5,12 +5,17 @@ import type { AgentLifecycleOperation } from "@groktopus/shared";
 import { AgentLifecycleConflict, canConfigureAgentConnection, compatibilityStatus, isLifecycleWorkPending, transition, type LifecycleCommand } from "../domain/policy.js";
 import type { LifecycleEffects } from "./effects.js";
 import type { LifecycleStore } from "../application/ports.js";
+import { lockAgentOnboardingReadiness } from "../../../lib/agent-onboarding-readiness-lock.js";
 
 export function assertRootDatabase(db: Db) {
   if ("nestedIndex" in db) throw new AgentLifecycleConflict("Lifecycle commands require the root database connection");
 }
 
 type LifecycleRow = typeof agents.$inferSelect;
+type ReadinessLockedLifecycleRow = LifecycleRow & {
+  /** The transaction acquired readiness before locking this agent row. */
+  readonly readinessLock: "held_before_row_lock";
+};
 
 const LIFECYCLE_PENDING_BASE_MS = 2_000;
 const LIFECYCLE_PENDING_MAX_MS = 60_000;
@@ -119,6 +124,21 @@ async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: Lifec
     agent.lifecycleRequiredPluginIds.some(id => !agent.lifecycleOperation!.completedPluginIds.includes(id)))) return null;
   if (command === "retry") {
     transition(agent.lifecycleState, command);
+    if (agent.lifecycleState === "ready") {
+      await effects.notifyWork(tx);
+      if (agent.status !== "paused") await effects.beforeStatusChange(tx, agent.companyId, agent.id, agent.status, "paused");
+      const [updated] = await tx.update(agents).set({
+        // Ready retries must pass through the stopping phase so an active
+        // heartbeat cannot continue under the configuration being retried.
+        lifecycleState: "pausing", status: "paused", lifecycleVersion: agent.lifecycleVersion + 1,
+        lifecycleError: null, harnessVerifiedDigest: null, harnessVerifiedAt: null,
+        lifecycleOperation: { responsibleUserId: agent.lifecycleOperation?.responsibleUserId,
+          id: randomUUID(), hostComplete: false, completedPluginIds: [], attempts: 0, resumeState: "verifying" },
+        pausedAt: new Date(), updatedAt: new Date(),
+      }).where(eq(agents.id, agent.id)).returning();
+      if (updated && agent.status !== "paused") await effects.recordStatus(tx, agent.companyId, agent.id, agent.status, "paused");
+      return updated;
+    }
     if (agent.lifecycleOperation?.leaseUntil && Date.parse(agent.lifecycleOperation.leaseUntil) > Date.now()) {
       await effects.notifyWork(tx);
       const [requested] = await tx.update(agents).set({ lifecycleOperation:
@@ -203,11 +223,17 @@ async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: Lifec
   return updated;
 }
 
-/** Apply a computed hold without resolving policies or opening another transaction. */
+/** Apply a computed hold without resolving policies or opening another transaction.
+ * A supplied row must come from a transaction that acquired the readiness lock
+ * before SELECT FOR UPDATE. Do not acquire that lock here: doing so after the
+ * row lock would invert onboarding's readiness-lock order.
+ */
 export async function applyAgentPolicyHoldsInTransaction(tx: Db, effects: LifecycleEffects,
-  companyId: string, agentId: string, patch: { budget?: boolean; companyStatus?: string; restartPause?: boolean }, lockedAgent?: LifecycleRow) {
+  companyId: string, agentId: string, patch: { budget?: boolean; companyStatus?: string; restartPause?: boolean },
+  prelockedAgent?: ReadinessLockedLifecycleRow) {
   if (!("nestedIndex" in tx)) throw new AgentLifecycleConflict("Policy holds require the caller's accounting transaction");
-  const agent = lockedAgent ?? (await tx.select().from(agents).where(and(
+  if (!prelockedAgent) await lockAgentOnboardingReadiness(tx, agentId);
+  const agent = prelockedAgent ?? (await tx.select().from(agents).where(and(
     eq(agents.id, agentId), eq(agents.companyId, companyId),
   )).for("update"))[0];
   if (!agent || agent.companyId !== companyId || ["pending_approval", "terminating", "cleaning_up", "terminated", "rejected"].includes(agent.lifecycleState)) return null;
@@ -232,6 +258,9 @@ export function createLifecycleStore(db: Db, effects: LifecycleEffects): Lifecyc
       const existing = await get(id);
       if (!existing) return null;
       return effects.transaction(db, existing.companyId, async tx => {
+        // Lifecycle commands and onboarding admission acquire readiness before the agent row.
+        const readinessLocked = await lockAgentOnboardingReadiness(tx, id, { skipLocked: command === "reconcile" });
+        if (!readinessLocked) return null;
         const [agent] = await tx.select().from(agents).where(eq(agents.id, id)).for("update", command === "reconcile" ? { skipLocked: true } : undefined);
         if (!agent) return null;
         return changeLockedAgent(tx, effects, agent, command, options);

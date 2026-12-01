@@ -93,11 +93,11 @@ export interface SettlementSteps {
   /** Close every runtime the decision did not transfer; drop the warm entry on close. */
   endSession(slots: SettlementSlots, decision: ReuseDecision): Promise<void> | void;
   /** Perform the decision: a save transfers to the site store; everything else discards. */
-  settleReuse(slots: SettlementSlots, decision: ReuseDecision): Promise<void> | void;
+  settleReuse(slots: SettlementSlots, decision: ReuseDecision): Promise<ReuseDecision | void> | ReuseDecision | void;
   /** Stop both bridges in one `allSettled`. */
   stopTransport(slots: SettlementSlots): Promise<void> | void;
   /** The site sync-back. */
-  syncBack(slots: SettlementSlots): Promise<void> | void;
+  syncBack(slots: SettlementSlots, decision: ReuseDecision): Promise<ReuseDecision | void> | ReuseDecision | void;
   /** Release the staging lease. Runs in a `finally`. */
   releaseStagingLease(slots: SettlementSlots): void;
   /** Record a per-step error under the Phase 3 error policy. */
@@ -141,7 +141,7 @@ export async function settleAcpRun(
 
   // The reuse decision is pure and runs before any close.
   const candidate = steps.reuseCandidate(slots, cause);
-  const decision = decideReuse(candidate);
+  let decision = decideReuse(candidate);
 
   const runStep = async (name: string, run: () => Promise<void> | void): Promise<void> => {
     try {
@@ -154,9 +154,15 @@ export async function settleAcpRun(
 
   try {
     await runStep("end_session", () => steps.endSession(slots, decision));
-    await runStep("settle_reuse", () => steps.settleReuse(slots, decision));
+    await runStep("settle_reuse", async () => {
+      const revised = await steps.settleReuse(slots, decision);
+      if (revised) decision = revised;
+    });
     await runStep("stop_transport", () => steps.stopTransport(slots));
-    await runStep("sync_back", () => steps.syncBack(slots));
+    await runStep("sync_back", async () => {
+      const revised = await steps.syncBack(slots, decision);
+      if (revised) decision = revised;
+    });
   } finally {
     // The staging lease release runs in a `finally`, so an earlier step fault
     // never strands the lease.
