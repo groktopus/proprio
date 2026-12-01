@@ -66,12 +66,17 @@ function createLocalSandboxRunner(observed: Array<{ command: string; args?: stri
           timedOut: false,
           stdout: "/usr/local/bin/codex-acp\n",
           stderr: "",
+          pid: null,
+          startedAt: null,
         };
       }
       const command = input.command === "bash" ? "/bin/bash" : input.command;
       return await runChildProcess(`codex-acp-sandbox-run-${counter}`, command, input.args ?? [], {
         cwd: input.cwd ?? process.cwd(),
-        env: { ...process.env, ...(input.env ?? {}) },
+        env: {
+          ...Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined)),
+          ...(input.env ?? {}),
+        },
         stdin: input.stdin,
         timeoutSec: Math.max(1, Math.ceil((input.timeoutMs ?? 30_000) / 1000)),
         graceSec: 5,
@@ -391,7 +396,6 @@ describe("codex_local ACP lane", () => {
   });
 
   it("requires explicit CLI selection for in-place realization", async () => {
-    const remoteCommands: Array<{ command: string; args?: string[]; cwd?: string }> = [];
     const executionTarget = {
       kind: "remote" as const,
       transport: "sandbox" as const,
@@ -596,6 +600,7 @@ describe("codex_local ACP lane", () => {
   });
 
   it("uses a real ACP hello turn with the selected managed model through the adapter test entrypoint", async () => {
+    const remoteCommands: Array<{ command: string; args?: string[]; cwd?: string }> = [];
     const root = await makeTempRoot("proprio-codex-acp-inference-");
     const commandPath = path.join(root, "bin", "codex-acp");
     await fs.mkdir(path.dirname(commandPath), { recursive: true });
