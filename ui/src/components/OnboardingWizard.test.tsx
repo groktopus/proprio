@@ -83,10 +83,13 @@ const mockAgentsApi = vi.hoisted(() => ({
       const lastBuild = mockAdapterBuild.buildAdapterConfig.mock.calls.at(-1)?.[0] as CreateConfigValues | undefined;
       const native = input?.runner === "proprio" || lastBuild?.resolvedRunner === "proprio";
       const probePrefix = adapterType.endsWith("_local") ? adapterType.slice(0, -"_local".length) : adapterType;
+      const checkCode = native && adapterType === "claude_local"
+        ? "claude_hello_probe_passed"
+        : `${native ? "proprio_runner_" : ""}${probePrefix}_hello_probe_passed`;
       return {
         adapterType: native ? "proprio_runner" : adapterType,
         status: "pass",
-        checks: [{ code: `${native ? "proprio_runner_" : ""}${probePrefix}_hello_probe_passed`, level: "info", message: `${probePrefix} hello probe succeeded.` }],
+        checks: [{ code: checkCode, level: "info", message: `${probePrefix} hello probe succeeded.` }],
         testedAt: new Date().toISOString(),
       };
     },
@@ -441,10 +444,13 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
       const input = args[2] && typeof args[2] === "object" ? args[2] as { runner?: string } : {};
       const buildValues = mockAdapterBuild.buildAdapterConfig.mock.calls.at(-1)?.[0] as CreateConfigValues | undefined;
       const native = input.runner === "proprio" || buildValues?.resolvedRunner === "proprio";
+      const checkCode = native && selectedAdapterType === "claude_local"
+        ? "claude_hello_probe_passed"
+        : `${native ? "proprio_runner_" : ""}${probePrefix}_hello_probe_passed`;
       return {
         adapterType: native ? "proprio_runner" : selectedAdapterType,
         status: "pass" as const,
-        checks: [{ code: `${native ? "proprio_runner_" : ""}${probePrefix}_hello_probe_passed`, level: "info" as const, message: `${probePrefix} hello probe succeeded.` }],
+        checks: [{ code: checkCode, level: "info" as const, message: `${probePrefix} hello probe succeeded.` }],
         testedAt: new Date().toISOString(),
       };
     });
@@ -1135,9 +1141,51 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
       await act(async () => root.unmount());
     });
 
-    it("does not accept CLI hello evidence for a selected native ACPX harness", async () => {
+    it("accepts the native Claude hello result from the selected native ACPX harness", async () => {
       mockAgentsApi.testEnvironment.mockResolvedValue({
         adapterType: "proprio_runner",
+        status: "pass" as const,
+        checks: [{ code: "claude_hello_probe_passed", level: "info" as const, message: "The native Claude runtime completed a read-only hello turn with the selected model." }],
+        testedAt: new Date().toISOString(),
+      });
+      const { root, clickByText } = await openConnectStep({ runner: "proprio" });
+
+      await clickByText((t) => isArcPrimary(t));
+
+      expect(mockAgentsApi.testEnvironment).toHaveBeenCalledWith(
+        "company-new",
+        "claude_local",
+        expect.objectContaining({ runner: "proprio" }),
+        expect.anything(),
+      );
+      expect(mockAgentsApi.hire).toHaveBeenCalled();
+
+      await act(async () => root.unmount());
+    });
+
+    it.each([
+      "proprio_runner_claude_local_hello_probe_passed",
+      "proprio_runner_claude_hello_probe_passed",
+    ])("rejects native Claude inference alias %s", async code => {
+      mockAgentsApi.testEnvironment.mockResolvedValue({
+        adapterType: "proprio_runner",
+        status: "pass" as const,
+        checks: [{ code, level: "info" as const, message: "Alias evidence is not the provider-authored native check." }],
+        testedAt: new Date().toISOString(),
+      });
+      const { root, clickByText } = await openConnectStep({ runner: "proprio" });
+
+      await clickByText((t) => isArcPrimary(t));
+
+      expect(mockAgentsApi.hire).not.toHaveBeenCalled();
+      expect(document.body.textContent).toContain("no successful inference was recorded");
+
+      await act(async () => root.unmount());
+    });
+
+    it("does not accept Legacy Claude evidence for a selected native ACPX harness", async () => {
+      mockAgentsApi.testEnvironment.mockResolvedValue({
+        adapterType: "claude_local",
         status: "pass" as const,
         checks: [{ code: "claude_hello_probe_passed", level: "info" as const, message: "CLI Claude responded." }],
         testedAt: new Date().toISOString(),
@@ -1147,7 +1195,7 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
       await clickByText((t) => isArcPrimary(t));
 
       expect(mockAgentsApi.hire).not.toHaveBeenCalled();
-      expect(document.body.textContent).toContain("no successful inference was recorded");
+      expect(document.body.textContent).toContain("evidence for a different adapter");
 
       await act(async () => root.unmount());
     });
@@ -2676,7 +2724,7 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
         return { ok: true, driver: "sandbox", summary: "Measured image", details: { platformQualificationRecorded: true, leaseId: "owned-platform-lease" } };
       });
       mockAgentsApi.testEnvironment.mockImplementation(async () => {
-        calls.push("adapter"); return { adapterType: measured === "proprio" ? "proprio_runner" : "claude_local", status: "pass", checks: [{ code: measured === "proprio" ? "proprio_runner_claude_hello_probe_passed" : "claude_hello_probe_passed", level: "info", message: "Claude login probe succeeded." }], testedAt: "2026-10-13T00:00:00Z" };
+        calls.push("adapter"); return { adapterType: measured === "proprio" ? "proprio_runner" : "claude_local", status: "pass", checks: [{ code: "claude_hello_probe_passed", level: "info", message: "Claude login probe succeeded." }], testedAt: "2026-10-13T00:00:00Z" };
       });
       mockAgentsApi.hire.mockImplementation(async () => { calls.push("hire"); return { agent: { id: "agent-1" }, approval: null }; });
       try {
@@ -4655,10 +4703,15 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
         const probePrefix = selectedAdapterType.endsWith("_local")
           ? selectedAdapterType.slice(0, -"_local".length)
           : selectedAdapterType;
+        const checkCode = runner === "proprio" && selectedAdapterType === "claude_local"
+          ? "claude_hello_probe_passed"
+          : runner === "proprio"
+            ? `proprio_runner_${probePrefix}_hello_probe_passed`
+            : `${probePrefix}_hello_probe_passed`;
         return {
           adapterType: runner === "proprio" ? "proprio_runner" : selectedAdapterType,
           status: "pass" as const,
-          checks: [{ code: runner === "proprio" ? `proprio_runner_${probePrefix}_hello_probe_passed` : `${probePrefix}_hello_probe_passed`, level: "info" as const, message: `${probePrefix} hello probe succeeded.` }],
+          checks: [{ code: checkCode, level: "info" as const, message: `${probePrefix} hello probe succeeded.` }],
           testedAt: new Date().toISOString(),
         };
       };
