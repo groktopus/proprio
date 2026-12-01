@@ -493,16 +493,20 @@ describe("managed install commands", () => {
 
   it("redacts known secrets before taking a bounded output tail", async () => {
     const secret = "cross-cutoff-secret-token";
+    const leakedSuffix = secret.slice(10);
+    const suffixLength = 4_000 + 10 - secret.length;
     const error = await runCommandWithDiagnostics(process.execPath, [
       "-e",
-      `const fs = require('node:fs'); fs.writeSync(2, 'x'.repeat(10) + ${JSON.stringify(secret)} + 'y'.repeat(4000)); process.exit(21)`,
+      `const fs = require('node:fs'); fs.writeSync(2, 'x'.repeat(100) + ${JSON.stringify(secret)} + 'y'.repeat(${suffixLength})); process.exit(21)`,
     ], undefined, { knownSecrets: [secret] }).then(
       () => { throw new Error("expected command to fail"); },
       (caught: unknown) => caught as Error & { stderr?: string },
     );
 
     expect(error.message).not.toContain(secret);
+    expect(error.message).not.toContain(leakedSuffix);
     expect(error.stderr).not.toContain(secret);
+    expect(error.stderr).not.toContain(leakedSuffix);
   });
 
   it("redacts complete Cookie and Set-Cookie header values", async () => {
