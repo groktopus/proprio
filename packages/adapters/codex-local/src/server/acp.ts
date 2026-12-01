@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
@@ -16,9 +17,12 @@ import {
 import { inferOpenAiCompatibleBiller, resolveManagedOpenAiBilling } from "@groktopus/adapter-utils";
 import {
   ensureAdapterExecutionTargetCommandResolvable,
+  overrideAdapterExecutionTargetRemoteCwd,
   readAdapterExecutionTarget,
+  runAdapterExecutionTargetShellCommand,
   resolveAdapterExecutionTargetCwd,
 } from "@groktopus/adapter-utils/execution-target";
+import { shellQuote } from "@groktopus/adapter-utils/ssh";
 import {
   DEFAULT_ACP_ENGINE_MODE,
   DEFAULT_ACP_ENGINE_NON_INTERACTIVE_PERMISSIONS,
@@ -198,7 +202,8 @@ async function prepareCodexRemoteManagedHome(
     || (!input.config.managedAiConnection && (process.env.OPENAI_API_KEY?.trim() || process.env.CODEX_API_KEY?.trim())),
   );
   // Curated allowlist temp dir (auth/config/skills only); caller owns cleanup.
-  const stagedCodexHomeDir = await stageCodexHomeForSync(effectiveCodexHome, { runId });
+  const includeSkills = input.config.probeDisableSkills !== true;
+  const stagedCodexHomeDir = await stageCodexHomeForSync(effectiveCodexHome, { runId, includeSkills });
   let stagedRuntime;
   try {
     stagedRuntime = await input.stage([
@@ -543,6 +548,8 @@ export async function testCodexAcpEnvironment(
   const target = ctx.executionTarget ?? null;
   const targetIsRemote = target?.kind === "remote";
   const targetIsSandbox = target?.kind === "remote" && target.transport === "sandbox";
+  const sshWorkspaceInPlace = target?.kind === "remote" &&
+    target.transport === "ssh" && target.workspaceRealization?.mode === "in_place";
 
   checks.push({
     code: "codex_engine_selected",
@@ -560,9 +567,11 @@ export async function testCodexAcpEnvironment(
     });
   }
 
-  const cwd = asString(config.cwd, process.cwd());
+  // A remote target owns its cwd. Never create or validate the caller's
+  // control-plane path as part of a remote probe preflight.
+  const cwd = targetIsRemote ? target.remoteCwd : asString(config.cwd, process.cwd());
   try {
-    await fs.mkdir(cwd, { recursive: true });
+    if (!targetIsRemote) await fs.mkdir(cwd, { recursive: true });
     checks.push({
       code: "codex_acp_cwd_valid",
       level: "info",
@@ -589,20 +598,28 @@ export async function testCodexAcpEnvironment(
   });
 
   const command = await resolveCodexAcpCommandForTarget(config, target);
-  const commandResolvable = await commandIsResolvable(command, {
-    config,
-    executionTarget: ctx.executionTarget,
-  });
-  checks.push({
-    code: commandResolvable ? "codex_acp_command_resolvable" : "codex_acp_command_missing",
-    level: commandResolvable ? "info" : "error",
-    message: commandResolvable
-      ? `Codex ACP server command is executable: ${command}`
-      : `Codex ACP server command is not available: ${command}`,
-    hint: commandResolvable
-      ? undefined
-      : "Install dependencies so @agentclientprotocol/codex-acp is present, or set agentCommand to a valid Codex ACP server command.",
-  });
+  // Fail closed before any SSH command resolution: an in-place workspace is
+  // the caller's authoritative tree and cannot be exposed to a managed probe.
+  // The dedicated workspace check below is the only result needed for this
+  // unsupported shape, and avoiding SSH here keeps the failure deterministic.
+  const commandResolvable = sshWorkspaceInPlace && config.managedAiConnection
+    ? false
+    : await commandIsResolvable(command, {
+      config,
+      executionTarget: ctx.executionTarget,
+    });
+  if (!(sshWorkspaceInPlace && config.managedAiConnection)) {
+    checks.push({
+      code: commandResolvable ? "codex_acp_command_resolvable" : "codex_acp_command_missing",
+      level: commandResolvable ? "info" : "error",
+      message: commandResolvable
+        ? `Codex ACP server command is executable: ${command}`
+        : `Codex ACP server command is not available: ${command}`,
+      hint: commandResolvable
+        ? undefined
+        : "Install dependencies so @agentclientprotocol/codex-acp is present, or set agentCommand to a valid Codex ACP server command.",
+    });
+  }
 
   const envConfig = parseObject(config.env);
   if (!targetIsRemote) {
@@ -713,6 +730,134 @@ export async function testCodexAcpEnvironment(
     message: "Codex ACP runtime execution is available through the shared ACP engine.",
     detail: `mode=${mode}; warmHandleIdleMs=${warmHandleIdleMs}`,
   });
+
+  // A managed connection is only ready for onboarding after the selected ACP
+  // runtime completes a real turn. The account/key checks above establish
+  // credential readiness; they do not prove the configured model can infer.
+  if (config.managedAiConnection) {
+    const model = asString(config.model, "").trim();
+    if (!model) {
+      checks.push({
+        code: "codex_acp_hello_probe_model_missing",
+        level: "error",
+        message: "Select a Codex model before testing this managed connection.",
+      });
+    } else if (sshWorkspaceInPlace) {
+      checks.push({
+        code: "codex_acp_probe_workspace_unsupported",
+        level: "error",
+        message: "Managed Codex ACP probes cannot run against an SSH in-place workspace.",
+        hint: "Use an isolated SSH workspace realization or switch this probe to the Codex CLI engine.",
+      });
+    } else {
+      const runId = `codex-acp-envtest-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      // Never run a managed probe with the caller's real workspace or Codex
+      // home. The local temp roots are disposable staging sources; remote
+      // targets receive a fresh cwd under the target's runtime root.
+      const probeWorkspace = await fs.mkdtemp(path.join(os.tmpdir(), "proprio-codex-acp-probe-"));
+      const probeHome = await fs.mkdtemp(path.join(os.tmpdir(), "proprio-codex-acp-home-"));
+      const sourceHome = asString(parseObject(config.env).CODEX_HOME, "").trim();
+      if (sourceHome) {
+        const auth = await fs.readFile(path.join(sourceHome, "auth.json")).catch(() => null);
+        if (auth) await fs.writeFile(path.join(probeHome, "auth.json"), auth, { mode: 0o600 });
+      }
+      // Codex's managed credential mode is the only config needed by this
+      // probe. Do not copy caller/provider config.toml or startup state.
+      await fs.writeFile(path.join(probeHome, "config.toml"), 'cli_auth_credentials_store = "file"\n', { mode: 0o600 });
+      const probeRemoteCwd = targetIsRemote
+        ? path.posix.join(target.remoteCwd, ".proprio-runtime", "codex-probes", runId, "workspace")
+        : null;
+      const probeTarget = overrideAdapterExecutionTargetRemoteCwd(target, probeRemoteCwd) ?? target;
+      const { args: _args, extraArgs: _extraArgs, ...probeConfigBase } = config;
+      const { CODEX_CONFIG: _codexConfig, CODEX_CONFIG_JSON: _codexConfigJson, ...probeEnvBase } = parseObject(config.env);
+      const probeConfig = {
+        ...probeConfigBase,
+        cwd: probeWorkspace,
+        env: { ...probeEnvBase, CODEX_HOME: probeHome },
+      };
+      const probeContext: AdapterExecutionContext = {
+        runId,
+        agent: {
+          id: "codex-acp-environment-probe",
+          companyId: ctx.companyId,
+          name: "Codex ACP environment probe",
+          adapterType: "codex_local",
+          adapterConfig: config,
+        },
+        runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+        config: {
+          ...probeConfig,
+          cwd: probeWorkspace,
+          probeWorkspaceIsolated: true,
+          permissionMode: "deny-all",
+          nonInteractivePermissions: "deny",
+          probeDisableSkills: true,
+          mode: "oneshot",
+          warmHandleIdleMs: 0,
+          timeoutSec: 45,
+          instructionsFilePath: "",
+          bootstrapPromptTemplate: "",
+          promptTemplate: "Respond with exactly hello.",
+        },
+        context: {},
+        executionTarget: probeTarget,
+        onLog: async () => {},
+      };
+      try {
+        // A failed command/node/credential preflight must not launch a second,
+        // potentially slow remote process. Existing error checks remain the
+        // operator-facing diagnostic.
+        if (!commandResolvable || checks.some(check => check.level === "error")) {
+          return {
+            adapterType: ctx.adapterType,
+            status: summarizeStatus(checks),
+            checks,
+            testedAt: new Date().toISOString(),
+          };
+        }
+        const inference = await createCodexAcpExecutor({
+          skipProprioCallbackBridgeForRemoteProcessSession: true,
+        })(probeContext);
+        const normalizedSummary = (inference.summary ?? "").trim().replace(/\s+/g, " ").toLocaleLowerCase();
+        if (!inference.timedOut && inference.exitCode === 0 && normalizedSummary === "hello") {
+          checks.push({
+            code: "codex_acp_hello_probe_passed",
+            level: "info",
+            message: "The selected Codex ACP runtime completed a hello turn with the configured model.",
+          });
+        } else {
+          checks.push({
+            code: inference.timedOut ? "codex_acp_hello_probe_timed_out" : "codex_acp_hello_probe_failed",
+            level: "error",
+            retryable: inference.timedOut,
+            message: inference.timedOut
+              ? "The Codex ACP hello probe timed out."
+              : "The selected Codex ACP runtime did not complete the hello turn.",
+            hint: "Retry the check. Confirm the selected account can use the configured model.",
+          });
+        }
+      } catch {
+        checks.push({
+          code: "codex_acp_hello_probe_failed",
+          level: "error",
+          retryable: true,
+          message: "The selected Codex ACP runtime did not complete the hello turn.",
+          hint: "Retry the check. Confirm the selected account can use the configured model.",
+        });
+      } finally {
+        await fs.rm(probeWorkspace, { recursive: true, force: true }).catch(() => {});
+        await fs.rm(probeHome, { recursive: true, force: true }).catch(() => {});
+        if (probeRemoteCwd && targetIsRemote) {
+          await runAdapterExecutionTargetShellCommand(`${runId}-cleanup`, target,
+            `rm -rf -- ${shellQuote(probeRemoteCwd)}`, {
+              cwd: target.remoteCwd,
+              env: {},
+              timeoutSec: 15,
+            }).catch(() => {});
+        }
+      }
+    }
+  }
 
   return {
     adapterType: ctx.adapterType,

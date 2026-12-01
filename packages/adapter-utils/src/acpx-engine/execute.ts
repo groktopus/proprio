@@ -2245,23 +2245,29 @@ async function buildRuntime(input: {
     // Step 2 — codex-home.seed: the codex managed-home + skills preparation.
     // The nested skills.reconcile boundary (step 3) is timed inside via the
     // threaded onEvent/now seam.
-    const preparedSkills = await measureStartupStep(input.ctx, nowMs, "codex-home.seed", () =>
-      prepareCodexSkillRuntime({
-        companyId: agent.companyId,
-        agentId: agent.id,
-        config,
-        env,
-        observability: input.ctx.observability,
-        moduleDir: input.engine.moduleDir,
-        onLog: input.ctx.onLog,
-        onEvent: input.ctx.onEvent,
-        now: nowMs,
+    if (config.probeDisableSkills === true) {
+      // Managed onboarding probes are deny-all and must not inherit caller
+      // skills, skill prompts, or the skill staging asset.
+      skillsIdentity = { mode: "probe_disabled", selectedSkills: [] };
+    } else {
+      const preparedSkills = await measureStartupStep(input.ctx, nowMs, "codex-home.seed", () =>
+        prepareCodexSkillRuntime({
+          companyId: agent.companyId,
+          agentId: agent.id,
+          config,
+          env,
+          observability: input.ctx.observability,
+          moduleDir: input.engine.moduleDir,
+          onLog: input.ctx.onLog,
+          onEvent: input.ctx.onEvent,
+          now: nowMs,
+          stepMetrics,
+        }),
         stepMetrics,
-      }),
-      stepMetrics,
-    );
-    skillsIdentity = preparedSkills.identity;
-    skillCommandNotes.push(...preparedSkills.commandNotes);
+      );
+      skillsIdentity = preparedSkills.identity;
+      skillCommandNotes.push(...preparedSkills.commandNotes);
+    }
   } else if (acpxAgent === "gemini") {
     const preparedSkills = await prepareGeminiSkillRuntime({
       stateDir,
@@ -2508,7 +2514,13 @@ async function buildRuntime(input: {
         const staged = await stageAcpRemoteRuntime({
           runId: sshWorkspaceRunId ?? runId,
           privateRuntime: remoteTarget.transport === "ssh",
-          syncWorkspace: remoteTarget.transport === "ssh" ? remoteTarget.workspaceRealization?.mode !== "in_place" : undefined,
+          // Environment probes may carry managed credential assets without
+          // uploading or restoring the caller's workspace. The adapter marks
+          // these runs explicitly; normal execution keeps the existing
+          // transport/workspace policy.
+          syncWorkspace: config.probeWorkspaceIsolated === true
+            ? false
+            : remoteTarget.transport === "ssh" ? remoteTarget.workspaceRealization?.mode !== "in_place" : undefined,
           target: remoteTarget,
           adapterKey: input.engine.adapterType,
           workspaceLocalDir: cwd,

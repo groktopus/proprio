@@ -405,6 +405,8 @@ export interface StageCodexHomeForSyncOptions {
   additionalFiles?: readonly string[];
   /** Run id, used only to make the staged temp-dir name traceable in logs. */
   runId?: string;
+  /** Omit the caller's Codex skills from a deny-all managed probe. */
+  includeSkills?: boolean;
 }
 
 /**
@@ -631,7 +633,10 @@ export async function stageCodexHomeForSync(
       if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || (typeof process.getuid === "function" && stat.uid !== process.getuid()) || (stat.mode & 0o077) !== 0) throw new Error("Managed observability profile must be an owned private regular file");
       await fs.writeFile(path.join(stagedHome, filename), await fs.readFile(source), { mode: 0o600, flag: "wx" });
     }
-    for (const entry of CODEX_SYNC_ALLOWLIST) {
+    const allowlist = options.includeSkills === false
+      ? CODEX_SYNC_ALLOWLIST.filter((entry) => entry !== "skills")
+      : CODEX_SYNC_ALLOWLIST;
+    for (const entry of allowlist) {
       await stageCodexHomeEntry(effectiveCodexHome, stagedHome, entry);
     }
     return stagedHome;
