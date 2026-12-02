@@ -77449,7 +77449,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     { order: "failure first", acknowledgement: "lost" },
     { order: "evidence first", acknowledgement: "no synthesis" },
   ] as const)(
-    "delivers the accepted Discord answer after delegated work settles: $order, acknowledgement $acknowledgement",
+    "recovers an accepted Discord answer after delegated work settles: $order, acknowledgement $acknowledgement",
     async ({ order, acknowledgement }) => {
       const { documentService } = await import("../services/documents.js");
       const evidence = "Repository changes were reviewed.";
@@ -77577,8 +77577,13 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
               expect(parentRuns).toMatchObject([{
                 status: "succeeded", contextSnapshot: { wakeReason: "issue_blockers_resolved" },
               }]);
+              await expect(resolveChatRunPresentationAuthorizationReason(db, {
+                companyId, issueId: parent.issue.id, runId: parentRuns[0].id,
+              })).resolves.toBe("internal_agent_write");
             });
             await expect(db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, parent.runId))).resolves.toEqual([]);
+            // The generic dependency wake has no external delivery authority.
+            // The original Discord receipt owns native acceptance in this fixture.
           }, () => parentSynthesis,
         );
 

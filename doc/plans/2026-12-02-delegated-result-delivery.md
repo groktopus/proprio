@@ -20,6 +20,8 @@ The earlier talk supplies a credible incident analogue. On this baseline, the re
 
 **Exit evidence:** a readable chronology from ingress receipt to delivered message or named recovery state, persisted evidence and counts for every required case, and both branch orders tested. Run focused handoff, replay, external channel and arbitration checks for the final PR head. Register the small set of release-critical fixtures in exact-head CI with assertion-count checks so an empty selection is visible. Keep live channel staging as a separate qualification with an authorized disposable bot and recipient.
 
+The smoke fixture verifies the dependency wake and the recovery of an accepted Discord reply. A generic dependency wake can run the parent and read child evidence. Its result has internal write authority. External delivery after that wake still needs a durable link from the resumed run to the authorized chat receipt. The fixture uses the original Discord run for native acceptance and exercises that delivery separately. Require proof of the link before enabling a workflow that promises an automatic Discord reply after delegation.
+
 ## B. Make the existing evidence easy to follow
 
 **Owner role:** observability and chat channels maintainers.

@@ -359,20 +359,25 @@ jobs:
           };
           assertRequiredVitestTests(result, required);
           JS
-      - name: Check delegated result delivery to Discord
+      - name: Check recovery of accepted Discord replies
         run: |
           test_file=server/src/__tests__/chat-channels.integration.test.ts
           result="$RUNNER_TEMP/discord-delegated-delivery.json"
           pnpm exec vitest run --maxWorkers 1 --reporter=default --reporter=json --outputFile="$result" "$test_file" \
-            -t 'delivers the accepted Discord answer after delegated work settles'
+            -t 'recovers an accepted Discord answer after delegated work settles|does not recover a committed answer after (source_edited|principal_revoked|cross_company)|does not adopt input or deliver a pending identity-contended Retry after (stopped|newer_queued_run)'
           node --input-type=module - "$result" "$test_file" <<'JS'
           import { readFileSync } from 'node:fs';
           import { assertRequiredVitestTests } from './scripts/ci/assert-required-vitest-tests.mjs';
           assertRequiredVitestTests(JSON.parse(readFileSync(process.argv[2], 'utf8')), { [process.argv[3]]: [
-            'delivers the accepted Discord answer after delegated work settles: failure first, acknowledgement received',
-            'delivers the accepted Discord answer after delegated work settles: evidence first, acknowledgement received',
-            'delivers the accepted Discord answer after delegated work settles: failure first, acknowledgement lost',
-            'delivers the accepted Discord answer after delegated work settles: evidence first, acknowledgement no synthesis',
+            'recovers an accepted Discord answer after delegated work settles: failure first, acknowledgement received',
+            'recovers an accepted Discord answer after delegated work settles: evidence first, acknowledgement received',
+            'recovers an accepted Discord answer after delegated work settles: failure first, acknowledgement lost',
+            'recovers an accepted Discord answer after delegated work settles: evidence first, acknowledgement no synthesis',
+            'does not recover a committed answer after source_edited',
+            'does not recover a committed answer after principal_revoked',
+            'does not recover a committed answer after cross_company',
+            'does not adopt input or deliver a pending identity-contended Retry after stopped',
+            'does not adopt input or deliver a pending identity-contended Retry after newer_queued_run',
           ] });
           JS
       - name: Check release registry from source
