@@ -389,12 +389,46 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
       fixtureIssueIds.push(issue.body.id);
 
       let pending: ToolActionRequestListItem | undefined;
-      await vi.waitFor(async () => {
-        const response = await api("GET", `${companyPath}/tools/action-requests?status=pending`);
-        expect(response.status).toBe(200);
-        pending = response.body.actionRequests.find((entry: ToolActionRequestListItem) => entry.request.issueId === issue.body.id);
-        expect(pending).toBeTruthy();
-      }, { timeout: 15_000, interval: 250 });
+      try {
+        await vi.waitFor(async () => {
+          const response = await api("GET", `${companyPath}/tools/action-requests?status=pending`);
+          expect(response.status).toBe(200);
+          pending = response.body.actionRequests.find((entry: ToolActionRequestListItem) => entry.request.issueId === issue.body.id);
+          expect(pending).toBeTruthy();
+        }, { timeout: 15_000, interval: 250 });
+      } catch (error) {
+        try {
+          const runsResponse = await api("GET", `/issues/${issue.body.id}/runs`);
+          const runRecords = Array.isArray(runsResponse.body) ? runsResponse.body as Array<Record<string, unknown>> : [];
+          const runnerRuns = runRecords.map(run => ({
+            runId: run.runId,
+            status: run.status,
+            errorCode: run.errorCode,
+            executionStage: run.executionStage,
+            exitCode: run.exitCode,
+            signal: run.signal,
+          }));
+          const failureEvidence = {
+            schemaVersion: 1,
+            testedRevision: process.env.PROPRIO_AUDIT_TESTED_REVISION ?? null,
+            failure: "pending managed action request did not persist before the deployed acceptance timeout",
+            issueId: issue.body.id,
+            agentId,
+            issueStatus: issue.body.status,
+            runsStatus: runsResponse.status,
+            runs: runnerRuns,
+          };
+          const evidencePath = process.env.PROPRIO_AUDIT_RECONSTRUCTION_EVIDENCE_PATH;
+          if (evidencePath) {
+            await mkdir(join(evidencePath, ".."), { recursive: true });
+            await writeFile(evidencePath, JSON.stringify(failureEvidence, null, 2) + "\n", { mode: 0o600 });
+          }
+          throw new Error(`Managed action request failed to persist; runner evidence: ${JSON.stringify(failureEvidence)}`, { cause: error });
+        } catch (diagnosticError) {
+          if (diagnosticError instanceof Error && diagnosticError.cause === error) throw diagnosticError;
+          throw error;
+        }
+      }
       expect(await effects()).toEqual(index === 0 ? [] : ["approved"]);
       if (!pending) throw new Error("The managed action request did not persist");
       const { id: requestId, invocationId } = pending.request;
