@@ -19,6 +19,15 @@ its source SHA, digest, Actions run ID, and run attempt from the run summary
 and URL. The source SHA is the exact `main` revision checked out by that run;
 it is not necessarily the tip of `main` when promotion happens later.
 
+To rehearse an upgrade in the candidate qualification run, pass
+`prior_image_digest=sha256:<previous-qualified-digest>`. The hosted runner
+verifies both signed images and pulls them anonymously. It starts each
+authenticated Compose storage layout on the prior image, upgrades the same
+project to the candidate, signs in, and verifies the retained company, agent
+run, and receipt. It then tests candidate backup and fresh restore. Record the
+prior digest from the qualification record and retain the run link.
+
+
 On a clean Linux amd64 host, anonymously pull that candidate by digest, verify
 its provenance and SPDX SBOM, then exercise the advertised Compose topology
 with persisted state and the previous known-good image for upgrade or rollback.

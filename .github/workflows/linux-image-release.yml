@@ -8,6 +8,9 @@ on:
         description: Build and qualify the commit-stamped Runner provider pack (required for #412)
         type: boolean
         default: false
+      prior_image_digest:
+        description: Qualified public prior image digest for a candidate migration rehearsal
+        type: string
       release_tag:
         description: Published tag of the form linux-0.0.x (omit to qualify a candidate only)
         type: string
@@ -170,6 +173,8 @@ jobs:
           CANDIDATE_DIGEST: ${{ needs.build.outputs.digest }}
           BUILD_PROVIDER_PACK: ${{ inputs.build_provider_pack }}
           CANDIDATE_SHA: ${{ github.sha }}
+          PRIOR_IMAGE_DIGEST: ${{ inputs.prior_image_digest }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           test "$GITHUB_REPOSITORY" = groktopus/proprio
           test "$GITHUB_REF" = refs/heads/main
@@ -226,13 +231,35 @@ jobs:
             probe_container_id=""
             trap - EXIT
           fi
-          scripts/compose-state-smoke.sh "$reference"
+          smoke_images=("$reference")
+          if [[ -n "$PRIOR_IMAGE_DIGEST" ]]; then
+            [[ "$PRIOR_IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+            [[ "$PRIOR_IMAGE_DIGEST" != "$CANDIDATE_DIGEST" ]]
+            prior_reference="$IMAGE@$PRIOR_IMAGE_DIGEST"
+            verify_args=(--repo "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/linux-image-release.yml" \
+              --source-ref refs/heads/main --deny-self-hosted-runners)
+            gh attestation verify "oci://$prior_reference" "${verify_args[@]}"
+            gh attestation verify "oci://$prior_reference" "${verify_args[@]}" --predicate-type https://spdx.dev/Document
+            anonymous_config="$(mktemp -d)"
+            trap 'rm -rf "$anonymous_config"' EXIT
+            DOCKER_CONFIG="$anonymous_config" docker pull --platform linux/amd64 "$prior_reference"
+            DOCKER_CONFIG="$anonymous_config" docker pull --platform linux/amd64 "$reference"
+            smoke_images+=("$prior_reference")
+          fi
+          unset GH_TOKEN
+          scripts/compose-state-smoke.sh "${smoke_images[@]}"
+          if [[ -n "$PRIOR_IMAGE_DIGEST" ]]; then
+            printf 'Anonymous Linux amd64 pulls and Compose migration passed from `%s` to `%s`.\n' \
+              "$prior_reference" "$reference" >> "$GITHUB_STEP_SUMMARY"
+          fi
           [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]]
           [[ "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
           qualification_dir="$RUNNER_TEMP/linux-image-qualification"
           mkdir -p "$qualification_dir"
-          printf '{"source_sha":"%s","run_id":%s,"attempt":%s,"digest":"%s"}\n' \
-            "$CANDIDATE_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$CANDIDATE_DIGEST" \
+          jq -n --arg source_sha "$CANDIDATE_SHA" --argjson run_id "$GITHUB_RUN_ID" \
+            --argjson attempt "$GITHUB_RUN_ATTEMPT" --arg digest "$CANDIDATE_DIGEST" \
+            --arg prior_digest "$PRIOR_IMAGE_DIGEST" \
+            '{ $source_sha, $run_id, $attempt, $digest } + (if $prior_digest == "" then {} else { $prior_digest } end)' \
             > "$qualification_dir/qualification.json"
           printf 'digest=%s\n' "$CANDIDATE_DIGEST" >> "$GITHUB_OUTPUT"
           printf 'Compose state smoke passed on Linux amd64 for `%s` from `%s`.\n' "$reference" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
