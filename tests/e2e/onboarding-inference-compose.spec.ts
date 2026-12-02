@@ -22,10 +22,6 @@ test("authenticated public onboarding keeps a signed-out Codex draft blocked", a
 
   const sessionResponse = await page.request.get(`${base}/api/auth/get-session`);
   expect(sessionResponse.ok()).toBeTruthy();
-  const chatFlagResponse = await page.request.patch(`${base}/api/instance/settings/experimental`, {
-    data: { enableAgentChat: true },
-  });
-  expect(chatFlagResponse.ok()).toBeTruthy();
   const companyResponse = await page.request.post(`${base}/api/companies`, { data: { name: `Compose inference ${Date.now()}` } });
   expect(companyResponse.ok()).toBeTruthy();
   const company = await companyResponse.json() as { id: string; issuePrefix: string };
