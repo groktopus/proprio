@@ -119,6 +119,15 @@ docker pull --platform linux/amd64 ghcr.io/groktopus/proprio@sha256:<qualified-d
 Verify that the public version tag, provenance, and SPDX SBOM all resolve to
 the same promoted digest.
 
+For a disposable GitHub-hosted Linux amd64 host, dispatch the
+[Linux image public acceptance workflow](../.github/workflows/linux-image-public-acceptance.yml)
+from `main` with the promoted `release_tag`, `image_digest`, and `source_sha`.
+The run records the anonymous pull, signed provenance, SPDX SBOM, Docker and
+Compose versions, and the authenticated recreation and fresh-restore results
+for both storage layouts. Add the run link to the release record and retain
+the previous-image migration evidence from the pre-promotion checklist.
+
+
 Leave the optional remote provider pack unadvertised until it passes separate
 qualification.
 
