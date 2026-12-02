@@ -57,18 +57,13 @@ test("authenticated public onboarding keeps a signed-out Codex draft blocked", a
   expect(probeResult.status).toBe("warn");
   expect(probeResult.checks).toContainEqual(expect.objectContaining({ code: "codex_acp_credentials_missing" }));
 
-  // Opening a conversation is safe before verification. The greeting route
-  // must refuse to enqueue work while the setup hold is still present.
-  const conversationResponse = await sameOriginPost(`${base}/api/companies/${company.id}/chats/${draft.id}/onboarding`);
-  expect(conversationResponse.ok()).toBeTruthy();
-  const conversation = await conversationResponse.json() as { id: string };
-  const earlyGreeting = await sameOriginPost(`${base}/api/companies/${company.id}/chats/${draft.id}/onboarding/greeting`);
-  expect(earlyGreeting.status()).toBe(409);
-  expect(await earlyGreeting.json()).toMatchObject({ code: "onboarding_agent_not_ready" });
-  const earlyRuns = await page.request.get(`${base}/api/issues/${conversation.id}/runs`);
-  expect(await earlyRuns.json()).toEqual([]);
-  const earlyActivity = await page.request.get(`${base}/api/issues/${conversation.id}/activity`);
-  expect((await earlyActivity.json()).filter((event: { action: string }) => event.action === "issue.onboarding_welcome_started")).toHaveLength(0);
+  // The setup hold prevents conversation creation until the adapter is ready.
+  const heldConversationResponse = await sameOriginPost(`${base}/api/companies/${company.id}/chats/${draft.id}/onboarding`);
+  expect(heldConversationResponse.status()).toBe(409);
+  expect(await heldConversationResponse.json()).toMatchObject({
+    code: "onboarding_agent_not_ready",
+    details: { code: "onboarding_agent_not_ready", reason: "lifecycle_held" },
+  });
   const fixtureLogPath = path.join(process.env.SMOKE_DATA_DIR!, "onboarding-codex-fixture.jsonl");
   const afterProbe = await page.request.get(`${base}/api/agents/${draft.id}?companyId=${company.id}`);
   expect(afterProbe.ok()).toBeTruthy();
@@ -124,6 +119,9 @@ test("authenticated public onboarding keeps a signed-out Codex draft blocked", a
   await page.getByRole("button", { name: /Get started/ }).click();
   await expect(page).toHaveURL(new RegExp(`/${company.issuePrefix}/chats/${draft.id}$`), { timeout: 30_000 });
   await expect(page.getByTestId("task-chat-composer-add")).toBeVisible({ timeout: 30_000 });
+  const conversationResponse = await sameOriginPost(`${base}/api/companies/${company.id}/chats/${draft.id}/onboarding`);
+  expect(conversationResponse.ok(), await conversationResponse.text()).toBeTruthy();
+  const conversation = await conversationResponse.json() as { id: string };
   const readGreetingEvidence = async () => {
     const activityResponse = await page.request.get(`${base}/api/issues/${conversation.id}/activity`);
     const runResponse = await page.request.get(`${base}/api/issues/${conversation.id}/runs`);
