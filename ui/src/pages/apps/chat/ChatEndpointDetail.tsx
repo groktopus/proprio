@@ -1253,7 +1253,17 @@ function Activity({
                       {formatDateTime(item.createdAt, { includeSeconds: true })}
                     </time>
                   </div>
-                  <p className="mt-1 text-xs text-muted-foreground">{activityKindLabels[item.kind]}</p>
+                  <div className="mt-1 flex flex-wrap items-center gap-x-3 text-xs text-muted-foreground">
+                    <span>{activityKindLabels[item.kind]}</span>
+                    {item.task && (
+                      <Link
+                        className="font-medium underline hover:text-foreground"
+                        to={`/issues/${item.task.id}${item.task.commentId ? `#comment-${item.task.commentId}` : ""}`}
+                      >
+                        {item.task.commentId ? "Open task message" : "Open task"}
+                      </Link>
+                    )}
+                  </div>
                   {item.fileTransfer && (
                     <p className="mt-1 text-xs text-muted-foreground">
                       {item.fileTransfer.filename} —{" "}

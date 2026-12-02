@@ -124,3 +124,7 @@ companion broker profile and Slack approval. Do not add manager client credentia
 to a local `.env` or an open-source deployment. See
 [Slack setup and Cloud qualification](connections/slack-setup.md) for the gates,
 recovery behavior, and production-component stories.
+
+## Trace an outbound reply
+
+In a connection’s Activity tab, use **Open task message** on the publication to inspect the exact saved reply. In the task, open the run attached to that message and use the related tasks to inspect delegated artifacts. If the publication has no retained comment, Activity links to its task. Task links require ordinary access to the underlying task. A delivery marked uncertain still requires provider confirmation before a manual retry.

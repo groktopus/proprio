@@ -1,4 +1,5 @@
 import { connectionManagementService, type ConnectionManagementContext } from "../connection-management.js";
+import { issueEvidenceReadSqlCondition } from "../authorization.js";
 import { providerEffectPayload } from "./provider-effects.js";
 
 import { slackSlashTaskRecoveryPayload } from "./slack/task-start.js";
@@ -9,6 +10,7 @@ import {
   desc,
   eq,
   inArray,
+  isNull,
   sql,
 } from "drizzle-orm";
 import { alias, type AnyPgColumn } from "drizzle-orm/pg-core";
@@ -21,6 +23,7 @@ import {
   chatDeliveries,
   chatPublications,
   chatTeamsFileTransfers,
+  issueComments,
   issues,
 } from "@groktopus/db";
 import type {
@@ -364,6 +367,39 @@ export function createChatActivity(db: Db, options: ChatActivityOptions) {
       visibleIds = new Set(activityRows.filter(visible).map(row => row.id));
       githubRecoveryScans.forEach(row => visibleIds!.add(row.id));
     }
+    // Link only the publication's own visible task and comment. The connection
+    // audit grant alone does not give someone access to task evidence.
+    const publicationLinks = managementContext?.actor.type === "board" && publications.length > 0
+      ? await db.select({
+          publicationId: chatPublications.id,
+          taskId: issues.id,
+          commentId: issueComments.id,
+        }).from(chatPublications)
+          .innerJoin(chatConversations, and(
+            eq(chatConversations.id, chatPublications.conversationId),
+            eq(chatConversations.companyId, chatPublications.companyId),
+            eq(chatConversations.endpointId, chatPublications.endpointId),
+            eq(chatConversations.issueId, chatPublications.issueId),
+          ))
+          .innerJoin(issues, and(
+            eq(issues.id, chatPublications.issueId),
+            eq(issues.companyId, chatPublications.companyId),
+          ))
+          .leftJoin(issueComments, and(
+            eq(issueComments.id, chatPublications.commentId),
+            eq(issueComments.issueId, issues.id),
+            eq(issueComments.companyId, issues.companyId),
+            isNull(issueComments.deletedAt),
+          ))
+          .where(and(
+            eq(chatPublications.companyId, managementContext.resource.companyId),
+            eq(chatPublications.endpointId, endpointId),
+            inArray(chatPublications.id, publications.map(row => row.id)),
+            issueEvidenceReadSqlCondition(managementContext.actor),
+          ))
+      : [];
+    const publicationLinkById = new Map(publicationLinks.map(({ publicationId, taskId, commentId }) =>
+      [publicationId, { id: taskId, commentId }] as const));
     const rows = [
       ...deliveries.map((row) => {
         const normalized =
@@ -415,9 +451,11 @@ export function createChatActivity(db: Db, options: ChatActivityOptions) {
           : payload.interactionId
             ? "Interactive question"
             : "Response to external conversation";
+        const task = publicationLinkById.get(row.id);
         return {
           id: row.id,
           kind: "publication" as const,
+          ...(task ? { task } : {}),
           status: projected.state,
           summary,
           detail: projected.redactedError ?? null,
