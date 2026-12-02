@@ -272,6 +272,18 @@ auto_bootstrap_authenticated_smoke() {
     echo "  session user: $session_user_id" >&2
     return 1
   fi
+  local access_json
+  access_json="$(get_with_cookies "$PROPRIO_PUBLIC_URL/api/auth/cli-auth/me")"
+  local access_user_id
+  access_user_id="$(node -e 'let s="";process.stdin.setEncoding("utf8");process.stdin.on("data",c=>s+=c);process.stdin.on("end",()=>{const v=JSON.parse(s);process.stdout.write(typeof v.userId === "string" ? v.userId : "")})' <<<"$access_json")"
+  local access_is_instance_admin
+  access_is_instance_admin="$(node -e 'let s="";process.stdin.setEncoding("utf8");process.stdin.on("data",c=>s+=c);process.stdin.on("end",()=>{const v=JSON.parse(s);process.stdout.write(v.isInstanceAdmin === true ? "true" : "false")})' <<<"$access_json")"
+  if [[ "$access_user_id" != "$session_user_id" || "$access_is_instance_admin" != "true" ]]; then
+    echo "Smoke bootstrap failed: authenticated smoke user did not resolve as instance admin" >&2
+    echo "  session and access user match: $([[ "$access_user_id" == "$session_user_id" ]] && echo true || echo false)" >&2
+    echo "  instance admin: $access_is_instance_admin" >&2
+    return 1
+  fi
   SMOKE_BOOTSTRAP_USER_ID="$session_user_id"
 
   local companies_json

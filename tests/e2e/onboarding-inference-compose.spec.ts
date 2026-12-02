@@ -26,6 +26,10 @@ test("authenticated public onboarding keeps a signed-out Codex draft blocked", a
   expect(sessionResponse.ok()).toBeTruthy();
   const session = await sessionResponse.json() as { user?: { id?: string } };
   expect(session.user?.id).toBe(bootstrapUserId);
+  const accessResponse = await page.request.get(`${base}/api/auth/cli-auth/me`);
+  expect(accessResponse.ok()).toBeTruthy();
+  const access = await accessResponse.json() as { userId?: string; isInstanceAdmin?: boolean };
+  expect(access).toMatchObject({ userId: bootstrapUserId, isInstanceAdmin: true });
   const companyResponse = await page.request.post(`${base}/api/companies`, { data: { name: `Compose inference ${Date.now()}` } });
   expect(companyResponse.ok()).toBeTruthy();
   const company = await companyResponse.json() as { id: string; issuePrefix: string };
