@@ -2,11 +2,12 @@
 set -euo pipefail
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
-if [[ $# -gt 1 || "${1:-}" == --help ]]; then
-  echo "Usage: $0 [prebuilt-image]"
-  exit "$(( $# > 1 ))"
+if [[ $# -gt 2 || "${1:-}" == --help ]]; then
+  echo "Usage: $0 [candidate-image] [prior-image]"
+  exit "$(( $# > 2 ))"
 fi
-image="${1:-}"
+candidate_image="${1:-}"
+prior_image="${2:-}"
 unset BETTER_AUTH_SECRET PROPRIO_TOOL_ACTION_SIGNING_SECRET PROPRIO_POSTGRES_PASSWORD
 unset PROPRIO_PORT PROPRIO_BIND_IP PROPRIO_PUBLIC_URL PROPRIO_ALLOWED_HOSTNAMES PROPRIO_DATA_DIR
 unset OPENAI_API_KEY ANTHROPIC_API_KEY
@@ -159,10 +160,16 @@ db_version() {
   fi
 }
 
-if [[ -z "$image" ]]; then
-  image="$project:smoke"
-  docker build --target production -t "$image" "$repo"
-  built_image="$image"
+write_override() {
+  jq -n --arg service "$service" --arg image "$image" \
+    '{services:{($service):{image:$image}}}' > "$fixture_dir/override.json"
+  override=(-f "$fixture_dir/override.json")
+}
+
+if [[ -z "$candidate_image" ]]; then
+  candidate_image="$project:smoke"
+  docker build --target production -t "$candidate_image" "$repo"
+  built_image="$candidate_image"
 fi
 
 for profile in embedded external; do
@@ -172,13 +179,17 @@ for profile in embedded external; do
     service=server
     compose_file=docker-compose.yml
   fi
-  jq -n --arg service "$service" --arg image "$image" '{services:{($service):{image:$image}}}' > "$fixture_dir/override.json"
-  override=(-f "$fixture_dir/override.json")
+  image="$candidate_image"
+  write_override
 
   source="$profile-source"
   target="$profile-restored"
   prepare_instance "$source"
   cleanup_projects+=("$source")
+  if [[ -n "$prior_image" ]]; then
+    image="$prior_image"
+    write_override
+  fi
   ready "$source"
   rm -f "$cookie"
   jq -n --arg email "$admin_email" --arg password "$admin_password" \
@@ -192,6 +203,20 @@ for profile in embedded external; do
   run_synthetic_agent
   assert_record
   assert_receipt "$source"
+
+  if [[ -n "$prior_image" ]]; then
+    # Upgrade the existing project without replacing its database or data mounts.
+    image="$candidate_image"
+    write_override
+    compose "$source" up -d --wait --wait-timeout 180 --no-build --force-recreate --no-deps "$service"
+    container_id="$(compose "$source" ps -q "$service")"
+    [[ "$(docker inspect --format '{{.Image}}' "$container_id")" == "$(docker image inspect --format '{{.Id}}' "$candidate_image")" ]]
+    rm -f "$cookie"
+    jq -n --arg email "$admin_email" --arg password "$admin_password" \
+      '{$email, $password}' | post auth/sign-in/email >/dev/null
+    assert_record
+    assert_receipt "$source"
+  fi
 
   # Recreate the app on the same mount before backing it up.
   compose "$source" up -d --wait --wait-timeout 180 --no-build --force-recreate --no-deps "$service"
