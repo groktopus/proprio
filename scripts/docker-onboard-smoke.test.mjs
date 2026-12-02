@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { accessSync, constants, readFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { accessSync, chmodSync, constants, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { tmpdir } from "node:os";
 import test from "node:test";
 import { readExternalReleaseFile, testExternalReleaseContract } from "./test-external-release-contract.mjs";
 
@@ -16,7 +17,9 @@ import { readExternalReleaseFile, testExternalReleaseContract } from "./test-ext
 
 const repoRoot = new URL("..", import.meta.url).pathname.replace(/\/$/, "");
 const scriptPath = join(repoRoot, "scripts", "docker-onboard-smoke.sh");
+const bootstrapHelperPath = join(repoRoot, "scripts", "docker-onboard-smoke-bootstrap.sh");
 const script = readFileSync(scriptPath, "utf8");
+const bootstrapHelper = readFileSync(bootstrapHelperPath, "utf8");
 const qualificationWorkflow = readFileSync(
   join(repoRoot, ".github", "workflows", "linux-source-qualification.yml"),
   "utf8",
@@ -24,6 +27,57 @@ const qualificationWorkflow = readFileSync(
 function dockerSmokeJob() {
   const workflow = readExternalReleaseFile(".github/workflows/release-smoke.yml");
   return workflow.split(/^  smoke:$/m)[1] ?? "";
+}
+
+function runBootstrapWithStubs(t, { workspaceMode, hostDatabaseUrl = "" }) {
+  const tempDir = mkdtempSync(join(tmpdir(), "proprio-onboard-bootstrap-test-"));
+  const binDir = join(tempDir, "bin");
+  mkdirSync(binDir);
+  t.after(() => rmSync(tempDir, { recursive: true, force: true }));
+
+  const nodeLog = join(tempDir, "node-args.txt");
+  const databaseLog = join(tempDir, "database-url.txt");
+  const dockerLog = join(tempDir, "docker-args.txt");
+  const inviteUrl = "https://localhost:3132/invite/pcp_bootstrap_fixture";
+  const nodeStub = join(binDir, "node");
+  const dockerStub = join(binDir, "docker");
+  writeFileSync(
+    nodeStub,
+    `#!/usr/bin/env bash\nprintf '%s\\n' "$@" >"$BOOTSTRAP_NODE_LOG"\nprintf '%s\\n' "$DATABASE_URL" >"$BOOTSTRAP_DATABASE_LOG"\nprintf '%s\\n' '${inviteUrl}'\n`,
+  );
+  writeFileSync(
+    dockerStub,
+    `#!/usr/bin/env bash\nprintf '%s\\n' "$@" >"$BOOTSTRAP_DOCKER_LOG"\nprintf '%s\\n' '${inviteUrl}'\n`,
+  );
+  chmodSync(nodeStub, 0o755);
+  chmodSync(dockerStub, 0o755);
+
+  const result = spawnSync(
+    "bash",
+    ["-c", 'set -euo pipefail; source "$BOOTSTRAP_HELPER"; generate_bootstrap_invite_url'],
+    {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PATH: `${binDir}:${process.env.PATH}`,
+        BOOTSTRAP_HELPER: bootstrapHelperPath,
+        BOOTSTRAP_NODE_LOG: nodeLog,
+        BOOTSTRAP_DATABASE_LOG: databaseLog,
+        BOOTSTRAP_DOCKER_LOG: dockerLog,
+        REPO_ROOT: repoRoot,
+        DATA_DIR: join(tempDir, "smoke data"),
+        CONTAINER_NAME: "smoke-container",
+        PROPRIO_VERSION: "0.3.0",
+        PROPRIO_DEPLOYMENT_MODE: "authenticated",
+        PROPRIO_DEPLOYMENT_EXPOSURE: "public",
+        PROPRIO_PUBLIC_URL: "https://localhost:3132",
+        SMOKE_BOOTSTRAP_CLI_FROM_WORKSPACE: workspaceMode ? "true" : "false",
+        SMOKE_BOOTSTRAP_HOST_DATABASE_URL: hostDatabaseUrl,
+      },
+    },
+  );
+
+  return { databaseLog, dockerLog, inviteUrl, nodeLog, result };
 }
 
 test("smoke script is executable and parses", () => {
@@ -83,14 +137,50 @@ test("the opt-in public onboarding job provisions disposable PostgreSQL", () => 
 });
 
 test("the qualification bootstrap uses the CLI from the checked-out workspace", () => {
-  assert.match(script, /SMOKE_BOOTSTRAP_CLI_FROM_WORKSPACE="\$\{SMOKE_BOOTSTRAP_CLI_FROM_WORKSPACE:-false\}"/);
-  assert.match(script, /node "\$REPO_ROOT\/cli\/node_modules\/tsx\/dist\/cli\.mjs"/);
-  assert.match(script, /"\$REPO_ROOT\/cli\/src\/index\.ts" auth bootstrap-ceo/);
-  assert.match(script, /DATABASE_URL=\$SMOKE_BOOTSTRAP_HOST_DATABASE_URL/);
+  assert.match(script, /docker-onboard-smoke-bootstrap\.sh/);
+  assert.match(bootstrapHelper, /node "\$REPO_ROOT\/cli\/node_modules\/tsx\/dist\/cli\.mjs"/);
+  assert.match(bootstrapHelper, /"\$REPO_ROOT\/cli\/src\/index\.ts" auth bootstrap-ceo/);
+  assert.match(bootstrapHelper, /DATABASE_URL=\$SMOKE_BOOTSTRAP_HOST_DATABASE_URL/);
   assert.match(
     qualificationWorkflow,
     /Retain onboarding Compose diagnostics[\s\S]*?if: always\(\)[\s\S]*?onboarding-compose\.log/,
   );
+});
+
+test("workspace bootstrap invokes the checked-out CLI with runner PostgreSQL", (t) => {
+  const hostDatabaseUrl = "postgres://proprio:test-password@127.0.0.1:5432/proprio";
+  const { databaseLog, inviteUrl, nodeLog, result } = runBootstrapWithStubs(t, {
+    workspaceMode: true,
+    hostDatabaseUrl,
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), inviteUrl);
+  assert.equal(readFileSync(databaseLog, "utf8").trim(), hostDatabaseUrl);
+  assert.deepEqual(readFileSync(nodeLog, "utf8").trim().split("\n"), [
+    join(repoRoot, "cli", "node_modules", "tsx", "dist", "cli.mjs"),
+    join(repoRoot, "cli", "src", "index.ts"),
+    "auth",
+    "bootstrap-ceo",
+    "--base-url",
+    "https://localhost:3132",
+  ]);
+});
+
+test("workspace bootstrap fails before invoking the CLI without runner PostgreSQL", (t) => {
+  const { nodeLog, result } = runBootstrapWithStubs(t, { workspaceMode: true });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /workspace CLI requires SMOKE_BOOTSTRAP_HOST_DATABASE_URL/);
+  assert.equal(existsSync(nodeLog), false);
+});
+
+test("container bootstrap fallback remains active when workspace mode is disabled", (t) => {
+  const { dockerLog, inviteUrl, nodeLog, result } = runBootstrapWithStubs(t, { workspaceMode: false });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), inviteUrl);
+  const dockerArgs = readFileSync(dockerLog, "utf8");
+  assert.match(dockerArgs, /exec[\s\S]*smoke-container[\s\S]*npx --yes "proprio@\$\{PROPRIO_VERSION\}" auth bootstrap-ceo/);
+  assert.equal(existsSync(nodeLog), false);
 });
 
 test("the public onboarding fixture uses a trusted local HTTPS proxy", () => {
