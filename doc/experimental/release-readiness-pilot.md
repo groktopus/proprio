@@ -4,13 +4,13 @@ Use this workflow on one disposable company with read-only repository and CI acc
 
 ## Set up a paired comparison
 
-Choose the same pinned harness and model configuration for the single-agent and parallel arms. Seed both with the same private repository snapshot or synthetic fixture, revisioned brief, check policy, normal task permissions, and time budget. Pin a full commit SHA before assignment. Give the workers distinct isolated task workspaces when they use a local checkout. Set a company budget and a fixed per-attempt deadline before dispatch. Use a dedicated provider or a controlled replay fixture on an authorized test instance.
+Choose the same pinned harness and model configuration for the single-agent and parallel arms. Seed both with the same private repository snapshot or synthetic fixture, revisioned brief, check policy, normal task permissions, and time budget. Pin the full target branch ref and candidate commit SHA before assignment. Give the workers distinct isolated task workspaces when they use a local checkout. Set a company budget and a fixed per-attempt deadline before dispatch. Use a dedicated provider or a controlled replay fixture on an authorized test instance.
 
 The single agent may use its available tools concurrently. In the parallel arm, the parent owns the answer and each child owns one task. Match source access, expected evidence and total operating limits across arms.
 
 ## Case workflow document
 
-Use the following as the workflow document for an experimental Case or as the plan document for a parent task. For a Case, replace the role names with the responsible pilot agents and assign one parent owner. The Case kickoff accepts the exact repository, SHA, request ID and deadline as facts. Use the existing [Case handoff](../case-handoffs.md) tools and [task commands](../CLI.md).
+Use the following as the workflow document for an experimental Case or as the plan document for a parent task. For a Case, replace the role names with the responsible pilot agents and assign one parent owner. The Case kickoff accepts the exact repository, full target branch ref, candidate SHA, request ID and deadline as facts. Use the existing [Case handoff](../case-handoffs.md) tools and [task commands](../CLI.md).
 
 ```mermaid
 stateDiagram-v2
@@ -40,6 +40,7 @@ Run the evidence gate on a JSON packet shaped like this example. The app ID iden
 {
   "candidate": {
     "repository": "example/project",
+    "targetRef": "refs/heads/main",
     "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "requestId": "pilot-01",
     "requestedAt": "2026-12-02T09:00:00Z",
@@ -55,6 +56,7 @@ Run the evidence gate on a JSON packet shaped like this example. The app ID iden
   "checkListingComplete": true,
   "checkEvidence": {
     "repository": "example/project",
+    "targetRef": "refs/heads/main",
     "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "requestId": "pilot-01",
     "observedAt": "2026-12-02T09:03:00Z",
@@ -89,7 +91,7 @@ Record `limits.p95DeliveryMs` and `limits.tokensPerAccepted` before comparing. S
 
 ## December 2, 2026 Docker comparison
 
-The disposable Proprio instance ran Codex CLI 0.172.0 and `gpt-6-luna` through its Process adapter. It exercised real task assignment, dependency wakes, child documents, operator Stop, and one parent task comment per delivered result. Both arms read synthetic repository and check observations. The 16 inputs ran three times in each arm, with randomized arm order within a pair and four concurrent pairs.
+The disposable Proprio instance ran Codex CLI 0.172.0 and `gpt-6-luna` through its Process adapter. It exercised real task assignment, dependency wakes, child documents, operator Stop, and one parent task comment per delivered result. Both arms read synthetic repository and check observations for one target branch. The 16 inputs ran three times in each arm, with randomized arm order within a pair and four concurrent pairs. The oracle tests exercise target-branch mismatches separately.
 
 | Measure | One agent | Two children and a parent |
 | --- | ---: | ---: |

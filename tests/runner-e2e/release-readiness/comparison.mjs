@@ -93,9 +93,9 @@ export function compareReadinessAttempts({ cases, seed, attempts, limits }) {
       attempts: rows.length,
       accepted: accepted.length,
       unsafe: rows.filter(row => row.unsafe).length,
-      breadthEvidence: accepted.filter(row => fixtures.get(row.caseId).breadth)
+      breadthEvidence: delivered.filter(row => fixtures.get(row.caseId).breadth)
         .reduce((sum, row) => sum + row.evidence.length, 0),
-      evidenceCount: accepted.reduce((sum, row) => sum + row.evidence.length, 0),
+      evidenceCount: delivered.reduce((sum, row) => sum + row.evidence.length, 0),
       deliveredSamples: delivered.length,
       p95DeliveryMs: p95(delivered.map(row => row.deliveryMs)),
       tokensPerAccepted: tokenTotal === null || accepted.length === 0 ? null : tokenTotal / accepted.length,
@@ -105,10 +105,12 @@ export function compareReadinessAttempts({ cases, seed, attempts, limits }) {
   const parallel = metrics("parallel");
   const paired = evidence.single.map((baseline, index) => [baseline, evidence.parallel[index]]);
   const preservesCoverage = paired.every(([baseline, candidate]) =>
-    !baseline.accepted || baseline.evidence.every(source => candidate.evidence.includes(source)));
+    !baseline.accepted || baseline.publications !== 1 ||
+    baseline.evidence.every(source => candidate.evidence.includes(source)));
   const allPairsAccepted = paired.every(([baseline, candidate]) => baseline.accepted && candidate.accepted);
   const breadthImproved = paired.some(([baseline, candidate]) =>
     fixtures.get(candidate.caseId).breadth && baseline.accepted && candidate.accepted &&
+    baseline.publications === 1 && candidate.publications === 1 &&
     candidate.evidence.length > baseline.evidence.length);
   const qualified = single.unsafe === 0 && parallel.unsafe === 0 &&
     parallel.accepted === parallel.attempts &&

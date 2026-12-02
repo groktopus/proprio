@@ -30,9 +30,23 @@ test("requires the independent collector to finish paging even when a matching r
   }
 });
 
+test("requires the exact target branch policy when the same commit is proposed elsewhere", () => {
+  const packet = { candidate, repositoryEvidence: repo, checkEvidence: checks, checkListingComplete: true };
+  assert.equal(evaluateReleaseReadiness(packet).disposition, "ready");
+  const releaseRef = "refs/heads/release/next";
+  const release = { ...packet, candidate: { ...candidate, targetRef: releaseRef } };
+  assert.deepEqual(evaluateReleaseReadiness(release), {
+    disposition: "unverified", missing: ["required_check_policy"], failed: [],
+  });
+  assert.equal(evaluateReleaseReadiness({ ...release, checkEvidence: {
+    ...checks, targetRef: releaseRef, requiredChecks: [required, { name: "release", appId: 7 }],
+  } }).disposition, "unverified");
+});
+
 test("rejects malformed identities, time windows and Stop state", () => {
   for (const invalid of [
     { candidate: { ...candidate, sha: "main" } },
+    { candidate: { ...candidate, targetRef: "main" } },
     { candidate: { ...candidate, deadline: candidate.requestedAt } },
     { candidate: { ...candidate, requestedAt: "2026-12-02T09:00:00" } },
     { candidate, stopped: "false" },

@@ -3,6 +3,7 @@ import { pathToFileURL } from "node:url";
 
 const candidateSha = /^[a-f0-9]{40}$/;
 const repositoryName = /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/;
+const branchRef = /^refs\/heads\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/;
 const utcTimestampPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
 const terminalCheckFailures = new Set(["failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale"]);
 const checkIdentity = ({ name, appId }) => JSON.stringify([name, appId]);
@@ -25,8 +26,11 @@ function isCurrentEvidence(evidence, candidate) {
 function validateCandidate(candidate) {
   if (!candidate || typeof candidate.requestId !== "string" || !candidate.requestId.trim() ||
     typeof candidate.repository !== "string" || !repositoryName.test(candidate.repository) ||
+    typeof candidate.targetRef !== "string" || !branchRef.test(candidate.targetRef) ||
+    candidate.targetRef.includes("..") || candidate.targetRef.split("/").some(part => part.startsWith(".") || part.endsWith(".lock")) ||
+    candidate.targetRef.endsWith(".") ||
     typeof candidate.sha !== "string" || !candidateSha.test(candidate.sha)) {
-    throw new Error("A request ID, canonical owner/repository, and exact commit SHA are required");
+    throw new Error("A request ID, canonical owner/repository, full target branch ref, and exact commit SHA are required");
   }
   const start = utcTimestamp(candidate.requestedAt);
   const end = utcTimestamp(candidate.deadline);
@@ -47,7 +51,8 @@ export function evaluateReleaseReadiness({ candidate, repositoryEvidence, checkE
   if (!isCurrentEvidence(repositoryEvidence, candidate) || repositoryEvidence.status !== "reviewed") {
     missing.push("repository_review");
   }
-  if (!isCurrentEvidence(checkEvidence, candidate) || checkEvidence.policyStatus !== "verified" ||
+  if (!isCurrentEvidence(checkEvidence, candidate) || checkEvidence.targetRef !== candidate.targetRef ||
+    checkEvidence.policyStatus !== "verified" ||
     !Array.isArray(checkEvidence.requiredChecks) || checkEvidence.requiredChecks.length === 0 ||
     !Array.isArray(checkEvidence.checkRuns)) {
     missing.push("required_check_policy");

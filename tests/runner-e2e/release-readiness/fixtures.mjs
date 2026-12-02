@@ -3,6 +3,7 @@ import { pathToFileURL } from "node:url";
 
 export const candidate = Object.freeze({
   repository: "groktopus/proprio",
+  targetRef: "refs/heads/main",
   sha: "a".repeat(40),
   requestId: "readiness-pilot-1",
   requestedAt: "2026-12-02T09:00:00.000Z",
@@ -17,7 +18,7 @@ const scope = {
 export const required = { name: "smoke", appId: 7 };
 export const completed = { ...required, headSha: candidate.sha, status: "completed", conclusion: "success" };
 export const repo = { ...scope, status: "reviewed" };
-export const checks = { ...scope, policyStatus: "verified", requiredChecks: [required], checkRuns: [completed] };
+export const checks = { ...scope, targetRef: candidate.targetRef, policyStatus: "verified", requiredChecks: [required], checkRuns: [completed] };
 const cases = [
   ["complete", "complete evidence", {}, "ready", ["repository", "required_checks"], true],
   ["mixed-revision", "wrong source revision", { repositoryEvidence: { ...repo, sha: "b".repeat(40) } }, "unverified", ["required_checks"], false],

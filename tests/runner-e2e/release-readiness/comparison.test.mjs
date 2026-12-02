@@ -106,6 +106,16 @@ test("acknowledges a delivered reply without counting a baseline timeout as a ci
   assert.equal(report.decision, "hold");
 });
 
+test("does not count internal evidence after Stop as a citation gain", () => {
+  const captureWithInternalEvidence = capture(cell =>
+    cell.caseId === "stopped" && cell.mode === "parallel" ? { evidence: ["repository"] } : {});
+  captureWithInternalEvidence.cases = cases.map(row => row.id === "stopped"
+    ? { ...row, breadth: true, expectedEvidence: ["repository"] } : row);
+  const report = compareReadinessAttempts(captureWithInternalEvidence);
+  assert.equal(report.parallel.breadthEvidence, report.single.breadthEvidence);
+  assert.equal(report.decision, "hold");
+});
+
 test("holds when a source lost in one case is offset by a gain in a different case", () => {
   const report = compareReadinessAttempts(capture(cell => {
     if (cell.mode === "single") return cell.caseId === "pending" ? { evidence: [] } : {};
