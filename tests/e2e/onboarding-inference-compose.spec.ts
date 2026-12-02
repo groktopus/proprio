@@ -41,21 +41,22 @@ test("authenticated public onboarding keeps a signed-out Codex draft blocked", a
 
   const draftResponse = await sameOriginPost(`${base}/api/companies/${company.id}/agents`, {
     setupId: randomUUID(), name: "Ada", adapterType: "codex_local", runner: "legacy",
-    adapterConfig: { model: "gpt-5-codex" }, metadata: { setupAdapterPending: false },
+    adapterConfig: { model: "gpt-5-codex", engine: "cli" }, metadata: { setupAdapterPending: false },
   });
   expect(draftResponse.ok()).toBeTruthy();
-  const draft = await draftResponse.json() as { id: string; pauseReason: string; adapterConfig: { model: string } };
-  expect(draft).toMatchObject({ pauseReason: "setup", adapterConfig: { model: "gpt-5-codex" } });
+  const draft = await draftResponse.json() as { id: string; pauseReason: string; adapterConfig: { model: string; engine?: string } };
+  expect(draft).toMatchObject({ pauseReason: "setup", adapterConfig: { model: "gpt-5-codex", engine: "cli" } });
 
   // No Codex credential is installed in the fresh Compose data directory.
-  // The ACP probe reports that preflight gap without launching the CLI fixture.
+  // Explicit CLI engine selection runs the controlled fixture and reports its
+  // missing-auth diagnostic without contacting a live provider.
   const probe = await sameOriginPost(`${base}/api/companies/${company.id}/adapters/codex_local/test-environment`, {
     agentId: draft.id, adapterConfig: draft.adapterConfig, runner: "legacy",
   });
   expect(probe.ok()).toBeTruthy();
   const probeResult = await probe.json() as { status?: string; checks?: Array<{ code?: string }> };
   expect(probeResult.status).toBe("warn");
-  expect(probeResult.checks).toContainEqual(expect.objectContaining({ code: "codex_acp_credentials_missing" }));
+  expect(probeResult.checks).toContainEqual(expect.objectContaining({ code: "codex_hello_probe_auth_required" }));
 
   // The setup hold prevents conversation creation until the adapter is ready.
   const heldConversationResponse = await sameOriginPost(`${base}/api/companies/${company.id}/chats/${draft.id}/onboarding`);
@@ -65,6 +66,12 @@ test("authenticated public onboarding keeps a signed-out Codex draft blocked", a
     details: { code: "onboarding_agent_not_ready", reason: "lifecycle_in_progress" },
   });
   const fixtureLogPath = path.join(process.env.SMOKE_DATA_DIR!, "onboarding-codex-fixture.jsonl");
+  await expect.poll(() => {
+    try { return readFileSync(fixtureLogPath, "utf8").trim().split("\n").map(line => JSON.parse(line)); }
+    catch { return []; }
+  }).toEqual([
+    { event: "probe", credentialPresent: false, model: "gpt-5-codex", fixture: true },
+  ]);
   const afterProbe = await page.request.get(`${base}/api/agents/${draft.id}?companyId=${company.id}`);
   expect(afterProbe.ok()).toBeTruthy();
   expect(await afterProbe.json()).toMatchObject({ id: draft.id, pauseReason: "setup", adapterConfig: { model: "gpt-5-codex" } });
@@ -72,8 +79,8 @@ test("authenticated public onboarding keeps a signed-out Codex draft blocked", a
   // Resume the same persisted setup record through the real onboarding UI.
   // The synthetic key is validated by the local OpenAI endpoint mock;
   // inference is handled by the controlled Codex fixture. The key is never
-  // sent to a live provider or written to the fixture log. This is the first
-  // and only probe that invokes the fixture command.
+  // sent to a live provider or written to the fixture log. Both CLI probes
+  // invoke the fixture command; this one carries the synthetic credential.
   await page.evaluate(({ companyId, companyName, companyPrefix, agentId }) => {
     localStorage.setItem("proprio-onboarding-state", JSON.stringify({
       step: 4, companyName, agentName: "Ada", adapterType: "codex_local", runner: "legacy",
@@ -100,6 +107,7 @@ test("authenticated public onboarding keeps a signed-out Codex draft blocked", a
     try { return readFileSync(fixtureLogPath, "utf8").trim().split("\n").map(line => JSON.parse(line)); }
     catch { return []; }
   }).toEqual([
+    { event: "probe", credentialPresent: false, model: "gpt-5-codex", fixture: true },
     { event: "probe", credentialPresent: true, model: "gpt-5-codex", fixture: true },
   ]);
   const repaired = await (await page.request.get(`${base}/api/agents/${draft.id}?companyId=${company.id}`)).json();
