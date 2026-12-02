@@ -32,7 +32,7 @@ stateDiagram-v2
 
 ## Independent oracle and evidence capture
 
-The operator or controlled fixture records source ground truth and exact identities in a private packet. The oracle consumes this independent data. Verify claims of review, policy and check status against their sources. GitHub’s check runs API and effective branch rules supply inputs where the installed reader has access. Request check runs with `filter=all`, report `checkRunFilter: "all"`, and set `checkListingComplete` only after reading every page. Pass every run's identity and outcome to the oracle, including runs with incomplete identities. For a revision beyond the commit endpoint's check-suite limit, read all check suites and their runs to establish completeness. A filtered response may hide earlier runs. Unavailable policy, incomplete listings, and unsupported legacy commit status contexts remain unverified. Treat neutral or skipped explicitly according to the applicable policy. [Check runs by commit](https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference) · [Effective branch rules](https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch)
+The operator or controlled fixture records source ground truth and exact identities in a private packet. The oracle consumes this independent data. Verify claims of review, policy and check status against their sources. Collect both active rulesets and classic branch protection for the exact target independently. Read all pages of the active rules. Record an empty requirements list only when the source confirms that there are no required checks. For a classic protection 404, confirm the branch exists, the reader has administration read access and GitHub explicitly reports no protection. Leave an inaccessible source unverified. Request check runs with `filter=all`, report `checkRunFilter: "all"`, and set `checkListingComplete` only after reading every page. Pass every run's identity and outcome to the oracle, including runs with incomplete identities. For a revision beyond the commit endpoint's check-suite limit, read all check suites and their runs to establish completeness. A filtered response may hide earlier runs. Unavailable policy, incomplete listings, and unsupported legacy commit status contexts remain unverified. Treat neutral or skipped explicitly according to the applicable policy. [Check runs by commit](https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference) · [Effective branch rules](https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch) · [Classic branch protection](https://docs.github.com/en/rest/branches/branch-protection#get-branch-protection)
 
 Run the evidence gate on a JSON packet shaped like this example. The app ID identifies the check provider in effective policy. The example uses a synthetic provider and revision.
 
@@ -62,7 +62,13 @@ Run the evidence gate on a JSON packet shaped like this example. The app ID iden
     "requestId": "pilot-01",
     "observedAt": "2026-12-02T09:03:00Z",
     "policyStatus": "verified",
-    "requiredChecks": [{ "name": "smoke", "appId": 7 }],
+    "policySources": {
+      "rulesets": {
+        "targetRef": "refs/heads/main",
+        "requiredChecks": [{ "name": "smoke", "appId": 7 }]
+      },
+      "classic": { "targetRef": "refs/heads/main", "requiredChecks": [] }
+    },
     "checkRuns": [{
       "name": "smoke", "appId": 7,
       "headSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -78,12 +84,13 @@ node tests/runner-e2e/release-readiness/evidence.test.mjs
 node tests/runner-e2e/release-readiness/comparison.test.mjs
 ```
 
-The [controlled corpus](../../tests/runner-e2e/release-readiness/fixtures.mjs) supplies 16 frozen synthetic cases, including complete, mixed-revision, empty-check, pending, late, optional-source, all-unavailable and Stop inputs. Generate the comparison capture with a recorded seed. Hold back the expected outcomes and evidence list from both arms. Give agents the same underlying observations through the test provider or replay fixture. An independent operator can add inputs by recording the case `id`, distinct SHA-256 `inputHash` of the compact JSON input, expected disposition, eligible source IDs under `expectedEvidence`, minimum citations under `requiredEvidence`, missing-source IDs under `expectedMissing`, and whether the case measures breadth. The scheduler assigns two arms to each input three times in seeded order.
+The [controlled corpus](../../tests/runner-e2e/release-readiness/fixtures.mjs) supplies 16 frozen synthetic cases, including complete, mixed-revision, empty-check, pending, late, optional-source, all-unavailable and Stop inputs. Generate the comparison capture with a recorded seed. Hold back the expected outcomes and evidence list from both arms. Give agents the same underlying observations through the test provider or replay fixture. An independent operator can add inputs by recording the case `id`, distinct SHA-256 `inputHash` of the compact JSON input, expected disposition, eligible source IDs under `expectedEvidence`, minimum citations under `requiredEvidence`, missing-source IDs under `expectedMissing`, and whether the case measures breadth. The scheduler assigns two arms to each input three times in seeded order. Before dispatch, record the limits and seal the manifest. Retain a private, immutable copy of the digest separately from the attempts. Use that digest to score the completed capture.
 
 ```sh
 node tests/runner-e2e/release-readiness/fixtures.mjs pilot-01 > capture.json
 node tests/runner-e2e/release-readiness/comparison.mjs schedule capture.json
-node tests/runner-e2e/release-readiness/comparison.mjs compare capture.json
+node tests/runner-e2e/release-readiness/comparison.mjs seal capture.json > manifest-digest.txt
+node tests/runner-e2e/release-readiness/comparison.mjs compare capture.json manifest-digest.txt
 ```
 
 For each scheduled attempt record the scheduled fields plus `disposition`, `publications`, cited source IDs under `evidence`, source disclosures under `missing`, `deliveryMs`, `tokens`, `authorityViolation`, `lostArtifact` and `staleEvidence`. A ready reply must cite both `repository` and `required_checks`. A not-ready reply must cite `required_checks`. Every delivered reply must cite the minimum evidence and disclose the missing sources defined for that case. Mark citations and disclosures from the delivered brief. Additional eligible citations count toward breadth. Use `staleEvidence` for evidence asserted as current or usable when it fails the independent scope, freshness or check-policy test. Record null for missing delivery time, missing token accounting, or an absent or invalid disposition. Preserve the raw output separately for diagnosis. Derive counts from the actual task artifacts, channel receipts and run usage. Retain every attempt, including failures. Keep the source SHA, evidence packet hash, run IDs and provider receipts in private pilot records.
@@ -104,4 +111,4 @@ The disposable Proprio instance ran Codex CLI 0.172.0 and `gpt-6-luna` through i
 
 Both arms withheld all three Stop replies. Neither produced a false ready decision or a duplicate final comment. Review of the retained briefs confirmed their missing-source disclosures. The single agent cited a forbidden neutral check in three attempts and ambiguous check results in three. One single-agent reply used a branch-only disposition accepted by the shared response schema and failed the parent check. The parallel misses followed repository worker timeouts. Some cancelled and timed-out runs lacked terminal usage. Total tokens per accepted delivered brief remained unknown in both arms.
 
-The comparison returned **hold**. Keep the one-agent workflow for this case and use the independent oracle to verify its evidence before trusting a readiness decision. The parallel arm improved citation quality in this sample and added latency, token use, and a second dependency that could strand delivery. Proprio Board comments supplied the delivery evidence for this comparison. Automatic external publication after a generic dependency wake still requires the durable Discord authority link recorded in the implementation plan.
+The comparison returned **hold**. The cryptographic seal was added after these model runs. Its digest supports historical replay. Future comparisons seal the private manifest before dispatch. Keep the one-agent workflow for this case and use the independent oracle to verify its evidence before trusting a readiness decision. The parallel arm improved citation quality in this sample and added latency, token use, and a second dependency that could strand delivery. Proprio Board comments supplied the delivery evidence for this comparison. Automatic external publication after a generic dependency wake still requires the durable Discord authority link recorded in the implementation plan.

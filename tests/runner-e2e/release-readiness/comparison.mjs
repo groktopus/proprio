@@ -51,13 +51,33 @@ function p95(values) {
   return [...values].sort((a, b) => a - b)[Math.ceil(values.length * 0.95) - 1];
 }
 
-export function compareReadinessAttempts({ cases, seed, attempts, limits }) {
-  const schedule = comparisonSchedule(cases, seed);
+function manifestDigest(cases, seed, limits) {
   if (!limits || !Number.isFinite(limits.p95DeliveryMs) || limits.p95DeliveryMs <= 0 ||
     !Number.isFinite(limits.tokensPerAcceptedBrief) || limits.tokensPerAcceptedBrief <= 0 ||
     !Number.isFinite(limits.minimumDeliveryGainMs) || limits.minimumDeliveryGainMs <= 0 ||
     !Number.isFinite(limits.minimumTokenGain) || limits.minimumTokenGain <= 0) {
     throw new Error("Record delivery and token limits and minimum meaningful gains before the comparison");
+  }
+  const manifest = [
+    "proprio-readiness-comparison-v1", seed, modes, requiredRepeats,
+    [limits.p95DeliveryMs, limits.tokensPerAcceptedBrief, limits.minimumDeliveryGainMs, limits.minimumTokenGain],
+    [...cases].sort((a, b) => a.id < b.id ? -1 : Number(a.id !== b.id)).map(row => [
+      row.id, row.inputHash, row.expected, row.breadth,
+      [...row.expectedEvidence].sort(), [...row.requiredEvidence].sort(), [...row.expectedMissing].sort(),
+    ]),
+  ];
+  return createHash("sha256").update(JSON.stringify(manifest)).digest("hex");
+}
+
+export function comparisonManifestDigest({ cases, seed, limits }) {
+  comparisonSchedule(cases, seed);
+  return manifestDigest(cases, seed, limits);
+}
+
+export function compareReadinessAttempts({ cases, seed, attempts, limits }, expectedManifestDigest) {
+  const schedule = comparisonSchedule(cases, seed);
+  if (expectedManifestDigest !== manifestDigest(cases, seed, limits)) {
+    throw new Error("Comparison manifest changed or its independently retained digest is missing");
   }
   const attemptKey = row => JSON.stringify([row.caseId, row.repeat, row.mode]);
   const fixtures = new Map(cases.map(row => [row.id, row]));
@@ -134,15 +154,19 @@ export function compareReadinessAttempts({ cases, seed, attempts, limits }) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
-    const [command, file] = process.argv.slice(2);
-    if (!file || (command !== "schedule" && command !== "compare")) {
-      throw new Error("Usage: node comparison.mjs schedule|compare <capture.json>");
+    const [command, file, digestFile] = process.argv.slice(2);
+    if (!file || !["schedule", "seal", "compare"].includes(command) || (command === "compare" && !digestFile)) {
+      throw new Error("Usage: node comparison.mjs schedule|seal <capture.json> or compare <capture.json> <manifest-digest.txt>");
     }
     const input = JSON.parse(await readFile(file, "utf8"));
-    const result = command === "schedule"
-      ? comparisonSchedule(input.cases, input.seed)
-      : compareReadinessAttempts(input);
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    if (command === "seal") {
+      process.stdout.write(`${comparisonManifestDigest(input)}\n`);
+    } else {
+      const result = command === "schedule"
+        ? comparisonSchedule(input.cases, input.seed)
+        : compareReadinessAttempts(input, (await readFile(digestFile, "utf8")).trim());
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    }
   } catch (error) {
     process.stderr.write(`${error instanceof Error ? error.message : "Invalid comparison capture"}\n`);
     process.exitCode = 1;

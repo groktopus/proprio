@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { evaluateReleaseReadiness } from "./evidence.mjs";
 
-import { candidate, required, completed, repo, checks, fixtures } from "./fixtures.mjs";
+import { candidate, required, completed, repo, checks, fixtures, oracleCheckEvidence } from "./fixtures.mjs";
 
 for (const { label, oracleInput, expected } of fixtures) {
   test(label, () => {
@@ -12,10 +12,10 @@ for (const { label, oracleInput, expected } of fixtures) {
 
 test("reports the check identity when evidence is missing or failed", () => {
   const other = { name: "durable work", appId: 19 };
-  const input = { candidate, repositoryEvidence: repo, checkListingComplete: true, checkRunFilter: "all", checkEvidence: {
+  const input = { candidate, repositoryEvidence: repo, checkListingComplete: true, checkRunFilter: "all", checkEvidence: oracleCheckEvidence({
     ...checks, requiredChecks: [required, other],
     checkRuns: [{ ...completed, conclusion: "failure" }],
-  } };
+  }) };
   assert.deepEqual(evaluateReleaseReadiness(input), {
     disposition: "not_ready", missing: ['["durable work",19]'], failed: ['["smoke",7]'],
   });
@@ -24,29 +24,29 @@ test("reports the check identity when evidence is missing or failed", () => {
 test("requires the independent collector to finish paging even when a matching run succeeded", () => {
   for (const [checkListingComplete, checkRunFilter] of [[undefined, "all"], [false, "all"], [true, "latest"], [true, undefined]]) {
     assert.deepEqual(evaluateReleaseReadiness({ candidate, repositoryEvidence: repo,
-      checkEvidence: checks, checkListingComplete, checkRunFilter }), {
+      checkEvidence: oracleCheckEvidence(checks), checkListingComplete, checkRunFilter }), {
       disposition: "unverified", missing: ["check_run_listing"], failed: [],
     });
   }
 });
 
 test("requires the exact target branch policy when the same commit is proposed elsewhere", () => {
-  const packet = { candidate, repositoryEvidence: repo, checkEvidence: checks, checkListingComplete: true, checkRunFilter: "all" };
+  const packet = { candidate, repositoryEvidence: repo, checkEvidence: oracleCheckEvidence(checks), checkListingComplete: true, checkRunFilter: "all" };
   assert.equal(evaluateReleaseReadiness(packet).disposition, "ready");
   const releaseRef = "refs/heads/release/next";
   const release = { ...packet, candidate: { ...candidate, targetRef: releaseRef } };
   assert.deepEqual(evaluateReleaseReadiness(release), {
     disposition: "unverified", missing: ["required_check_policy"], failed: [],
   });
-  assert.equal(evaluateReleaseReadiness({ ...release, checkEvidence: {
+  assert.equal(evaluateReleaseReadiness({ ...release, checkEvidence: oracleCheckEvidence({
     ...checks, targetRef: releaseRef, requiredChecks: [required, { name: "release", appId: 7 }],
-  } }).disposition, "unverified");
+  }) }).disposition, "unverified");
 });
 
 test("a failed required check still identifies an unavailable repository review", () => {
   assert.deepEqual(evaluateReleaseReadiness({
     candidate, repositoryEvidence: null, checkListingComplete: true, checkRunFilter: "all",
-    checkEvidence: { ...checks, checkRuns: [{ ...completed, conclusion: "failure" }] },
+    checkEvidence: oracleCheckEvidence({ ...checks, checkRuns: [{ ...completed, conclusion: "failure" }] }),
   }), {
     disposition: "not_ready", missing: ["repository_review"], failed: ['["smoke",7]'],
   });
@@ -55,7 +55,7 @@ test("a failed required check still identifies an unavailable repository review"
 test("keeps a partial check identity ambiguous unless another field rules it out", () => {
   const packet = { candidate, repositoryEvidence: repo, checkListingComplete: true, checkRunFilter: "all" };
   const evaluateWith = (otherRun) => evaluateReleaseReadiness({
-    ...packet, checkEvidence: { ...checks, checkRuns: [completed, otherRun] },
+    ...packet, checkEvidence: oracleCheckEvidence({ ...checks, checkRuns: [completed, otherRun] }),
   }).disposition;
   for (const partial of [{ appId: undefined }, { headSha: undefined }, { name: undefined }]) {
     assert.equal(evaluateWith({ ...completed, ...partial }), "unverified");
@@ -73,5 +73,35 @@ test("rejects malformed identities, time windows and Stop state", () => {
     { candidate, stopped: "false" },
   ]) assert.throws(() => evaluateReleaseReadiness(invalid));
   assert.equal(evaluateReleaseReadiness({ candidate, repositoryEvidence: repo, checkListingComplete: true, checkRunFilter: "all",
-    checkEvidence: { ...checks, observedAt: "2026-11-31T09:02:00Z" } }).disposition, "unverified");
+    checkEvidence: oracleCheckEvidence({ ...checks, observedAt: "2026-11-31T09:02:00Z" }) }).disposition, "unverified");
+});
+
+test("combines rulesets and classic protection for the exact target", () => {
+  const checkEvidence = oracleCheckEvidence(checks);
+  const classic = { name: "classic check", appId: 19 };
+  const input = { candidate, repositoryEvidence: repo, checkListingComplete: true, checkRunFilter: "all", checkEvidence };
+  checkEvidence.policySources.classic.requiredChecks = [classic];
+  assert.deepEqual(evaluateReleaseReadiness(input), {
+    disposition: "unverified", missing: ['["classic check",19]'], failed: [],
+  });
+  checkEvidence.checkRuns = [completed, { ...completed, ...classic }];
+  assert.equal(evaluateReleaseReadiness(input).disposition, "ready");
+  for (const unavailable of [null, { targetRef: "refs/heads/other", requiredChecks: [] }]) {
+    checkEvidence.policySources.classic = unavailable;
+    assert.deepEqual(evaluateReleaseReadiness(input), {
+      disposition: "unverified", missing: ["required_check_policy"], failed: [],
+    });
+  }
+});
+
+test("duplicate required checks use the strictest applicable conclusion policy", () => {
+  const checkEvidence = oracleCheckEvidence({
+    ...checks,
+    requiredChecks: [{ ...required, allowNeutral: true }],
+    checkRuns: [{ ...completed, conclusion: "neutral" }],
+  });
+  checkEvidence.policySources.classic.requiredChecks = [required];
+  assert.equal(evaluateReleaseReadiness({
+    candidate, repositoryEvidence: repo, checkListingComplete: true, checkRunFilter: "all", checkEvidence,
+  }).disposition, "unverified");
 });

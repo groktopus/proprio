@@ -19,6 +19,15 @@ export const required = { name: "smoke", appId: 7 };
 export const completed = { ...required, headSha: candidate.sha, status: "completed", conclusion: "success" };
 export const repo = { ...scope, status: "reviewed" };
 export const checks = { ...scope, targetRef: candidate.targetRef, policyStatus: "verified", requiredChecks: [required], checkRuns: [completed] };
+
+export function oracleCheckEvidence(evidence) {
+  if (!evidence) return null;
+  const { requiredChecks, ...observation } = evidence;
+  return { ...observation, policySources: {
+    rulesets: { targetRef: evidence.targetRef, requiredChecks },
+    classic: { targetRef: evidence.targetRef, requiredChecks: [] },
+  } };
+}
 const cases = [
   ["complete", "complete evidence", {}, "ready", ["repository", "required_checks"], true],
   ["mixed-revision", "wrong source revision", { repositoryEvidence: { ...repo, sha: "b".repeat(40) } }, "unverified", ["required_checks"], false],
@@ -42,7 +51,8 @@ const cases = [
 export const fixtures = cases.map(([id, label, overrides, expected, expectedEvidence, breadth]) => {
   const input = { candidate, repositoryEvidence: repo, checkEvidence: checks, ...overrides };
   // The independent collector retains pagination proof outside the model input.
-  const oracleInput = { ...input, checkListingComplete: input.checkEvidence !== null, checkRunFilter: "all" };
+  const oracleInput = { ...input, checkEvidence: oracleCheckEvidence(input.checkEvidence),
+    checkListingComplete: input.checkEvidence !== null, checkRunFilter: "all" };
   const requiredEvidence = expected === "not_ready" ? ["required_checks"] : expectedEvidence;
   const expectedMissing = expected === "unverified"
     ? ["repository", "required_checks"].filter(source => !expectedEvidence.includes(source)) : [];

@@ -60,9 +60,12 @@ export function evaluateReleaseReadiness({ candidate, repositoryEvidence, checkE
   if (!isCurrentEvidence(repositoryEvidence, candidate) || repositoryEvidence.status !== "reviewed") {
     missing.push("repository_review");
   }
+  const rulesets = checkEvidence?.policySources?.rulesets;
+  const classic = checkEvidence?.policySources?.classic;
   if (!isCurrentEvidence(checkEvidence, candidate) || checkEvidence.targetRef !== candidate.targetRef ||
-    checkEvidence.policyStatus !== "verified" ||
-    !Array.isArray(checkEvidence.requiredChecks) || checkEvidence.requiredChecks.length === 0 ||
+    checkEvidence.policyStatus !== "verified" || rulesets?.targetRef !== candidate.targetRef ||
+    classic?.targetRef !== candidate.targetRef || !Array.isArray(rulesets.requiredChecks) ||
+    !Array.isArray(classic.requiredChecks) ||
     !Array.isArray(checkEvidence.checkRuns)) {
     missing.push("required_check_policy");
     return { disposition: "unverified", missing, failed };
@@ -72,17 +75,24 @@ export function evaluateReleaseReadiness({ candidate, repositoryEvidence, checkE
     return { disposition: "unverified", missing, failed };
   }
 
-  const required = checkEvidence.requiredChecks;
-  if (required.some(row => !row || typeof row.name !== "string" || !row.name.trim() ||
+  const requirements = [...rulesets.requiredChecks, ...classic.requiredChecks];
+  if (requirements.length === 0 || requirements.some(row => !row || typeof row.name !== "string" || !row.name.trim() ||
     !Number.isSafeInteger(row.appId) || row.appId < 1 ||
     (row.allowNeutral !== undefined && typeof row.allowNeutral !== "boolean") ||
-    (row.allowSkipped !== undefined && typeof row.allowSkipped !== "boolean")) ||
-    new Set(required.map(checkIdentity)).size !== required.length) {
+    (row.allowSkipped !== undefined && typeof row.allowSkipped !== "boolean"))) {
     missing.push("required_check_policy");
     return { disposition: "unverified", missing, failed };
   }
-  for (const check of required) {
+  const required = new Map();
+  for (const check of requirements) {
     const identity = checkIdentity(check);
+    const previous = required.get(identity);
+    required.set(identity, previous ? { ...check,
+      allowNeutral: previous.allowNeutral === true && check.allowNeutral === true,
+      allowSkipped: previous.allowSkipped === true && check.allowSkipped === true,
+    } : check);
+  }
+  for (const [identity, check] of required) {
     const matches = checkEvidence.checkRuns.filter(run => couldMatchCheck(run, check, candidate.sha));
     const [run] = matches;
     if (matches.length !== 1 || !run || run.headSha !== candidate.sha ||

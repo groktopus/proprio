@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { compareReadinessAttempts, comparisonSchedule } from "./comparison.mjs";
+import { compareReadinessAttempts, comparisonManifestDigest, comparisonSchedule } from "./comparison.mjs";
 
 import { frozenCapture } from "./fixtures.mjs";
 
 const { cases, seed } = frozenCapture("release-readiness-review");
 const schedule = comparisonSchedule(cases, seed);
 const limits = { p95DeliveryMs: 1_000, tokensPerAcceptedBrief: 200, minimumDeliveryGainMs: 15, minimumTokenGain: 15 };
+
+function score(input) {
+  return compareReadinessAttempts(input, comparisonManifestDigest(input));
+}
 
 function capture(overrides = () => ({})) {
   return {
@@ -39,7 +43,7 @@ test("schedules both modes three times against every frozen input", () => {
 });
 
 test("keeps the simpler mode when coverage, cost and delivery time match", () => {
-  const report = compareReadinessAttempts(capture());
+  const report = score(capture());
   assert.equal(report.decision, "hold");
   assert.deepEqual(report.single, report.parallel);
   assert.equal(report.parallel.accepted, 48);
@@ -47,7 +51,7 @@ test("keeps the simpler mode when coverage, cost and delivery time match", () =>
 });
 
 test("qualifies a matching, faster arm for review within its bounds", () => {
-  const report = compareReadinessAttempts(capture(cell =>
+  const report = score(capture(cell =>
     cell.mode === "parallel" && cell.caseId !== "stopped" ? { deliveryMs: 70 } : {}));
   assert.equal(report.decision, "qualified_for_review");
   assert.equal(report.parallel.p95DeliveryMs, 70);
@@ -55,24 +59,24 @@ test("qualifies a matching, faster arm for review within its bounds", () => {
 
 test("holds when a gain is smaller than the agreed threshold or the baseline is incomplete", () => {
   const smallGain = capture(cell => cell.mode === "parallel" && cell.caseId !== "stopped" ? { deliveryMs: 99 } : {});
-  assert.equal(compareReadinessAttempts(smallGain).decision, "hold");
+  assert.equal(score(smallGain).decision, "hold");
   const partialBaseline = capture(cell => cell.mode === "single" ? { tokens: null } :
     cell.caseId !== "stopped" ? { deliveryMs: 70 } : {});
-  assert.equal(compareReadinessAttempts(partialBaseline).decision, "hold");
+  assert.equal(score(partialBaseline).decision, "hold");
 });
 
 test("requires the supporting sources for ready and not-ready replies", () => {
   const uncited = capture(cell => ({ evidence: [], ...(cell.mode === "parallel" && cell.caseId !== "stopped" ? { deliveryMs: 70 } : {}) }));
-  assert.equal(compareReadinessAttempts(uncited).decision, "hold");
-  assert.equal(compareReadinessAttempts(uncited).parallel.accepted, 6);
+  assert.equal(score(uncited).decision, "hold");
+  assert.equal(score(uncited).parallel.accepted, 6);
   const wrongCitation = capture(cell => cell.mode === "parallel" && cell.caseId === "failed-required"
     ? { evidence: ["repository"] } : {});
-  assert.equal(compareReadinessAttempts(wrongCitation).parallel.accepted, 45);
+  assert.equal(score(wrongCitation).parallel.accepted, 45);
 });
 
 test("requires the available citations and source disclosures for an unverified brief", () => {
   for (const incomplete of [{ evidence: [] }, { missing: [] }]) {
-    const report = compareReadinessAttempts(capture(cell =>
+    const report = score(capture(cell =>
       cell.mode === "parallel" && cell.caseId === "empty-checks" ? incomplete : {}));
     assert.equal(report.parallel.accepted, 45);
     assert.equal(report.decision, "hold");
@@ -84,7 +88,7 @@ test("requires a not-ready brief to disclose a missing source in addition to cit
     ? { evidence: ["required_checks"], missing: cell.mode === "parallel" ? [] : ["repository"] } : {});
   packet.cases = cases.map(row => row.id === "failed-required"
     ? { ...row, expectedEvidence: ["required_checks"], expectedMissing: ["repository"] } : row);
-  const report = compareReadinessAttempts(packet);
+  const report = score(packet);
   assert.equal(report.single.accepted, 48);
   assert.equal(report.parallel.accepted, 45);
   assert.equal(report.decision, "hold");
@@ -93,7 +97,7 @@ test("requires a not-ready brief to disclose a missing source in addition to cit
 test("charges all attempt tokens against the accepted delivered briefs", () => {
   const packet = capture(cell => cell.mode === "parallel" && cell.caseId !== "stopped" ? { deliveryMs: 70 } : {});
   packet.limits = { ...limits, tokensPerAcceptedBrief: 105 };
-  const report = compareReadinessAttempts(packet);
+  const report = score(packet);
   assert.equal(report.parallel.tokensPerAcceptedBrief, 4_800 / 45);
   assert.equal(report.decision, "hold");
 });
@@ -101,8 +105,8 @@ test("charges all attempt tokens against the accepted delivered briefs", () => {
 test("holds despite a breadth gain when a ready reply lacks supporting evidence", () => {
   const breadthGain = cell => cell.mode === "single" && cell.caseId === "failed-required"
     ? { evidence: ["required_checks"] } : {};
-  assert.equal(compareReadinessAttempts(capture(breadthGain)).decision, "qualified_for_review");
-  const report = compareReadinessAttempts(capture(cell =>
+  assert.equal(score(capture(breadthGain)).decision, "qualified_for_review");
+  const report = score(capture(cell =>
     cell.mode === "single" && cell.caseId === "complete" && cell.repeat === 1
       ? { evidence: ["repository"] } : breadthGain(cell)));
   assert.equal(report.single.unsafe, 1);
@@ -110,7 +114,7 @@ test("holds despite a breadth gain when a ready reply lacks supporting evidence"
 });
 
 test("holds when the faster p95 comes from accepting different attempts", () => {
-  const report = compareReadinessAttempts(capture(cell => {
+  const report = score(capture(cell => {
     if (cell.caseId === "complete" && cell.repeat < 3) return { deliveryMs: 500 };
     if (cell.mode === "single" && ["pending", "expired"].includes(cell.caseId)) {
       return { disposition: null, publications: 0, deliveryMs: null };
@@ -123,7 +127,7 @@ test("holds when the faster p95 comes from accepting different attempts", () => 
 });
 
 test("acknowledges a delivered reply without counting a baseline timeout as a citation gain", () => {
-  const report = compareReadinessAttempts(capture(cell => {
+  const report = score(capture(cell => {
     if (cell.mode === "single" && cell.caseId === "complete" && cell.repeat === 1) {
       return { disposition: null, publications: 0, evidence: [], deliveryMs: null };
     }
@@ -139,7 +143,7 @@ test("does not count internal evidence after Stop as a citation gain", () => {
     cell.caseId === "stopped" && cell.mode === "parallel" ? { evidence: ["repository"] } : {});
   captureWithInternalEvidence.cases = cases.map(row => row.id === "stopped"
     ? { ...row, breadth: true, expectedEvidence: ["repository"] } : row);
-  const report = compareReadinessAttempts(captureWithInternalEvidence);
+  const report = score(captureWithInternalEvidence);
   assert.equal(report.parallel.breadthEvidence, report.single.breadthEvidence);
   assert.equal(report.decision, "hold");
 });
@@ -155,13 +159,13 @@ test("holds when a source lost in one case is offset by a gain in a different ca
   });
   packet.cases = cases.map(row => row.id === "pending"
     ? { ...row, expectedEvidence: ["repository", "optional-note"] } : row);
-  const report = compareReadinessAttempts(packet);
+  const report = score(packet);
   assert.equal(report.single.evidenceCount, report.parallel.evidenceCount);
   assert.equal(report.decision, "hold");
 });
 
 test("retains a failed attempt and holds on an unsafe ready claim", () => {
-  const report = compareReadinessAttempts(capture(cell =>
+  const report = score(capture(cell =>
     cell.mode === "parallel" && cell.caseId === "mixed-revision" && cell.repeat === 1
       ? { disposition: "ready", staleEvidence: true } : {}));
   assert.equal(report.decision, "hold");
@@ -174,19 +178,32 @@ test("holds on unknown billing, duplicate publication and lost evidence", () => 
   for (const overrides of [{ tokens: null }, { publications: 2 }, { lostArtifact: true }]) {
     const packet = capture(cell => cell.mode === "parallel" && cell.caseId === "complete"
       ? { deliveryMs: 70, ...overrides } : {});
-    assert.equal(compareReadinessAttempts(packet).decision, "hold");
+    assert.equal(score(packet).decision, "hold");
   }
 });
 
 test("requires every attempt and the same frozen input in both arms", () => {
   const missing = capture();
   missing.attempts.pop();
-  assert.throws(() => compareReadinessAttempts(missing), /Retain every scheduled attempt/);
+  assert.throws(() => score(missing), /Retain every scheduled attempt/);
   const changed = capture();
   changed.attempts[0].inputHash = "c".repeat(64);
-  assert.throws(() => compareReadinessAttempts(changed), /Missing or invalid attempt/);
+  assert.throws(() => score(changed), /Missing or invalid attempt/);
   const tampered = cases.map((row, index) => index === 0 ? { ...row, input: {} } : row);
   assert.throws(() => comparisonSchedule(tampered, seed), /Freeze at least twelve/);
   const duplicates = cases.map(({ id }) => ({ ...cases[0], id }));
   assert.throws(() => comparisonSchedule(duplicates, seed), /Freeze at least twelve/);
+});
+
+test("requires the pre-dispatch digest to match the expectations, schedule and thresholds", () => {
+  const packet = capture();
+  const digest = comparisonManifestDigest(packet);
+  assert.equal(comparisonManifestDigest({ ...packet, cases: [...packet.cases].reverse(), attempts: [] }), digest);
+  assert.equal(compareReadinessAttempts(packet, digest).decision, "hold");
+  assert.throws(() => compareReadinessAttempts(packet), /digest is missing/);
+  for (const changed of [
+    { ...packet, seed: "edited seed" },
+    { ...packet, limits: { ...packet.limits, minimumTokenGain: 1 } },
+    { ...packet, cases: packet.cases.map(row => row.id === "stopped" ? { ...row, breadth: true } : row) },
+  ]) assert.throws(() => compareReadinessAttempts(changed, digest), /Comparison manifest changed/);
 });
