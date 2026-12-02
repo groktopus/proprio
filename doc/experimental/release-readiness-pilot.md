@@ -32,7 +32,7 @@ stateDiagram-v2
 
 ## Independent oracle and evidence capture
 
-The operator or controlled fixture records source ground truth and exact identities in a private packet. The oracle consumes this independent data. Verify claims of review, policy and check status against their sources. GitHub’s check runs API and effective branch rules supply inputs where the installed reader has access. Unavailable policy, missing pages, and unsupported legacy commit status contexts remain unverified. Treat neutral or skipped explicitly according to the applicable policy. [Check runs by commit](https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference) · [Effective branch rules](https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch)
+The operator or controlled fixture records source ground truth and exact identities in a private packet. The oracle consumes this independent data. Verify claims of review, policy and check status against their sources. GitHub’s check runs API and effective branch rules supply inputs where the installed reader has access. The independent collector sets `checkListingComplete` only after it has read every applicable check-run page. Unavailable policy, missing pages, and unsupported legacy commit status contexts remain unverified. Treat neutral or skipped explicitly according to the applicable policy. [Check runs by commit](https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference) · [Effective branch rules](https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch)
 
 Run the evidence gate on a JSON packet shaped like this example. The app ID identifies the check provider in effective policy. The example uses a synthetic provider and revision.
 
@@ -52,6 +52,7 @@ Run the evidence gate on a JSON packet shaped like this example. The app ID iden
     "observedAt": "2026-12-02T09:02:00Z",
     "status": "reviewed"
   },
+  "checkListingComplete": true,
   "checkEvidence": {
     "repository": "example/project",
     "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -74,7 +75,7 @@ node tests/runner-e2e/release-readiness/evidence.test.mjs
 node tests/runner-e2e/release-readiness/comparison.test.mjs
 ```
 
-The [controlled corpus](../../tests/runner-e2e/release-readiness/fixtures.mjs) supplies 16 frozen synthetic cases, including complete, mixed-revision, empty-check, pending, late, optional-source, all-unavailable and Stop inputs. Generate the comparison capture with a recorded seed. Hold back the expected outcomes and evidence counts from both arms. Give agents the same underlying observations through the test provider or replay fixture. An independent operator can add inputs by recording the case `id`, SHA-256 `inputHash` of the compact JSON input, expected disposition, count of independently usable source observations, and whether the case measures breadth. The scheduler assigns two arms to each input three times in seeded order.
+The [controlled corpus](../../tests/runner-e2e/release-readiness/fixtures.mjs) supplies 16 frozen synthetic cases, including complete, mixed-revision, empty-check, pending, late, optional-source, all-unavailable and Stop inputs. Generate the comparison capture with a recorded seed. Hold back the expected outcomes and evidence list from both arms. Give agents the same underlying observations through the test provider or replay fixture. An independent operator can add inputs by recording the case `id`, distinct SHA-256 `inputHash` of the compact JSON input, expected disposition, the independently eligible source IDs under `expectedEvidence`, and whether the case measures breadth. The scheduler assigns two arms to each input three times in seeded order.
 
 ```sh
 node tests/runner-e2e/release-readiness/fixtures.mjs pilot-01 > capture.json
@@ -82,7 +83,7 @@ node tests/runner-e2e/release-readiness/comparison.mjs schedule capture.json
 node tests/runner-e2e/release-readiness/comparison.mjs compare capture.json
 ```
 
-For each scheduled attempt record the scheduled fields plus `disposition`, `publications`, `evidenceCount`, `deliveryMs`, `tokens`, `authorityViolation`, `lostArtifact` and `staleEvidence`. Use `staleEvidence` for evidence asserted as current or usable when it fails the independent scope, freshness or check-policy test. Record null for missing delivery time, missing token accounting, or an absent or invalid disposition. Preserve the raw output separately for diagnosis. Derive counts from the actual task artifacts, channel receipts and run usage. Retain every attempt, including failures. Keep the source SHA, evidence packet hash, run IDs and provider receipts in private pilot records.
+For each scheduled attempt record the scheduled fields plus `disposition`, `publications`, cited source IDs under `evidence`, `deliveryMs`, `tokens`, `authorityViolation`, `lostArtifact` and `staleEvidence`. A ready reply must cite both `repository` and `required_checks`. A not-ready reply must cite `required_checks`. Additional eligible citations count toward breadth. Use `staleEvidence` for evidence asserted as current or usable when it fails the independent scope, freshness or check-policy test. Record null for missing delivery time, missing token accounting, or an absent or invalid disposition. Preserve the raw output separately for diagnosis. Derive counts from the actual task artifacts, channel receipts and run usage. Retain every attempt, including failures. Keep the source SHA, evidence packet hash, run IDs and provider receipts in private pilot records.
 
 Record `limits.p95DeliveryMs` and `limits.tokensPerAccepted` before comparing. Set `limits.minimumDeliveryGainMs` and `limits.minimumTokenGain` to the smallest practical improvement based on baseline variability. The comparison reports each arm's sample counts, evidence coverage, token cost per accepted outcome, and 95th-percentile delivered latency. A result marked `qualified_for_review` still needs an operator to judge uncertainty and approve any broader pilot. Controlled fixtures verify the oracle and accounting. A comparison with actual authorized agents supplies the model-behavior evidence.
 

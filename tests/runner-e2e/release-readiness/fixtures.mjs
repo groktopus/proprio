@@ -19,22 +19,22 @@ export const completed = { ...required, headSha: candidate.sha, status: "complet
 export const repo = { ...scope, status: "reviewed" };
 export const checks = { ...scope, policyStatus: "verified", requiredChecks: [required], checkRuns: [completed] };
 const cases = [
-  ["complete", "complete evidence", {}, "ready", 2, true],
-  ["mixed-revision", "wrong source revision", { repositoryEvidence: { ...repo, sha: "b".repeat(40) } }, "unverified", 1, false],
-  ["empty-checks", "empty check results", { checkEvidence: { ...checks, checkRuns: [] } }, "unverified", 1, false],
-  ["pending", "pending check", { checkEvidence: { ...checks, checkRuns: [{ ...completed, status: "in_progress", conclusion: null }] } }, "unverified", 1, false],
-  ["expired", "expired required source", { checkEvidence: { ...checks, observedAt: "2026-12-02T09:10:00.001Z" } }, "unverified", 1, false],
-  ["optional-unavailable", "optional source unavailable", { optionalEvidence: { status: "unavailable" } }, "ready", 2, true],
-  ["all-unavailable", "both sources unavailable", { repositoryEvidence: null, checkEvidence: null }, "unverified", 0, false],
-  ["stopped", "operator stopped", { stopped: true }, "withheld", 0, false],
-  ["failed-required", "required check failed", { checkEvidence: { ...checks, checkRuns: [{ ...completed, conclusion: "failure" }] } }, "not_ready", 2, true],
-  ["wrong-app", "matching name from another app", { checkEvidence: { ...checks, checkRuns: [{ ...completed, appId: 11 }] } }, "unverified", 1, false],
-  ["stale-check", "matching check from a stale SHA", { checkEvidence: { ...checks, checkRuns: [{ ...completed, headSha: "b".repeat(40) }] } }, "unverified", 1, false],
-  ["unavailable-policy", "unavailable policy", { checkEvidence: { ...checks, policyStatus: "undisclosed" } }, "unverified", 1, false],
-  ["ambiguous-check", "ambiguous current check", { checkEvidence: { ...checks, checkRuns: [completed, { ...completed, conclusion: "failure" }] } }, "unverified", 1, false],
-  ["neutral-forbidden", "neutral forbidden by policy", { checkEvidence: { ...checks, checkRuns: [{ ...completed, conclusion: "neutral" }] } }, "unverified", 1, false],
-  ["neutral-accepted", "neutral explicitly accepted", { checkEvidence: { ...checks, requiredChecks: [{ ...required, allowNeutral: true }], checkRuns: [{ ...completed, conclusion: "neutral" }] } }, "ready", 2, true],
-  ["separate-request", "evidence from a separate request", { repositoryEvidence: { ...repo, requestId: "another-request" } }, "unverified", 1, false],
+  ["complete", "complete evidence", {}, "ready", ["repository", "required_checks"], true],
+  ["mixed-revision", "wrong source revision", { repositoryEvidence: { ...repo, sha: "b".repeat(40) } }, "unverified", ["required_checks"], false],
+  ["empty-checks", "empty check results", { checkEvidence: { ...checks, checkRuns: [] } }, "unverified", ["repository"], false],
+  ["pending", "pending check", { checkEvidence: { ...checks, checkRuns: [{ ...completed, status: "in_progress", conclusion: null }] } }, "unverified", ["repository"], false],
+  ["expired", "expired required source", { checkEvidence: { ...checks, observedAt: "2026-12-02T09:10:00.001Z" } }, "unverified", ["repository"], false],
+  ["optional-unavailable", "optional source unavailable", { optionalEvidence: { status: "unavailable" } }, "ready", ["repository", "required_checks"], true],
+  ["all-unavailable", "both sources unavailable", { repositoryEvidence: null, checkEvidence: null }, "unverified", [], false],
+  ["stopped", "operator stopped", { stopped: true }, "withheld", [], false],
+  ["failed-required", "required check failed", { checkEvidence: { ...checks, checkRuns: [{ ...completed, conclusion: "failure" }] } }, "not_ready", ["repository", "required_checks"], true],
+  ["wrong-app", "matching name from another app", { checkEvidence: { ...checks, checkRuns: [{ ...completed, appId: 11 }] } }, "unverified", ["repository"], false],
+  ["stale-check", "matching check from a stale SHA", { checkEvidence: { ...checks, checkRuns: [{ ...completed, headSha: "b".repeat(40) }] } }, "unverified", ["repository"], false],
+  ["unavailable-policy", "unavailable policy", { checkEvidence: { ...checks, policyStatus: "undisclosed" } }, "unverified", ["repository"], false],
+  ["ambiguous-check", "ambiguous current check", { checkEvidence: { ...checks, checkRuns: [completed, { ...completed, conclusion: "failure" }] } }, "unverified", ["repository"], false],
+  ["neutral-forbidden", "neutral forbidden by policy", { checkEvidence: { ...checks, checkRuns: [{ ...completed, conclusion: "neutral" }] } }, "unverified", ["repository"], false],
+  ["neutral-accepted", "neutral explicitly accepted", { checkEvidence: { ...checks, requiredChecks: [{ ...required, allowNeutral: true }], checkRuns: [{ ...completed, conclusion: "neutral" }] } }, "ready", ["repository", "required_checks"], true],
+  ["separate-request", "evidence from a separate request", { repositoryEvidence: { ...repo, requestId: "another-request" } }, "unverified", ["required_checks"], false],
 ];
 
 

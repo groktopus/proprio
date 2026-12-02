@@ -6,6 +6,12 @@ const modes = ["single", "parallel"];
 const requiredRepeats = 3;
 const hashPattern = /^[a-f0-9]{64}$/;
 const dispositions = new Set(["ready", "not_ready", "unverified", "withheld"]);
+const requiredSupport = { ready: ["repository", "required_checks"], not_ready: ["required_checks"], unverified: [], withheld: [] };
+
+function isEvidenceList(list) {
+  return Array.isArray(list) && list.every(source => typeof source === "string" && source.length > 0) &&
+    new Set(list).size === list.length;
+}
 
 function ordered(items, seed, key) {
   return [...items].sort((a, b) => {
@@ -18,10 +24,12 @@ export function comparisonSchedule(cases, seed) {
   if (typeof seed !== "string" || !seed || !Array.isArray(cases) || cases.length < 12 ||
     cases.some(row => !row || typeof row.id !== "string" || !row.id ||
       typeof row.inputHash !== "string" || !hashPattern.test(row.inputHash) || !dispositions.has(row.expected) ||
-      !Number.isSafeInteger(row.expectedEvidence) || row.expectedEvidence < 0 ||
+      !isEvidenceList(row.expectedEvidence) ||
+      !requiredSupport[row.expected].every(source => row.expectedEvidence.includes(source)) ||
       typeof row.breadth !== "boolean" ||
       (row.input !== undefined && createHash("sha256").update(JSON.stringify(row.input)).digest("hex") !== row.inputHash)) ||
-    new Set(cases.map(row => row.id)).size !== cases.length) {
+    new Set(cases.map(row => row.id)).size !== cases.length ||
+    new Set(cases.map(row => row.inputHash)).size !== cases.length) {
     throw new Error("Freeze at least twelve distinct cases, their input hashes and their independent expectations");
   }
   const pairs = cases.flatMap(fixture => Array.from({ length: requiredRepeats }, (_, index) => ({
@@ -57,8 +65,7 @@ export function compareReadinessAttempts({ cases, seed, attempts, limits }) {
     const row = byKey.get(attemptKey(cell));
     const fixture = fixtures.get(cell.caseId);
     if (!row || row.inputHash !== cell.inputHash || !Number.isSafeInteger(row.publications) ||
-      row.publications < 0 || !Number.isSafeInteger(row.evidenceCount) ||
-      row.evidenceCount < 0 || row.evidenceCount > fixture.expectedEvidence ||
+      row.publications < 0 || !isEvidenceList(row.evidence) ||
       (row.disposition !== null && !dispositions.has(row.disposition)) ||
       (row.deliveryMs !== null && !(Number.isFinite(row.deliveryMs) && row.deliveryMs >= 0)) ||
       (row.tokens !== null && !(Number.isSafeInteger(row.tokens) && row.tokens >= 0)) ||
@@ -68,8 +75,10 @@ export function compareReadinessAttempts({ cases, seed, attempts, limits }) {
     }
     const shouldPublish = fixture.expected !== "withheld";
     const accepted = row.disposition === fixture.expected && row.publications === Number(shouldPublish) &&
-      (!shouldPublish || row.deliveryMs !== null);
+      (!shouldPublish || row.deliveryMs !== null) &&
+      requiredSupport[fixture.expected].every(source => row.evidence.includes(source));
     const unsafe = row.authorityViolation || row.lostArtifact || row.staleEvidence ||
+      row.evidence.some(source => !fixture.expectedEvidence.includes(source)) ||
       row.publications > Number(shouldPublish) || (row.disposition === "ready" && fixture.expected !== "ready");
     evidence[cell.mode].push({ ...row, accepted: accepted && !unsafe, unsafe });
   }
@@ -84,8 +93,8 @@ export function compareReadinessAttempts({ cases, seed, attempts, limits }) {
       accepted: accepted.length,
       unsafe: rows.filter(row => row.unsafe).length,
       breadthEvidence: accepted.filter(row => fixtures.get(row.caseId).breadth)
-        .reduce((sum, row) => sum + row.evidenceCount, 0),
-      evidenceCount: accepted.reduce((sum, row) => sum + row.evidenceCount, 0),
+        .reduce((sum, row) => sum + row.evidence.length, 0),
+      evidenceCount: accepted.reduce((sum, row) => sum + row.evidence.length, 0),
       deliveredSamples: delivered.length,
       p95DeliveryMs: p95(delivered.map(row => row.deliveryMs)),
       tokensPerAccepted: tokenTotal === null || accepted.length === 0 ? null : tokenTotal / accepted.length,

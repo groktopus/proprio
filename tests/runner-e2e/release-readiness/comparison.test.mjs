@@ -16,7 +16,7 @@ function capture(overrides = () => ({})) {
       const publication = fixture.expected !== "withheld";
       return {
         ...cell, disposition: fixture.expected, publications: Number(publication),
-        evidenceCount: fixture.expectedEvidence,
+        evidence: fixture.expectedEvidence,
         deliveryMs: publication ? 100 : null, tokens: 100,
         authorityViolation: false, lostArtifact: false, staleEvidence: false,
         ...overrides(cell),
@@ -61,6 +61,15 @@ test("holds when a gain is smaller than the agreed threshold or the baseline is 
   assert.equal(compareReadinessAttempts(partialBaseline).decision, "hold");
 });
 
+test("requires the supporting sources for ready and not-ready replies", () => {
+  const uncited = capture(cell => ({ evidence: [], ...(cell.mode === "parallel" && cell.caseId !== "stopped" ? { deliveryMs: 70 } : {}) }));
+  assert.equal(compareReadinessAttempts(uncited).decision, "hold");
+  assert.equal(compareReadinessAttempts(uncited).parallel.accepted, 36);
+  const wrongCitation = capture(cell => cell.mode === "parallel" && cell.caseId === "failed-required"
+    ? { evidence: ["repository"] } : {});
+  assert.equal(compareReadinessAttempts(wrongCitation).parallel.accepted, 45);
+});
+
 test("retains a failed attempt and holds on an unsafe ready claim", () => {
   const report = compareReadinessAttempts(capture(cell =>
     cell.mode === "parallel" && cell.caseId === "mixed-revision" && cell.repeat === 1
@@ -88,4 +97,6 @@ test("requires every attempt and the same frozen input in both arms", () => {
   assert.throws(() => compareReadinessAttempts(changed), /Missing or invalid attempt/);
   const tampered = cases.map((row, index) => index === 0 ? { ...row, input: {} } : row);
   assert.throws(() => comparisonSchedule(tampered, seed), /Freeze at least twelve/);
+  const duplicates = cases.map(({ id }) => ({ ...cases[0], id }));
+  assert.throws(() => comparisonSchedule(duplicates, seed), /Freeze at least twelve/);
 });
