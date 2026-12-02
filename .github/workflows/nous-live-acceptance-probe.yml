@@ -1,0 +1,73 @@
+name: Nous Responses compatibility probe
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  probe:
+    if: github.repository == 'groktopus/proprio' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: droid-review
+    steps:
+      - name: Probe the Nous Responses endpoint
+        env:
+          NOUS_API_KEY: ${{ secrets.NOUS_API_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${NOUS_API_KEY:-}" ]]; then
+            echo 'NOUS_API_KEY is unavailable to this run' >&2
+            exit 1
+          fi
+
+          probe_dir="$(mktemp -d)"
+          trap 'rm -rf "$probe_dir"' EXIT
+          request="$probe_dir/request.json"
+          response="$probe_dir/response.json"
+          headers="$probe_dir/headers.txt"
+
+          # Keep the request and response on the runner only. Neither is printed.
+          cat > "$request" <<'JSON'
+          {
+            "model": "openai/gpt-6.2-sol",
+            "input": "Reply with exactly: probe-ok",
+            "max_output_tokens": 16
+          }
+          JSON
+
+          http_status="$(curl --silent --show-error \
+            --connect-timeout 10 --max-time 45 \
+            -X POST 'https://inference-api.nousresearch.com/v1/responses' \
+            -H 'Accept: application/json' \
+            -H 'Content-Type: application/json' \
+            -H "Authorization: Bearer ${NOUS_API_KEY}" \
+            --data-binary "@$request" \
+            -D "$headers" -o "$response" \
+            -w '%{http_code}')"
+
+          test "$http_status" = 200 || {
+            echo "Nous Responses probe returned HTTP $http_status" >&2
+            exit 1
+          }
+
+          grep -Eiq '^content-type:[[:space:]]*application/json([;[:space:]]|$)' "$headers" || {
+            echo 'Nous Responses probe did not return application/json' >&2
+            exit 1
+          }
+
+          jq -e '
+            .object == "response" and
+            (.id | type) == "string" and
+            (.id | strings | startswith("resp_")) and
+            .model == "openai/gpt-6.2-sol" and
+            .status == "completed"
+          ' "$response" >/dev/null || {
+            echo 'Nous Responses probe returned an unexpected response envelope' >&2
+            exit 1
+          }
+
+          echo 'Nous Responses compatibility probe passed: HTTP 200 and valid completed response envelope.' >> "$GITHUB_STEP_SUMMARY"
