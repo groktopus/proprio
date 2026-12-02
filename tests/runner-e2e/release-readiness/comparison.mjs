@@ -102,16 +102,23 @@ export function compareReadinessAttempts({ cases, seed, attempts, limits }) {
   };
   const single = metrics("single");
   const parallel = metrics("parallel");
+  const paired = evidence.single.map((baseline, index) => [baseline, evidence.parallel[index]]);
+  const preservesCoverage = paired.every(([baseline, candidate]) =>
+    !baseline.accepted || baseline.evidence.every(source => candidate.evidence.includes(source)));
+  const allPairsAccepted = paired.every(([baseline, candidate]) => baseline.accepted && candidate.accepted);
+  const breadthImproved = paired.some(([baseline, candidate]) =>
+    fixtures.get(candidate.caseId).breadth && candidate.accepted &&
+    candidate.evidence.length > (baseline.accepted ? baseline.evidence.length : 0));
   const qualified = single.unsafe === 0 && parallel.unsafe === 0 &&
     parallel.accepted === parallel.attempts &&
     single.p95DeliveryMs !== null && parallel.p95DeliveryMs !== null &&
     parallel.p95DeliveryMs <= limits.p95DeliveryMs &&
     single.tokensPerAccepted !== null && parallel.tokensPerAccepted !== null &&
     parallel.tokensPerAccepted <= limits.tokensPerAccepted &&
-    parallel.evidenceCount >= single.evidenceCount &&
-    (parallel.breadthEvidence > single.breadthEvidence ||
-      single.p95DeliveryMs - parallel.p95DeliveryMs >= limits.minimumDeliveryGainMs ||
-      single.tokensPerAccepted - parallel.tokensPerAccepted >= limits.minimumTokenGain);
+    preservesCoverage &&
+    (breadthImproved || (allPairsAccepted &&
+      (single.p95DeliveryMs - parallel.p95DeliveryMs >= limits.minimumDeliveryGainMs ||
+        single.tokensPerAccepted - parallel.tokensPerAccepted >= limits.minimumTokenGain)));
   return { decision: qualified ? "qualified_for_review" : "hold", single, parallel };
 }
 

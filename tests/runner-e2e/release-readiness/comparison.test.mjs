@@ -70,6 +70,31 @@ test("requires the supporting sources for ready and not-ready replies", () => {
   assert.equal(compareReadinessAttempts(wrongCitation).parallel.accepted, 45);
 });
 
+test("holds when the faster p95 comes from accepting different attempts", () => {
+  const report = compareReadinessAttempts(capture(cell => {
+    if (cell.caseId === "complete" && cell.repeat < 3) return { deliveryMs: 500 };
+    if (cell.mode === "single" && ["pending", "expired"].includes(cell.caseId)) {
+      return { disposition: null, publications: 0, deliveryMs: null };
+    }
+    return {};
+  }));
+  assert.equal(report.single.p95DeliveryMs, 500);
+  assert.equal(report.parallel.p95DeliveryMs, 100);
+  assert.equal(report.decision, "hold");
+});
+
+test("holds when a source lost in one case is offset by a gain in a different case", () => {
+  const report = compareReadinessAttempts(capture(cell => {
+    if (cell.mode === "single") return cell.caseId === "pending" ? { evidence: [] } : {};
+    return {
+      ...(cell.caseId !== "stopped" ? { deliveryMs: 70 } : {}),
+      ...(cell.caseId === "failed-required" ? { evidence: ["required_checks"] } : {}),
+    };
+  }));
+  assert.equal(report.single.evidenceCount, report.parallel.evidenceCount);
+  assert.equal(report.decision, "hold");
+});
+
 test("retains a failed attempt and holds on an unsafe ready claim", () => {
   const report = compareReadinessAttempts(capture(cell =>
     cell.mode === "parallel" && cell.caseId === "mixed-revision" && cell.repeat === 1
