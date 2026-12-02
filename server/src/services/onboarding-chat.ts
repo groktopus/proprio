@@ -123,9 +123,10 @@ export async function startOnboardingGreeting(db: Db, issue: Parameters<typeof o
   conversationAgentId: string | null;
 }, userId: string, wakeup: ReturnType<typeof heartbeatService>["wakeup"]) {
   return withDedicatedDbConnection(db, lockDb => lockDb.transaction(async lock => {
-    // Wakeup and lifecycle accounting both take the company row before the
-    // readiness lock; preserve that order at the admission boundary.
-    await lock.select({ id: companies.id }).from(companies).where(eq(companies.id, issue.companyId)).for("no key update");
+    // Keep company writers fenced while admission is checked. Run dispatch
+    // takes this row FOR SHARE while it validates the queued run, so SHARE
+    // here avoids waiting on the dispatch that this greeting is awaiting.
+    await lock.select({ id: companies.id }).from(companies).where(eq(companies.id, issue.companyId)).for("share");
     await lock.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`onboarding-greeting:${issue.id}`}, 0))`);
     if (!issue.conversationAgentId || !(await onboardingGreetingNeeded(lock as unknown as Db, issue))) return false;
     await lockAgentOnboardingReadiness(lock, issue.conversationAgentId);
