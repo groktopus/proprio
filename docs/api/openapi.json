@@ -27191,6 +27191,25 @@
                               "version"
                             ],
                             "additionalProperties": false
+                          },
+                          "task": {
+                            "type": "object",
+                            "properties": {
+                              "id": {
+                                "type": "string",
+                                "format": "uuid"
+                              },
+                              "commentId": {
+                                "type": "string",
+                                "format": "uuid",
+                                "nullable": true
+                              }
+                            },
+                            "required": [
+                              "id",
+                              "commentId"
+                            ],
+                            "additionalProperties": false
                           }
                         },
                         "required": [
@@ -27344,6 +27363,25 @@
                                   "phase",
                                   "filename",
                                   "version"
+                                ],
+                                "additionalProperties": false
+                              },
+                              "task": {
+                                "type": "object",
+                                "properties": {
+                                  "id": {
+                                    "type": "string",
+                                    "format": "uuid"
+                                  },
+                                  "commentId": {
+                                    "type": "string",
+                                    "format": "uuid",
+                                    "nullable": true
+                                  }
+                                },
+                                "required": [
+                                  "id",
+                                  "commentId"
                                 ],
                                 "additionalProperties": false
                               }

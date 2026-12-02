@@ -63,8 +63,8 @@ vi.mock("@/lib/router", () => ({
   useLocation: () => ({ state: null }),
   useParams: () => ({ endpointId: "endpoint-a", tab: mocks.tab }),
   useSearchParams: () => [new URLSearchParams(mocks.search), mocks.setParams],
-  Link: ({ children }: { children: React.ReactNode }) => (
-    <span>{children}</span>
+  Link: ({ children, to }: { children: React.ReactNode; to: string }) => (
+    <a href={to}>{children}</a>
   ),
   Navigate: () => null,
 }));
@@ -197,6 +197,26 @@ describe("chat setup and identity-link clipboard actions", () => {
     expect(container.textContent).toContain("Couldn't load the connection activity");
     await click("Previous");
     expect(container.textContent).toContain("Page 1");
+  });
+
+  it("links activity to the accepted task message when the server exposes it", async () => {
+    mocks.tab = "activity";
+    const publication = {
+      kind: "publication", summary: "Response to external conversation",
+      status: "published", createdAt: "2026-01-01T00:00:00Z",
+    };
+    mocks.listActivityPage.mockResolvedValue({
+      items: [
+        { ...publication, id: "accepted", task: { id: "task-one", commentId: "reply" } },
+        { ...publication, id: "task-only", task: { id: "task-two", commentId: null } },
+        { ...publication, id: "restricted" },
+      ],
+      nextCursor: null,
+    });
+    await render("slack", true);
+    expect(container.querySelector('a[href="/issues/task-one#comment-reply"]')?.textContent).toBe("Open task message");
+    expect(container.querySelector('a[href="/issues/task-two"]')?.textContent).toBe("Open task");
+    expect(container.querySelectorAll('a[href^="/issues/"]')).toHaveLength(2);
   });
 
   // The people list renders its own inline error (a span); other sections of
