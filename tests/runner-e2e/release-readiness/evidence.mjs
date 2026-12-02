@@ -23,6 +23,15 @@ function isCurrentEvidence(evidence, candidate) {
     observedAt <= utcTimestamp(candidate.deadline);
 }
 
+function couldMatchCheck(run, check, sha) {
+  const name = run?.name;
+  const appId = run?.appId;
+  const headSha = run?.headSha;
+  if (typeof name === "string" && name.trim() && name !== check.name) return false;
+  if (Number.isSafeInteger(appId) && appId > 0 && appId !== check.appId) return false;
+  return typeof headSha !== "string" || !candidateSha.test(headSha) || headSha === sha;
+}
+
 function validateCandidate(candidate) {
   if (!candidate || typeof candidate.requestId !== "string" || !candidate.requestId.trim() ||
     typeof candidate.repository !== "string" || !repositoryName.test(candidate.repository) ||
@@ -74,10 +83,10 @@ export function evaluateReleaseReadiness({ candidate, repositoryEvidence, checkE
   }
   for (const check of required) {
     const identity = checkIdentity(check);
-    const matches = checkEvidence.checkRuns.filter(run =>
-      run && run.headSha === candidate.sha && checkIdentity(run) === identity);
+    const matches = checkEvidence.checkRuns.filter(run => couldMatchCheck(run, check, candidate.sha));
     const [run] = matches;
-    if (matches.length !== 1 || run.status !== "completed") {
+    if (matches.length !== 1 || !run || run.headSha !== candidate.sha ||
+      checkIdentity(run) !== identity || run.status !== "completed") {
       missing.push(identity);
       continue;
     }

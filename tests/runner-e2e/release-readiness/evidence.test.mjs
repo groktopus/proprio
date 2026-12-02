@@ -52,6 +52,18 @@ test("a failed required check still identifies an unavailable repository review"
   });
 });
 
+test("keeps a partial check identity ambiguous unless another field rules it out", () => {
+  const packet = { candidate, repositoryEvidence: repo, checkListingComplete: true, checkRunFilter: "all" };
+  const evaluateWith = (otherRun) => evaluateReleaseReadiness({
+    ...packet, checkEvidence: { ...checks, checkRuns: [completed, otherRun] },
+  }).disposition;
+  for (const partial of [{ appId: undefined }, { headSha: undefined }, { name: undefined }]) {
+    assert.equal(evaluateWith({ ...completed, ...partial }), "unverified");
+  }
+  assert.equal(evaluateWith({ ...completed, appId: undefined, headSha: "b".repeat(40) }), "ready");
+  assert.equal(evaluateWith({ ...completed, appId: 11, headSha: undefined }), "ready");
+});
+
 test("rejects malformed identities, time windows and Stop state", () => {
   for (const invalid of [
     { candidate: { ...candidate, sha: "main" } },
