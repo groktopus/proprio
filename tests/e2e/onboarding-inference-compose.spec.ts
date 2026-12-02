@@ -70,8 +70,9 @@ test("authenticated public onboarding keeps a signed-out Codex draft blocked", a
   expect(await afterProbe.json()).toMatchObject({ id: draft.id, pauseReason: "setup", adapterConfig: { model: "gpt-5-codex" } });
 
   // Resume the same persisted setup record through the real onboarding UI.
-  // The synthetic key is accepted only by the mounted CLI fixture; it is not
-  // sent to OpenAI and is never written to the fixture log. This is the first
+  // The synthetic key is validated by the local OpenAI endpoint mock;
+  // inference is handled by the controlled Codex fixture. The key is never
+  // sent to a live provider or written to the fixture log. This is the first
   // and only probe that invokes the fixture command.
   await page.evaluate(({ companyId, companyName, companyPrefix, agentId }) => {
     localStorage.setItem("proprio-onboarding-state", JSON.stringify({

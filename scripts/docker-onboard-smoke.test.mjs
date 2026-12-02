@@ -142,6 +142,19 @@ test("the onboarding fixture binds browser auth to the first-admin bootstrap use
   );
 });
 
+test("the Codex onboarding fixture trusts the local OpenAI validation mock", () => {
+  const onboardingSpec = readFileSync(
+    join(repoRoot, "tests", "e2e", "onboarding-inference-compose.spec.ts"),
+    "utf8",
+  );
+  assert.match(script, /SMOKE_PROVIDER_MOCK" == "true" \|\| "\$SMOKE_ONBOARDING_CODEX_FIXTURE" == "true/);
+  assert.match(script, /SMOKE_ONBOARDING_CODEX_FIXTURE" == "true"[\s\S]*?--add-host "api\.openai\.com:\$mock_ip"/);
+  assert.match(script, /subjectAltName=DNS:api\.anthropic\.com,DNS:api\.openai\.com/);
+  assert.match(script, /-e NODE_EXTRA_CA_CERTS=\/provider-mock\/ca\.pem/);
+  assert.match(onboardingSpec, /synthetic key is validated by the local OpenAI endpoint mock/);
+  assert.match(onboardingSpec, /inference is handled by the controlled Codex fixture/);
+});
+
 test("the opt-in public onboarding job provisions disposable PostgreSQL", () => {
   const [job = "", sourceAndRunnerJob = ""] = qualificationWorkflow
     .split(/^  onboarding-compose-acceptance:$/m)[1]

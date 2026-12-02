@@ -351,12 +351,12 @@ start_provider_mock() {
 
   # A self-signed leaf is its own trust anchor: presented by the mock and
   # listed in NODE_EXTRA_CA_CERTS, the one-certificate chain verifies and the
-  # SAN satisfies hostname verification for api.anthropic.com.
+  # SAN satisfies hostname verification for the provider names mapped below.
   openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 7 \
     -keyout "$PROVIDER_MOCK_DIR/key.pem" \
     -out "$PROVIDER_MOCK_DIR/ca.pem" \
     -subj "/CN=api.anthropic.com" \
-    -addext "subjectAltName=DNS:api.anthropic.com" >/dev/null 2>&1
+    -addext "subjectAltName=DNS:api.anthropic.com,DNS:api.openai.com" >/dev/null 2>&1
   # Only the certificate is public. The key stays 600 — the mock container
   # runs as root and reads it through that — and is never mounted into the
   # app container, which gets the lone certificate file below.
@@ -376,11 +376,14 @@ const server = createServer(
     key: readFileSync("/provider-mock/key.pem"),
   },
   (req, res) => {
-    const path = new URL(req.url, "https://api.anthropic.com").pathname;
+    const hostname = new URL(`https://${req.headers.host}`).hostname;
+    const path = new URL(req.url, `https://${hostname}`).pathname;
     console.log(`[provider-mock] ${req.method} ${req.url}`);
     if (req.method === "GET" && path === "/v1/models") {
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ data: [{ id: "claude-sonnet-5", type: "model" }], has_more: false }));
+      res.end(JSON.stringify(hostname === "api.openai.com"
+        ? { data: [] }
+        : { data: [{ id: "claude-sonnet-5", type: "model" }], has_more: false }));
       return;
     }
     res.writeHead(404, { "content-type": "application/json" });
@@ -408,15 +411,21 @@ MOCK_EOF
     docker logs "$PROVIDER_MOCK_CONTAINER_NAME" >&2 || true
     return 1
   fi
-  PROVIDER_MOCK_RUN_ARGS=(
-    --add-host "api.anthropic.com:$mock_ip"
+  if [[ "$SMOKE_PROVIDER_MOCK" == "true" ]]; then
+    PROVIDER_MOCK_RUN_ARGS+=(--add-host "api.anthropic.com:$mock_ip")
+    echo "    Provider mock: api.anthropic.com -> $mock_ip (container $PROVIDER_MOCK_CONTAINER_NAME)"
+  fi
+  if [[ "$SMOKE_ONBOARDING_CODEX_FIXTURE" == "true" ]]; then
+    PROVIDER_MOCK_RUN_ARGS+=(--add-host "api.openai.com:$mock_ip")
+    echo "    Provider mock: api.openai.com -> $mock_ip (container $PROVIDER_MOCK_CONTAINER_NAME)"
+  fi
+  PROVIDER_MOCK_RUN_ARGS+=(
     -v "$PROVIDER_MOCK_DIR/ca.pem:/provider-mock/ca.pem:ro"
     -e NODE_EXTRA_CA_CERTS=/provider-mock/ca.pem
   )
-  echo "    Provider mock: api.anthropic.com -> $mock_ip (container $PROVIDER_MOCK_CONTAINER_NAME)"
 }
 
-if [[ "$SMOKE_PROVIDER_MOCK" == "true" ]]; then
+if [[ "$SMOKE_PROVIDER_MOCK" == "true" || "$SMOKE_ONBOARDING_CODEX_FIXTURE" == "true" ]]; then
   echo "==> Starting provider mock"
   start_provider_mock
 fi
