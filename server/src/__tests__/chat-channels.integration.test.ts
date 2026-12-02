@@ -77681,6 +77681,21 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
           providerMessageId: acknowledgement === "lost" ? null : expect.any(String),
         }]);
         expect(recipient.posts).toEqual([{ threadId: context.thread.thread.id, text: answer }]);
+        const activityPath = `/api/chat-endpoints/${context.endpoint.id}/activity?limit=25`;
+        const activityApp = routesApp(db, context.fixture.companyId, replacements.at(-1)!.service);
+        const activity = await request(activityApp).get(activityPath).expect(200);
+        expect(activity.body.items.find((item: { id: string }) => item.id === publication.id))
+          .toMatchObject({ task: { id: context.issue.id, commentId: comments[0].id } });
+        if (acknowledgement === "lost") {
+          await db.update(issues).set({
+            visibility: "private", privacyRootIssueId: context.issue.id,
+            createdByUserId: null, responsibleUserId: null, assigneeUserId: null,
+          }).where(eq(issues.id, context.issue.id));
+          const restricted = await request(activityApp).get(activityPath).expect(200);
+          const restrictedReceipt = restricted.body.items.find((item: { id: string }) => item.id === publication.id);
+          expect(restrictedReceipt).toMatchObject({ status: "delivery_unknown" });
+          expect(restrictedReceipt).not.toHaveProperty("task");
+        }
       } finally {
         for (const hold of holds.values()) hold.resolve();
         finishSend.resolve();
