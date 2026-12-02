@@ -1,2 +1,5 @@
 #!/bin/sh
+export PROPRIO_ONBOARDING_CODEX_FIXTURE=1
+export PROPRIO_ONBOARDING_CODEX_COMMAND=/proprio-onboarding-fixture/codex
+export PROPRIO_ONBOARDING_CODEX_FIXTURE_LOG=/proprio/onboarding-codex-fixture.jsonl
 exec node /proprio-onboarding-fixture/codex.mjs "$@"
