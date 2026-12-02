@@ -139,9 +139,14 @@ test("authenticated public onboarding keeps a signed-out Codex draft blocked", a
   await page.getByRole("button", { name: /Get started/ }).click();
   await expect(page).toHaveURL(new RegExp(`/${company.issuePrefix}/chats/${draft.id}$`), { timeout: 30_000 });
   await expect(page.getByTestId("task-chat-composer-add")).toBeVisible({ timeout: 30_000 });
-  const conversationResponse = await sameOriginPost(`${base}/api/companies/${company.id}/chats/${draft.id}/onboarding`);
+  // Get started already created this conversation before navigating here.
+  // Read it without a second readiness-locking onboarding POST, which can
+  // contend with the chat's automatic welcome transaction.
+  const conversationResponse = await page.request.get(`${base}/api/companies/${company.id}/chats/${draft.id}`);
   expect(conversationResponse.ok(), await conversationResponse.text()).toBeTruthy();
-  const conversation = await conversationResponse.json() as { id: string };
+  const conversation = await conversationResponse.json() as { id: string } | null;
+  expect(conversation?.id).toBeTruthy();
+  if (!conversation) throw new Error("Get started did not create the onboarding conversation");
   const readGreetingEvidence = async () => {
     const activityResponse = await page.request.get(`${base}/api/issues/${conversation.id}/activity`);
     const runResponse = await page.request.get(`${base}/api/issues/${conversation.id}/runs`);
