@@ -183,9 +183,6 @@ jobs:
           fi
           sudo rm -f /usr/local/share/ca-certificates/proprio-onboarding-test.crt
           sudo update-ca-certificates
-          if command -v certutil >/dev/null 2>&1 && [[ -d "$HOME/.pki/nssdb" ]]; then
-            certutil -D -d "sql:$HOME/.pki/nssdb" -n proprio-onboarding-test || true
-          fi
           rm -f \
             "$RUNNER_TEMP/onboarding-test-ca.key" \
             "$RUNNER_TEMP/onboarding-test-ca.crt" \
@@ -194,6 +191,22 @@ jobs:
             "$RUNNER_TEMP/onboarding-localhost.crt" \
             "$RUNNER_TEMP/onboarding-localhost.csr" \
             "$RUNNER_TEMP/onboarding-localhost.ext"
+      - name: Remove Chromium NSS trust
+        if: always()
+        run: |
+          if ! command -v certutil >/dev/null 2>&1 || [[ ! -f "$HOME/.pki/nssdb/cert9.db" ]]; then
+            exit 0
+          fi
+          database="sql:$HOME/.pki/nssdb"
+          certificates="$(certutil -L -d "$database")"
+          if grep -Eq '^[[:space:]]*proprio-onboarding-test[[:space:]]' <<<"$certificates"; then
+            certutil -D -d "$database" -n proprio-onboarding-test
+          fi
+          certificates="$(certutil -L -d "$database")"
+          if grep -Eq '^[[:space:]]*proprio-onboarding-test[[:space:]]' <<<"$certificates"; then
+            echo "The disposable Chromium CA remains trusted after cleanup." >&2
+            exit 1
+          fi
       - name: Retain onboarding Compose diagnostics
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

@@ -195,7 +195,13 @@ test("the public onboarding fixture uses a trusted local HTTPS proxy", () => {
   assert.match(job, /certutil -N --empty-password -d \"sql:\$HOME\/.pki\/nssdb\"/);
   assert.match(job, /certutil -A -d \"sql:\$HOME\/.pki\/nssdb\"[\s\S]*?-n proprio-onboarding-test[\s\S]*?-t \"C,,\"[\s\S]*?-i \"\$RUNNER_TEMP\/onboarding-test-ca\.crt\"/);
   assert.match(job, /Run authenticated Compose onboarding acceptance[\s\S]*?pnpm exec playwright test/);
-  assert.match(job, /Remove temporary HTTPS trust and proxy[\s\S]*?certutil -D -d \"sql:\$HOME\/.pki\/nssdb\" -n proprio-onboarding-test/);
+  const nssCleanupStart = job.indexOf("name: Remove Chromium NSS trust");
+  const nssCleanupEnd = job.indexOf("name: Retain onboarding Compose diagnostics");
+  const nssCleanup = job.slice(nssCleanupStart, nssCleanupEnd);
+  assert.match(nssCleanup, /if: always\(\)/);
+  assert.match(nssCleanup, /certutil -D -d "\$database" -n proprio-onboarding-test/);
+  assert.match(nssCleanup, /The disposable Chromium CA remains trusted after cleanup/);
+  assert.doesNotMatch(job, /certutil -D[^\n]*\|\|\s*true/);
   const caImport = job.indexOf("certutil -A -d");
   const playwright = job.indexOf("pnpm exec playwright test");
   const caCleanup = job.indexOf("certutil -D -d");
