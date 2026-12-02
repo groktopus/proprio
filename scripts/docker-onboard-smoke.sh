@@ -40,6 +40,7 @@ SMOKE_READY_TIMEOUT_SECONDS="${SMOKE_READY_TIMEOUT_SECONDS:-90}"
 SMOKE_ADMIN_NAME="${SMOKE_ADMIN_NAME:-Smoke Admin}"
 SMOKE_ADMIN_EMAIL="${SMOKE_ADMIN_EMAIL:-smoke-admin@proprio.local}"
 SMOKE_ADMIN_PASSWORD="${SMOKE_ADMIN_PASSWORD:-proprio-smoke-password}"
+SMOKE_BOOTSTRAP_USER_ID=""
 # Overridable so a caller can fix the name before this script runs. CI needs
 # that: a name it only learns from this script's output is a name it does not
 # have when this script fails, which is precisely when its diagnostics steps
@@ -149,6 +150,7 @@ write_metadata_file() {
     printf 'SMOKE_BASE_URL=%q\n' "$PROPRIO_PUBLIC_URL"
     printf 'SMOKE_ADMIN_EMAIL=%q\n' "$SMOKE_ADMIN_EMAIL"
     printf 'SMOKE_ADMIN_PASSWORD=%q\n' "$SMOKE_ADMIN_PASSWORD"
+    printf 'SMOKE_BOOTSTRAP_USER_ID=%q\n' "$SMOKE_BOOTSTRAP_USER_ID"
     printf 'SMOKE_CONTAINER_NAME=%q\n' "$CONTAINER_NAME"
     printf 'SMOKE_LOG_FILE=%q\n' "$SMOKE_LOG_FILE"
     printf 'SMOKE_DATA_DIR=%q\n' "$DATA_DIR"
@@ -245,16 +247,44 @@ auto_bootstrap_authenticated_smoke() {
       echo >&2
       return 1
     fi
+    local accepted_user_id
+    accepted_user_id="$(node -e 'let s="";process.stdin.setEncoding("utf8");process.stdin.on("data",c=>s+=c);process.stdin.on("end",()=>{const v=JSON.parse(s);process.stdout.write(typeof v.userId === "string" ? v.userId : "")})' <"$accept_response")"
+    if [[ -z "$accepted_user_id" ]]; then
+      echo "Smoke bootstrap failed: bootstrap invite acceptance did not identify its claimed user" >&2
+      cat "$accept_response" >&2 || true
+      return 1
+    fi
     echo "    Smoke bootstrap: accepted bootstrap invite"
   fi
 
   local session_json
   session_json="$(get_with_cookies "$PROPRIO_PUBLIC_URL/api/auth/get-session")"
-  if [[ "$session_json" != *'"userId"'* ]]; then
+  local session_user_id
+  session_user_id="$(node -e 'let s="";process.stdin.setEncoding("utf8");process.stdin.on("data",c=>s+=c);process.stdin.on("end",()=>{const v=JSON.parse(s);process.stdout.write(typeof v.user?.id === "string" ? v.user.id : "")})' <<<"$session_json")"
+  if [[ -z "$session_user_id" ]]; then
     echo "Smoke bootstrap failed: no authenticated session after bootstrap" >&2
     echo "$session_json" >&2
     return 1
   fi
+  if [[ -n "${accepted_user_id:-}" && "$session_user_id" != "$accepted_user_id" ]]; then
+    echo "Smoke bootstrap failed: bootstrap invite claimant does not match the authenticated shell session" >&2
+    echo "  claimed user: $accepted_user_id" >&2
+    echo "  session user: $session_user_id" >&2
+    return 1
+  fi
+  local access_json
+  access_json="$(get_with_cookies "$PROPRIO_PUBLIC_URL/api/cli-auth/me")"
+  local access_user_id
+  access_user_id="$(node -e 'let s="";process.stdin.setEncoding("utf8");process.stdin.on("data",c=>s+=c);process.stdin.on("end",()=>{const v=JSON.parse(s);process.stdout.write(typeof v.userId === "string" ? v.userId : "")})' <<<"$access_json")"
+  local access_is_instance_admin
+  access_is_instance_admin="$(node -e 'let s="";process.stdin.setEncoding("utf8");process.stdin.on("data",c=>s+=c);process.stdin.on("end",()=>{const v=JSON.parse(s);process.stdout.write(v.isInstanceAdmin === true ? "true" : "false")})' <<<"$access_json")"
+  if [[ "$access_user_id" != "$session_user_id" || "$access_is_instance_admin" != "true" ]]; then
+    echo "Smoke bootstrap failed: authenticated smoke user did not resolve as instance admin" >&2
+    echo "  session and access user match: $([[ "$access_user_id" == "$session_user_id" ]] && echo true || echo false)" >&2
+    echo "  instance admin: $access_is_instance_admin" >&2
+    return 1
+  fi
+  SMOKE_BOOTSTRAP_USER_ID="$session_user_id"
 
   local companies_json
   companies_json="$(get_with_cookies "$PROPRIO_PUBLIC_URL/api/companies")"
@@ -321,12 +351,12 @@ start_provider_mock() {
 
   # A self-signed leaf is its own trust anchor: presented by the mock and
   # listed in NODE_EXTRA_CA_CERTS, the one-certificate chain verifies and the
-  # SAN satisfies hostname verification for api.anthropic.com.
+  # SAN satisfies hostname verification for the provider names mapped below.
   openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 7 \
     -keyout "$PROVIDER_MOCK_DIR/key.pem" \
     -out "$PROVIDER_MOCK_DIR/ca.pem" \
     -subj "/CN=api.anthropic.com" \
-    -addext "subjectAltName=DNS:api.anthropic.com" >/dev/null 2>&1
+    -addext "subjectAltName=DNS:api.anthropic.com,DNS:api.openai.com" >/dev/null 2>&1
   # Only the certificate is public. The key stays 600 — the mock container
   # runs as root and reads it through that — and is never mounted into the
   # app container, which gets the lone certificate file below.
@@ -346,11 +376,14 @@ const server = createServer(
     key: readFileSync("/provider-mock/key.pem"),
   },
   (req, res) => {
-    const path = new URL(req.url, "https://api.anthropic.com").pathname;
+    const hostname = new URL(`https://${req.headers.host}`).hostname;
+    const path = new URL(req.url, `https://${hostname}`).pathname;
     console.log(`[provider-mock] ${req.method} ${req.url}`);
     if (req.method === "GET" && path === "/v1/models") {
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ data: [{ id: "claude-sonnet-5", type: "model" }], has_more: false }));
+      res.end(JSON.stringify(hostname === "api.openai.com"
+        ? { data: [] }
+        : { data: [{ id: "claude-sonnet-5", type: "model" }], has_more: false }));
       return;
     }
     res.writeHead(404, { "content-type": "application/json" });
@@ -378,15 +411,21 @@ MOCK_EOF
     docker logs "$PROVIDER_MOCK_CONTAINER_NAME" >&2 || true
     return 1
   fi
-  PROVIDER_MOCK_RUN_ARGS=(
-    --add-host "api.anthropic.com:$mock_ip"
+  if [[ "$SMOKE_PROVIDER_MOCK" == "true" ]]; then
+    PROVIDER_MOCK_RUN_ARGS+=(--add-host "api.anthropic.com:$mock_ip")
+    echo "    Provider mock: api.anthropic.com -> $mock_ip (container $PROVIDER_MOCK_CONTAINER_NAME)"
+  fi
+  if [[ "$SMOKE_ONBOARDING_CODEX_FIXTURE" == "true" ]]; then
+    PROVIDER_MOCK_RUN_ARGS+=(--add-host "api.openai.com:$mock_ip")
+    echo "    Provider mock: api.openai.com -> $mock_ip (container $PROVIDER_MOCK_CONTAINER_NAME)"
+  fi
+  PROVIDER_MOCK_RUN_ARGS+=(
     -v "$PROVIDER_MOCK_DIR/ca.pem:/provider-mock/ca.pem:ro"
     -e NODE_EXTRA_CA_CERTS=/provider-mock/ca.pem
   )
-  echo "    Provider mock: api.anthropic.com -> $mock_ip (container $PROVIDER_MOCK_CONTAINER_NAME)"
 }
 
-if [[ "$SMOKE_PROVIDER_MOCK" == "true" ]]; then
+if [[ "$SMOKE_PROVIDER_MOCK" == "true" || "$SMOKE_ONBOARDING_CODEX_FIXTURE" == "true" ]]; then
   echo "==> Starting provider mock"
   start_provider_mock
 fi

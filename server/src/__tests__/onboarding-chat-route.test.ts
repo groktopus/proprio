@@ -18,6 +18,7 @@ import { agentConfigurationRevision } from "../lib/agent-configuration-revision.
 import { harnessRunnerRevisionHash, harnessVerificationDependencyRevision, readHarnessVerificationDependencies } from "../services/agent-harness-verification.js";
 import { prepareConversationTurn, settleConversationTurn } from "../services/agent-conversations.js";
 import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
+import { getServerAdapter, registerServerAdapter, unregisterServerAdapter } from "../adapters/index.js";
 import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
 import { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
@@ -375,6 +376,56 @@ describeEmbeddedPostgres("onboarding chat", () => {
     expect(await ctx.db.select().from(projects).where(eq(projects.companyId, companyId))).toHaveLength(0);
     } finally { await new Promise<void>(resolve => listener.close(() => resolve())); }
   });
+
+  it("admits a Compose-shaped Codex CLI greeting through the real wake path", async () => {
+    const { agent, actor, app, path, userId, companyId } = await setup();
+    const account = await aiConnectionService(ctx.db).save(companyId, userId, {
+      provider: "openai", method: "api_key", ownership: "personal", name: "Codex wake fixture",
+      apiKey: "fixture-only-openai-key", allAgents: true, agentIds: [],
+    }, "fixture-only-openai-key");
+    await aiConnectionService(ctx.db).setDefault(companyId, userId, account.grantId);
+    await ctx.db.update(agents).set({ adapterType: "codex_local",
+      adapterConfig: { model: "gpt-5-codex", engine: "cli", command: "/proprio-onboarding-fixture/codex" },
+      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true },
+        aiConnection: { mode: "responsible_user", provider: "openai", method: "api_key" } },
+    }).where(eq(agents.id, agent.id));
+    await setCurrentProof(agent.id);
+    const opened = await request(app).post(path);
+    expect(opened.status).toBe(200);
+
+    const execute = async (input: import("../adapters/index.js").AdapterExecutionContext) => {
+      await issueService(ctx.db).addComment(String(input.context.issueId), "Welcome! What would you like to achieve?",
+        { agentId: agent.id, runId: input.runId });
+      return { exitCode: 0, signal: null, timedOut: false, resultJson: {} };
+    };
+    registerServerAdapter({ ...getServerAdapter("codex_local"), execute });
+    const heartbeat = heartbeatService(ctx.db);
+    const runtimeApp = routeApp(ctx.db, actor, db => onboardingChatRoutes(db, heartbeat));
+    try {
+      const response = await request(runtimeApp).post(`${path}/greeting`).timeout({ response: 12_000, deadline: 15_000 });
+      expect(response.status).toBe(200);
+      expect(response.body).toMatchObject({ started: true });
+      const idempotencyKey = `onboarding-chat-greeting:${opened.body.id}`;
+      let receipt: typeof agentWakeupRequests.$inferSelect | undefined;
+      let run: typeof heartbeatRuns.$inferSelect | undefined;
+      await vi.waitFor(async () => {
+        [receipt] = await ctx.db.select().from(agentWakeupRequests)
+          .where(eq(agentWakeupRequests.idempotencyKey, idempotencyKey));
+        expect(receipt).toMatchObject({ companyId, agentId: agent.id, reason: ONBOARDING_CHAT_GREETING_REASON,
+          runId: expect.any(String) });
+        [run] = await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.wakeupRequestId, receipt!.id));
+        expect(run?.contextSnapshot).toMatchObject({ issueId: opened.body.id, wakeReason: ONBOARDING_CHAT_GREETING_REASON });
+        const activities = await ctx.db.select().from(activityLog).where(eq(activityLog.action, "issue.onboarding_welcome_started"));
+        const welcomeActivity = activities.find(activity => activity.companyId === companyId && activity.entityId === opened.body.id);
+        expect(welcomeActivity).toMatchObject({ details: { runId: run!.id } });
+      }, { timeout: 5_000 });
+      expect(await issueService(ctx.db).list(companyId)).toEqual([]);
+      await heartbeat.drainActiveRunExecutions();
+    } finally {
+      await heartbeat.drainActiveRunExecutions().catch(() => {});
+      unregisterServerAdapter("codex_local");
+    }
+  }, 30_000);
 
   it.each([false, true])("keeps a reply sent during the welcome actionable (reply=%s)", async hasReply => {
     const { app, path, companyId, agent, userId } = await setup();

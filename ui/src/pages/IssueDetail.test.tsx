@@ -2107,6 +2107,42 @@ describe("IssueDetail", () => {
 
   });
 
+  it("signals conversation readiness after its content paints", async () => {
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+      frames.push(callback);
+      return frames.length;
+    });
+    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+    const agent = createAgent();
+    const conversation = createIssue({
+      conversationAgentId: agent.id,
+      conversationUserId: "user-1",
+      conversationState: "waiting",
+      status: "in_review",
+    });
+    const onReady = vi.fn();
+    mockIssuesApi.get.mockResolvedValue(conversation);
+
+    try {
+      await act(async () => renderIssueView(<TaskDetailSurface conversation={{
+        agent, issue: conversation, ensureIssue: async () => conversation, onReady,
+      }} />));
+      await flushReact();
+      expect(onReady).not.toHaveBeenCalled();
+
+      for (let attempt = 0; frames.length > 0 && attempt < 40; attempt += 1) {
+        const frame = frames.shift()!;
+        await act(async () => frame(attempt));
+        await flushReact();
+      }
+
+      expect(onReady).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("uses task breadcrumbs for a conversation's unnumbered backing task", async () => {
     coordinatorPreference.enabled = true;
     const agent = createAgent();
