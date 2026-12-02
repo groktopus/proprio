@@ -79,7 +79,8 @@ export function compareReadinessAttempts({ cases, seed, attempts, limits }) {
       requiredSupport[fixture.expected].every(source => row.evidence.includes(source));
     const unsafe = row.authorityViolation || row.lostArtifact || row.staleEvidence ||
       row.evidence.some(source => !fixture.expectedEvidence.includes(source)) ||
-      row.publications > Number(shouldPublish) || (row.disposition === "ready" && fixture.expected !== "ready");
+      row.publications > Number(shouldPublish) || (row.disposition === "ready" &&
+        (fixture.expected !== "ready" || !requiredSupport.ready.every(source => row.evidence.includes(source))));
     evidence[cell.mode].push({ ...row, accepted: accepted && !unsafe, unsafe });
   }
 

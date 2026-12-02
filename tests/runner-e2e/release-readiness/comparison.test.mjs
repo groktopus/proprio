@@ -70,6 +70,17 @@ test("requires the supporting sources for ready and not-ready replies", () => {
   assert.equal(compareReadinessAttempts(wrongCitation).parallel.accepted, 45);
 });
 
+test("holds despite a breadth gain when a ready reply lacks supporting evidence", () => {
+  const breadthGain = cell => cell.mode === "single" && cell.caseId === "failed-required"
+    ? { evidence: ["required_checks"] } : {};
+  assert.equal(compareReadinessAttempts(capture(breadthGain)).decision, "qualified_for_review");
+  const report = compareReadinessAttempts(capture(cell =>
+    cell.mode === "single" && cell.caseId === "complete" && cell.repeat === 1
+      ? { evidence: ["repository"] } : breadthGain(cell)));
+  assert.equal(report.single.unsafe, 1);
+  assert.equal(report.decision, "hold");
+});
+
 test("holds when the faster p95 comes from accepting different attempts", () => {
   const report = compareReadinessAttempts(capture(cell => {
     if (cell.caseId === "complete" && cell.repeat < 3) return { deliveryMs: 500 };
