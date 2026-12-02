@@ -114,6 +114,18 @@ jobs:
           sudo install -m 0644 "$RUNNER_TEMP/onboarding-test-ca.crt" \
             /usr/local/share/ca-certificates/proprio-onboarding-test.crt
           sudo update-ca-certificates
+      - name: Import the disposable CA into Chromium's NSS database
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes libnss3-tools
+          mkdir -p "$HOME/.pki/nssdb"
+          if [[ ! -f "$HOME/.pki/nssdb/cert9.db" ]]; then
+            certutil -N --empty-password -d "sql:$HOME/.pki/nssdb"
+          fi
+          certutil -A -d "sql:$HOME/.pki/nssdb" \
+            -n proprio-onboarding-test \
+            -t "C,," \
+            -i "$RUNNER_TEMP/onboarding-test-ca.crt"
       - name: Start a loopback HTTPS proxy for the public smoke URL
         env:
           SMOKE_HTTPS_PROXY_KEY: ${{ runner.temp }}/onboarding-localhost.key
@@ -179,6 +191,22 @@ jobs:
             "$RUNNER_TEMP/onboarding-localhost.crt" \
             "$RUNNER_TEMP/onboarding-localhost.csr" \
             "$RUNNER_TEMP/onboarding-localhost.ext"
+      - name: Remove Chromium NSS trust
+        if: always()
+        run: |
+          if ! command -v certutil >/dev/null 2>&1 || [[ ! -f "$HOME/.pki/nssdb/cert9.db" ]]; then
+            exit 0
+          fi
+          database="sql:$HOME/.pki/nssdb"
+          certificates="$(certutil -L -d "$database")"
+          if grep -Eq '^[[:space:]]*proprio-onboarding-test[[:space:]]' <<<"$certificates"; then
+            certutil -D -d "$database" -n proprio-onboarding-test
+          fi
+          certificates="$(certutil -L -d "$database")"
+          if grep -Eq '^[[:space:]]*proprio-onboarding-test[[:space:]]' <<<"$certificates"; then
+            echo "The disposable Chromium CA remains trusted after cleanup." >&2
+            exit 1
+          fi
       - name: Retain onboarding Compose diagnostics
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
