@@ -1084,6 +1084,7 @@ const chatActivityResponseSchema = z
       z.enum(["mark_delivered", "retry_anyway", "cancel"]),
     ),
     fileTransfer: chatFileTransferResponseSchema.optional(),
+    task: z.object({ id: z.string().uuid(), commentId: z.string().uuid().nullable() }).strict().optional(),
   })
   .strict();
 
