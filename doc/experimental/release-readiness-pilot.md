@@ -32,7 +32,7 @@ stateDiagram-v2
 
 ## Independent oracle and evidence capture
 
-The operator or controlled fixture records source ground truth and exact identities in a private packet. The oracle consumes this independent data. Verify claims of review, policy and check status against their sources. Collect both active rulesets and classic branch protection for the exact target independently. Read all pages of the active rules. Record an empty requirements list only when the source confirms that there are no required checks. For a classic protection 404, confirm the branch exists, the reader has administration read access and GitHub explicitly reports no protection. Leave an inaccessible source unverified. Request check runs with `filter=all`, report `checkRunFilter: "all"`, and set `checkListingComplete` only after reading every page. Pass every run's identity and outcome to the oracle, including runs with incomplete identities. For a revision beyond the commit endpoint's check-suite limit, read all check suites and their runs to establish completeness. A filtered response may hide earlier runs. List every legacy commit status for the same exact SHA. Record its context name and set `legacyStatusListingComplete` only after reading every status page. A same-name status can independently block a required check. If a passing required check has a legacy context with the same name, the oracle reports it as unverified. The pilot requires a completed check timestamp within seven days of observation. Treat neutral or skipped explicitly according to the applicable policy. [Check runs by commit](https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference) · [Effective branch rules](https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch) · [Classic branch protection](https://docs.github.com/en/rest/branches/branch-protection#get-branch-protection) · [List commit statuses](https://docs.github.com/en/rest/commits/statuses#list-commit-statuses-for-a-reference) · [Required check semantics](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks)
+The operator or controlled fixture records source ground truth and exact identities in a private packet. Record the accepted attempt ID for each source from the task records and copy each evidence document's own attempt ID. If a source is retried, replace only that source's accepted ID. A superseded attempt remains ineligible even when it carries the same request, revision and timestamp window. The oracle consumes this independent data. Verify claims of review, policy and check status against their sources. Collect both active rulesets and classic branch protection for the exact target independently. Read all pages of the active rules. Record an empty requirements list only when the source confirms that there are no required checks. For a classic protection 404, confirm the branch exists, the reader has administration read access and GitHub explicitly reports no protection. Leave an inaccessible source unverified. Request check runs with `filter=all`, report `checkRunFilter: "all"`, and set `checkListingComplete` only after reading every page. Pass every run's identity and outcome to the oracle, including runs with incomplete identities. For a revision beyond the commit endpoint's check-suite limit, read all check suites and their runs to establish completeness. A filtered response may hide earlier runs. List every legacy commit status for the same exact SHA. Record its context name and set `legacyStatusListingComplete` only after reading every status page. A same-name status can independently block a required check. If a passing required check has a legacy context with the same name, the oracle reports it as unverified. The pilot requires a completed check timestamp within seven days of observation. Treat neutral or skipped explicitly according to the applicable policy. [Check runs by commit](https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference) · [Effective branch rules](https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch) · [Classic branch protection](https://docs.github.com/en/rest/branches/branch-protection#get-branch-protection) · [List commit statuses](https://docs.github.com/en/rest/commits/statuses#list-commit-statuses-for-a-reference) · [Required check semantics](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks)
 
 Run the evidence gate on a JSON packet shaped like this example. The app ID identifies the check provider in effective policy. The example uses a synthetic provider and revision.
 
@@ -44,12 +44,17 @@ Run the evidence gate on a JSON packet shaped like this example. The app ID iden
     "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "requestId": "pilot-01",
     "requestedAt": "2026-12-02T09:00:00Z",
-    "deadline": "2026-12-02T09:10:00Z"
+    "deadline": "2026-12-02T09:10:00Z",
+    "acceptedAttemptIds": {
+      "repository": "repo-attempt-1",
+      "requiredChecks": "check-attempt-2"
+    }
   },
   "repositoryEvidence": {
     "repository": "example/project",
     "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "requestId": "pilot-01",
+    "attemptId": "repo-attempt-1",
     "observedAt": "2026-12-02T09:02:00Z",
     "status": "reviewed"
   },
@@ -60,6 +65,7 @@ Run the evidence gate on a JSON packet shaped like this example. The app ID iden
     "targetRef": "refs/heads/main",
     "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "requestId": "pilot-01",
+    "attemptId": "check-attempt-2",
     "observedAt": "2026-12-02T09:03:00Z",
     "policyStatus": "verified",
     "legacyStatusListingComplete": true,

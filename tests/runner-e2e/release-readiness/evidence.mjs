@@ -16,8 +16,9 @@ function utcTimestamp(value) {
   return Number.isFinite(timestamp.getTime()) && timestamp.toISOString() === canonical ? timestamp.getTime() : NaN;
 }
 
-function isCurrentEvidence(evidence, candidate) {
-  if (!evidence || evidence.requestId !== candidate.requestId ||
+function isCurrentEvidence(evidence, candidate, attemptId) {
+  if (!evidence || typeof attemptId !== "string" || !attemptId.trim() || evidence.attemptId !== attemptId ||
+    evidence.requestId !== candidate.requestId ||
     evidence.repository !== candidate.repository || evidence.sha !== candidate.sha) return false;
   const observedAt = utcTimestamp(evidence.observedAt);
   return observedAt >= utcTimestamp(candidate.requestedAt) &&
@@ -58,12 +59,15 @@ export function evaluateReleaseReadiness({ candidate, repositoryEvidence, checkE
 
   const missing = [];
   const failed = [];
-  if (!isCurrentEvidence(repositoryEvidence, candidate) || repositoryEvidence.status !== "reviewed") {
+  const acceptedAttemptIds = candidate.acceptedAttemptIds;
+  if (!isCurrentEvidence(repositoryEvidence, candidate, acceptedAttemptIds?.repository) ||
+    repositoryEvidence.status !== "reviewed") {
     missing.push("repository_review");
   }
   const rulesets = checkEvidence?.policySources?.rulesets;
   const classic = checkEvidence?.policySources?.classic;
-  if (!isCurrentEvidence(checkEvidence, candidate) || checkEvidence.targetRef !== candidate.targetRef ||
+  if (!isCurrentEvidence(checkEvidence, candidate, acceptedAttemptIds?.requiredChecks) ||
+    checkEvidence.targetRef !== candidate.targetRef ||
     checkEvidence.policyStatus !== "verified" || rulesets?.targetRef !== candidate.targetRef ||
     classic?.targetRef !== candidate.targetRef || !Array.isArray(rulesets.requiredChecks) ||
     !Array.isArray(classic.requiredChecks) ||
@@ -76,10 +80,10 @@ export function evaluateReleaseReadiness({ candidate, repositoryEvidence, checkE
     return { disposition: "unverified", missing, failed };
   }
   const { legacyStatusContexts, legacyStatusListingComplete } = checkEvidence;
-  if (legacyStatusListingComplete !== true || !Array.isArray(legacyStatusContexts) ||
-    legacyStatusContexts.some(context => typeof context !== "string" || !context.trim())) {
+  const legacyListingVerified = legacyStatusListingComplete === true && Array.isArray(legacyStatusContexts) &&
+    legacyStatusContexts.every(context => typeof context === "string" && context.trim());
+  if (!legacyListingVerified) {
     missing.push("commit_status_listing");
-    return { disposition: "unverified", missing, failed };
   }
 
   const requirements = [...rulesets.requiredChecks, ...classic.requiredChecks];
@@ -99,7 +103,7 @@ export function evaluateReleaseReadiness({ candidate, repositoryEvidence, checkE
       allowSkipped: previous.allowSkipped === true && check.allowSkipped === true,
     } : check);
   }
-  const legacyContexts = new Set(legacyStatusContexts);
+  const legacyContexts = legacyListingVerified ? new Set(legacyStatusContexts) : new Set();
   const observedAt = utcTimestamp(checkEvidence.observedAt);
   for (const [identity, check] of required) {
     const matches = checkEvidence.checkRuns.filter(run => couldMatchCheck(run, check, candidate.sha));

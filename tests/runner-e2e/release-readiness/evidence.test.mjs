@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { evaluateReleaseReadiness } from "./evidence.mjs";
 
-import { candidate, required, completed, repo, checks, fixtures, oracleCheckEvidence } from "./fixtures.mjs";
+import {
+  oracleCandidate as candidate, required, completed, repo as repositoryEvidence,
+  checks, fixtures, oracleCheckEvidence, oracleRepositoryEvidence,
+} from "./fixtures.mjs";
+
+const repo = oracleRepositoryEvidence(repositoryEvidence);
 
 for (const { label, oracleInput, expected } of fixtures) {
   test(label, () => {
@@ -113,12 +118,43 @@ test("a passing check run needs a complete commit status listing without a same-
   assert.deepEqual(evaluateReleaseReadiness(input), {
     disposition: "unverified", missing: ["commit_status_listing"], failed: [],
   });
+  checkEvidence.checkRuns[0].conclusion = "failure";
+  assert.deepEqual(evaluateReleaseReadiness(input), {
+    disposition: "not_ready", missing: ["commit_status_listing"], failed: ['["smoke",7]'],
+  });
+  checkEvidence.checkRuns[0].conclusion = "success";
   checkEvidence.legacyStatusListingComplete = true;
   checkEvidence.legacyStatusContexts = ["unrelated"];
   assert.equal(evaluateReleaseReadiness(input).disposition, "ready");
   checkEvidence.legacyStatusContexts = [required.name];
   assert.deepEqual(evaluateReleaseReadiness(input), {
     disposition: "unverified", missing: ['["smoke",7]'], failed: [],
+  });
+});
+
+test("a source retry replaces only the accepted attempt for that source", () => {
+  const checkEvidence = oracleCheckEvidence(checks);
+  const input = { candidate, repositoryEvidence: repo, checkEvidence, checkListingComplete: true, checkRunFilter: "all" };
+  assert.equal(evaluateReleaseReadiness(input).disposition, "ready");
+  const retry = {
+    ...input,
+    candidate: {
+      ...candidate,
+      acceptedAttemptIds: { ...candidate.acceptedAttemptIds, requiredChecks: "checks-attempt-2" },
+    },
+  };
+  assert.deepEqual(evaluateReleaseReadiness(retry), {
+    disposition: "unverified", missing: ["required_check_policy"], failed: [],
+  });
+  assert.equal(evaluateReleaseReadiness({
+    ...retry,
+    checkEvidence: { ...checkEvidence, attemptId: "checks-attempt-2" },
+  }).disposition, "ready");
+  assert.deepEqual(evaluateReleaseReadiness({
+    ...input,
+    repositoryEvidence: { ...repo, attemptId: "unaccepted-repository-attempt" },
+  }), {
+    disposition: "unverified", missing: ["repository_review"], failed: [],
   });
 });
 
