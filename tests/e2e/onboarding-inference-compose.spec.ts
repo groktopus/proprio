@@ -136,9 +136,39 @@ test("authenticated public onboarding keeps a signed-out Codex draft blocked", a
   // Let the normal wizard/chat transition enqueue the first greeting. Repeated
   // calls then model duplicate submit and reload retries; both must resolve to
   // the same queued wake and one visible activity record.
+  const greetingPath = `/api/companies/${company.id}/chats/${draft.id}/onboarding/greeting`;
+  const greetingObservation: { requests: number; requestFailures: string[] } = { requests: 0, requestFailures: [] };
+  const matchesGreetingRequest = (url: string) => new URL(url).pathname === greetingPath;
+  page.on("request", request => {
+    if (request.method() === "POST" && matchesGreetingRequest(request.url())) greetingObservation.requests += 1;
+  });
+  page.on("requestfailed", request => {
+    if (request.method() === "POST" && matchesGreetingRequest(request.url())) {
+      greetingObservation.requestFailures.push(request.failure()?.errorText ?? "unknown request failure");
+    }
+  });
+  const automaticGreetingResponse = page.waitForResponse(response => response.request().method() === "POST"
+    && matchesGreetingRequest(response.url()), { timeout: 15_000 }).then(async response => {
+    let verdict: { started?: unknown; code?: unknown } = {};
+    try {
+      const body = await response.json() as Record<string, unknown>;
+      verdict = { ...(typeof body.started === "boolean" ? { started: body.started } : {}),
+        ...(typeof body.code === "string" ? { code: body.code } : {}) };
+    } catch { /* Keep diagnostics limited to status when the response is not JSON. */ }
+    return { status: response.status(), ok: response.ok(), verdict };
+  }).catch(() => null);
   await page.getByRole("button", { name: /Get started/ }).click();
   await expect(page).toHaveURL(new RegExp(`/${company.issuePrefix}/chats/${draft.id}$`), { timeout: 30_000 });
   await expect(page.getByTestId("task-chat-composer-add")).toBeVisible({ timeout: 30_000 });
+  const automaticGreeting = await automaticGreetingResponse;
+  const automaticGreetingDiagnostics = {
+    requests: greetingObservation.requests,
+    requestFailures: greetingObservation.requestFailures,
+    response: automaticGreeting,
+    visibleGreetingError: await page.getByRole("alert").count() > 0,
+  };
+  expect(greetingObservation.requests, JSON.stringify(automaticGreetingDiagnostics)).toBeGreaterThan(0);
+  expect(automaticGreeting, JSON.stringify(automaticGreetingDiagnostics)).toMatchObject({ ok: true, status: 200, verdict: { started: true } });
   // Get started already created this conversation before navigating here.
   // Read it without a second readiness-locking onboarding POST, which can
   // contend with the chat's automatic welcome transaction.
@@ -158,7 +188,10 @@ test("authenticated public onboarding keeps a signed-out Codex draft blocked", a
       runs: await runResponse.json() as unknown[],
     };
   };
-  await expect.poll(async () => (await readGreetingEvidence()).greetings, { timeout: 30_000 }).toBe(1);
+  await expect.poll(async () => (await readGreetingEvidence()).greetings, {
+    timeout: 30_000,
+    message: `automatic greeting evidence did not appear; ${JSON.stringify(automaticGreetingDiagnostics)}`,
+  }).toBe(1);
   await page.reload();
   await expect(page.getByTestId("task-chat-composer-add")).toBeVisible({ timeout: 30_000 });
   await expect.poll(async () => (await readGreetingEvidence()).greetings, { timeout: 30_000 }).toBe(1);

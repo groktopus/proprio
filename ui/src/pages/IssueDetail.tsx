@@ -3461,12 +3461,16 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   }, [issue?.id, taskInterfaceSettingsLoaded, taskRouteReady]);
 
   useEffect(() => {
-    if (!classicTaskInterfaceEnabled || !issue || commentsLoading) return;
+    // Agent chats use the conversation interface instead of Classic, but they
+    // still need a content-paint signal before AgentChat can start its
+    // onboarding greeting. Keep readiness tied to the current issue and its
+    // loaded comments in both surfaces.
+    if ((!classicTaskInterfaceEnabled && !isAgentChatRoute) || !issue || commentsLoading) return;
     scheduleIssueDetailPaintMeasure(
       ISSUE_DETAIL_CONTENT_PAINT_MARK,
       ISSUE_DETAIL_CONTENT_MEASURE,
     );
-  }, [classicTaskInterfaceEnabled, commentsLoading, issue?.id]);
+  }, [classicTaskInterfaceEnabled, isAgentChatRoute, commentsLoading, issue?.id]);
   const linkedCommentPending = Boolean(
     linkedCommentId &&
     !comments.some((comment) => comment.id === linkedCommentId) &&
