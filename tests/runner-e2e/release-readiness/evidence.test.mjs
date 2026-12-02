@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { evaluateReleaseReadiness } from "./evidence.mjs";
+import { evaluateReleaseReadiness as evaluateEvidencePacket } from "./evidence.mjs";
 
 import {
   oracleCandidate as candidate, required, completed, repo as repositoryEvidence,
@@ -8,6 +8,7 @@ import {
 } from "./fixtures.mjs";
 
 const repo = oracleRepositoryEvidence(repositoryEvidence);
+const evaluateReleaseReadiness = input => evaluateEvidencePacket({ requestState: "active", ...input });
 
 for (const { label, oracleInput, expected } of fixtures) {
   test(label, () => {
@@ -75,10 +76,31 @@ test("rejects malformed identities, time windows and Stop state", () => {
     { candidate: { ...candidate, targetRef: "main" } },
     { candidate: { ...candidate, deadline: candidate.requestedAt } },
     { candidate: { ...candidate, requestedAt: "2026-12-02T09:00:00" } },
-    { candidate, stopped: "false" },
+    { candidate, requestState: undefined },
+    { candidate, requestState: false },
   ]) assert.throws(() => evaluateReleaseReadiness(invalid));
   assert.equal(evaluateReleaseReadiness({ candidate, repositoryEvidence: repo, checkListingComplete: true, checkRunFilter: "all",
     checkEvidence: oracleCheckEvidence({ ...checks, observedAt: "2026-11-31T09:02:00Z" }) }).disposition, "unverified");
+});
+
+test("a superseded request with complete evidence is withheld", () => {
+  const input = fixtures.find(fixture => fixture.id === "complete").oracleInput;
+  assert.deepEqual(evaluateEvidencePacket({ ...input, requestState: "superseded" }), {
+    disposition: "withheld", missing: [], failed: [],
+  });
+});
+
+test("requires the ruleset collector to identify unsupported required CI rules", () => {
+  const checkEvidence = oracleCheckEvidence(checks);
+  const input = { candidate, repositoryEvidence: repo, checkListingComplete: true, checkRunFilter: "all", checkEvidence };
+  checkEvidence.policySources.rulesets.unsupportedCiRules = undefined;
+  assert.deepEqual(evaluateReleaseReadiness(input), {
+    disposition: "unverified", missing: ["required_check_policy"], failed: [],
+  });
+  checkEvidence.policySources.rulesets.unsupportedCiRules = ["workflows"];
+  assert.deepEqual(evaluateReleaseReadiness(input), {
+    disposition: "unverified", missing: ["required_ci_rule:workflows"], failed: [],
+  });
 });
 
 test("combines rulesets and classic protection for the exact target", () => {

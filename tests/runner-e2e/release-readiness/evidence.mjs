@@ -52,10 +52,10 @@ function validateCandidate(candidate) {
 
 // The caller supplies observations from its read-only repository/CI sources.
 // An agent's label or prose is never accepted as a check conclusion.
-export function evaluateReleaseReadiness({ candidate, repositoryEvidence, checkEvidence, checkListingComplete, checkRunFilter, stopped = false }) {
+export function evaluateReleaseReadiness({ candidate, repositoryEvidence, checkEvidence, checkListingComplete, checkRunFilter, requestState }) {
   validateCandidate(candidate);
-  if (typeof stopped !== "boolean") throw new Error("Stop state must be boolean");
-  if (stopped) return { disposition: "withheld", missing: [], failed: [] };
+  if (requestState === "stopped" || requestState === "superseded") return { disposition: "withheld", missing: [], failed: [] };
+  if (requestState !== "active") throw new Error("An authoritative active, stopped or superseded request state is required");
 
   const missing = [];
   const failed = [];
@@ -70,11 +70,14 @@ export function evaluateReleaseReadiness({ candidate, repositoryEvidence, checkE
     checkEvidence.targetRef !== candidate.targetRef ||
     checkEvidence.policyStatus !== "verified" || rulesets?.targetRef !== candidate.targetRef ||
     classic?.targetRef !== candidate.targetRef || !Array.isArray(rulesets.requiredChecks) ||
+    !Array.isArray(rulesets.unsupportedCiRules) ||
+    rulesets.unsupportedCiRules.some(rule => typeof rule !== "string" || !rule.trim()) ||
     !Array.isArray(classic.requiredChecks) ||
     !Array.isArray(checkEvidence.checkRuns)) {
     missing.push("required_check_policy");
     return { disposition: "unverified", missing, failed };
   }
+  missing.push(...rulesets.unsupportedCiRules.map(rule => `required_ci_rule:${rule}`));
   if (checkListingComplete !== true || checkRunFilter !== "all") {
     missing.push("check_run_listing");
     return { disposition: "unverified", missing, failed };

@@ -39,7 +39,7 @@ export function oracleCheckEvidence(evidence) {
     legacyStatusListingComplete: true,
     legacyStatusContexts: [],
     policySources: {
-      rulesets: { targetRef: evidence.targetRef, requiredChecks },
+      rulesets: { targetRef: evidence.targetRef, requiredChecks, unsupportedCiRules: [] },
       classic: { targetRef: evidence.targetRef, requiredChecks: [] },
     },
   };
@@ -70,6 +70,7 @@ export const fixtures = cases.map(([id, label, overrides, expected, expectedEvid
   const oracleInput = {
     ...input,
     candidate: oracleCandidate,
+    requestState: input.stopped ? "stopped" : "active",
     repositoryEvidence: oracleRepositoryEvidence(input.repositoryEvidence),
     checkEvidence: oracleCheckEvidence(input.checkEvidence),
     checkListingComplete: input.checkEvidence !== null,
