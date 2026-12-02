@@ -113,6 +113,9 @@ test("authenticated public onboarding keeps a signed-out Codex draft blocked", a
     { event: "probe", credentialPresent: false, model: "gpt-5-codex", fixture: true },
     { event: "probe", credentialPresent: true, model: "gpt-5-codex", fixture: true },
   ]);
+  // Connect advances to Review only after the agent update storing the tested
+  // credential binding has completed.
+  await expect(page.getByRole("button", { name: /Get started/ })).toBeVisible({ timeout: 30_000 });
   const repaired = await (await page.request.get(`${base}/api/agents/${draft.id}?companyId=${company.id}`)).json();
   expect(repaired).toMatchObject({ id: draft.id, adapterConfig: {
     model: "gpt-5-codex", engine: "cli", command: "/proprio-onboarding-fixture/codex",
