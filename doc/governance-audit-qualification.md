@@ -38,6 +38,34 @@ policy fingerprints/priorities, and outcomes. Store that file with the test and
 CI result for the release; retain correlation IDs only when deployment policy
 allows it.
 
+## Deployed candidate acceptance
+
+For release qualification, run the same reconstruction against the candidate's
+production Docker image on an isolated GitHub-hosted Ubuntu runner:
+
+```sh
+gh workflow run "Deployed audit reconstruction acceptance" \
+  --repo groktopus/proprio --ref main \
+  -f candidate_sha=<40-character-source-sha>
+```
+
+The workflow builds the exact requested source SHA, starts it in authenticated
+Compose against a disposable PostgreSQL service, and runs the test harness
+from the workflow revision. It needs no live provider or connector secret. The
+synthetic target listens only on the runner's Docker bridge gateway; its ledger
+is written outside both the app container and PostgreSQL. The test restarts the
+app container while an adapter process is active, checks recovery and reviewer
+access through the normal API, and retains the minimized evidence JSON,
+container logs, and image ID as a workflow artifact. The report records the
+candidate SHA separately from the harness revision.
+
+The ambiguous interrupted action intentionally receives no automatic retry.
+The report records the independently observed target receipt and missing
+terminal audit outcome, then directs the reviewer to reconcile those records
+before any retry. The source-controller exercise above remains useful for
+diagnosing application recovery, but does not substitute for the deployed
+image run.
+
 The restart here launches a source-based child controller through
 `server/src/index.ts`'s `startServer()`, hard-stops it while a real process
 adapter run is active, and launches a second child against the same PostgreSQL

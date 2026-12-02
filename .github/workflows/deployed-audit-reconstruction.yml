@@ -1,0 +1,167 @@
+name: Deployed audit reconstruction acceptance
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: Exact candidate source SHA to build and exercise
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  audit-reconstruction:
+    if: github.repository == 'groktopus/proprio' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+        env:
+          POSTGRES_USER: proprio
+          POSTGRES_PASSWORD: compose-smoke-password
+          POSTGRES_DB: proprio
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U proprio -d proprio"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+      PROPRIO_AUDIT_DATABASE_URL: postgres://proprio:compose-smoke-password@127.0.0.1:5432/proprio_audit_test
+      SMOKE_DATABASE_URL: postgres://proprio:compose-smoke-password@host.docker.internal:5432/proprio_audit_test
+      SMOKE_BOOTSTRAP_HOST_DATABASE_URL: postgres://proprio:compose-smoke-password@127.0.0.1:5432/proprio_audit_test
+      AUDIT_CONTAINER: proprio-audit-candidate
+    steps:
+      - name: Check out workflow and test harness
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Create the isolated audit database
+        env:
+          PGPASSWORD: compose-smoke-password
+        run: psql -h 127.0.0.1 -U proprio -d proprio -v ON_ERROR_STOP=1 -c 'CREATE DATABASE proprio_audit_test'
+
+      - name: Validate candidate and check out its source
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$CANDIDATE_SHA" origin/main
+          git fetch --no-tags origin "$CANDIDATE_SHA"
+          git worktree add --detach "$RUNNER_TEMP/candidate-source" "$CANDIDATE_SHA"
+          test "$(git -C "$RUNNER_TEMP/candidate-source" rev-parse HEAD)" = "$CANDIDATE_SHA"
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      - name: Install candidate dependencies for bootstrap
+        working-directory: ${{ runner.temp }}/candidate-source
+        run: |
+          npm install --global --ignore-scripts pnpm@9.15.4
+          pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Build the exact candidate production image
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --target production \
+            --build-arg USER_UID="$(id -u)" \
+            --build-arg USER_GID="$(id -g)" \
+            --build-arg PROPRIO_BUILD_COMMIT="$CANDIDATE_SHA" \
+            -t proprio-audit-candidate \
+            "$RUNNER_TEMP/candidate-source"
+          docker image inspect -f '{{.Id}}' proprio-audit-candidate > "$RUNNER_TEMP/audit-image-id.txt"
+
+      - name: Start authenticated candidate with disposable PostgreSQL
+        working-directory: ${{ runner.temp }}/candidate-source
+        env:
+          IMAGE_NAME: proprio-audit-candidate
+          HOST_PORT: '3131'
+          DATA_DIR: ${{ runner.temp }}/audit-app-data
+          SMOKE_METADATA_FILE: ${{ runner.temp }}/audit-compose.env
+          SMOKE_LOG_FILE: ${{ runner.temp }}/audit-compose.log
+          SMOKE_DETACH: 'true'
+          SMOKE_SKIP_BUILD: 'true'
+          SMOKE_PROVIDER_MOCK: 'false'
+          SMOKE_READY_TIMEOUT_SECONDS: '180'
+          SMOKE_AUTO_BOOTSTRAP: 'true'
+          SMOKE_BOOTSTRAP_CLI_FROM_WORKSPACE: 'true'
+          PROPRIO_DEPLOYMENT_MODE: authenticated
+          PROPRIO_DEPLOYMENT_EXPOSURE: private
+          PROPRIO_PUBLIC_URL: http://localhost:3131
+          SMOKE_CONTAINER_NAME: proprio-audit-candidate
+          SMOKE_ADMIN_EMAIL: audit-admin@proprio.invalid
+          SMOKE_ADMIN_PASSWORD: disposable-audit-password
+        run: bash scripts/docker-onboard-smoke.sh
+
+      - name: Install test harness dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Run audit reconstruction against the deployed candidate
+        env:
+          PROPRIO_AUDIT_DEPLOYED_URL: http://localhost:3131
+          PROPRIO_AUDIT_DEPLOYED_CONTAINER: ${{ env.AUDIT_CONTAINER }}
+          PROPRIO_AUDIT_TESTED_REVISION: ${{ env.CANDIDATE_SHA }}
+          PROPRIO_AUDIT_RECONSTRUCTION_EVIDENCE_PATH: ${{ runner.temp }}/proprio-audit-reconstruction-evidence.json
+          PROPRIO_AUDIT_DATABASE_URL: ${{ env.PROPRIO_AUDIT_DATABASE_URL }}
+          PROPRIO_TEST_DATABASE_URL: ${{ env.PROPRIO_AUDIT_DATABASE_URL }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PROPRIO_AUDIT_IMAGE="$(cat "$RUNNER_TEMP/audit-image-id.txt")"
+          pnpm exec vitest run --maxWorkers=1 server/src/__tests__/managed-audit-reconstruction.integration.test.ts
+
+      - name: Validate retained acceptance evidence
+        env:
+          CANDIDATE_SHA: ${{ env.CANDIDATE_SHA }}
+          EVIDENCE_PATH: ${{ runner.temp }}/proprio-audit-reconstruction-evidence.json
+        run: |
+          set -euo pipefail
+          test -s "$EVIDENCE_PATH"
+          node --input-type=module - "$EVIDENCE_PATH" "$CANDIDATE_SHA" <<'NODE'
+          import { readFileSync } from 'node:fs';
+          const [path, expectedRevision] = process.argv.slice(2);
+          const evidence = JSON.parse(readFileSync(path, 'utf8'));
+          if (evidence.testedRevision !== expectedRevision) throw new Error('Evidence revision does not match the requested candidate');
+          if (evidence.deploymentProfile?.boundary !== 'authenticated production Docker image') throw new Error('Evidence does not identify the deployed boundary');
+          if (!evidence.deploymentProfile.image || evidence.deploymentProfile.restart !== 'full app container restart on disposable GitHub-hosted runner') throw new Error('Deployment image or restart profile is missing');
+          if (evidence.controllerRestart?.identityKind !== 'Docker container StartedAt' || evidence.controllerRestart?.beforeIdentity === evidence.controllerRestart?.afterIdentity) throw new Error('The deployed app container did not restart');
+          if (!evidence.runnerProfile?.includes('production container') || !evidence.modelProfile?.includes('no model')) throw new Error('Runner/model profile is missing');
+          if (evidence.cases?.approved?.targetEffects?.length !== 1) throw new Error('Approved action lacks one target receipt');
+          if (evidence.cases?.denied?.targetEffects?.length !== 0) throw new Error('Denied action had a target effect');
+          if (evidence.cases?.interrupted?.targetEffects?.length !== 1) throw new Error('Interrupted action lacks its independent target receipt');
+          if (evidence.targetReconciliation?.retrySubmitted !== false || evidence.targetReconciliation?.observedEffectCount !== 1) throw new Error('Ambiguous target reconciliation evidence is incomplete');
+          if (evidence.missingLateEvidence?.status !== 'executing' || evidence.missingLateEvidence?.terminalOutcomeRecorded !== false) throw new Error('Missing terminal evidence was not recorded');
+          if (evidence.missingLateEvidence?.observedAuditPhases?.includes('terminal_outcome')) throw new Error('An unexpected terminal outcome was recorded for the interrupted action');
+          if (!evidence.auditExport?.exportId || !evidence.auditExport?.watermark) throw new Error('Managed audit export evidence is missing');
+          NODE
+
+      - name: Retain deployed acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: deployed-audit-reconstruction-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/proprio-audit-reconstruction-evidence.json
+            ${{ runner.temp }}/audit-compose.log
+            ${{ runner.temp }}/audit-image-id.txt
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Remove disposable deployment and database worktree
+        if: always()
+        shell: bash
+        run: |
+          docker rm -f proprio-audit-candidate >/dev/null 2>&1 || true
+          rm -rf "$RUNNER_TEMP/audit-app-data" "$RUNNER_TEMP/candidate-source"
