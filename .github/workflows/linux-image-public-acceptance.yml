@@ -1,0 +1,161 @@
+name: Linux image public acceptance
+run-name: Linux image public acceptance ${{ inputs.release_tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Published Linux image tag to pull anonymously (linux-X.Y.Z)
+        required: true
+        type: string
+      image_digest:
+        description: Qualified immutable image digest (sha256:...)
+        required: true
+        type: string
+      source_sha:
+        description: Expected 40-character source commit SHA embedded in the image
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  attestations: read
+
+env:
+  IMAGE: ghcr.io/groktopus/proprio
+
+jobs:
+  acceptance:
+    if: github.repository == 'groktopus/proprio' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Validate the default-main acceptance request
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          IMAGE_DIGEST: ${{ inputs.image_digest }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = groktopus/proprio
+          test "$GITHUB_REF" = refs/heads/main
+          [[ "$RELEASE_TAG" =~ ^linux-[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+
+      - name: Check out the exact default-main revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Record the exact workflow revision
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          printf 'Workflow revision: `%s`\nExpected image source revision: `%s`\n' \
+            "$GITHUB_SHA" "$SOURCE_SHA" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Prepare an empty Docker config and record host versions
+        run: |
+          set -euo pipefail
+          docker_config="$RUNNER_TEMP/empty-docker-config"
+          mkdir -p "$docker_config"
+          chmod 700 "$docker_config"
+          printf 'DOCKER_CONFIG=%s\n' "$docker_config" >> "$GITHUB_ENV"
+          docker version | tee "$RUNNER_TEMP/docker-version.txt"
+          docker compose version | tee "$RUNNER_TEMP/docker-compose-version.txt"
+          {
+            echo
+            echo '### Host and Compose'
+            echo '```'
+            cat "$RUNNER_TEMP/docker-version.txt"
+            cat "$RUNNER_TEMP/docker-compose-version.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Pull the release tag and qualified digest anonymously
+        id: pull
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          IMAGE_DIGEST: ${{ inputs.image_digest }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          test ! -e "$DOCKER_CONFIG/config.json"
+          tagged="$IMAGE:$RELEASE_TAG"
+          reference="$IMAGE@$IMAGE_DIGEST"
+          docker pull --platform linux/amd64 "$tagged"
+          tagged_digest="$(docker image inspect "$tagged" --format '{{index .RepoDigests 0}}')"
+          test "$tagged_digest" = "$reference"
+          docker pull --platform linux/amd64 "$reference"
+          docker image inspect "$reference" --format '{{.Os}}/{{.Architecture}}' | grep -Fx 'linux/amd64'
+          docker image inspect "$reference" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' | grep -Fx "$SOURCE_SHA"
+          printf 'Anonymous release pull: `%s`\nResolved digest: `%s`\nImage platform: `linux/amd64`\n' \
+            "$tagged" "$IMAGE_DIGEST" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify signed provenance and SBOM for the qualified digest
+        id: attest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE_DIGEST: ${{ inputs.image_digest }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          reference="$IMAGE@$IMAGE_DIGEST"
+          verify_args=(
+            --repo "$GITHUB_REPOSITORY"
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/linux-image-release.yml"
+            --source-ref refs/heads/main
+            --source-digest "$SOURCE_SHA"
+            --deny-self-hosted-runners
+          )
+          gh attestation verify "oci://$reference" "${verify_args[@]}"
+          gh attestation verify "oci://$reference" "${verify_args[@]}" \
+            --predicate-type https://spdx.dev/Document
+          printf 'Signed provenance and SPDX SBOM verified for `%s` from `%s`.\n' \
+            "$reference" "$SOURCE_SHA" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Exercise Compose recreation and fresh restore
+        id: smoke
+        env:
+          IMAGE_DIGEST: ${{ inputs.image_digest }}
+        run: |
+          set -euo pipefail
+          reference="$IMAGE@$IMAGE_DIGEST"
+          scripts/compose-state-smoke.sh "$reference" 2>&1 | tee "$RUNNER_TEMP/compose-state-smoke.log"
+
+      - name: Record the acceptance result
+        if: always()
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          IMAGE_DIGEST: ${{ inputs.image_digest }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          PULL_OUTCOME: ${{ steps.pull.outcome }}
+          ATTEST_OUTCOME: ${{ steps.attest.outcome }}
+          SMOKE_OUTCOME: ${{ steps.smoke.outcome }}
+        run: |
+          set -euo pipefail
+          {
+            echo
+            echo '### Public image acceptance result'
+            echo "- Release tag: \`$IMAGE:$RELEASE_TAG\`"
+            echo "- Qualified digest: \`$IMAGE@$IMAGE_DIGEST\`"
+            echo "- Expected source SHA: \`$SOURCE_SHA\`"
+            printf -- '- Anonymous linux/amd64 tag and digest pulls: `%s`\n' "$PULL_OUTCOME"
+            printf -- '- Signed provenance and SPDX SBOM: `%s`\n' "$ATTEST_OUTCOME"
+            echo "- Compose recreation and fresh restore smoke: \`$SMOKE_OUTCOME\`"
+            echo '- Restore coverage: embedded and external Compose profiles recreate the app, then restore fresh state and verify the retained company, succeeded run, and receipt.'
+            echo '- This lane is read-only and does not promote or select a release.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Retain Compose smoke diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linux-image-public-acceptance-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/compose-state-smoke.log
+          if-no-files-found: ignore
+          retention-days: 14
