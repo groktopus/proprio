@@ -44,6 +44,11 @@ await new Promise(() => {});
 `;
 
 type ProcessIdentity = { pid: number; ps: string };
+type AuditController = { pid: string | number; close(): Promise<void>; crash(): Promise<void>; restart?(): Promise<void> };
+
+const deployedUrl = process.env.PROPRIO_AUDIT_DEPLOYED_URL;
+const deployedContainer = process.env.PROPRIO_AUDIT_DEPLOYED_CONTAINER;
+const deployedMode = Boolean(deployedUrl && deployedContainer);
 
 function readProcessIdentity(pid: number): ProcessIdentity | undefined {
   try {
@@ -165,7 +170,7 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
   const home = isolatedHome.home;
   const ledger = join(home, "target-effects.jsonl");
   const targetRequestAttempts = new Map<string, number>([...markers, activeMarker].map(marker => [marker, 0]));
-  let controller: Awaited<ReturnType<typeof startController>> | undefined;
+  let controller: AuditController | undefined;
   let db: ReturnType<typeof createDb> | undefined;
   let database: Awaited<ReturnType<typeof startRecoveryPostgres>> | undefined;
   let cleanupRuns: (() => Promise<void>) | undefined;
@@ -229,17 +234,24 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
     vi.stubEnv("PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH", randomUUID());
     vi.stubEnv("PROPRIO_MANAGED_AUDIT_CAPTURE_FROM", exportFrom);
     vi.stubEnv("PROPRIO_MANAGED_AUDIT_RETAIN_AFTER", undefined);
-    const workspace = join(home, "runner");
-    await mkdir(workspace);
-    execFileSync("git", ["init", "-q", workspace]);
+    const workspace = deployedMode ? "/tmp/proprio-audit-runner" : join(home, "runner");
+    if (deployedMode) execFileSync("docker", ["exec", deployedContainer!, "mkdir", "-p", workspace]);
+    else {
+      await mkdir(workspace);
+      execFileSync("git", ["init", "-q", workspace]);
+    }
     vi.stubEnv("PROPRIO_AGENT_JWT_SECRET", randomUUID());
     vi.stubEnv("PROPRIO_TOOL_ACTION_SIGNING_SECRET", randomUUID());
     vi.stubEnv("PROPRIO_DECISION_SIGNING_SECRET", randomUUID());
     vi.stubEnv("BETTER_AUTH_SECRET", randomUUID() + randomUUID());
     vi.stubEnv("PROPRIO_AUTH_RATE_LIMIT_ENABLED", "false");
-    database = await startRecoveryPostgres("proprio-audit-reconstruction-db-");
+    const auditDatabaseUrl = process.env.PROPRIO_AUDIT_DATABASE_URL;
+    if (deployedMode && !auditDatabaseUrl) throw new Error("A dedicated PostgreSQL URL is required for deployed audit acceptance");
+    database = await startRecoveryPostgres("proprio-audit-reconstruction-db-", deployedMode
+      ? { dedicatedDatabaseUrl: auditDatabaseUrl! }
+      : {});
     const port = await reserveLoopbackPort();
-    const origin = `http://127.0.0.1:${port}`;
+    const origin = deployedMode ? deployedUrl! : `http://127.0.0.1:${port}`;
     const config = join(home, "config.json");
     await writeFile(config, JSON.stringify({
       $meta: { version: 1, updatedAt: exportFrom, source: "onboard" },
@@ -274,7 +286,24 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
     await db.insert(principalPermissionGrants).values({
       companyId, principalType: "user", principalId: reviewerId, permissionKey: "audit:view_agent_actions",
     }).onConflictDoNothing();
-    controller = await startController(home, config, database.connectionString, port);
+    if (deployedMode) {
+      const healthUrl = `${origin.replace(/\/$/, "")}/api/health`;
+      const waitForDeployment = async () => vi.waitFor(async () => {
+        const response = await fetch(healthUrl);
+        expect(response.status).toBe(200);
+      }, { timeout: 60_000, interval: 500 });
+      await waitForDeployment();
+      controller = {
+        pid: execFileSync("docker", ["inspect", "-f", "{{.State.StartedAt}}", deployedContainer!], { encoding: "utf8" }).trim(),
+        async close() {},
+        async crash() { throw new Error("Use restart() for a deployed controller"); },
+        async restart() {
+          execFileSync("docker", ["restart", deployedContainer!], { stdio: "pipe" });
+          await waitForDeployment();
+          this.pid = execFileSync("docker", ["inspect", "-f", "{{.State.StartedAt}}", deployedContainer!], { encoding: "utf8" }).trim();
+        },
+      };
+    } else controller = await startController(home, config, database.connectionString, port);
     const [ownerCookie, reviewerCookie] = await Promise.all(credentials.map(async credential => {
       const response = await fetch(`${origin}/api/auth/sign-in/email`, {
         method: "POST", headers: { "Content-Type": "application/json", origin }, body: JSON.stringify(credential),
@@ -306,7 +335,7 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
     for (const marker of [...markers, activeMarker]) {
       const agent = await api("POST", `/companies/${companyId}/agents`, {
         name: `Audit fixture runner ${marker}`, role: "engineer", adapterType: "process",
-        adapterConfig: { command: process.execPath, args: ["-e", "process.exit(0)"], cwd: workspace },
+        adapterConfig: { command: deployedMode ? "node" : process.execPath, args: ["-e", "process.exit(0)"], cwd: workspace },
         runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
         permissions: {},
       });
@@ -318,12 +347,16 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
       agentIds.push(agent.body.id);
     }
 
-    await new Promise<void>(resolve => target.listen(0, "127.0.0.1", resolve));
+    const targetBindHost = deployedMode
+      ? execFileSync("docker", ["network", "inspect", "-f", "{{(index .IPAM.Config 0).Gateway}}", "bridge"], { encoding: "utf8" }).trim()
+      : "127.0.0.1";
+    if (!targetBindHost) throw new Error("The disposable Docker bridge gateway could not be identified");
+    await new Promise<void>(resolve => target.listen(0, targetBindHost, resolve));
     const address = target.address();
     if (!address || typeof address === "string") throw new Error("Fixture listener unavailable");
     const companyPath = `/companies/${companyId}`;
     const connection = await api("POST", `${companyPath}/tools/apps/connect`, {
-      name: "Independent synthetic target", link: `http://127.0.0.1:${address.port}/mcp`,
+      name: "Independent synthetic target", link: `http://${deployedMode ? "host.docker.internal" : "127.0.0.1"}:${address.port}/mcp`,
     });
     expect(connection, JSON.stringify(connection)).toMatchObject({ status: 201 });
     const entryId = connection.body.catalog[0].id;
@@ -345,7 +378,7 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
     for (const [index, marker] of markers.entries()) {
       const agentId = agentIds[index];
       const configured = await api("PATCH", `/agents/${agentId}`, {
-        adapterConfig: { command: process.execPath, args: ["--input-type=module", "-e", runner, connectionId, marker], cwd: workspace },
+        adapterConfig: { command: deployedMode ? "node" : process.execPath, args: ["--input-type=module", "-e", runner, connectionId, marker], cwd: workspace },
         replaceAdapterConfig: true,
       });
       expect(configured, JSON.stringify(configured)).toMatchObject({ status: 200 });
@@ -394,7 +427,7 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
 
     const activeAgentId = agentIds[markers.length]!;
     const activeConfigured = await api("PATCH", `/agents/${activeAgentId}`, {
-      adapterConfig: { command: process.execPath, args: ["--input-type=module", "-e", activeRunner, connectionId, activeMarker], cwd: workspace },
+      adapterConfig: { command: deployedMode ? "node" : process.execPath, args: ["--input-type=module", "-e", activeRunner, connectionId, activeMarker], cwd: workspace },
       replaceAdapterConfig: true,
     });
     expect(activeConfigured, JSON.stringify(activeConfigured)).toMatchObject({ status: 200 });
@@ -424,8 +457,8 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
     const activeRunId = activeRunCandidate.runId;
     const activeProcessPid = await persistedProcessPid(activeRunId);
     if (!activeProcessPid) throw new Error("The active fixture run did not persist a child PID");
-    activeAdapterIdentity = readProcessIdentity(activeProcessPid);
-    if (!activeAdapterIdentity?.ps.includes(activeMarker)) {
+    activeAdapterIdentity = deployedMode ? undefined : readProcessIdentity(activeProcessPid);
+    if (!deployedMode && !activeAdapterIdentity?.ps.includes(activeMarker)) {
       throw new Error("The active adapter process identity could not be verified");
     }
     const activeBeforeDecision = await api("GET", `${companyPath}/tools/runs/${activeRunId}/decisions`, undefined, reviewerCookie);
@@ -455,12 +488,17 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
       }
     }
     const firstControllerPid = controller.pid;
-    await controller.crash();
-    controller = undefined;
-    controller = await startController(home, config, database.connectionString, port);
-    expect(controller.pid).not.toBe(firstControllerPid);
+    if (deployedMode) {
+      await controller.restart?.();
+      expect(controller.pid).not.toBe(firstControllerPid);
+    }
+    else {
+      await controller.crash();
+      controller = await startController(home, config, database.connectionString, port);
+      expect(controller.pid).not.toBe(firstControllerPid);
+    }
     cookie = reviewerCookie;
-    await vi.waitFor(async () => {
+    if (!deployedMode) await vi.waitFor(async () => {
       const runs = await api("GET", `/issues/${activeIssue.body.id}/runs`);
       const recovered = (runs.body as Array<{ runId: string; status: string }>).find(run => run.runId === activeRunId);
       expect(recovered).toMatchObject({ runId: activeRunId, status: "running" });
@@ -468,13 +506,15 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
     }, { timeout: 15_000, interval: 250 });
     const activeAfterRestart = await api("GET", `${companyPath}/tools/runs/${activeRunId}/decisions`, undefined, reviewerCookie);
     expect(activeAfterRestart.status, JSON.stringify(activeAfterRestart.body)).toBe(200);
+    const reviewerCompanyIssues = await api("GET", `${companyPath}/issues`, undefined, reviewerCookie);
+    expect(reviewerCompanyIssues.status, JSON.stringify(reviewerCompanyIssues.body)).toBe(200);
     const activeAfterRecord = (activeAfterRestart.body.decisions as ToolRunDecision[]).find(item => item.invocation.id === activeInvocationId);
     expect(activeAfterRecord).toMatchObject({
       invocation: { id: activeInvocationId, runId: activeRunId, issueId: activeIssue.body.id, matchedPolicyIds: [policyId] },
       actionRequest: { id: activeRequestId },
       policyProvenance: { captureStatus: "recorded" },
     });
-    expect(signalProcessIfIdentityMatches(activeAdapterIdentity, "SIGKILL")).toBe(true);
+    if (!deployedMode && activeAdapterIdentity) expect(signalProcessIfIdentityMatches(activeAdapterIdentity, "SIGKILL")).toBe(true);
     await vi.waitFor(async () => {
       const runs = await api("GET", `/issues/${activeIssue.body.id}/runs`);
       const recovered = (runs.body as Array<{ runId: string; status: string; errorCode?: string | null }>).find(run => run.runId === activeRunId);
@@ -482,7 +522,8 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
       expect((runs.body as Array<{ status: string }>).every(run => run.status !== "queued" && run.status !== "running")).toBe(true);
     }, { timeout: 30_000, interval: 500 });
     const exportPath = `${companyPath}/audit/managed-exports`;
-    const snapshot = await api("POST", exportPath, { from: exportFrom, to: new Date().toISOString() });
+    const exportTo = new Date().toISOString();
+    const snapshot = await api("POST", exportPath, { from: exportFrom, to: exportTo });
     expect(snapshot.status, JSON.stringify(snapshot.body)).toBe(201);
     const page = await api("GET", `${exportPath}/${snapshot.body.exportId}`);
     expect(page.status, JSON.stringify(page.body)).toBe(200);
@@ -545,6 +586,8 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
     const activeTerminalEvent = activeEvents.find(event => event.phase === "terminal_outcome");
     expect(activeTerminalEvent).toMatchObject({ status: "succeeded" });
     const fingerprints = new Map<string, string>();
+    let interruptedInvocationStatus: string | null = null;
+    let interruptedAuditPhases: string[] = [];
     for (const [marker, ids] of cases) {
       const reviewerRuns = await api("GET", `/issues/${ids.issueId}/runs`);
       expect(reviewerRuns.status, JSON.stringify(reviewerRuns.body)).toBe(200);
@@ -591,6 +634,9 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
       if (marker === "interrupted") {
         expect(record.invocation.status).toBe("executing");
         expect(record.auditEvents.some(event => event.eventType === "call_failed" || event.eventType === "call_completed")).toBe(false);
+        interruptedInvocationStatus = record.invocation.status;
+        interruptedAuditPhases = invocationEvents.map(event => event.phase).sort();
+        expect(interruptedAuditPhases).not.toContain("terminal_outcome");
       }
     }
     expect(fingerprints.get("approved")).not.toBe(fingerprints.get("denied"));
@@ -611,11 +657,17 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
       await mkdir(join(evidencePath, ".."), { recursive: true });
       await writeFile(evidencePath, JSON.stringify({
         schemaVersion: 1,
-        testedRevision: execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim(),
+        testedRevision: process.env.PROPRIO_AUDIT_TESTED_REVISION ?? execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim(),
+        qualificationHarnessRevision: execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim(),
         node: process.version,
         platform: `${process.platform}/${process.arch}`,
-        runnerProfile: "local process adapter; no model account",
-        controllerRestart: { beforePid: firstControllerPid, afterPid: controller.pid },
+        runnerProfile: deployedMode ? "process adapter inside production container; deterministic Node runner" : "local process adapter; no model account",
+        modelProfile: "not applicable; deterministic process runner uses no model or provider credential",
+        controllerRestart: {
+          identityKind: deployedMode ? "Docker container StartedAt" : "controller process PID",
+          beforeIdentity: firstControllerPid,
+          afterIdentity: controller.pid,
+        },
         activeRunRecovery: {
           issueId: activeIssue.body.id,
           runId: activeRunId,
@@ -634,13 +686,23 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
           targetRequestAttempts: targetRequestAttempts.get(activeMarker) ?? 0,
           targetLedgerEffects: observedTargetEffects.filter(effect => effect === activeMarker),
         },
-        connectorProfile: "synthetic localhost HTTP MCP target",
+        connectorProfile: deployedMode ? "synthetic MCP target on the isolated Docker bridge gateway" : "synthetic localhost HTTP MCP target",
+        deploymentProfile: deployedMode ? {
+          boundary: "authenticated production Docker image",
+          container: deployedContainer,
+          baseUrl: deployedUrl,
+          image: process.env.PROPRIO_AUDIT_IMAGE ?? null,
+          mode: "authenticated",
+          exposure: "private",
+          restart: "full app container restart on disposable GitHub-hosted runner",
+        } : null,
         reviewer: "separate company operator with default audit role grants",
         companyId: companyId,
         auditExport: {
           exportId: snapshot.body.exportId,
           eventCount: page.body.eventCount,
           watermark: page.body.watermark,
+          evidenceWindow: { from: exportFrom, to: exportTo },
         },
         cases: Object.fromEntries([...cases].map(([marker, ids]) => [marker, {
           issueId: ids.issueId, runId: ids.runId, invocationId: ids.invocationId,
@@ -648,8 +710,26 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
           auditPhases: events.filter(event => event.invocationId === ids.invocationId).map(event => event.phase).sort(),
           targetEffects: observedTargetEffects.filter(effect => effect === marker),
         }])),
+        targetLedger: observedTargetEffects,
+        missingLateEvidence: {
+          invocationId: cases.get("interrupted")?.invocationId ?? null,
+          status: interruptedInvocationStatus,
+          expectedTerminalPhase: "terminal_outcome",
+          observedAuditPhases: interruptedAuditPhases,
+          terminalOutcomeRecorded: interruptedAuditPhases.includes("terminal_outcome"),
+          disposition: "the managed audit export does not claim completion; the reviewer holds retries until the target receipt is reconciled",
+        },
+        targetReconciliation: {
+          ambiguousMarker: "interrupted",
+          observedEffectCount: observedTargetEffects.filter(effect => effect === "interrupted").length,
+          invocationStatus: interruptedInvocationStatus,
+          retrySubmitted: false,
+          disposition: "hold retry; reconcile the independent target ledger with the unresolved invocation first",
+        },
         outcomes: { approved: "success receipt and one target effect", denied: "denied with zero target effects", interrupted: "target effect durable; response lost; no retry submitted" },
-        scope: "authenticated controller process restart against the same disposable PostgreSQL database",
+        scope: deployedMode
+          ? "authenticated production Docker image restarted on a disposable GitHub-hosted runner against the same disposable PostgreSQL database"
+          : "authenticated controller process restart against the same disposable PostgreSQL database",
       }, null, 2) + "\n", { mode: 0o600 });
     }
   } catch (error) {
