@@ -41,7 +41,7 @@ function validateCandidate(candidate) {
 
 // The caller supplies observations from its read-only repository/CI sources.
 // An agent's label or prose is never accepted as a check conclusion.
-export function evaluateReleaseReadiness({ candidate, repositoryEvidence, checkEvidence, checkListingComplete, stopped = false }) {
+export function evaluateReleaseReadiness({ candidate, repositoryEvidence, checkEvidence, checkListingComplete, checkRunFilter, stopped = false }) {
   validateCandidate(candidate);
   if (typeof stopped !== "boolean") throw new Error("Stop state must be boolean");
   if (stopped) return { disposition: "withheld", missing: [], failed: [] };
@@ -58,7 +58,7 @@ export function evaluateReleaseReadiness({ candidate, repositoryEvidence, checkE
     missing.push("required_check_policy");
     return { disposition: "unverified", missing, failed };
   }
-  if (checkListingComplete !== true) {
+  if (checkListingComplete !== true || checkRunFilter !== "all") {
     missing.push("check_run_listing");
     return { disposition: "unverified", missing, failed };
   }

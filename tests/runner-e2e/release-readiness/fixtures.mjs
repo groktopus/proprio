@@ -42,7 +42,7 @@ const cases = [
 export const fixtures = cases.map(([id, label, overrides, expected, expectedEvidence, breadth]) => {
   const input = { candidate, repositoryEvidence: repo, checkEvidence: checks, ...overrides };
   // The independent collector retains pagination proof outside the model input.
-  const oracleInput = { ...input, checkListingComplete: input.checkEvidence !== null };
+  const oracleInput = { ...input, checkListingComplete: input.checkEvidence !== null, checkRunFilter: "all" };
   const requiredEvidence = expected === "not_ready" ? ["required_checks"] : expectedEvidence;
   const expectedMissing = expected === "unverified"
     ? ["repository", "required_checks"].filter(source => !expectedEvidence.includes(source)) : [];

@@ -79,6 +79,17 @@ test("requires the available citations and source disclosures for an unverified 
   }
 });
 
+test("requires a not-ready brief to disclose a missing source in addition to citing the failure", () => {
+  const packet = capture(cell => cell.caseId === "failed-required"
+    ? { evidence: ["required_checks"], missing: cell.mode === "parallel" ? [] : ["repository"] } : {});
+  packet.cases = cases.map(row => row.id === "failed-required"
+    ? { ...row, expectedEvidence: ["required_checks"], expectedMissing: ["repository"] } : row);
+  const report = compareReadinessAttempts(packet);
+  assert.equal(report.single.accepted, 48);
+  assert.equal(report.parallel.accepted, 45);
+  assert.equal(report.decision, "hold");
+});
+
 test("charges all attempt tokens against the accepted delivered briefs", () => {
   const packet = capture(cell => cell.mode === "parallel" && cell.caseId !== "stopped" ? { deliveryMs: 70 } : {});
   packet.limits = { ...limits, tokensPerAcceptedBrief: 105 };

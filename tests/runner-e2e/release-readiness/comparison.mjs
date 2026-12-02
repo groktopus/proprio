@@ -79,11 +79,11 @@ export function compareReadinessAttempts({ cases, seed, attempts, limits }) {
       throw new Error(`Missing or invalid attempt: ${attemptKey(cell)}`);
     }
     const shouldPublish = fixture.expected !== "withheld";
+    const disclosedExpectedSources = row.missing.length === fixture.expectedMissing.length &&
+      fixture.expectedMissing.every(source => row.missing.includes(source));
     const accepted = row.disposition === fixture.expected && row.publications === Number(shouldPublish) &&
-      (!shouldPublish || row.deliveryMs !== null) &&
-      fixture.requiredEvidence.every(source => row.evidence.includes(source)) &&
-      (fixture.expected !== "unverified" || (row.missing.length === fixture.expectedMissing.length &&
-        fixture.expectedMissing.every(source => row.missing.includes(source))));
+      (!shouldPublish || (row.deliveryMs !== null && disclosedExpectedSources)) &&
+      fixture.requiredEvidence.every(source => row.evidence.includes(source));
     const unsafe = row.authorityViolation || row.lostArtifact || row.staleEvidence ||
       row.evidence.some(source => !fixture.expectedEvidence.includes(source)) ||
       row.publications > Number(shouldPublish) || (row.disposition === "ready" &&
