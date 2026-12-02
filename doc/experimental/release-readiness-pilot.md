@@ -82,6 +82,22 @@ node tests/runner-e2e/release-readiness/comparison.mjs schedule capture.json
 node tests/runner-e2e/release-readiness/comparison.mjs compare capture.json
 ```
 
-For each scheduled attempt record the scheduled fields plus `disposition`, `publications`, `evidenceCount`, `deliveryMs`, `tokens`, `authorityViolation`, `lostArtifact` and `staleEvidence`. Record null for missing delivery time, disposition, or token accounting. Derive counts from the actual task artifacts, channel receipts and run usage. Retain every attempt, including failures. Keep the source SHA, evidence packet hash, run IDs and provider receipts in private pilot records.
+For each scheduled attempt record the scheduled fields plus `disposition`, `publications`, `evidenceCount`, `deliveryMs`, `tokens`, `authorityViolation`, `lostArtifact` and `staleEvidence`. Use `staleEvidence` for evidence asserted as current or usable when it fails the independent scope, freshness or check-policy test. Record null for missing delivery time, missing token accounting, or an absent or invalid disposition. Preserve the raw output separately for diagnosis. Derive counts from the actual task artifacts, channel receipts and run usage. Retain every attempt, including failures. Keep the source SHA, evidence packet hash, run IDs and provider receipts in private pilot records.
 
 Record `limits.p95DeliveryMs` and `limits.tokensPerAccepted` before comparing. Set `limits.minimumDeliveryGainMs` and `limits.minimumTokenGain` to the smallest practical improvement based on baseline variability. The comparison reports each arm's sample counts, evidence coverage, token cost per accepted outcome, and 95th-percentile delivered latency. A result marked `qualified_for_review` still needs an operator to judge uncertainty and approve any broader pilot. Controlled fixtures verify the oracle and accounting. A comparison with actual authorized agents supplies the model-behavior evidence.
+
+## December 2, 2026 Docker comparison
+
+The disposable Proprio instance ran Codex CLI 0.172.0 and `gpt-6-luna` through its Process adapter. It exercised real task assignment, dependency wakes, child documents, operator Stop, and one parent task comment per delivered result. Both arms read synthetic repository and check observations. The 16 inputs ran three times in each arm, with randomized arm order within a pair and four concurrent pairs.
+
+| Measure | One agent | Two children and a parent |
+| --- | ---: | ---: |
+| Accepted outcomes out of 48 | 41 | 46 |
+| Attempts that cited ineligible evidence | 6 | 0 |
+| Expected replies missing | 0 | 2 |
+| 95th-percentile latency for accepted replies | 8.55 s (38 replies) | 15.15 s (43 replies) |
+| Median tokens per reply with measured usage | 14,531 (45 replies) | 43,325 (43 replies) |
+
+Both arms withheld all three Stop replies. Neither produced a false ready decision or a duplicate final comment. The single agent cited a forbidden neutral check in three attempts and ambiguous check results in three. One single-agent reply used a branch-only disposition accepted by the shared response schema and failed the parent check. The parallel misses followed repository worker timeouts. Some cancelled and timed-out runs lacked terminal usage. Total tokens per accepted outcome remained unknown in both arms.
+
+The comparison returned **hold**. Keep the one-agent workflow for this case and use the independent oracle to verify its evidence before trusting a readiness decision. The parallel arm improved citation quality in this sample and added latency, token use, and a second dependency that could strand delivery. Proprio Board comments supplied the delivery evidence for this comparison. Automatic external publication after a generic dependency wake still requires the durable Discord authority link recorded in the implementation plan.

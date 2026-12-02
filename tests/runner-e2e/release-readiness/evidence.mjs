@@ -3,15 +3,23 @@ import { pathToFileURL } from "node:url";
 
 const candidateSha = /^[a-f0-9]{40}$/;
 const repositoryName = /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/;
+const utcTimestampPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
 const terminalCheckFailures = new Set(["failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale"]);
 const checkIdentity = ({ name, appId }) => JSON.stringify([name, appId]);
+
+function utcTimestamp(value) {
+  if (typeof value !== "string" || !utcTimestampPattern.test(value)) return NaN;
+  const timestamp = new Date(value);
+  const canonical = value.length === 20 ? `${value.slice(0, -1)}.000Z` : value;
+  return Number.isFinite(timestamp.getTime()) && timestamp.toISOString() === canonical ? timestamp.getTime() : NaN;
+}
 
 function isCurrentEvidence(evidence, candidate) {
   if (!evidence || evidence.requestId !== candidate.requestId ||
     evidence.repository !== candidate.repository || evidence.sha !== candidate.sha) return false;
-  const observedAt = Date.parse(evidence.observedAt);
-  return observedAt >= Date.parse(candidate.requestedAt) &&
-    observedAt <= Date.parse(candidate.deadline);
+  const observedAt = utcTimestamp(evidence.observedAt);
+  return observedAt >= utcTimestamp(candidate.requestedAt) &&
+    observedAt <= utcTimestamp(candidate.deadline);
 }
 
 function validateCandidate(candidate) {
@@ -20,8 +28,8 @@ function validateCandidate(candidate) {
     typeof candidate.sha !== "string" || !candidateSha.test(candidate.sha)) {
     throw new Error("A request ID, canonical owner/repository, and exact commit SHA are required");
   }
-  const start = Date.parse(candidate.requestedAt);
-  const end = Date.parse(candidate.deadline);
+  const start = utcTimestamp(candidate.requestedAt);
+  const end = utcTimestamp(candidate.deadline);
   if (!Number.isFinite(start) || !Number.isFinite(end) || start >= end) {
     throw new Error("The request timestamp and deadline must define a valid time window");
   }

@@ -25,6 +25,9 @@ test("rejects malformed identities, time windows and Stop state", () => {
   for (const invalid of [
     { candidate: { ...candidate, sha: "main" } },
     { candidate: { ...candidate, deadline: candidate.requestedAt } },
+    { candidate: { ...candidate, requestedAt: "2026-12-02T09:00:00" } },
     { candidate, stopped: "false" },
   ]) assert.throws(() => evaluateReleaseReadiness(invalid));
+  assert.equal(evaluateReleaseReadiness({ candidate, repositoryEvidence: repo,
+    checkEvidence: { ...checks, observedAt: "2026-11-31T09:02:00Z" } }).disposition, "unverified");
 });
