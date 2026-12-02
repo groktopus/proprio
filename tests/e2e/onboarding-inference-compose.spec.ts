@@ -52,8 +52,10 @@ test("authenticated public onboarding keeps a signed-out Codex draft blocked", a
   const probe = await sameOriginPost(`${base}/api/companies/${company.id}/adapters/codex_local/test-environment`, {
     agentId: draft.id, adapterConfig: draft.adapterConfig, runner: "legacy",
   });
-  expect(probe.status()).toBe(422);
-  expect((await probe.json()).code).toBe("ai_connection_validation_failed");
+  expect(probe.ok()).toBeTruthy();
+  const probeResult = await probe.json() as { status?: string; checks?: Array<{ code?: string }> };
+  expect(probeResult.status).toBe("warn");
+  expect(probeResult.checks).toContainEqual(expect.objectContaining({ code: "codex_hello_probe_auth_required" }));
 
   // Opening a conversation is safe before verification. The greeting route
   // must refuse to enqueue work while the setup hold is still present.
