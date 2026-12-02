@@ -17,7 +17,7 @@ test("authenticated public onboarding keeps a signed-out Codex draft blocked", a
   await expect(page.getByRole("heading", { name: "Sign in to Proprio" })).toBeVisible();
   await page.getByLabel("Email").fill(adminEmail);
   await page.getByLabel("Password").fill(adminPassword);
-  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await page.getByRole("button", { name: "Sign In", exact: true }).click();
   await expect(page).not.toHaveURL(/\/auth/, { timeout: 20_000 });
 
   const sessionResponse = await page.request.get(`${base}/api/auth/get-session`);
