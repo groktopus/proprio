@@ -64907,7 +64907,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
   };
 
   async function failedChatRetryFixture(
-    provider: "slack" | "telegram" | "github",
+    provider: "slack" | "telegram" | "github" | "discord",
     externalActorId?: string,
     linkedOriginalActor = false,
     githubUnavailableFile = false,
@@ -71450,6 +71450,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       messageId,
       providerRuntime,
       runtime,
+      sourceMessage,
       service,
       thread,
       wakeup: configured.wakeup,
@@ -77238,7 +77239,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
   });
 
   async function committedChatResponseRecoveryFixture(
-    provider: "slack" | "telegram" | "github",
+    provider: "slack" | "telegram" | "github" | "discord",
     format: "coordinator" | "port" = "coordinator",
     githubUnavailableFile = false,
     beforeAcceptance?: (
@@ -77250,8 +77251,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
   ) {
     const context = await failedChatRetryFixture(
       provider,
-      provider === "github" ? "42" : undefined,
-      false,
+      provider === "github" ? "42" : provider === "discord" ? "444444444444444444" : undefined,
+      provider === "discord",
       githubUnavailableFile,
       false,
       shared,
@@ -77441,6 +77442,148 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       repair,
     };
   }
+
+  it.each([
+    { order: "failure first", acknowledgement: "received" },
+    { order: "evidence first", acknowledgement: "received" },
+    { order: "failure first", acknowledgement: "lost" },
+  ] as const)(
+    "delivers the accepted Discord answer after delegated work settles: $order, acknowledgement $acknowledgement",
+    async ({ order, acknowledgement }) => {
+      const { documentService } = await import("../services/documents.js");
+      const evidence = "Repository changes were reviewed.";
+      const failure = "Required check details were unavailable.";
+      const answer = `${evidence} ${failure} Release readiness is unverified.`;
+      const adapterType = `discord-delegated-worker-${randomUUID()}`;
+      const heartbeat = heartbeatService(db);
+      const tasks = issueService(db);
+      const documents = documentService(db);
+      const holds = new Map<string, ReturnType<typeof Promise.withResolvers<void>>>();
+      const started = new Set<string>();
+      let evidenceTaskId: string | undefined;
+      let restarted: ReturnType<typeof createService> | undefined;
+      registerServerAdapter({
+        type: adapterType,
+        supportsLocalAgentJwt: false,
+        testEnvironment: async () => ({ adapterType, status: "pass", checks: [], testedAt: new Date().toISOString() }),
+        execute: async input => {
+          const issueId = String(input.context.issueId);
+          const hold = holds.get(issueId);
+          if (!hold) throw new Error("Unexpected delegated worker run");
+          started.add(issueId);
+          await hold.promise;
+          const succeeded = issueId === evidenceTaskId;
+          if (succeeded) {
+            await documents.upsertIssueDocument({
+              issueId, key: "evidence", format: "markdown", body: evidence,
+              createdByAgentId: input.agent.id, createdByRunId: input.runId,
+            });
+            await tasks.update(issueId, {
+              status: "done", actorAgentId: input.agent.id, actorRunId: input.runId,
+            });
+          }
+          return {
+            exitCode: succeeded ? 0 : 1, signal: null, timedOut: false,
+            summary: succeeded ? evidence : failure,
+            errorMessage: succeeded ? null : failure, provider: "test", model: "test-model",
+          };
+        },
+      });
+
+      try {
+        const context = await committedChatResponseRecoveryFixture(
+          "discord", "coordinator", false, async parent => {
+            const { companyId, replacementAgentId } = parent.fixture;
+            const checkAgentId = randomUUID();
+            const runtimeConfig = { heartbeat: { wakeOnDemand: true } };
+            await db.update(agents).set({ adapterType, runtimeConfig })
+              .where(eq(agents.id, replacementAgentId));
+            await db.insert(agents).values({
+              id: checkAgentId, companyId, name: "Check reader", role: "engineer",
+              status: "idle", adapterType, adapterConfig: {}, runtimeConfig, permissions: {},
+            });
+            const createChild = (title: string, assigneeAgentId: string) => tasks.create(companyId, {
+              title, parentId: parent.issue.id, assigneeAgentId, skipExecutionWorkspaceInheritance: true,
+              responsibleUserId: "owner-user", createdByUserId: "owner-user", status: "todo",
+            });
+            const evidenceTask = await createChild("Collect repository evidence", replacementAgentId);
+            const failedTask = await createChild("Collect required check evidence", checkAgentId);
+            evidenceTaskId = evidenceTask.id;
+            for (const child of [evidenceTask, failedTask]) {
+              holds.set(child.id, Promise.withResolvers<void>());
+              await heartbeat.wakeup(child.assigneeAgentId!, {
+                source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+                payload: { issueId: child.id },
+                contextSnapshot: { issueId: child.id, wakeReason: "issue_assigned" },
+              });
+            }
+            await vi.waitFor(() => expect(started).toEqual(new Set([evidenceTask.id, failedTask.id])));
+            const ordered = order === "failure first" ? [failedTask, evidenceTask] : [evidenceTask, failedTask];
+            for (const child of ordered) {
+              holds.get(child.id)!.resolve();
+              await vi.waitFor(async () => {
+                const childRuns = (await readHeartbeatRunsByCompanyId(companyId)).filter(run => run.issueId === child.id);
+                expect(childRuns).toMatchObject([{ status: child.id === evidenceTaskId ? "succeeded" : "failed" }]);
+              });
+              await parent.service.processPendingPublications();
+              expect(parent.providerRuntime.posts).toEqual([]);
+            }
+            await expect(db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, parent.runId))).resolves.toEqual([]);
+          }, () => answer,
+        );
+
+        // Replace the controller while the parent result is durable and its
+        // external publication has not been delivered.
+        expect(context.providerRuntime.posts).toEqual([]);
+        const configuration = context.runtime.configurations.get(context.endpoint.id)?.providerConfig;
+        if (configuration?.provider !== "discord") throw new Error("Expected Discord credentials");
+        await context.service.shutdown();
+        restarted = createService(
+          new FakeChatSdkRuntime(),
+          fakeDiscordFetch(configuration.credentials.applicationId) as typeof globalThis.fetch,
+        );
+        await restarted.service.reconcileProviderRuntimes();
+        const recipient = restarted.runtime.endpoints.get(context.endpoint.id);
+        const callbacks = restarted.runtime.configurations.get(context.endpoint.id)?.callbacks;
+        if (!recipient || !callbacks) throw new Error("Expected the replacement Discord runtime");
+        await deliverMessage({
+          callbacks, endpointId: context.endpoint.id, provider: "discord",
+          thread: context.thread.thread, message: context.sourceMessage, trigger: "mention",
+        });
+        await expect(db.select().from(chatDeliveries).where(and(
+          eq(chatDeliveries.endpointId, context.endpoint.id),
+          eq(chatDeliveries.providerEventId, `${context.thread.thread.id}:${context.messageId}`),
+        ))).resolves.toHaveLength(1);
+        if (acknowledgement === "lost") {
+          recipient.postHook = async () => {
+            // The provider stored the message but the response never reached Proprio.
+            recipient.posts.push({ threadId: context.thread.thread.id, text: answer });
+            throw new Error("socket reset after write");
+          };
+        }
+        await reconcileNativeFinalizations(db, [context.runId]);
+        await reconcileNativeFinalizations(db, [context.runId]);
+        await restarted.service.processPendingPublications();
+        await restarted.service.processPendingPublications();
+
+        const comments = await db.select().from(issueComments).where(eq(issueComments.createdByRunId, context.runId));
+        expect(comments).toMatchObject([{ body: answer, issueId: context.issue.id }]);
+        await expect(readChatPublicationsByCommentId(comments[0].id)).resolves.toMatchObject([{
+          state: acknowledgement === "lost" ? "delivery_unknown" : "published",
+          conversationId: context.conversation.id,
+          providerMessageId: acknowledgement === "lost" ? null : expect.any(String),
+        }]);
+        expect(recipient.posts).toEqual([{ threadId: context.thread.thread.id, text: answer }]);
+        if (!evidenceTaskId) throw new Error("Expected a delegated evidence task");
+        await expect(documents.getIssueDocumentByKey(evidenceTaskId, "evidence")).resolves.toMatchObject({ body: evidence });
+      } finally {
+        for (const hold of holds.values()) hold.resolve();
+        await heartbeat.drainActiveRunExecutions();
+        unregisterServerAdapter(adapterType);
+        await restarted?.service.shutdown();
+      }
+    }, 25_000,
+  );
 
   it("settles a shared-endpoint accepted-response backlog without retrying its own locks", async () => {
     const fixture = await seedCompany();

@@ -359,6 +359,21 @@ jobs:
           };
           assertRequiredVitestTests(result, required);
           JS
+      - name: Check delegated result delivery to Discord
+        run: |
+          test_file=server/src/__tests__/chat-channels.integration.test.ts
+          result="$RUNNER_TEMP/discord-delegated-delivery.json"
+          pnpm exec vitest run --maxWorkers 1 --reporter=default --reporter=json --outputFile="$result" "$test_file" \
+            -t 'delivers the accepted Discord answer after delegated work settles'
+          node --input-type=module - "$result" "$test_file" <<'JS'
+          import { readFileSync } from 'node:fs';
+          import { assertRequiredVitestTests } from './scripts/ci/assert-required-vitest-tests.mjs';
+          assertRequiredVitestTests(JSON.parse(readFileSync(process.argv[2], 'utf8')), { [process.argv[3]]: [
+            'delivers the accepted Discord answer after delegated work settles: failure first, acknowledgement received',
+            'delivers the accepted Discord answer after delegated work settles: evidence first, acknowledgement received',
+            'delivers the accepted Discord answer after delegated work settles: failure first, acknowledgement lost',
+          ] });
+          JS
       - name: Check release registry from source
         run: pnpm test:release-registry
       - name: Check interrupted plugin job recovery
