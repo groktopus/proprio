@@ -273,7 +273,7 @@ auto_bootstrap_authenticated_smoke() {
     return 1
   fi
   local access_json
-  access_json="$(get_with_cookies "$PROPRIO_PUBLIC_URL/api/auth/cli-auth/me")"
+  access_json="$(get_with_cookies "$PROPRIO_PUBLIC_URL/api/cli-auth/me")"
   local access_user_id
   access_user_id="$(node -e 'let s="";process.stdin.setEncoding("utf8");process.stdin.on("data",c=>s+=c);process.stdin.on("end",()=>{const v=JSON.parse(s);process.stdout.write(typeof v.userId === "string" ? v.userId : "")})' <<<"$access_json")"
   local access_is_instance_admin

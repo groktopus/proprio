@@ -8,6 +8,11 @@ test("authenticated public onboarding keeps a signed-out Codex draft blocked", a
   const adminEmail = process.env.SMOKE_ADMIN_EMAIL!;
   const adminPassword = process.env.SMOKE_ADMIN_PASSWORD!;
   const bootstrapUserId = process.env.SMOKE_BOOTSTRAP_USER_ID!;
+  const baseOrigin = new URL(base).origin;
+  const sameOriginPost = (url: string, data?: Record<string, unknown>) => page.request.post(url, {
+    ...(data === undefined ? {} : { data }),
+    headers: { origin: baseOrigin },
+  });
   expect(bootstrapUserId, "smoke bootstrap must record the authenticated fixture user").toBeTruthy();
   const healthResponse = await request.get("/api/health");
   expect(healthResponse.ok()).toBeTruthy();
@@ -26,19 +31,17 @@ test("authenticated public onboarding keeps a signed-out Codex draft blocked", a
   expect(sessionResponse.ok()).toBeTruthy();
   const session = await sessionResponse.json() as { user?: { id?: string } };
   expect(session.user?.id).toBe(bootstrapUserId);
-  const accessResponse = await page.request.get(`${base}/api/auth/cli-auth/me`);
+  const accessResponse = await page.request.get(`${base}/api/cli-auth/me`);
   expect(accessResponse.ok()).toBeTruthy();
   const access = await accessResponse.json() as { userId?: string; isInstanceAdmin?: boolean };
   expect(access).toMatchObject({ userId: bootstrapUserId, isInstanceAdmin: true });
-  const companyResponse = await page.request.post(`${base}/api/companies`, { data: { name: `Compose inference ${Date.now()}` } });
-  expect(companyResponse.ok()).toBeTruthy();
+  const companyResponse = await sameOriginPost(`${base}/api/companies`, { name: `Compose inference ${Date.now()}` });
+  expect(companyResponse.ok(), await companyResponse.text()).toBeTruthy();
   const company = await companyResponse.json() as { id: string; issuePrefix: string };
 
-  const draftResponse = await page.request.post(`${base}/api/companies/${company.id}/agents`, {
-    data: {
-      setupId: randomUUID(), name: "Ada", adapterType: "codex_local", runner: "legacy",
-      adapterConfig: { model: "gpt-5-codex" }, metadata: { setupAdapterPending: false },
-    },
+  const draftResponse = await sameOriginPost(`${base}/api/companies/${company.id}/agents`, {
+    setupId: randomUUID(), name: "Ada", adapterType: "codex_local", runner: "legacy",
+    adapterConfig: { model: "gpt-5-codex" }, metadata: { setupAdapterPending: false },
   });
   expect(draftResponse.ok()).toBeTruthy();
   const draft = await draftResponse.json() as { id: string; pauseReason: string; adapterConfig: { model: string } };
@@ -46,18 +49,18 @@ test("authenticated public onboarding keeps a signed-out Codex draft blocked", a
 
   // No Codex credential is installed in the fresh Compose data directory.
   // This calls the real public adapter probe route; it is not intercepted.
-  const probe = await page.request.post(`${base}/api/companies/${company.id}/adapters/codex_local/test-environment`, {
-    data: { agentId: draft.id, adapterConfig: draft.adapterConfig, runner: "legacy" },
+  const probe = await sameOriginPost(`${base}/api/companies/${company.id}/adapters/codex_local/test-environment`, {
+    agentId: draft.id, adapterConfig: draft.adapterConfig, runner: "legacy",
   });
   expect(probe.status()).toBe(422);
   expect((await probe.json()).code).toBe("ai_connection_validation_failed");
 
   // Opening a conversation is safe before verification. The greeting route
   // must refuse to enqueue work while the setup hold is still present.
-  const conversationResponse = await page.request.post(`${base}/api/companies/${company.id}/chats/${draft.id}/onboarding`);
+  const conversationResponse = await sameOriginPost(`${base}/api/companies/${company.id}/chats/${draft.id}/onboarding`);
   expect(conversationResponse.ok()).toBeTruthy();
   const conversation = await conversationResponse.json() as { id: string };
-  const earlyGreeting = await page.request.post(`${base}/api/companies/${company.id}/chats/${draft.id}/onboarding/greeting`);
+  const earlyGreeting = await sameOriginPost(`${base}/api/companies/${company.id}/chats/${draft.id}/onboarding/greeting`);
   expect(earlyGreeting.status()).toBe(409);
   expect(await earlyGreeting.json()).toMatchObject({ code: "onboarding_agent_not_ready" });
   const earlyRuns = await page.request.get(`${base}/api/issues/${conversation.id}/runs`);
@@ -139,8 +142,8 @@ test("authenticated public onboarding keeps a signed-out Codex draft blocked", a
   await expect(page.getByTestId("task-chat-composer-add")).toBeVisible({ timeout: 30_000 });
   await expect.poll(async () => (await readGreetingEvidence()).greetings, { timeout: 30_000 }).toBe(1);
   const duplicateGreetings = await Promise.all([
-    page.request.post(`${base}/api/companies/${company.id}/chats/${draft.id}/onboarding/greeting`),
-    page.request.post(`${base}/api/companies/${company.id}/chats/${draft.id}/onboarding/greeting`),
+    sameOriginPost(`${base}/api/companies/${company.id}/chats/${draft.id}/onboarding/greeting`),
+    sameOriginPost(`${base}/api/companies/${company.id}/chats/${draft.id}/onboarding/greeting`),
   ]);
   for (const response of duplicateGreetings) {
     expect(response.ok()).toBeTruthy();

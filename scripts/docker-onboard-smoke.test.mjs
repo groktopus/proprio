@@ -129,13 +129,15 @@ test("the onboarding fixture binds browser auth to the first-admin bootstrap use
   assert.match(script, /SMOKE_BOOTSTRAP_USER_ID="\$session_user_id"/);
   assert.match(script, /session_user_id" != "\$accepted_user_id/);
   assert.match(script, /SMOKE_BOOTSTRAP_USER_ID=%q/);
-  assert.match(script, /api\/auth\/cli-auth\/me/);
+  assert.match(script, /api\/cli-auth\/me/);
   assert.match(script, /access_is_instance_admin" != "true/);
+  assert.match(onboardingSpec, /headers: \{ origin: baseOrigin \}/);
+  assert.equal((onboardingSpec.match(/page\.request\.post\(/g) ?? []).length, 1);
   assert.match(onboardingSpec, /session\.user\?\.id\)\.toBe\(bootstrapUserId\)/);
   assert.match(onboardingSpec, /isInstanceAdmin: true/);
   assert.ok(
     onboardingSpec.indexOf("expect(access).toMatchObject({ userId: bootstrapUserId, isInstanceAdmin: true })")
-      < onboardingSpec.indexOf("/api/companies`, { data:"),
+      < onboardingSpec.indexOf("const companyResponse = await sameOriginPost"),
     "the browser instance-admin authority must be checked before company creation",
   );
 });
