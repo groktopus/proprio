@@ -83,6 +83,7 @@ test("authenticated public onboarding keeps a signed-out Codex draft blocked", a
   }, { companyId: company.id, companyName: company.name, companyPrefix: company.issuePrefix, agentId: draft.id });
   await page.goto(`${base}/onboarding`);
   await expect(page.getByRole("heading", { name: "Connect a model", exact: true })).toBeVisible({ timeout: 30_000 });
+  await page.getByRole("radio", { name: "OpenAI API key", exact: true }).check();
   const keyInput = page.getByLabel("API key", { exact: true });
   await expect(keyInput).toBeVisible({ timeout: 30_000 });
   await keyInput.fill("sk-controlled-fixture-only");
