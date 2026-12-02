@@ -191,6 +191,16 @@ test("the public onboarding fixture uses a trusted local HTTPS proxy", () => {
   assert.match(job, /PROPRIO_PUBLIC_URL: https:\/\/localhost:3132/);
   assert.match(job, /onboarding-test-ca\.crt/);
   assert.match(job, /update-ca-certificates/);
+  assert.match(job, /libnss3-tools/);
+  assert.match(job, /certutil -N --empty-password -d \"sql:\$HOME\/.pki\/nssdb\"/);
+  assert.match(job, /certutil -A -d \"sql:\$HOME\/.pki\/nssdb\"[\s\S]*?-n proprio-onboarding-test[\s\S]*?-t \"C,,\"[\s\S]*?-i \"\$RUNNER_TEMP\/onboarding-test-ca\.crt\"/);
+  assert.match(job, /Run authenticated Compose onboarding acceptance[\s\S]*?pnpm exec playwright test/);
+  assert.match(job, /Remove temporary HTTPS trust and proxy[\s\S]*?certutil -D -d \"sql:\$HOME\/.pki\/nssdb\" -n proprio-onboarding-test/);
+  const caImport = job.indexOf("certutil -A -d");
+  const playwright = job.indexOf("pnpm exec playwright test");
+  const caCleanup = job.indexOf("certutil -D -d");
+  assert.ok(caImport >= 0 && caImport < playwright, "Chromium must trust the disposable CA before browser tests run");
+  assert.ok(caCleanup > playwright, "the disposable CA must be removed after browser tests run");
   assert.match(job, /scripts\/onboarding-test-https-proxy\.mjs/);
   assert.match(job, /SMOKE_HTTPS_PROXY_KEY:/);
   assert.match(job, /NODE_EXTRA_CA_CERTS: \$\{\{ runner\.temp \}\}\/onboarding-test-ca\.crt/);
