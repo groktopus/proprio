@@ -77461,6 +77461,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       const documents = documentService(db);
       const holds = new Map<string, ReturnType<typeof Promise.withResolvers<void>>>();
       const started = new Set<string>();
+      // The cold hosted runner can take more than Vitest's default second to reach the adapter.
+      const workWait = { timeout: 10_000 };
       let evidenceTaskId: string | undefined;
       let failedTaskId: string | undefined;
       let parentIssueId: string | undefined;
@@ -77537,14 +77539,14 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
                 contextSnapshot: { issueId: child.id, wakeReason: "issue_assigned" },
               });
             }
-            await vi.waitFor(() => expect(started).toEqual(new Set([evidenceTask.id, failedTask.id])));
+            await vi.waitFor(() => expect(started).toEqual(new Set([evidenceTask.id, failedTask.id])), workWait);
             const ordered = order === "failure first" ? [failedTask, evidenceTask] : [evidenceTask, failedTask];
             for (const [index, child] of ordered.entries()) {
               holds.get(child.id)!.resolve();
               await vi.waitFor(async () => {
                 const childRuns = (await readHeartbeatRunsByCompanyId(companyId)).filter(run => run.issueId === child.id);
                 expect(childRuns).toMatchObject([{ status: child.id === evidenceTaskId ? "succeeded" : "failed" }]);
-              });
+              }, workWait);
               if (child.id === failedTask.id) {
                 // The operator accepts degraded readout once the failed attempt is recorded.
                 await tasks.update(parent.issue.id, {
@@ -77580,7 +77582,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
               await expect(resolveChatRunPresentationAuthorizationReason(db, {
                 companyId, issueId: parent.issue.id, runId: parentRuns[0].id,
               })).resolves.toBe("internal_agent_write");
-            });
+            }, workWait);
             await expect(db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, parent.runId))).resolves.toEqual([]);
             // The generic dependency wake has no external delivery authority.
             // The original Discord receipt owns native acceptance in this fixture.
@@ -77650,7 +77652,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         const [publication] = await readChatPublicationsByCommentId(comments[0].id);
         publicationWork = restarted.service.processPendingPublications();
         if (acknowledgement === "lost") {
-          await vi.waitFor(() => expect(recipient.posts).toEqual([{ threadId: context.thread.thread.id, text: answer }]));
+          await vi.waitFor(() => expect(recipient.posts).toEqual([{ threadId: context.thread.thread.id, text: answer }]), workWait);
           await expect(readChatPublicationsByCommentId(comments[0].id)).resolves.toMatchObject([{
             state: "streaming", attempts: 1, providerMessageId: null,
           }]);
