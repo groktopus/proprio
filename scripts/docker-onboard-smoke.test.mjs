@@ -76,8 +76,21 @@ test("the opt-in public onboarding job provisions disposable PostgreSQL", () => 
   assert.match(job, /--health-cmd "pg_isready -h 127\.0\.0\.1 -U proprio -d proprio"/);
   assert.match(job, /5432:5432/);
   assert.match(job, /SMOKE_DATABASE_URL: postgres:\/\/proprio:compose-smoke-password@host\.docker\.internal:5432\/proprio/);
+  assert.match(job, /SMOKE_BOOTSTRAP_CLI_FROM_WORKSPACE: 'true'/);
+  assert.match(job, /SMOKE_BOOTSTRAP_HOST_DATABASE_URL: postgres:\/\/proprio:compose-smoke-password@127\.0\.0\.1:5432\/proprio/);
   assert.match(job, /SMOKE_PROVIDER_MOCK: 'false'/);
   assert.match(sourceAndRunnerJob, /inputs\.onboarding_compose_acceptance/);
+});
+
+test("the qualification bootstrap uses the CLI from the checked-out workspace", () => {
+  assert.match(script, /SMOKE_BOOTSTRAP_CLI_FROM_WORKSPACE="\$\{SMOKE_BOOTSTRAP_CLI_FROM_WORKSPACE:-false\}"/);
+  assert.match(script, /node "\$REPO_ROOT\/cli\/node_modules\/tsx\/dist\/cli\.mjs"/);
+  assert.match(script, /"\$REPO_ROOT\/cli\/src\/index\.ts" auth bootstrap-ceo/);
+  assert.match(script, /DATABASE_URL=\$SMOKE_BOOTSTRAP_HOST_DATABASE_URL/);
+  assert.match(
+    qualificationWorkflow,
+    /Retain onboarding Compose diagnostics[\s\S]*?if: always\(\)[\s\S]*?onboarding-compose\.log/,
+  );
 });
 
 test("the public onboarding fixture uses a trusted local HTTPS proxy", () => {

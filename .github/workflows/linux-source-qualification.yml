@@ -147,6 +147,8 @@ jobs:
           SMOKE_READY_TIMEOUT_SECONDS: '180'
           SMOKE_AUTO_BOOTSTRAP: 'true'
           SMOKE_DATABASE_URL: postgres://proprio:compose-smoke-password@host.docker.internal:5432/proprio
+          SMOKE_BOOTSTRAP_CLI_FROM_WORKSPACE: 'true'
+          SMOKE_BOOTSTRAP_HOST_DATABASE_URL: postgres://proprio:compose-smoke-password@127.0.0.1:5432/proprio
           PROPRIO_DEPLOYMENT_MODE: authenticated
           PROPRIO_DEPLOYMENT_EXPOSURE: public
           PROPRIO_PUBLIC_URL: https://localhost:3132
@@ -177,6 +179,17 @@ jobs:
             "$RUNNER_TEMP/onboarding-localhost.crt" \
             "$RUNNER_TEMP/onboarding-localhost.csr" \
             "$RUNNER_TEMP/onboarding-localhost.ext"
+      - name: Retain onboarding Compose diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: onboarding-compose-acceptance-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/onboarding-compose.log
+            playwright-report/
+            test-results/
+          if-no-files-found: ignore
+          retention-days: 14
 
   source-and-runner:
     if: github.repository == 'groktopus/proprio' && !(github.event_name == 'workflow_dispatch' && inputs.onboarding_compose_acceptance && !inputs.pr_number && !inputs.test_head && !inputs.base_sha)

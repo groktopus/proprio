@@ -165,6 +165,12 @@ summary retains both revisions and the executed case outcomes. The active-work
 schema migration and its run and workspace recovery evidence remain tracked in
 [#127](https://github.com/groktopus/proprio/issues/127).
 
+The workflow's opt-in `onboarding_compose_acceptance` input runs a separate
+provider-free Compose onboarding check on `main`. It builds the checked-out
+source, runs the CLI from that checkout against disposable PostgreSQL, and
+retains container and browser diagnostics for 14 days. This fixture does not
+qualify live provider inference or native Git access.
+
 If the managed update command fails, its wrapper reports the child exit code,
 signal, killed state, and bounded sanitized stdout and stderr tails. The wrapper
 still exits nonzero, so diagnostics do not turn a failed qualification into a

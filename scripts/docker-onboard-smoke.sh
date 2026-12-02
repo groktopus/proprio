@@ -12,6 +12,8 @@ SMOKE_METADATA_FILE="${SMOKE_METADATA_FILE:-}"
 PROPRIO_DEPLOYMENT_MODE="${PROPRIO_DEPLOYMENT_MODE:-authenticated}"
 PROPRIO_DEPLOYMENT_EXPOSURE="${PROPRIO_DEPLOYMENT_EXPOSURE:-private}"
 SMOKE_DATABASE_URL="${SMOKE_DATABASE_URL:-}"
+SMOKE_BOOTSTRAP_CLI_FROM_WORKSPACE="${SMOKE_BOOTSTRAP_CLI_FROM_WORKSPACE:-false}"
+SMOKE_BOOTSTRAP_HOST_DATABASE_URL="${SMOKE_BOOTSTRAP_HOST_DATABASE_URL:-}"
 # Authenticated smoke runs need a secret, but must not depend on a real one.
 # Generate a fresh local-only value unless the caller supplies a smoke fixture.
 SMOKE_AUTH_SECRET="${SMOKE_AUTH_SECRET:-$(node -e 'process.stdout.write(require("node:crypto").randomBytes(32).toString("hex"))')}"
@@ -157,16 +159,36 @@ write_metadata_file() {
 generate_bootstrap_invite_url() {
   local bootstrap_output
   local bootstrap_status
-  if bootstrap_output="$(
-    docker exec \
-      -e PROPRIO_DEPLOYMENT_MODE="$PROPRIO_DEPLOYMENT_MODE" \
-      -e PROPRIO_DEPLOYMENT_EXPOSURE="$PROPRIO_DEPLOYMENT_EXPOSURE" \
-      -e PROPRIO_PUBLIC_URL="$PROPRIO_PUBLIC_URL" \
-      -e PROPRIO_HOME="/proprio" \
-      "$CONTAINER_NAME" bash -lc \
-      'timeout 20s npx --yes "proprio@${PROPRIO_VERSION}" auth bootstrap-ceo --data-dir "$PROPRIO_HOME" --base-url "$PROPRIO_PUBLIC_URL"' \
-      2>&1
-  )"; then
+  local -a bootstrap_command
+  if [[ "$SMOKE_BOOTSTRAP_CLI_FROM_WORKSPACE" == "true" ]]; then
+    if [[ -z "$SMOKE_BOOTSTRAP_HOST_DATABASE_URL" ]]; then
+      echo "Smoke bootstrap failed: workspace CLI requires SMOKE_BOOTSTRAP_HOST_DATABASE_URL" >&2
+      return 1
+    fi
+    bootstrap_command=(
+      timeout 20s env
+      "DATABASE_URL=$SMOKE_BOOTSTRAP_HOST_DATABASE_URL"
+      "PROPRIO_HOME=$DATA_DIR"
+      "PROPRIO_DEPLOYMENT_MODE=$PROPRIO_DEPLOYMENT_MODE"
+      "PROPRIO_DEPLOYMENT_EXPOSURE=$PROPRIO_DEPLOYMENT_EXPOSURE"
+      "PROPRIO_PUBLIC_URL=$PROPRIO_PUBLIC_URL"
+      node "$REPO_ROOT/cli/node_modules/tsx/dist/cli.mjs"
+      "$REPO_ROOT/cli/src/index.ts" auth bootstrap-ceo
+      --base-url "$PROPRIO_PUBLIC_URL"
+    )
+  else
+    bootstrap_command=(
+      docker exec
+      -e "PROPRIO_DEPLOYMENT_MODE=$PROPRIO_DEPLOYMENT_MODE"
+      -e "PROPRIO_DEPLOYMENT_EXPOSURE=$PROPRIO_DEPLOYMENT_EXPOSURE"
+      -e "PROPRIO_PUBLIC_URL=$PROPRIO_PUBLIC_URL"
+      -e PROPRIO_HOME=/proprio
+      "$CONTAINER_NAME" bash -lc
+      'timeout 20s npx --yes "proprio@${PROPRIO_VERSION}" auth bootstrap-ceo --data-dir "$PROPRIO_HOME" --base-url "$PROPRIO_PUBLIC_URL"'
+    )
+  fi
+
+  if bootstrap_output="$("${bootstrap_command[@]}" 2>&1)"; then
     bootstrap_status=0
   else
     bootstrap_status=$?
