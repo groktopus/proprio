@@ -12,7 +12,7 @@ test("authenticated public onboarding keeps a signed-out Codex draft blocked", a
   expect(await healthResponse.json()).toMatchObject({ deploymentMode: "authenticated", deploymentExposure: "public" });
 
   const signedOut = await request.get("/api/companies");
-  expect(signedOut.status()).toBe(401);
+  expect(signedOut.status()).toBe(403);
   await page.goto("/auth");
   await expect(page.getByRole("heading", { name: "Sign in to Proprio" })).toBeVisible();
   await page.getByLabel("Email").fill(adminEmail);
