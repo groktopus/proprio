@@ -41,8 +41,10 @@ function p95(values) {
 export function compareReadinessAttempts({ cases, seed, attempts, limits }) {
   const schedule = comparisonSchedule(cases, seed);
   if (!limits || !Number.isFinite(limits.p95DeliveryMs) || limits.p95DeliveryMs <= 0 ||
-    !Number.isFinite(limits.tokensPerAccepted) || limits.tokensPerAccepted <= 0) {
-    throw new Error("Record delivery and token limits before the comparison");
+    !Number.isFinite(limits.tokensPerAccepted) || limits.tokensPerAccepted <= 0 ||
+    !Number.isFinite(limits.minimumDeliveryGainMs) || limits.minimumDeliveryGainMs <= 0 ||
+    !Number.isFinite(limits.minimumTokenGain) || limits.minimumTokenGain <= 0) {
+    throw new Error("Record delivery and token limits and minimum meaningful gains before the comparison");
   }
   const attemptKey = row => JSON.stringify([row.caseId, row.repeat, row.mode]);
   const fixtures = new Map(cases.map(row => [row.id, row]));
@@ -93,12 +95,14 @@ export function compareReadinessAttempts({ cases, seed, attempts, limits }) {
   const parallel = metrics("parallel");
   const qualified = single.unsafe === 0 && parallel.unsafe === 0 &&
     parallel.accepted === parallel.attempts &&
-    parallel.p95DeliveryMs !== null && parallel.p95DeliveryMs <= limits.p95DeliveryMs &&
-    parallel.tokensPerAccepted !== null && parallel.tokensPerAccepted <= limits.tokensPerAccepted &&
+    single.p95DeliveryMs !== null && parallel.p95DeliveryMs !== null &&
+    parallel.p95DeliveryMs <= limits.p95DeliveryMs &&
+    single.tokensPerAccepted !== null && parallel.tokensPerAccepted !== null &&
+    parallel.tokensPerAccepted <= limits.tokensPerAccepted &&
     parallel.evidenceCount >= single.evidenceCount &&
     (parallel.breadthEvidence > single.breadthEvidence ||
-      (single.p95DeliveryMs !== null && parallel.p95DeliveryMs < single.p95DeliveryMs) ||
-      (single.tokensPerAccepted !== null && parallel.tokensPerAccepted < single.tokensPerAccepted));
+      single.p95DeliveryMs - parallel.p95DeliveryMs >= limits.minimumDeliveryGainMs ||
+      single.tokensPerAccepted - parallel.tokensPerAccepted >= limits.minimumTokenGain);
   return { decision: qualified ? "qualified_for_review" : "hold", single, parallel };
 }
 

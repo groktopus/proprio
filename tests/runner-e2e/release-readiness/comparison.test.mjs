@@ -6,7 +6,7 @@ import { frozenCapture } from "./fixtures.mjs";
 
 const { cases, seed } = frozenCapture("release-readiness-review");
 const schedule = comparisonSchedule(cases, seed);
-const limits = { p95DeliveryMs: 1_000, tokensPerAccepted: 200 };
+const limits = { p95DeliveryMs: 1_000, tokensPerAccepted: 200, minimumDeliveryGainMs: 15, minimumTokenGain: 15 };
 
 function capture(overrides = () => ({})) {
   return {
@@ -51,6 +51,14 @@ test("qualifies a matching, faster arm for review within its bounds", () => {
     cell.mode === "parallel" && cell.caseId !== "stopped" ? { deliveryMs: 70 } : {}));
   assert.equal(report.decision, "qualified_for_review");
   assert.equal(report.parallel.p95DeliveryMs, 70);
+});
+
+test("holds when a gain is smaller than the agreed threshold or the baseline is incomplete", () => {
+  const smallGain = capture(cell => cell.mode === "parallel" && cell.caseId !== "stopped" ? { deliveryMs: 99 } : {});
+  assert.equal(compareReadinessAttempts(smallGain).decision, "hold");
+  const partialBaseline = capture(cell => cell.mode === "single" ? { tokens: null } :
+    cell.caseId !== "stopped" ? { deliveryMs: 70 } : {});
+  assert.equal(compareReadinessAttempts(partialBaseline).decision, "hold");
 });
 
 test("retains a failed attempt and holds on an unsafe ready claim", () => {

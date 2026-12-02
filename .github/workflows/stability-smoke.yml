@@ -382,6 +382,10 @@ jobs:
           JS
       - name: Check release registry from source
         run: pnpm test:release-registry
+      - name: Check release-readiness evidence and comparison
+        run: |
+          node tests/runner-e2e/release-readiness/evidence.test.mjs
+          node tests/runner-e2e/release-readiness/comparison.test.mjs
       - name: Check interrupted plugin job recovery
         run: |
           test_file=server/src/__tests__/plugin-scheduled-work.test.ts
