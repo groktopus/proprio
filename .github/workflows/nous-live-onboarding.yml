@@ -1,0 +1,150 @@
+name: Nous live onboarding acceptance
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  onboarding:
+    if: github.repository == 'groktopus/proprio' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: droid-review
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+        env:
+          POSTGRES_USER: proprio
+          POSTGRES_PASSWORD: compose-smoke-password
+          POSTGRES_DB: proprio
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U proprio -d proprio"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      EXPECTED_HEAD: ${{ github.sha }}
+    steps:
+      - name: Check out the exact main SHA
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.EXPECTED_HEAD }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify the checked out source SHA
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Install locked dependencies and Chromium
+        run: |
+          npm install --global --ignore-scripts pnpm@9.15.4
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm exec playwright install --with-deps chromium
+      - name: Build a local production image
+        run: |
+          docker build --target production \
+            --build-arg USER_UID="$(id -u)" \
+            --build-arg USER_GID="$(id -g)" \
+            --build-arg PROPRIO_BUILD_COMMIT="$EXPECTED_HEAD" \
+            -t proprio-nous-live-smoke .
+      - name: Create and trust a disposable HTTPS test certificate
+        run: |
+          openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 1 \
+            -keyout "$RUNNER_TEMP/onboarding-test-ca.key" \
+            -out "$RUNNER_TEMP/onboarding-test-ca.crt" \
+            -subj "/CN=Proprio compose acceptance test CA" \
+            -addext "basicConstraints=critical,CA:TRUE" \
+            -addext "keyUsage=critical,keyCertSign,cRLSign"
+          openssl req -newkey rsa:2048 -nodes -sha256 \
+            -keyout "$RUNNER_TEMP/onboarding-localhost.key" \
+            -out "$RUNNER_TEMP/onboarding-localhost.csr" \
+            -subj "/CN=localhost"
+          cat > "$RUNNER_TEMP/onboarding-localhost.ext" <<'EOF'
+          basicConstraints=critical,CA:FALSE
+          keyUsage=critical,digitalSignature,keyEncipherment
+          extendedKeyUsage=serverAuth
+          subjectAltName=DNS:localhost,IP:127.0.0.1
+          EOF
+          openssl x509 -req -sha256 -days 1 \
+            -in "$RUNNER_TEMP/onboarding-localhost.csr" \
+            -CA "$RUNNER_TEMP/onboarding-test-ca.crt" \
+            -CAkey "$RUNNER_TEMP/onboarding-test-ca.key" \
+            -CAcreateserial \
+            -out "$RUNNER_TEMP/onboarding-localhost.crt" \
+            -extfile "$RUNNER_TEMP/onboarding-localhost.ext"
+          sudo install -m 0644 "$RUNNER_TEMP/onboarding-test-ca.crt" /usr/local/share/ca-certificates/proprio-onboarding-test.crt
+          sudo update-ca-certificates
+      - name: Import the disposable CA into Chromium's NSS database
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes libnss3-tools
+          mkdir -p "$HOME/.pki/nssdb"
+          if [[ ! -f "$HOME/.pki/nssdb/cert9.db" ]]; then certutil -N --empty-password -d "sql:$HOME/.pki/nssdb"; fi
+          certutil -A -d "sql:$HOME/.pki/nssdb" -n proprio-onboarding-test -t "C,," -i "$RUNNER_TEMP/onboarding-test-ca.crt"
+      - name: Start a loopback HTTPS proxy
+        env:
+          SMOKE_HTTPS_PROXY_KEY: ${{ runner.temp }}/onboarding-localhost.key
+          SMOKE_HTTPS_PROXY_CERT: ${{ runner.temp }}/onboarding-localhost.crt
+          SMOKE_HTTPS_PROXY_PORT: '3132'
+          SMOKE_HTTP_UPSTREAM_PORT: '3131'
+        run: |
+          node scripts/onboarding-test-https-proxy.mjs > "$RUNNER_TEMP/onboarding-https-proxy.log" 2>&1 &
+          echo "$!" > "$RUNNER_TEMP/onboarding-https-proxy.pid"
+          for _ in $(seq 1 30); do curl --silent --show-error --max-time 2 https://localhost:3132/__proxy_health >/dev/null 2>&1 && exit 0; sleep 1; done
+          cat "$RUNNER_TEMP/onboarding-https-proxy.log"
+          exit 1
+      - name: Start the authenticated onboarding smoke image
+        env:
+          IMAGE_NAME: proprio-nous-live-smoke
+          HOST_PORT: '3131'
+          DATA_DIR: ${{ runner.temp }}/nous-live-data
+          SMOKE_METADATA_FILE: ${{ runner.temp }}/nous-live.env
+          SMOKE_LOG_FILE: ${{ runner.temp }}/nous-live.log
+          SMOKE_DETACH: 'true'
+          SMOKE_SKIP_BUILD: 'true'
+          SMOKE_PROVIDER_MOCK: 'false'
+          SMOKE_READY_TIMEOUT_SECONDS: '180'
+          SMOKE_AUTO_BOOTSTRAP: 'true'
+          SMOKE_DATABASE_URL: postgres://proprio:compose-smoke-password@host.docker.internal:5432/proprio
+          SMOKE_BOOTSTRAP_CLI_FROM_WORKSPACE: 'true'
+          SMOKE_BOOTSTRAP_HOST_DATABASE_URL: postgres://proprio:compose-smoke-password@127.0.0.1:5432/proprio
+          PROPRIO_DEPLOYMENT_MODE: authenticated
+          PROPRIO_DEPLOYMENT_EXPOSURE: public
+          PROPRIO_PUBLIC_URL: https://localhost:3132
+          SMOKE_CONTAINER_NAME: proprio-nous-live-smoke
+        run: bash scripts/docker-onboard-smoke.sh
+      - name: Run live Nous onboarding acceptance
+        env:
+          NOUS_API_KEY: ${{ secrets.NOUS_API_KEY }}
+          PROPRIO_E2E_LIVE_NOUS: '1'
+          NODE_EXTRA_CA_CERTS: ${{ runner.temp }}/onboarding-test-ca.crt
+          SMOKE_DATA_DIR: ${{ runner.temp }}/nous-live-data
+          SMOKE_LOG_FILE: ${{ runner.temp }}/nous-live.log
+          SMOKE_ADMIN_EMAIL: smoke-admin@proprio.local
+          SMOKE_ADMIN_PASSWORD: proprio-smoke-password
+        run: |
+          set -euo pipefail
+          [[ -n "${NOUS_API_KEY:-}" ]]
+          set -a
+          source "$RUNNER_TEMP/nous-live.env"
+          set +a
+          pnpm exec playwright test --config tests/e2e/playwright-docker-nous-live.config.ts
+      - name: Clean up live acceptance resources
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/onboarding-https-proxy.pid" ]]; then kill "$(cat "$RUNNER_TEMP/onboarding-https-proxy.pid")" 2>/dev/null || true; fi
+          docker rm -f proprio-nous-live-smoke proprio-nous-live-smoke-provider-mock >/dev/null 2>&1 || true
+          sudo rm -f /usr/local/share/ca-certificates/proprio-onboarding-test.crt
+          sudo update-ca-certificates >/dev/null 2>&1 || true
+          rm -f "$RUNNER_TEMP"/onboarding-test-ca.{key,crt,srl} "$RUNNER_TEMP"/onboarding-localhost.{key,crt,csr,ext}
+          if command -v certutil >/dev/null 2>&1 && [[ -f "$HOME/.pki/nssdb/cert9.db" ]]; then certutil -D -d "sql:$HOME/.pki/nssdb" -n proprio-onboarding-test >/dev/null 2>&1 || true; fi
+          rm -f "$RUNNER_TEMP/nous-live.env" "$RUNNER_TEMP/nous-live.log" "$RUNNER_TEMP/onboarding-https-proxy.log" "$RUNNER_TEMP/onboarding-https-proxy.pid"
+          rm -rf "$RUNNER_TEMP/nous-live-data" "$RUNNER_TEMP/nous-live-data-provider-mock"
