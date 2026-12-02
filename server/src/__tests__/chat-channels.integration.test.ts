@@ -77462,6 +77462,9 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       const holds = new Map<string, ReturnType<typeof Promise.withResolvers<void>>>();
       const started = new Set<string>();
       let evidenceTaskId: string | undefined;
+      let failedTaskId: string | undefined;
+      let parentIssueId: string | undefined;
+      let parentSynthesis = "";
       const replacements: ReturnType<typeof createService>[] = [];
       const finishSend = Promise.withResolvers<void>();
       let publicationWork: Promise<unknown> | undefined;
@@ -77471,6 +77474,15 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         testEnvironment: async () => ({ adapterType, status: "pass", checks: [], testedAt: new Date().toISOString() }),
         execute: async input => {
           const issueId = String(input.context.issueId);
+          if (issueId === parentIssueId) {
+            if (!evidenceTaskId || !failedTaskId) throw new Error("Expected both delegated tasks");
+            const saved = await documents.getIssueDocumentByKey(evidenceTaskId, "evidence");
+            const failed = (await readHeartbeatRunsByCompanyId(input.agent.companyId))
+              .find(run => run.issueId === failedTaskId && run.status === "failed");
+            if (saved?.body !== evidence || !failed) throw new Error("Parent resumed without both child outcomes");
+            parentSynthesis = acknowledgement === "no synthesis" ? " " : `${saved.body} ${failure} Release readiness is unverified.`;
+            return { exitCode: 0, signal: null, timedOut: false, summary: parentSynthesis, provider: "test", model: "test-model" };
+          }
           const hold = holds.get(issueId);
           if (!hold) throw new Error("Unexpected delegated worker run");
           started.add(issueId);
@@ -77496,11 +77508,12 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       try {
         const context = await committedChatResponseRecoveryFixture(
           "discord", "coordinator", false, async parent => {
-            const { companyId, replacementAgentId } = parent.fixture;
+            const { companyId, assignedAgentId, replacementAgentId } = parent.fixture;
+            parentIssueId = parent.issue.id;
             const checkAgentId = randomUUID();
             const runtimeConfig = { heartbeat: { wakeOnDemand: true } };
             await db.update(agents).set({ adapterType, runtimeConfig })
-              .where(eq(agents.id, replacementAgentId));
+              .where(inArray(agents.id, [assignedAgentId, replacementAgentId]));
             await db.insert(agents).values({
               id: checkAgentId, companyId, name: "Check reader", role: "engineer",
               status: "idle", adapterType, adapterConfig: {}, runtimeConfig, permissions: {},
@@ -77512,6 +77525,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
             const evidenceTask = await createChild("Collect repository evidence", replacementAgentId);
             const failedTask = await createChild("Collect required check evidence", checkAgentId);
             evidenceTaskId = evidenceTask.id;
+            failedTaskId = failedTask.id;
             await tasks.update(parent.issue.id, {
               blockedByIssueIds: [evidenceTask.id, failedTask.id], actorUserId: "owner-user",
             });
@@ -77550,14 +77564,22 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
                   reason: "issue_dependencies_blocked", status: "skipped", runId: null,
                   payload: { unresolvedBlockerIssueIds: [ordered[1].id] },
                 });
+                await parent.service.processPendingPublications();
+                expect(parent.providerRuntime.posts).toEqual([]);
               }
-              await parent.service.processPendingPublications();
-              expect(parent.providerRuntime.posts).toEqual([]);
             }
             await expect(tasks.getDependencyReadiness(parent.issue.id, db))
               .resolves.toMatchObject({ isDependencyReady: true });
+            await heartbeat.reconcileResolvedDependencyWakes({ companyId, issueId: parent.issue.id });
+            await vi.waitFor(async () => {
+              const parentRuns = (await readHeartbeatRunsByCompanyId(companyId))
+                .filter(run => run.issueId === parent.issue.id && run.id !== parent.runId);
+              expect(parentRuns).toMatchObject([{
+                status: "succeeded", contextSnapshot: { wakeReason: "issue_blockers_resolved" },
+              }]);
+            });
             await expect(db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, parent.runId))).resolves.toEqual([]);
-          }, () => acknowledgement === "no synthesis" ? " " : answer,
+          }, () => parentSynthesis,
         );
 
         // Replace the controller while the parent result is durable and its
@@ -77587,6 +77609,13 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
           eq(chatDeliveries.endpointId, context.endpoint.id),
           eq(chatDeliveries.providerEventId, `${context.thread.thread.id}:${context.messageId}`),
         ))).resolves.toHaveLength(1);
+        await expect(db.select().from(chatActions).where(and(
+          eq(chatActions.conversationId, context.conversation.id),
+          eq(chatActions.kind, "inbound_wakeup"),
+        ))).resolves.toMatchObject([{ id: context.action.id }]);
+        const inboundRuns = (await readHeartbeatRunsByCompanyId(context.fixture.companyId))
+          .filter(run => run.contextSnapshot?.wakeCommentId === context.action.payload.commentId);
+        expect(inboundRuns.map(run => run.id)).toEqual([context.runId]);
         if (acknowledgement === "lost") {
           recipient.postAcceptanceHook = async () => {
             await finishSend.promise;
