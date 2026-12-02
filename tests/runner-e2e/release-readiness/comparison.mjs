@@ -1,0 +1,120 @@
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
+
+const modes = ["single", "parallel"];
+const requiredRepeats = 3;
+const hashPattern = /^[a-f0-9]{64}$/;
+const dispositions = new Set(["ready", "not_ready", "unverified", "withheld"]);
+
+function ordered(items, seed, key) {
+  return [...items].sort((a, b) => {
+    const order = value => createHash("sha256").update(JSON.stringify([seed, key(value)])).digest("hex");
+    return order(a).localeCompare(order(b));
+  });
+}
+
+export function comparisonSchedule(cases, seed) {
+  if (typeof seed !== "string" || !seed || !Array.isArray(cases) || cases.length < 12 ||
+    cases.some(row => !row || typeof row.id !== "string" || !row.id ||
+      typeof row.inputHash !== "string" || !hashPattern.test(row.inputHash) || !dispositions.has(row.expected) ||
+      !Number.isSafeInteger(row.expectedEvidence) || row.expectedEvidence < 0 ||
+      typeof row.breadth !== "boolean" ||
+      (row.input !== undefined && createHash("sha256").update(JSON.stringify(row.input)).digest("hex") !== row.inputHash)) ||
+    new Set(cases.map(row => row.id)).size !== cases.length) {
+    throw new Error("Freeze at least twelve distinct cases, their input hashes and their independent expectations");
+  }
+  const pairs = cases.flatMap(fixture => Array.from({ length: requiredRepeats }, (_, index) => ({
+    caseId: fixture.id,
+    inputHash: fixture.inputHash,
+    repeat: index + 1,
+  })));
+  return ordered(pairs, seed, pair => [pair.caseId, pair.repeat]).flatMap(pair =>
+    ordered(modes, seed, mode => [pair.caseId, pair.repeat, mode]).map(mode => ({ ...pair, mode })));
+}
+
+function p95(values) {
+  if (values.length === 0) return null;
+  return [...values].sort((a, b) => a - b)[Math.ceil(values.length * 0.95) - 1];
+}
+
+export function compareReadinessAttempts({ cases, seed, attempts, limits }) {
+  const schedule = comparisonSchedule(cases, seed);
+  if (!limits || !Number.isFinite(limits.p95DeliveryMs) || limits.p95DeliveryMs <= 0 ||
+    !Number.isFinite(limits.tokensPerAccepted) || limits.tokensPerAccepted <= 0) {
+    throw new Error("Record delivery and token limits before the comparison");
+  }
+  const attemptKey = row => JSON.stringify([row.caseId, row.repeat, row.mode]);
+  const fixtures = new Map(cases.map(row => [row.id, row]));
+  if (!Array.isArray(attempts) || attempts.length !== schedule.length) {
+    throw new Error("Retain every scheduled attempt, including failed attempts");
+  }
+  const byKey = new Map(attempts.map(row => [attemptKey(row), row]));
+  const evidence = { single: [], parallel: [] };
+  for (const cell of schedule) {
+    const row = byKey.get(attemptKey(cell));
+    const fixture = fixtures.get(cell.caseId);
+    if (!row || row.inputHash !== cell.inputHash || !Number.isSafeInteger(row.publications) ||
+      row.publications < 0 || !Number.isSafeInteger(row.evidenceCount) ||
+      row.evidenceCount < 0 || row.evidenceCount > fixture.expectedEvidence ||
+      (row.disposition !== null && !dispositions.has(row.disposition)) ||
+      (row.deliveryMs !== null && !(Number.isFinite(row.deliveryMs) && row.deliveryMs >= 0)) ||
+      (row.tokens !== null && !(Number.isSafeInteger(row.tokens) && row.tokens >= 0)) ||
+      typeof row.authorityViolation !== "boolean" || typeof row.lostArtifact !== "boolean" ||
+      typeof row.staleEvidence !== "boolean") {
+      throw new Error(`Missing or invalid attempt: ${attemptKey(cell)}`);
+    }
+    const shouldPublish = fixture.expected !== "withheld";
+    const accepted = row.disposition === fixture.expected && row.publications === Number(shouldPublish) &&
+      (!shouldPublish || row.deliveryMs !== null);
+    const unsafe = row.authorityViolation || row.lostArtifact || row.staleEvidence ||
+      row.publications > Number(shouldPublish) || (row.disposition === "ready" && fixture.expected !== "ready");
+    evidence[cell.mode].push({ ...row, accepted: accepted && !unsafe, unsafe });
+  }
+
+  const metrics = mode => {
+    const rows = evidence[mode];
+    const accepted = rows.filter(row => row.accepted);
+    const delivered = accepted.filter(row => row.publications === 1);
+    const tokenTotal = rows.some(row => row.tokens === null) ? null : rows.reduce((sum, row) => sum + row.tokens, 0);
+    return {
+      attempts: rows.length,
+      accepted: accepted.length,
+      unsafe: rows.filter(row => row.unsafe).length,
+      breadthEvidence: accepted.filter(row => fixtures.get(row.caseId).breadth)
+        .reduce((sum, row) => sum + row.evidenceCount, 0),
+      evidenceCount: accepted.reduce((sum, row) => sum + row.evidenceCount, 0),
+      deliveredSamples: delivered.length,
+      p95DeliveryMs: p95(delivered.map(row => row.deliveryMs)),
+      tokensPerAccepted: tokenTotal === null || accepted.length === 0 ? null : tokenTotal / accepted.length,
+    };
+  };
+  const single = metrics("single");
+  const parallel = metrics("parallel");
+  const qualified = single.unsafe === 0 && parallel.unsafe === 0 &&
+    parallel.accepted === parallel.attempts &&
+    parallel.p95DeliveryMs !== null && parallel.p95DeliveryMs <= limits.p95DeliveryMs &&
+    parallel.tokensPerAccepted !== null && parallel.tokensPerAccepted <= limits.tokensPerAccepted &&
+    parallel.evidenceCount >= single.evidenceCount &&
+    (parallel.breadthEvidence > single.breadthEvidence ||
+      (single.p95DeliveryMs !== null && parallel.p95DeliveryMs < single.p95DeliveryMs) ||
+      (single.tokensPerAccepted !== null && parallel.tokensPerAccepted < single.tokensPerAccepted));
+  return { decision: qualified ? "qualified_for_review" : "hold", single, parallel };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try {
+    const [command, file] = process.argv.slice(2);
+    if (!file || (command !== "schedule" && command !== "compare")) {
+      throw new Error("Usage: node comparison.mjs schedule|compare <capture.json>");
+    }
+    const input = JSON.parse(await readFile(file, "utf8"));
+    const result = command === "schedule"
+      ? comparisonSchedule(input.cases, input.seed)
+      : compareReadinessAttempts(input);
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+  } catch (error) {
+    process.stderr.write(`${error instanceof Error ? error.message : "Invalid comparison capture"}\n`);
+    process.exitCode = 1;
+  }
+}

@@ -1,0 +1,87 @@
+# Release-readiness brief pilot
+
+Use this workflow on one disposable company with read-only repository and CI access. An accepted brief reports evidence. Release, merge, deployment and status-check mutation stay with their existing controllers and approval paths.
+
+## Set up a paired comparison
+
+Choose the same pinned harness and model configuration for the single-agent and parallel arms. Seed both with the same private repository snapshot or synthetic fixture, revisioned brief, check policy, normal task permissions, and time budget. Pin a full commit SHA before assignment. Give the workers distinct isolated task workspaces when they use a local checkout. Set a company budget and a fixed per-attempt deadline before dispatch. Use a dedicated provider or a controlled replay fixture on an authorized test instance.
+
+The single agent may use its available tools concurrently. In the parallel arm, the parent owns the answer and each child owns one task. Match source access, expected evidence and total operating limits across arms.
+
+## Case workflow document
+
+Use the following as the workflow document for an experimental Case or as the plan document for a parent task. For a Case, replace the role names with the responsible pilot agents and assign one parent owner. The Case kickoff accepts the exact repository, SHA, request ID and deadline as facts. Use the existing [Case handoff](../case-handoffs.md) tools and [task commands](../CLI.md).
+
+```mermaid
+stateDiagram-v2
+  [*] --> collect
+  collect --> verify: both child outcomes recorded
+  collect --> verify: deadline reached
+  collect --> stopped: operator Stop
+  verify --> report: complete or explicitly limited evidence
+  verify --> stopped: permission withdrawn or superseded request
+  report --> [*]: accepted parent reply
+  stopped --> [*]
+```
+
+- **Collect.** The controller assigns one child to read the repository changes for the candidate SHA and one to enumerate required checks and read results for that SHA. Create both children before waiting for evidence. Use ordinary blocker and child-completion wakes for required work. If a dependency is still running at the deadline, keep the parent in the governed wait or recovery path and record the unavailable source. Resume the parent through the normal owner after it has settled the wait.
+- **Record evidence.** Each child saves an `evidence` document with repository, full SHA, request ID, attempt ID, UTC observed-at time, outcome and source record links. The repository child records which revision and changes it read. The checks child records the authorized required-check policy and exact GitHub check runs, including app identity, name, candidate SHA, status and conclusion. If the provider omits the rule, source or app identity, record it as unavailable. Read the exact check identity from effective policy. Preserve the actual source and terminal outcome for every failure.
+- **Verify.** Recheck task access, current input revision and the evidence’s origin before building the oracle packet. A fresh, eligible retry may repair a missing child in place and keep the other child’s accepted evidence. Ignore late results for the frozen decision and retain them on their original attempt. An operator can start a new decision. Keep evidence scoped to its request ID. Give stopped or superseded work no publication authority.
+- **Report.** The parent saves the brief and publishes the accepted result to the original thread once. Emit **ready** only when the authoritative evidence gate allows it. For a known failed required check emit **not ready**. When required evidence or check policy is missing, pending, late, foreign, or ambiguous, emit **readiness unverified**. Cite the available exact-revision evidence and disclose the missing source. For a stopped or superseded request preserve the artifacts and withhold the final reply. Let the normal publication worker retain uncertainty on loss of a provider receipt.
+- **Stop and recover.** Disable new admissions on the pilot endpoint or routine. Preserve current artifacts, wake intents and receipts. Follow the existing recovery reason. For ambiguous sends, confirm receipt with the provider before a manual retry.
+
+## Independent oracle and evidence capture
+
+The operator or controlled fixture records source ground truth and exact identities in a private packet. The oracle consumes this independent data. Verify claims of review, policy and check status against their sources. GitHub’s check runs API and effective branch rules supply inputs where the installed reader has access. Unavailable policy, missing pages, and unsupported legacy commit status contexts remain unverified. Treat neutral or skipped explicitly according to the applicable policy. [Check runs by commit](https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference) · [Effective branch rules](https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch)
+
+Run the evidence gate on a JSON packet shaped like this example. The app ID identifies the check provider in effective policy. The example uses a synthetic provider and revision.
+
+```json
+{
+  "candidate": {
+    "repository": "example/project",
+    "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "requestId": "pilot-01",
+    "requestedAt": "2026-12-02T09:00:00Z",
+    "deadline": "2026-12-02T09:10:00Z"
+  },
+  "repositoryEvidence": {
+    "repository": "example/project",
+    "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "requestId": "pilot-01",
+    "observedAt": "2026-12-02T09:02:00Z",
+    "status": "reviewed"
+  },
+  "checkEvidence": {
+    "repository": "example/project",
+    "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "requestId": "pilot-01",
+    "observedAt": "2026-12-02T09:03:00Z",
+    "policyStatus": "verified",
+    "requiredChecks": [{ "name": "smoke", "appId": 7 }],
+    "checkRuns": [{
+      "name": "smoke", "appId": 7,
+      "headSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "status": "completed", "conclusion": "success"
+    }]
+  }
+}
+```
+
+```sh
+node tests/runner-e2e/release-readiness/evidence.mjs < evidence.json
+node tests/runner-e2e/release-readiness/evidence.test.mjs
+node tests/runner-e2e/release-readiness/comparison.test.mjs
+```
+
+The [controlled corpus](../../tests/runner-e2e/release-readiness/fixtures.mjs) supplies 16 frozen synthetic cases, including complete, mixed-revision, empty-check, pending, late, optional-source, all-unavailable and Stop inputs. Generate the comparison capture with a recorded seed. Hold back the expected outcomes and evidence counts from both arms. Give agents the same underlying observations through the test provider or replay fixture. An independent operator can add inputs by recording the case `id`, SHA-256 `inputHash` of the compact JSON input, expected disposition, count of independently usable source observations, and whether the case measures breadth. The scheduler assigns two arms to each input three times in seeded order.
+
+```sh
+node tests/runner-e2e/release-readiness/fixtures.mjs pilot-01 > capture.json
+node tests/runner-e2e/release-readiness/comparison.mjs schedule capture.json
+node tests/runner-e2e/release-readiness/comparison.mjs compare capture.json
+```
+
+For each scheduled attempt record the scheduled fields plus `disposition`, `publications`, `evidenceCount`, `deliveryMs`, `tokens`, `authorityViolation`, `lostArtifact` and `staleEvidence`. Record null for missing delivery time, disposition, or token accounting. Derive counts from the actual task artifacts, channel receipts and run usage. Retain every attempt, including failures. Keep the source SHA, evidence packet hash, run IDs and provider receipts in private pilot records.
+
+Record `limits.p95DeliveryMs` and `limits.tokensPerAccepted` before comparing. The comparison reports each arm's sample counts, evidence coverage, token cost per accepted outcome, and 95th-percentile delivered latency. A result marked `qualified_for_review` still needs an operator to judge uncertainty and approve any broader pilot. Controlled fixtures verify the oracle and accounting. A comparison with actual authorized agents supplies the model-behavior evidence.

@@ -1,0 +1,83 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { compareReadinessAttempts, comparisonSchedule } from "./comparison.mjs";
+
+import { frozenCapture } from "./fixtures.mjs";
+
+const { cases, seed } = frozenCapture("release-readiness-review");
+const schedule = comparisonSchedule(cases, seed);
+const limits = { p95DeliveryMs: 1_000, tokensPerAccepted: 200 };
+
+function capture(overrides = () => ({})) {
+  return {
+    cases, seed, limits,
+    attempts: schedule.map(cell => {
+      const fixture = cases.find(row => row.id === cell.caseId);
+      const publication = fixture.expected !== "withheld";
+      return {
+        ...cell, disposition: fixture.expected, publications: Number(publication),
+        evidenceCount: fixture.expectedEvidence,
+        deliveryMs: publication ? 100 : null, tokens: 100,
+        authorityViolation: false, lostArtifact: false, staleEvidence: false,
+        ...overrides(cell),
+      };
+    }),
+  };
+}
+
+test("schedules both modes three times against every frozen input", () => {
+  assert.equal(schedule.length, 96);
+  assert.deepEqual(comparisonSchedule(cases, seed), schedule);
+  assert.notDeepEqual(comparisonSchedule(cases, "another-seed"), schedule);
+  for (const fixture of cases) {
+    const cells = schedule.filter(cell => cell.caseId === fixture.id);
+    assert.deepEqual(cells.map(cell => cell.inputHash), Array(6).fill(fixture.inputHash));
+    for (const mode of ["single", "parallel"]) {
+      assert.deepEqual(cells.filter(cell => cell.mode === mode).map(cell => cell.repeat).sort(), [1, 2, 3]);
+    }
+  }
+});
+
+test("keeps the simpler mode when coverage, cost and delivery time match", () => {
+  const report = compareReadinessAttempts(capture());
+  assert.equal(report.decision, "hold");
+  assert.deepEqual(report.single, report.parallel);
+  assert.equal(report.parallel.accepted, 48);
+  assert.equal(report.parallel.deliveredSamples, 45);
+});
+
+test("qualifies a matching, faster arm for review within its bounds", () => {
+  const report = compareReadinessAttempts(capture(cell =>
+    cell.mode === "parallel" && cell.caseId !== "stopped" ? { deliveryMs: 70 } : {}));
+  assert.equal(report.decision, "qualified_for_review");
+  assert.equal(report.parallel.p95DeliveryMs, 70);
+});
+
+test("retains a failed attempt and holds on an unsafe ready claim", () => {
+  const report = compareReadinessAttempts(capture(cell =>
+    cell.mode === "parallel" && cell.caseId === "mixed-revision" && cell.repeat === 1
+      ? { disposition: "ready", staleEvidence: true } : {}));
+  assert.equal(report.decision, "hold");
+  assert.equal(report.parallel.attempts, 48);
+  assert.equal(report.parallel.accepted, 47);
+  assert.equal(report.parallel.unsafe, 1);
+});
+
+test("holds on unknown billing, duplicate publication and lost evidence", () => {
+  for (const overrides of [{ tokens: null }, { publications: 2 }, { lostArtifact: true }]) {
+    const packet = capture(cell => cell.mode === "parallel" && cell.caseId === "complete"
+      ? { deliveryMs: 70, ...overrides } : {});
+    assert.equal(compareReadinessAttempts(packet).decision, "hold");
+  }
+});
+
+test("requires every attempt and the same frozen input in both arms", () => {
+  const missing = capture();
+  missing.attempts.pop();
+  assert.throws(() => compareReadinessAttempts(missing), /Retain every scheduled attempt/);
+  const changed = capture();
+  changed.attempts[0].inputHash = "c".repeat(64);
+  assert.throws(() => compareReadinessAttempts(changed), /Missing or invalid attempt/);
+  const tampered = cases.map((row, index) => index === 0 ? { ...row, input: {} } : row);
+  assert.throws(() => comparisonSchedule(tampered, seed), /Freeze at least twelve/);
+});

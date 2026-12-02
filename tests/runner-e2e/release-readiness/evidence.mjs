@@ -1,0 +1,94 @@
+import { stdin, stdout } from "node:process";
+import { pathToFileURL } from "node:url";
+
+const candidateSha = /^[a-f0-9]{40}$/;
+const repositoryName = /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/;
+const terminalCheckFailures = new Set(["failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale"]);
+const checkIdentity = ({ name, appId }) => JSON.stringify([name, appId]);
+
+function isCurrentEvidence(evidence, candidate) {
+  if (!evidence || evidence.requestId !== candidate.requestId ||
+    evidence.repository !== candidate.repository || evidence.sha !== candidate.sha) return false;
+  const observedAt = Date.parse(evidence.observedAt);
+  return observedAt >= Date.parse(candidate.requestedAt) &&
+    observedAt <= Date.parse(candidate.deadline);
+}
+
+function validateCandidate(candidate) {
+  if (!candidate || typeof candidate.requestId !== "string" || !candidate.requestId.trim() ||
+    typeof candidate.repository !== "string" || !repositoryName.test(candidate.repository) ||
+    typeof candidate.sha !== "string" || !candidateSha.test(candidate.sha)) {
+    throw new Error("A request ID, canonical owner/repository, and exact commit SHA are required");
+  }
+  const start = Date.parse(candidate.requestedAt);
+  const end = Date.parse(candidate.deadline);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start >= end) {
+    throw new Error("The request timestamp and deadline must define a valid time window");
+  }
+}
+
+// The caller supplies observations from its read-only repository/CI sources.
+// An agent's label or prose is never accepted as a check conclusion.
+export function evaluateReleaseReadiness({ candidate, repositoryEvidence, checkEvidence, stopped = false }) {
+  validateCandidate(candidate);
+  if (typeof stopped !== "boolean") throw new Error("Stop state must be boolean");
+  if (stopped) return { disposition: "withheld", missing: [], failed: [] };
+
+  const missing = [];
+  const failed = [];
+  if (!isCurrentEvidence(repositoryEvidence, candidate) || repositoryEvidence.status !== "reviewed") {
+    missing.push("repository_review");
+  }
+  if (!isCurrentEvidence(checkEvidence, candidate) || checkEvidence.policyStatus !== "verified" ||
+    !Array.isArray(checkEvidence.requiredChecks) || checkEvidence.requiredChecks.length === 0 ||
+    !Array.isArray(checkEvidence.checkRuns)) {
+    missing.push("required_check_policy");
+    return { disposition: "unverified", missing, failed };
+  }
+
+  const required = checkEvidence.requiredChecks;
+  if (required.some(row => !row || typeof row.name !== "string" || !row.name.trim() ||
+    !Number.isSafeInteger(row.appId) || row.appId < 1 ||
+    (row.allowNeutral !== undefined && typeof row.allowNeutral !== "boolean") ||
+    (row.allowSkipped !== undefined && typeof row.allowSkipped !== "boolean")) ||
+    new Set(required.map(checkIdentity)).size !== required.length) {
+    missing.push("required_check_policy");
+    return { disposition: "unverified", missing, failed };
+  }
+  for (const check of required) {
+    const identity = checkIdentity(check);
+    const matches = checkEvidence.checkRuns.filter(run =>
+      run && run.headSha === candidate.sha && checkIdentity(run) === identity);
+    const [run] = matches;
+    if (matches.length !== 1 || run.status !== "completed") {
+      missing.push(identity);
+      continue;
+    }
+    if (run.conclusion === "success" ||
+      (run.conclusion === "neutral" && check.allowNeutral) ||
+      (run.conclusion === "skipped" && check.allowSkipped)) continue;
+    if (terminalCheckFailures.has(run.conclusion)) failed.push(identity);
+    else missing.push(identity);
+  }
+
+  return {
+    disposition: failed.length > 0 ? "not_ready" : missing.length > 0 ? "unverified" : "ready",
+    missing,
+    failed,
+  };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try {
+    stdin.setEncoding("utf8");
+    let body = "";
+    for await (const chunk of stdin) {
+      body += chunk;
+      if (body.length > 1_000_000) throw new Error("Pilot evidence exceeds 1,000,000 characters");
+    }
+    stdout.write(`${JSON.stringify(evaluateReleaseReadiness(JSON.parse(body)))}\n`);
+  } catch (error) {
+    process.stderr.write(`${error instanceof Error ? error.message : "Invalid readiness evidence"}\n`);
+    process.exitCode = 1;
+  }
+}
