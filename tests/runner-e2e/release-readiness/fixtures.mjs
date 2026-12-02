@@ -23,10 +23,16 @@ export const checks = { ...scope, targetRef: candidate.targetRef, policyStatus: 
 export function oracleCheckEvidence(evidence) {
   if (!evidence) return null;
   const { requiredChecks, ...observation } = evidence;
-  return { ...observation, policySources: {
-    rulesets: { targetRef: evidence.targetRef, requiredChecks },
-    classic: { targetRef: evidence.targetRef, requiredChecks: [] },
-  } };
+  return {
+    ...observation,
+    checkRuns: evidence.checkRuns.map(run => ({ completedAt: scope.observedAt, ...run })),
+    legacyStatusListingComplete: true,
+    legacyStatusContexts: [],
+    policySources: {
+      rulesets: { targetRef: evidence.targetRef, requiredChecks },
+      classic: { targetRef: evidence.targetRef, requiredChecks: [] },
+    },
+  };
 }
 const cases = [
   ["complete", "complete evidence", {}, "ready", ["repository", "required_checks"], true],

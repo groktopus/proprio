@@ -84,7 +84,7 @@ test("combines rulesets and classic protection for the exact target", () => {
   assert.deepEqual(evaluateReleaseReadiness(input), {
     disposition: "unverified", missing: ['["classic check",19]'], failed: [],
   });
-  checkEvidence.checkRuns = [completed, { ...completed, ...classic }];
+  checkEvidence.checkRuns.push({ ...checkEvidence.checkRuns[0], ...classic });
   assert.equal(evaluateReleaseReadiness(input).disposition, "ready");
   for (const unavailable of [null, { targetRef: "refs/heads/other", requiredChecks: [] }]) {
     checkEvidence.policySources.classic = unavailable;
@@ -104,4 +104,31 @@ test("duplicate required checks use the strictest applicable conclusion policy",
   assert.equal(evaluateReleaseReadiness({
     candidate, repositoryEvidence: repo, checkListingComplete: true, checkRunFilter: "all", checkEvidence,
   }).disposition, "unverified");
+});
+
+test("a passing check run needs a complete commit status listing without a same-name context", () => {
+  const checkEvidence = oracleCheckEvidence(checks);
+  const input = { candidate, repositoryEvidence: repo, checkListingComplete: true, checkRunFilter: "all", checkEvidence };
+  checkEvidence.legacyStatusListingComplete = false;
+  assert.deepEqual(evaluateReleaseReadiness(input), {
+    disposition: "unverified", missing: ["commit_status_listing"], failed: [],
+  });
+  checkEvidence.legacyStatusListingComplete = true;
+  checkEvidence.legacyStatusContexts = ["unrelated"];
+  assert.equal(evaluateReleaseReadiness(input).disposition, "ready");
+  checkEvidence.legacyStatusContexts = [required.name];
+  assert.deepEqual(evaluateReleaseReadiness(input), {
+    disposition: "unverified", missing: ['["smoke",7]'], failed: [],
+  });
+});
+
+test("a completed check must fall within the provider freshness window at observation", () => {
+  const checkEvidence = oracleCheckEvidence(checks);
+  const input = { candidate, repositoryEvidence: repo, checkListingComplete: true, checkRunFilter: "all", checkEvidence };
+  for (const completedAt of [undefined, "2026-11-25T09:01:59.999Z", "2026-12-02T09:02:00.001Z"]) {
+    checkEvidence.checkRuns[0].completedAt = completedAt;
+    assert.equal(evaluateReleaseReadiness(input).disposition, "unverified");
+  }
+  checkEvidence.checkRuns[0].completedAt = "2026-11-25T09:02:00Z";
+  assert.equal(evaluateReleaseReadiness(input).disposition, "ready");
 });

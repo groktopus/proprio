@@ -5,6 +5,7 @@ const candidateSha = /^[a-f0-9]{40}$/;
 const repositoryName = /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/;
 const branchRef = /^refs\/heads\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/;
 const utcTimestampPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
+const checkFreshnessMs = 7 * 24 * 60 * 60 * 1000;
 const terminalCheckFailures = new Set(["failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale"]);
 const checkIdentity = ({ name, appId }) => JSON.stringify([name, appId]);
 
@@ -74,6 +75,12 @@ export function evaluateReleaseReadiness({ candidate, repositoryEvidence, checkE
     missing.push("check_run_listing");
     return { disposition: "unverified", missing, failed };
   }
+  const { legacyStatusContexts, legacyStatusListingComplete } = checkEvidence;
+  if (legacyStatusListingComplete !== true || !Array.isArray(legacyStatusContexts) ||
+    legacyStatusContexts.some(context => typeof context !== "string" || !context.trim())) {
+    missing.push("commit_status_listing");
+    return { disposition: "unverified", missing, failed };
+  }
 
   const requirements = [...rulesets.requiredChecks, ...classic.requiredChecks];
   if (requirements.length === 0 || requirements.some(row => !row || typeof row.name !== "string" || !row.name.trim() ||
@@ -92,17 +99,24 @@ export function evaluateReleaseReadiness({ candidate, repositoryEvidence, checkE
       allowSkipped: previous.allowSkipped === true && check.allowSkipped === true,
     } : check);
   }
+  const legacyContexts = new Set(legacyStatusContexts);
+  const observedAt = utcTimestamp(checkEvidence.observedAt);
   for (const [identity, check] of required) {
     const matches = checkEvidence.checkRuns.filter(run => couldMatchCheck(run, check, candidate.sha));
     const [run] = matches;
+    const completedAt = utcTimestamp(run?.completedAt);
     if (matches.length !== 1 || !run || run.headSha !== candidate.sha ||
-      checkIdentity(run) !== identity || run.status !== "completed") {
+      checkIdentity(run) !== identity || run.status !== "completed" ||
+      !(completedAt <= observedAt && completedAt >= observedAt - checkFreshnessMs)) {
       missing.push(identity);
       continue;
     }
     if (run.conclusion === "success" ||
       (run.conclusion === "neutral" && check.allowNeutral) ||
-      (run.conclusion === "skipped" && check.allowSkipped)) continue;
+      (run.conclusion === "skipped" && check.allowSkipped)) {
+      if (legacyContexts.has(check.name)) missing.push(identity);
+      continue;
+    }
     if (terminalCheckFailures.has(run.conclusion)) failed.push(identity);
     else missing.push(identity);
   }
