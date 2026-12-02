@@ -48,14 +48,14 @@ test("authenticated public onboarding keeps a signed-out Codex draft blocked", a
   expect(draft).toMatchObject({ pauseReason: "setup", adapterConfig: { model: "gpt-5-codex" } });
 
   // No Codex credential is installed in the fresh Compose data directory.
-  // This calls the real public adapter probe route; it is not intercepted.
+  // The ACP probe reports that preflight gap without launching the CLI fixture.
   const probe = await sameOriginPost(`${base}/api/companies/${company.id}/adapters/codex_local/test-environment`, {
     agentId: draft.id, adapterConfig: draft.adapterConfig, runner: "legacy",
   });
   expect(probe.ok()).toBeTruthy();
   const probeResult = await probe.json() as { status?: string; checks?: Array<{ code?: string }> };
   expect(probeResult.status).toBe("warn");
-  expect(probeResult.checks).toContainEqual(expect.objectContaining({ code: "codex_hello_probe_auth_required" }));
+  expect(probeResult.checks).toContainEqual(expect.objectContaining({ code: "codex_acp_credentials_missing" }));
 
   // Opening a conversation is safe before verification. The greeting route
   // must refuse to enqueue work while the setup hold is still present.
@@ -70,17 +70,14 @@ test("authenticated public onboarding keeps a signed-out Codex draft blocked", a
   const earlyActivity = await page.request.get(`${base}/api/issues/${conversation.id}/activity`);
   expect((await earlyActivity.json()).filter((event: { action: string }) => event.action === "issue.onboarding_welcome_started")).toHaveLength(0);
   const fixtureLogPath = path.join(process.env.SMOKE_DATA_DIR!, "onboarding-codex-fixture.jsonl");
-  await expect.poll(() => {
-    try { return readFileSync(fixtureLogPath, "utf8").trim().split("\n").map(line => JSON.parse(line)); }
-    catch { return []; }
-  }).toEqual([{ event: "probe", credentialPresent: false, model: "gpt-5-codex", fixture: true }]);
   const afterProbe = await page.request.get(`${base}/api/agents/${draft.id}?companyId=${company.id}`);
   expect(afterProbe.ok()).toBeTruthy();
   expect(await afterProbe.json()).toMatchObject({ id: draft.id, pauseReason: "setup", adapterConfig: { model: "gpt-5-codex" } });
 
   // Resume the same persisted setup record through the real onboarding UI.
   // The synthetic key is accepted only by the mounted CLI fixture; it is not
-  // sent to OpenAI and is never written to the fixture log.
+  // sent to OpenAI and is never written to the fixture log. This is the first
+  // and only probe that invokes the fixture command.
   await page.evaluate(({ companyId, companyName, companyPrefix, agentId }) => {
     localStorage.setItem("proprio-onboarding-state", JSON.stringify({
       step: 4, companyName, agentName: "Ada", adapterType: "codex_local", runner: "legacy",
@@ -106,7 +103,6 @@ test("authenticated public onboarding keeps a signed-out Codex draft blocked", a
     try { return readFileSync(fixtureLogPath, "utf8").trim().split("\n").map(line => JSON.parse(line)); }
     catch { return []; }
   }).toEqual([
-    { event: "probe", credentialPresent: false, model: "gpt-5-codex", fixture: true },
     { event: "probe", credentialPresent: true, model: "gpt-5-codex", fixture: true },
   ]);
   const repaired = await (await page.request.get(`${base}/api/agents/${draft.id}?companyId=${company.id}`)).json();
