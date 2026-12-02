@@ -392,6 +392,7 @@ class FakeEndpointRuntime {
   postError: Error | null = null;
   editError: Error | null = null;
   postHook: (() => Promise<void>) | undefined;
+  postAcceptanceHook: (() => Promise<void>) | undefined;
   webhookHook: ((request: Request) => Promise<void>) | undefined;
   webhookRequest: Request | null = null;
   webhookResponse = new Response("accepted", {
@@ -657,10 +658,9 @@ class FakeEndpointRuntime {
           ...(files ? { files } : {}),
         });
         this.nextPostId += 1;
-        return {
-          id: this.postResultIds.shift() ?? `outbound-${this.nextPostId}`,
-          threadId,
-        };
+        const id = this.postResultIds.shift() ?? `outbound-${this.nextPostId}`;
+        await this.postAcceptanceHook?.();
+        return { id, threadId };
       },
     };
   }
@@ -64907,7 +64907,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
   };
 
   async function failedChatRetryFixture(
-    provider: "slack" | "telegram" | "github",
+    provider: "slack" | "telegram" | "github" | "discord",
     externalActorId?: string,
     linkedOriginalActor = false,
     githubUnavailableFile = false,
@@ -71450,6 +71450,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       messageId,
       providerRuntime,
       runtime,
+      sourceMessage,
       service,
       thread,
       wakeup: configured.wakeup,
@@ -77238,7 +77239,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
   });
 
   async function committedChatResponseRecoveryFixture(
-    provider: "slack" | "telegram" | "github",
+    provider: "slack" | "telegram" | "github" | "discord",
     format: "coordinator" | "port" = "coordinator",
     githubUnavailableFile = false,
     beforeAcceptance?: (
@@ -77250,8 +77251,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
   ) {
     const context = await failedChatRetryFixture(
       provider,
-      provider === "github" ? "42" : undefined,
-      false,
+      provider === "github" ? "42" : provider === "discord" ? "444444444444444444" : undefined,
+      provider === "discord",
       githubUnavailableFile,
       false,
       shared,
@@ -77441,6 +77442,258 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       repair,
     };
   }
+
+  it.each([
+    { order: "failure first", acknowledgement: "received" },
+    { order: "evidence first", acknowledgement: "received" },
+    { order: "failure first", acknowledgement: "lost" },
+    { order: "evidence first", acknowledgement: "no synthesis" },
+  ] as const)(
+    "recovers an accepted Discord answer after delegated work settles: $order, acknowledgement $acknowledgement",
+    async ({ order, acknowledgement }) => {
+      const { documentService } = await import("../services/documents.js");
+      const evidence = "Repository changes were reviewed.";
+      const failure = "Required check details were unavailable.";
+      const answer = `${evidence} ${failure} Release readiness is unverified.`;
+      const adapterType = `discord-delegated-worker-${randomUUID()}`;
+      const heartbeat = heartbeatService(db);
+      const tasks = issueService(db);
+      const documents = documentService(db);
+      const holds = new Map<string, ReturnType<typeof Promise.withResolvers<void>>>();
+      const started = new Set<string>();
+      let evidenceTaskId: string | undefined;
+      let failedTaskId: string | undefined;
+      let parentIssueId: string | undefined;
+      let parentSynthesis = "";
+      const replacements: ReturnType<typeof createService>[] = [];
+      const finishSend = Promise.withResolvers<void>();
+      let publicationWork: Promise<unknown> | undefined;
+      registerServerAdapter({
+        type: adapterType,
+        supportsLocalAgentJwt: false,
+        testEnvironment: async () => ({ adapterType, status: "pass", checks: [], testedAt: new Date().toISOString() }),
+        execute: async input => {
+          const issueId = String(input.context.issueId);
+          if (issueId === parentIssueId) {
+            if (!evidenceTaskId || !failedTaskId) throw new Error("Expected both delegated tasks");
+            const saved = await documents.getIssueDocumentByKey(evidenceTaskId, "evidence");
+            const failed = (await readHeartbeatRunsByCompanyId(input.agent.companyId))
+              .find(run => run.issueId === failedTaskId && run.status === "failed");
+            if (saved?.body !== evidence || !failed) throw new Error("Parent resumed without both child outcomes");
+            parentSynthesis = acknowledgement === "no synthesis" ? " " : `${saved.body} ${failure} Release readiness is unverified.`;
+            return { exitCode: 0, signal: null, timedOut: false, summary: parentSynthesis, provider: "test", model: "test-model" };
+          }
+          const hold = holds.get(issueId);
+          if (!hold) throw new Error("Unexpected delegated worker run");
+          started.add(issueId);
+          await hold.promise;
+          const succeeded = issueId === evidenceTaskId;
+          if (succeeded) {
+            await documents.upsertIssueDocument({
+              issueId, key: "evidence", format: "markdown", body: evidence,
+              createdByAgentId: input.agent.id, createdByRunId: input.runId,
+            });
+            await tasks.update(issueId, {
+              status: "done", actorAgentId: input.agent.id, actorRunId: input.runId,
+            });
+          }
+          return {
+            exitCode: succeeded ? 0 : 1, signal: null, timedOut: false,
+            summary: succeeded ? evidence : failure,
+            errorMessage: succeeded ? null : failure, provider: "test", model: "test-model",
+          };
+        },
+      });
+
+      try {
+        const context = await committedChatResponseRecoveryFixture(
+          "discord", "coordinator", false, async parent => {
+            const { companyId, assignedAgentId, replacementAgentId } = parent.fixture;
+            parentIssueId = parent.issue.id;
+            const checkAgentId = randomUUID();
+            const runtimeConfig = { heartbeat: { wakeOnDemand: true } };
+            await db.update(agents).set({ adapterType, runtimeConfig })
+              .where(inArray(agents.id, [assignedAgentId, replacementAgentId]));
+            await db.insert(agents).values({
+              id: checkAgentId, companyId, name: "Check reader", role: "engineer",
+              status: "idle", adapterType, adapterConfig: {}, runtimeConfig, permissions: {},
+            });
+            const createChild = (title: string, assigneeAgentId: string) => tasks.create(companyId, {
+              title, parentId: parent.issue.id, assigneeAgentId, skipExecutionWorkspaceInheritance: true,
+              responsibleUserId: "owner-user", createdByUserId: "owner-user", status: "todo",
+            });
+            const evidenceTask = await createChild("Collect repository evidence", replacementAgentId);
+            const failedTask = await createChild("Collect required check evidence", checkAgentId);
+            evidenceTaskId = evidenceTask.id;
+            failedTaskId = failedTask.id;
+            await tasks.update(parent.issue.id, {
+              blockedByIssueIds: [evidenceTask.id, failedTask.id], actorUserId: "owner-user",
+            });
+            for (const child of [evidenceTask, failedTask]) {
+              holds.set(child.id, Promise.withResolvers<void>());
+              await heartbeat.wakeup(child.assigneeAgentId!, {
+                source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+                payload: { issueId: child.id },
+                contextSnapshot: { issueId: child.id, wakeReason: "issue_assigned" },
+              });
+            }
+            await vi.waitFor(() => expect(started).toEqual(new Set([evidenceTask.id, failedTask.id])));
+            const ordered = order === "failure first" ? [failedTask, evidenceTask] : [evidenceTask, failedTask];
+            for (const [index, child] of ordered.entries()) {
+              holds.get(child.id)!.resolve();
+              await vi.waitFor(async () => {
+                const childRuns = (await readHeartbeatRunsByCompanyId(companyId)).filter(run => run.issueId === child.id);
+                expect(childRuns).toMatchObject([{ status: child.id === evidenceTaskId ? "succeeded" : "failed" }]);
+              });
+              if (child.id === failedTask.id) {
+                // The operator accepts degraded readout once the failed attempt is recorded.
+                await tasks.update(parent.issue.id, {
+                  blockedByIssueIds: [evidenceTask.id], actorUserId: "owner-user",
+                });
+              }
+              if (index === 0) {
+                const gateKey = `delegated-parent-gate:${parent.runId}`;
+                await expect(heartbeat.wakeup(parent.fixture.assignedAgentId, {
+                  source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+                  idempotencyKey: gateKey, payload: { issueId: parent.issue.id },
+                  contextSnapshot: { issueId: parent.issue.id, wakeReason: "issue_assigned" },
+                })).resolves.toBeNull();
+                const [wait] = await db.select().from(agentWakeupRequests)
+                  .where(eq(agentWakeupRequests.idempotencyKey, gateKey));
+                expect(wait).toMatchObject({
+                  reason: "issue_dependencies_blocked", status: "skipped", runId: null,
+                  payload: { unresolvedBlockerIssueIds: [ordered[1].id] },
+                });
+                await parent.service.processPendingPublications();
+                expect(parent.providerRuntime.posts).toEqual([]);
+              }
+            }
+            await expect(tasks.getDependencyReadiness(parent.issue.id, db))
+              .resolves.toMatchObject({ isDependencyReady: true });
+            await heartbeat.reconcileResolvedDependencyWakes({ companyId, issueId: parent.issue.id });
+            await vi.waitFor(async () => {
+              const parentRuns = (await readHeartbeatRunsByCompanyId(companyId))
+                .filter(run => run.issueId === parent.issue.id && run.id !== parent.runId);
+              expect(parentRuns).toMatchObject([{
+                status: "succeeded", contextSnapshot: { wakeReason: "issue_blockers_resolved" },
+              }]);
+              await expect(resolveChatRunPresentationAuthorizationReason(db, {
+                companyId, issueId: parent.issue.id, runId: parentRuns[0].id,
+              })).resolves.toBe("internal_agent_write");
+            });
+            await expect(db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, parent.runId))).resolves.toEqual([]);
+            // The generic dependency wake has no external delivery authority.
+            // The original Discord receipt owns native acceptance in this fixture.
+          }, () => parentSynthesis,
+        );
+
+        // Replace the controller while the parent result is durable and its
+        // external publication has not been delivered.
+        expect(context.providerRuntime.posts).toEqual([]);
+        const configuration = context.runtime.configurations.get(context.endpoint.id)?.providerConfig;
+        if (configuration?.provider !== "discord") throw new Error("Expected Discord credentials");
+        await context.service.shutdown();
+        const replaceRuntime = async () => {
+          const instance = createService(
+            new FakeChatSdkRuntime(),
+            fakeDiscordFetch(configuration.credentials.applicationId) as typeof globalThis.fetch,
+          );
+          replacements.push(instance);
+          await instance.service.reconcileProviderRuntimes();
+          return instance;
+        };
+        const restarted = await replaceRuntime();
+        const recipient = restarted.runtime.endpoints.get(context.endpoint.id);
+        const callbacks = restarted.runtime.configurations.get(context.endpoint.id)?.callbacks;
+        if (!recipient || !callbacks) throw new Error("Expected the replacement Discord runtime");
+        await deliverMessage({
+          callbacks, endpointId: context.endpoint.id, provider: "discord",
+          thread: context.thread.thread, message: context.sourceMessage, trigger: "mention",
+        });
+        await expect(db.select().from(chatDeliveries).where(and(
+          eq(chatDeliveries.endpointId, context.endpoint.id),
+          eq(chatDeliveries.providerEventId, `${context.thread.thread.id}:${context.messageId}`),
+        ))).resolves.toHaveLength(1);
+        await expect(db.select().from(chatActions).where(and(
+          eq(chatActions.conversationId, context.conversation.id),
+          eq(chatActions.kind, "inbound_wakeup"),
+        ))).resolves.toMatchObject([{ id: context.action.id }]);
+        const inboundRuns = (await readHeartbeatRunsByCompanyId(context.fixture.companyId))
+          .filter(run => run.contextSnapshot?.wakeCommentId === context.action.payload.commentId);
+        expect(inboundRuns.map(run => run.id)).toEqual([context.runId]);
+        if (acknowledgement === "lost") {
+          recipient.postAcceptanceHook = async () => {
+            await finishSend.promise;
+            throw new Error("socket reset after write");
+          };
+        }
+        await reconcileNativeFinalizations(db, [context.runId]);
+        await reconcileNativeFinalizations(db, [context.runId]);
+        if (!evidenceTaskId) throw new Error("Expected a delegated evidence task");
+        await expect(documents.getIssueDocumentByKey(evidenceTaskId, "evidence")).resolves.toMatchObject({ body: evidence });
+        const comments = await db.select().from(issueComments).where(eq(issueComments.createdByRunId, context.runId));
+        if (acknowledgement === "no synthesis") {
+          await expect(db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, context.runId)))
+            .resolves.toMatchObject([{ schemaStatus: "accepted", resultJson: {
+              result: { summary: " " }, terminal: { runTerminalState: "succeeded" },
+            } }]);
+          await expect(db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, context.runId)))
+            .resolves.toMatchObject([{ phase: "committed" }]);
+          expect(comments).toEqual([]);
+          await restarted.service.processPendingPublications();
+          await expect(db.select().from(chatPublications)
+            .where(eq(chatPublications.conversationId, context.conversation.id))).resolves.toEqual([]);
+          expect(recipient.posts).toEqual([]);
+          return;
+        }
+        expect(comments).toMatchObject([{ body: answer, issueId: context.issue.id }]);
+        const [publication] = await readChatPublicationsByCommentId(comments[0].id);
+        publicationWork = restarted.service.processPendingPublications();
+        if (acknowledgement === "lost") {
+          await vi.waitFor(() => expect(recipient.posts).toEqual([{ threadId: context.thread.thread.id, text: answer }]));
+          await expect(readChatPublicationsByCommentId(comments[0].id)).resolves.toMatchObject([{
+            state: "streaming", attempts: 1, providerMessageId: null,
+          }]);
+          // Simulate the stopped process losing its exact lease before any receipt is saved.
+          await db.update(chatEndpointLeases).set({ expiresAt: new Date(0) })
+            .where(and(eq(chatEndpointLeases.endpointId, context.endpoint.id),
+              eq(chatEndpointLeases.leaseKey, `publication:${publication.id}:1`)));
+          finishSend.resolve();
+          await publicationWork;
+          await restarted.service.shutdown();
+          await expect(readChatPublicationsByCommentId(comments[0].id)).resolves.toMatchObject([{
+            state: "streaming", attempts: 1, providerMessageId: null,
+          }]);
+          await db.update(chatPublications).set({ updatedAt: new Date(Date.now() - 61_000) })
+            .where(eq(chatPublications.id, publication.id));
+          const recovered = await replaceRuntime();
+          await recovered.service.processPendingPublications();
+          await recovered.service.processPendingPublications();
+          expect(recovered.runtime.endpoints.get(context.endpoint.id)?.posts).toEqual([]);
+        } else {
+          await publicationWork;
+          await restarted.service.processPendingPublications();
+        }
+        await expect(readChatPublicationsByCommentId(comments[0].id)).resolves.toMatchObject([{
+          state: acknowledgement === "lost" ? "delivery_unknown" : "published",
+          attempts: 1,
+          conversationId: context.conversation.id,
+          providerMessageId: acknowledgement === "lost" ? null : expect.any(String),
+        }]);
+        expect(recipient.posts).toEqual([{ threadId: context.thread.thread.id, text: answer }]);
+      } finally {
+        for (const hold of holds.values()) hold.resolve();
+        finishSend.resolve();
+        try {
+          await publicationWork?.catch(() => undefined);
+          await heartbeat.drainActiveRunExecutions();
+        } finally {
+          unregisterServerAdapter(adapterType);
+          await Promise.all(replacements.map(instance => instance.service.shutdown()));
+        }
+      }
+    }, 25_000,
+  );
 
   it("settles a shared-endpoint accepted-response backlog without retrying its own locks", async () => {
     const fixture = await seedCompany();
