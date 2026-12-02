@@ -62,7 +62,7 @@ test("authenticated public onboarding keeps a signed-out Codex draft blocked", a
   expect(heldConversationResponse.status()).toBe(409);
   expect(await heldConversationResponse.json()).toMatchObject({
     code: "onboarding_agent_not_ready",
-    details: { code: "onboarding_agent_not_ready", reason: "lifecycle_held" },
+    details: { code: "onboarding_agent_not_ready", reason: "lifecycle_in_progress" },
   });
   const fixtureLogPath = path.join(process.env.SMOKE_DATA_DIR!, "onboarding-codex-fixture.jsonl");
   const afterProbe = await page.request.get(`${base}/api/agents/${draft.id}?companyId=${company.id}`);
