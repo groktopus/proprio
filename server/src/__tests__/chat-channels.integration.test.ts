@@ -392,6 +392,7 @@ class FakeEndpointRuntime {
   postError: Error | null = null;
   editError: Error | null = null;
   postHook: (() => Promise<void>) | undefined;
+  postAcceptanceHook: (() => Promise<void>) | undefined;
   webhookHook: ((request: Request) => Promise<void>) | undefined;
   webhookRequest: Request | null = null;
   webhookResponse = new Response("accepted", {
@@ -657,6 +658,7 @@ class FakeEndpointRuntime {
           ...(files ? { files } : {}),
         });
         this.nextPostId += 1;
+        await this.postAcceptanceHook?.();
         return {
           id: this.postResultIds.shift() ?? `outbound-${this.nextPostId}`,
           threadId,
@@ -77461,7 +77463,9 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       const holds = new Map<string, ReturnType<typeof Promise.withResolvers<void>>>();
       const started = new Set<string>();
       let evidenceTaskId: string | undefined;
-      let restarted: ReturnType<typeof createService> | undefined;
+      const replacements: ReturnType<typeof createService>[] = [];
+      const finishSend = Promise.withResolvers<void>();
+      let publicationWork: Promise<unknown> | undefined;
       registerServerAdapter({
         type: adapterType,
         supportsLocalAgentJwt: false,
@@ -77509,6 +77513,9 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
             const evidenceTask = await createChild("Collect repository evidence", replacementAgentId);
             const failedTask = await createChild("Collect required check evidence", checkAgentId);
             evidenceTaskId = evidenceTask.id;
+            await tasks.update(parent.issue.id, {
+              blockedByIssueIds: [evidenceTask.id, failedTask.id], actorUserId: "owner-user",
+            });
             for (const child of [evidenceTask, failedTask]) {
               holds.set(child.id, Promise.withResolvers<void>());
               await heartbeat.wakeup(child.assigneeAgentId!, {
@@ -77519,15 +77526,37 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
             }
             await vi.waitFor(() => expect(started).toEqual(new Set([evidenceTask.id, failedTask.id])));
             const ordered = order === "failure first" ? [failedTask, evidenceTask] : [evidenceTask, failedTask];
-            for (const child of ordered) {
+            for (const [index, child] of ordered.entries()) {
               holds.get(child.id)!.resolve();
               await vi.waitFor(async () => {
                 const childRuns = (await readHeartbeatRunsByCompanyId(companyId)).filter(run => run.issueId === child.id);
                 expect(childRuns).toMatchObject([{ status: child.id === evidenceTaskId ? "succeeded" : "failed" }]);
               });
+              if (child.id === failedTask.id) {
+                // The operator accepts degraded readout once the failed attempt is recorded.
+                await tasks.update(parent.issue.id, {
+                  blockedByIssueIds: [evidenceTask.id], actorUserId: "owner-user",
+                });
+              }
+              if (index === 0) {
+                const gateKey = `delegated-parent-gate:${parent.runId}`;
+                await expect(heartbeat.wakeup(parent.fixture.assignedAgentId, {
+                  source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+                  idempotencyKey: gateKey, payload: { issueId: parent.issue.id },
+                  contextSnapshot: { issueId: parent.issue.id, wakeReason: "issue_assigned" },
+                })).resolves.toBeNull();
+                const [wait] = await db.select().from(agentWakeupRequests)
+                  .where(eq(agentWakeupRequests.idempotencyKey, gateKey));
+                expect(wait).toMatchObject({
+                  reason: "issue_dependencies_blocked", status: "skipped", runId: null,
+                  payload: { unresolvedBlockerIssueIds: [ordered[1].id] },
+                });
+              }
               await parent.service.processPendingPublications();
               expect(parent.providerRuntime.posts).toEqual([]);
             }
+            await expect(tasks.getDependencyReadiness(parent.issue.id, db))
+              .resolves.toMatchObject({ isDependencyReady: true });
             await expect(db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, parent.runId))).resolves.toEqual([]);
           }, () => answer,
         );
@@ -77538,11 +77567,16 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         const configuration = context.runtime.configurations.get(context.endpoint.id)?.providerConfig;
         if (configuration?.provider !== "discord") throw new Error("Expected Discord credentials");
         await context.service.shutdown();
-        restarted = createService(
-          new FakeChatSdkRuntime(),
-          fakeDiscordFetch(configuration.credentials.applicationId) as typeof globalThis.fetch,
-        );
-        await restarted.service.reconcileProviderRuntimes();
+        const replaceRuntime = async () => {
+          const instance = createService(
+            new FakeChatSdkRuntime(),
+            fakeDiscordFetch(configuration.credentials.applicationId) as typeof globalThis.fetch,
+          );
+          replacements.push(instance);
+          await instance.service.reconcileProviderRuntimes();
+          return instance;
+        };
+        const restarted = await replaceRuntime();
         const recipient = restarted.runtime.endpoints.get(context.endpoint.id);
         const callbacks = restarted.runtime.configurations.get(context.endpoint.id)?.callbacks;
         if (!recipient || !callbacks) throw new Error("Expected the replacement Discord runtime");
@@ -77555,21 +77589,45 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
           eq(chatDeliveries.providerEventId, `${context.thread.thread.id}:${context.messageId}`),
         ))).resolves.toHaveLength(1);
         if (acknowledgement === "lost") {
-          recipient.postHook = async () => {
-            // The provider stored the message but the response never reached Proprio.
-            recipient.posts.push({ threadId: context.thread.thread.id, text: answer });
+          recipient.postAcceptanceHook = async () => {
+            await finishSend.promise;
             throw new Error("socket reset after write");
           };
         }
         await reconcileNativeFinalizations(db, [context.runId]);
         await reconcileNativeFinalizations(db, [context.runId]);
-        await restarted.service.processPendingPublications();
-        await restarted.service.processPendingPublications();
-
         const comments = await db.select().from(issueComments).where(eq(issueComments.createdByRunId, context.runId));
         expect(comments).toMatchObject([{ body: answer, issueId: context.issue.id }]);
+        const [publication] = await readChatPublicationsByCommentId(comments[0].id);
+        publicationWork = restarted.service.processPendingPublications();
+        if (acknowledgement === "lost") {
+          await vi.waitFor(() => expect(recipient.posts).toEqual([{ threadId: context.thread.thread.id, text: answer }]));
+          await expect(readChatPublicationsByCommentId(comments[0].id)).resolves.toMatchObject([{
+            state: "streaming", attempts: 1, providerMessageId: null,
+          }]);
+          // Simulate the stopped process losing its exact lease before any receipt is saved.
+          await db.update(chatEndpointLeases).set({ expiresAt: new Date(0) })
+            .where(and(eq(chatEndpointLeases.endpointId, context.endpoint.id),
+              eq(chatEndpointLeases.leaseKey, `publication:${publication.id}:1`)));
+          finishSend.resolve();
+          await publicationWork;
+          await restarted.service.shutdown();
+          await expect(readChatPublicationsByCommentId(comments[0].id)).resolves.toMatchObject([{
+            state: "streaming", attempts: 1, providerMessageId: null,
+          }]);
+          await db.update(chatPublications).set({ updatedAt: new Date(Date.now() - 61_000) })
+            .where(eq(chatPublications.id, publication.id));
+          const recovered = await replaceRuntime();
+          await recovered.service.processPendingPublications();
+          await recovered.service.processPendingPublications();
+          expect(recovered.runtime.endpoints.get(context.endpoint.id)?.posts).toEqual([]);
+        } else {
+          await publicationWork;
+          await restarted.service.processPendingPublications();
+        }
         await expect(readChatPublicationsByCommentId(comments[0].id)).resolves.toMatchObject([{
           state: acknowledgement === "lost" ? "delivery_unknown" : "published",
+          attempts: 1,
           conversationId: context.conversation.id,
           providerMessageId: acknowledgement === "lost" ? null : expect.any(String),
         }]);
@@ -77578,9 +77636,11 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         await expect(documents.getIssueDocumentByKey(evidenceTaskId, "evidence")).resolves.toMatchObject({ body: evidence });
       } finally {
         for (const hold of holds.values()) hold.resolve();
+        finishSend.resolve();
+        await publicationWork;
         await heartbeat.drainActiveRunExecutions();
         unregisterServerAdapter(adapterType);
-        await restarted?.service.shutdown();
+        for (const instance of replacements) await instance.service.shutdown();
       }
     }, 25_000,
   );
