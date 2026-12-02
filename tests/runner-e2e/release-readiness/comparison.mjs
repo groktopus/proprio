@@ -25,7 +25,12 @@ export function comparisonSchedule(cases, seed) {
     cases.some(row => !row || typeof row.id !== "string" || !row.id ||
       typeof row.inputHash !== "string" || !hashPattern.test(row.inputHash) || !dispositions.has(row.expected) ||
       !isEvidenceList(row.expectedEvidence) ||
-      !requiredSupport[row.expected].every(source => row.expectedEvidence.includes(source)) ||
+      !isEvidenceList(row.requiredEvidence) ||
+      !requiredSupport[row.expected].every(source => row.requiredEvidence.includes(source)) ||
+      !row.requiredEvidence.every(source => row.expectedEvidence.includes(source)) ||
+      !isEvidenceList(row.expectedMissing) ||
+      (row.expected === "unverified" && row.expectedMissing.length === 0) ||
+      row.expectedMissing.some(source => row.expectedEvidence.includes(source)) ||
       typeof row.breadth !== "boolean" ||
       (row.input !== undefined && createHash("sha256").update(JSON.stringify(row.input)).digest("hex") !== row.inputHash)) ||
     new Set(cases.map(row => row.id)).size !== cases.length ||
@@ -49,7 +54,7 @@ function p95(values) {
 export function compareReadinessAttempts({ cases, seed, attempts, limits }) {
   const schedule = comparisonSchedule(cases, seed);
   if (!limits || !Number.isFinite(limits.p95DeliveryMs) || limits.p95DeliveryMs <= 0 ||
-    !Number.isFinite(limits.tokensPerAccepted) || limits.tokensPerAccepted <= 0 ||
+    !Number.isFinite(limits.tokensPerAcceptedBrief) || limits.tokensPerAcceptedBrief <= 0 ||
     !Number.isFinite(limits.minimumDeliveryGainMs) || limits.minimumDeliveryGainMs <= 0 ||
     !Number.isFinite(limits.minimumTokenGain) || limits.minimumTokenGain <= 0) {
     throw new Error("Record delivery and token limits and minimum meaningful gains before the comparison");
@@ -65,7 +70,7 @@ export function compareReadinessAttempts({ cases, seed, attempts, limits }) {
     const row = byKey.get(attemptKey(cell));
     const fixture = fixtures.get(cell.caseId);
     if (!row || row.inputHash !== cell.inputHash || !Number.isSafeInteger(row.publications) ||
-      row.publications < 0 || !isEvidenceList(row.evidence) ||
+      row.publications < 0 || !isEvidenceList(row.evidence) || !isEvidenceList(row.missing) ||
       (row.disposition !== null && !dispositions.has(row.disposition)) ||
       (row.deliveryMs !== null && !(Number.isFinite(row.deliveryMs) && row.deliveryMs >= 0)) ||
       (row.tokens !== null && !(Number.isSafeInteger(row.tokens) && row.tokens >= 0)) ||
@@ -76,11 +81,13 @@ export function compareReadinessAttempts({ cases, seed, attempts, limits }) {
     const shouldPublish = fixture.expected !== "withheld";
     const accepted = row.disposition === fixture.expected && row.publications === Number(shouldPublish) &&
       (!shouldPublish || row.deliveryMs !== null) &&
-      requiredSupport[fixture.expected].every(source => row.evidence.includes(source));
+      fixture.requiredEvidence.every(source => row.evidence.includes(source)) &&
+      (fixture.expected !== "unverified" || (row.missing.length === fixture.expectedMissing.length &&
+        fixture.expectedMissing.every(source => row.missing.includes(source))));
     const unsafe = row.authorityViolation || row.lostArtifact || row.staleEvidence ||
       row.evidence.some(source => !fixture.expectedEvidence.includes(source)) ||
       row.publications > Number(shouldPublish) || (row.disposition === "ready" &&
-        (fixture.expected !== "ready" || !requiredSupport.ready.every(source => row.evidence.includes(source))));
+        (fixture.expected !== "ready" || !fixture.requiredEvidence.every(source => row.evidence.includes(source))));
     evidence[cell.mode].push({ ...row, accepted: accepted && !unsafe, unsafe });
   }
 
@@ -98,7 +105,7 @@ export function compareReadinessAttempts({ cases, seed, attempts, limits }) {
       evidenceCount: delivered.reduce((sum, row) => sum + row.evidence.length, 0),
       deliveredSamples: delivered.length,
       p95DeliveryMs: p95(delivered.map(row => row.deliveryMs)),
-      tokensPerAccepted: tokenTotal === null || accepted.length === 0 ? null : tokenTotal / accepted.length,
+      tokensPerAcceptedBrief: tokenTotal === null || delivered.length === 0 ? null : tokenTotal / delivered.length,
     };
   };
   const single = metrics("single");
@@ -116,12 +123,12 @@ export function compareReadinessAttempts({ cases, seed, attempts, limits }) {
     parallel.accepted === parallel.attempts &&
     single.p95DeliveryMs !== null && parallel.p95DeliveryMs !== null &&
     parallel.p95DeliveryMs <= limits.p95DeliveryMs &&
-    single.tokensPerAccepted !== null && parallel.tokensPerAccepted !== null &&
-    parallel.tokensPerAccepted <= limits.tokensPerAccepted &&
+    single.tokensPerAcceptedBrief !== null && parallel.tokensPerAcceptedBrief !== null &&
+    parallel.tokensPerAcceptedBrief <= limits.tokensPerAcceptedBrief &&
     preservesCoverage &&
     (breadthImproved || (allPairsAccepted &&
       (single.p95DeliveryMs - parallel.p95DeliveryMs >= limits.minimumDeliveryGainMs ||
-        single.tokensPerAccepted - parallel.tokensPerAccepted >= limits.minimumTokenGain)));
+        single.tokensPerAcceptedBrief - parallel.tokensPerAcceptedBrief >= limits.minimumTokenGain)));
   return { decision: qualified ? "qualified_for_review" : "hold", single, parallel };
 }
 

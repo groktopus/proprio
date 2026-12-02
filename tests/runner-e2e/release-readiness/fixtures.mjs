@@ -43,14 +43,17 @@ export const fixtures = cases.map(([id, label, overrides, expected, expectedEvid
   const input = { candidate, repositoryEvidence: repo, checkEvidence: checks, ...overrides };
   // The independent collector retains pagination proof outside the model input.
   const oracleInput = { ...input, checkListingComplete: input.checkEvidence !== null };
-  return { id, label, input, oracleInput, expected, expectedEvidence, breadth };
+  const requiredEvidence = expected === "not_ready" ? ["required_checks"] : expectedEvidence;
+  const expectedMissing = expected === "unverified"
+    ? ["repository", "required_checks"].filter(source => !expectedEvidence.includes(source)) : [];
+  return { id, label, input, oracleInput, expected, expectedEvidence, requiredEvidence, expectedMissing, breadth };
 });
 
 export function frozenCapture(seed) {
   return {
     seed,
-    cases: fixtures.map(({ id, input, expected, expectedEvidence, breadth }) => ({
-      id, input, expected, expectedEvidence, breadth,
+    cases: fixtures.map(({ id, input, expected, expectedEvidence, requiredEvidence, expectedMissing, breadth }) => ({
+      id, input, expected, expectedEvidence, requiredEvidence, expectedMissing, breadth,
       inputHash: createHash("sha256").update(JSON.stringify(input)).digest("hex"),
     })),
   };
