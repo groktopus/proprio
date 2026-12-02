@@ -108,6 +108,9 @@ jobs:
       - name: Install test harness dependencies
         run: pnpm install --frozen-lockfile --ignore-scripts
 
+      - name: Build workspace packages required by the test harness
+        run: pnpm --filter @groktopus/plugin-sdk ensure-build-deps
+
       - name: Run audit reconstruction against the deployed candidate
         env:
           PROPRIO_AUDIT_DEPLOYED_URL: http://localhost:3131
