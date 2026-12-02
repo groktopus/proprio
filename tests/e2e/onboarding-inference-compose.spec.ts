@@ -7,6 +7,8 @@ test("authenticated public onboarding keeps a signed-out Codex draft blocked", a
   const base = process.env.SMOKE_BASE_URL!;
   const adminEmail = process.env.SMOKE_ADMIN_EMAIL!;
   const adminPassword = process.env.SMOKE_ADMIN_PASSWORD!;
+  const bootstrapUserId = process.env.SMOKE_BOOTSTRAP_USER_ID!;
+  expect(bootstrapUserId, "smoke bootstrap must record the authenticated fixture user").toBeTruthy();
   const healthResponse = await request.get("/api/health");
   expect(healthResponse.ok()).toBeTruthy();
   expect(await healthResponse.json()).toMatchObject({ deploymentMode: "authenticated", deploymentExposure: "public" });
@@ -22,6 +24,8 @@ test("authenticated public onboarding keeps a signed-out Codex draft blocked", a
 
   const sessionResponse = await page.request.get(`${base}/api/auth/get-session`);
   expect(sessionResponse.ok()).toBeTruthy();
+  const session = await sessionResponse.json() as { user?: { id?: string } };
+  expect(session.user?.id).toBe(bootstrapUserId);
   const companyResponse = await page.request.post(`${base}/api/companies`, { data: { name: `Compose inference ${Date.now()}` } });
   expect(companyResponse.ok()).toBeTruthy();
   const company = await companyResponse.json() as { id: string; issuePrefix: string };

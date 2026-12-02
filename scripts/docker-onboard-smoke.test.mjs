@@ -121,6 +121,22 @@ test("the smoke container gets a generated test-only auth secret", () => {
   assert.doesNotMatch(script, /BETTER_AUTH_SECRET="\$\{BETTER_AUTH_SECRET:-/);
 });
 
+test("the onboarding fixture binds browser auth to the first-admin bootstrap user", () => {
+  const onboardingSpec = readFileSync(
+    join(repoRoot, "tests", "e2e", "onboarding-inference-compose.spec.ts"),
+    "utf8",
+  );
+  assert.match(script, /SMOKE_BOOTSTRAP_USER_ID="\$session_user_id"/);
+  assert.match(script, /session_user_id" != "\$accepted_user_id/);
+  assert.match(script, /SMOKE_BOOTSTRAP_USER_ID=%q/);
+  assert.match(onboardingSpec, /session\.user\?\.id\)\.toBe\(bootstrapUserId\)/);
+  assert.ok(
+    onboardingSpec.indexOf("expect(session.user?.id).toBe(bootstrapUserId)")
+      < onboardingSpec.indexOf("/api/companies`, { data:"),
+    "the browser identity must be checked before its instance-admin company request",
+  );
+});
+
 test("the opt-in public onboarding job provisions disposable PostgreSQL", () => {
   const [job = "", sourceAndRunnerJob = ""] = qualificationWorkflow
     .split(/^  onboarding-compose-acceptance:$/m)[1]

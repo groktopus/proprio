@@ -40,6 +40,7 @@ SMOKE_READY_TIMEOUT_SECONDS="${SMOKE_READY_TIMEOUT_SECONDS:-90}"
 SMOKE_ADMIN_NAME="${SMOKE_ADMIN_NAME:-Smoke Admin}"
 SMOKE_ADMIN_EMAIL="${SMOKE_ADMIN_EMAIL:-smoke-admin@proprio.local}"
 SMOKE_ADMIN_PASSWORD="${SMOKE_ADMIN_PASSWORD:-proprio-smoke-password}"
+SMOKE_BOOTSTRAP_USER_ID=""
 # Overridable so a caller can fix the name before this script runs. CI needs
 # that: a name it only learns from this script's output is a name it does not
 # have when this script fails, which is precisely when its diagnostics steps
@@ -149,6 +150,7 @@ write_metadata_file() {
     printf 'SMOKE_BASE_URL=%q\n' "$PROPRIO_PUBLIC_URL"
     printf 'SMOKE_ADMIN_EMAIL=%q\n' "$SMOKE_ADMIN_EMAIL"
     printf 'SMOKE_ADMIN_PASSWORD=%q\n' "$SMOKE_ADMIN_PASSWORD"
+    printf 'SMOKE_BOOTSTRAP_USER_ID=%q\n' "$SMOKE_BOOTSTRAP_USER_ID"
     printf 'SMOKE_CONTAINER_NAME=%q\n' "$CONTAINER_NAME"
     printf 'SMOKE_LOG_FILE=%q\n' "$SMOKE_LOG_FILE"
     printf 'SMOKE_DATA_DIR=%q\n' "$DATA_DIR"
@@ -245,16 +247,32 @@ auto_bootstrap_authenticated_smoke() {
       echo >&2
       return 1
     fi
+    local accepted_user_id
+    accepted_user_id="$(node -e 'let s="";process.stdin.setEncoding("utf8");process.stdin.on("data",c=>s+=c);process.stdin.on("end",()=>{const v=JSON.parse(s);process.stdout.write(typeof v.userId === "string" ? v.userId : "")})' <"$accept_response")"
+    if [[ -z "$accepted_user_id" ]]; then
+      echo "Smoke bootstrap failed: bootstrap invite acceptance did not identify its claimed user" >&2
+      cat "$accept_response" >&2 || true
+      return 1
+    fi
     echo "    Smoke bootstrap: accepted bootstrap invite"
   fi
 
   local session_json
   session_json="$(get_with_cookies "$PROPRIO_PUBLIC_URL/api/auth/get-session")"
-  if [[ "$session_json" != *'"userId"'* ]]; then
+  local session_user_id
+  session_user_id="$(node -e 'let s="";process.stdin.setEncoding("utf8");process.stdin.on("data",c=>s+=c);process.stdin.on("end",()=>{const v=JSON.parse(s);process.stdout.write(typeof v.user?.id === "string" ? v.user.id : "")})' <<<"$session_json")"
+  if [[ -z "$session_user_id" ]]; then
     echo "Smoke bootstrap failed: no authenticated session after bootstrap" >&2
     echo "$session_json" >&2
     return 1
   fi
+  if [[ -n "${accepted_user_id:-}" && "$session_user_id" != "$accepted_user_id" ]]; then
+    echo "Smoke bootstrap failed: bootstrap invite claimant does not match the authenticated shell session" >&2
+    echo "  claimed user: $accepted_user_id" >&2
+    echo "  session user: $session_user_id" >&2
+    return 1
+  fi
+  SMOKE_BOOTSTRAP_USER_ID="$session_user_id"
 
   local companies_json
   companies_json="$(get_with_cookies "$PROPRIO_PUBLIC_URL/api/companies")"
