@@ -658,11 +658,9 @@ class FakeEndpointRuntime {
           ...(files ? { files } : {}),
         });
         this.nextPostId += 1;
+        const id = this.postResultIds.shift() ?? `outbound-${this.nextPostId}`;
         await this.postAcceptanceHook?.();
-        return {
-          id: this.postResultIds.shift() ?? `outbound-${this.nextPostId}`,
-          threadId,
-        };
+        return { id, threadId };
       },
     };
   }
@@ -77449,6 +77447,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     { order: "failure first", acknowledgement: "received" },
     { order: "evidence first", acknowledgement: "received" },
     { order: "failure first", acknowledgement: "lost" },
+    { order: "evidence first", acknowledgement: "no synthesis" },
   ] as const)(
     "delivers the accepted Discord answer after delegated work settles: $order, acknowledgement $acknowledgement",
     async ({ order, acknowledgement }) => {
@@ -77558,7 +77557,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
             await expect(tasks.getDependencyReadiness(parent.issue.id, db))
               .resolves.toMatchObject({ isDependencyReady: true });
             await expect(db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, parent.runId))).resolves.toEqual([]);
-          }, () => answer,
+          }, () => acknowledgement === "no synthesis" ? " " : answer,
         );
 
         // Replace the controller while the parent result is durable and its
@@ -77596,7 +77595,23 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         }
         await reconcileNativeFinalizations(db, [context.runId]);
         await reconcileNativeFinalizations(db, [context.runId]);
+        if (!evidenceTaskId) throw new Error("Expected a delegated evidence task");
+        await expect(documents.getIssueDocumentByKey(evidenceTaskId, "evidence")).resolves.toMatchObject({ body: evidence });
         const comments = await db.select().from(issueComments).where(eq(issueComments.createdByRunId, context.runId));
+        if (acknowledgement === "no synthesis") {
+          await expect(db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, context.runId)))
+            .resolves.toMatchObject([{ schemaStatus: "accepted", resultJson: {
+              result: { summary: " " }, terminal: { runTerminalState: "succeeded" },
+            } }]);
+          await expect(db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, context.runId)))
+            .resolves.toMatchObject([{ phase: "committed" }]);
+          expect(comments).toEqual([]);
+          await restarted.service.processPendingPublications();
+          await expect(db.select().from(chatPublications)
+            .where(eq(chatPublications.conversationId, context.conversation.id))).resolves.toEqual([]);
+          expect(recipient.posts).toEqual([]);
+          return;
+        }
         expect(comments).toMatchObject([{ body: answer, issueId: context.issue.id }]);
         const [publication] = await readChatPublicationsByCommentId(comments[0].id);
         publicationWork = restarted.service.processPendingPublications();
@@ -77632,15 +77647,16 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
           providerMessageId: acknowledgement === "lost" ? null : expect.any(String),
         }]);
         expect(recipient.posts).toEqual([{ threadId: context.thread.thread.id, text: answer }]);
-        if (!evidenceTaskId) throw new Error("Expected a delegated evidence task");
-        await expect(documents.getIssueDocumentByKey(evidenceTaskId, "evidence")).resolves.toMatchObject({ body: evidence });
       } finally {
         for (const hold of holds.values()) hold.resolve();
         finishSend.resolve();
-        await publicationWork;
-        await heartbeat.drainActiveRunExecutions();
-        unregisterServerAdapter(adapterType);
-        for (const instance of replacements) await instance.service.shutdown();
+        try {
+          await publicationWork?.catch(() => undefined);
+          await heartbeat.drainActiveRunExecutions();
+        } finally {
+          unregisterServerAdapter(adapterType);
+          await Promise.all(replacements.map(instance => instance.service.shutdown()));
+        }
       }
     }, 25_000,
   );

@@ -372,6 +372,7 @@ jobs:
             'delivers the accepted Discord answer after delegated work settles: failure first, acknowledgement received',
             'delivers the accepted Discord answer after delegated work settles: evidence first, acknowledgement received',
             'delivers the accepted Discord answer after delegated work settles: failure first, acknowledgement lost',
+            'delivers the accepted Discord answer after delegated work settles: evidence first, acknowledgement no synthesis',
           ] });
           JS
       - name: Check release registry from source
