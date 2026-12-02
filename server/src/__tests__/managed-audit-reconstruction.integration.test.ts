@@ -331,7 +331,18 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
         }
       }
     };
+    const waitForAgentReady = async (agentId: string) => {
+      let readyAgent: Record<string, unknown> | undefined;
+      await vi.waitFor(async () => {
+        const state = await api("GET", `/agents/${agentId}`);
+        expect(state, JSON.stringify(state)).toMatchObject({ status: 200, body: { lifecycleState: "ready" } });
+        readyAgent = state.body;
+      }, { timeout: 15_000, interval: 250 });
+      if (!readyAgent) throw new Error(`Agent ${agentId} did not return to ready state`);
+      return readyAgent;
+    };
     const agentIds: string[] = [];
+    const agentLifecycleVersions = new Map<string, number>();
     for (const marker of [...markers, activeMarker]) {
       const agent = await api("POST", `/companies/${companyId}/agents`, {
         name: `Audit fixture runner ${marker}`, role: "engineer", adapterType: "process",
@@ -340,10 +351,9 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
         permissions: {},
       });
       expect(agent, JSON.stringify(agent)).toMatchObject({ status: 201 });
-      await vi.waitFor(async () => {
-        const state = await api("GET", `/agents/${agent.body.id}`);
-        expect(state).toMatchObject({ status: 200, body: { lifecycleState: "ready" } });
-      }, { timeout: 15_000, interval: 250 });
+      const readyAgent = await waitForAgentReady(agent.body.id);
+      expect(readyAgent.lifecycleVersion).toEqual(expect.any(Number));
+      agentLifecycleVersions.set(agent.body.id, readyAgent.lifecycleVersion as number);
       agentIds.push(agent.body.id);
     }
 
@@ -381,7 +391,12 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
         adapterConfig: { command: deployedMode ? "node" : process.execPath, args: ["--input-type=module", "-e", runner, connectionId, marker], cwd: workspace },
         replaceAdapterConfig: true,
       });
-      expect(configured, JSON.stringify(configured)).toMatchObject({ status: 200 });
+      expect(configured, JSON.stringify(configured)).toMatchObject({
+        status: 200,
+        body: { status: "paused", lifecycleState: "pausing" },
+      });
+      expect(configured.body.lifecycleVersion).toBeGreaterThan(agentLifecycleVersions.get(agentId)!);
+      await waitForAgentReady(agentId);
       const issue = await api("POST", `${companyPath}/issues`, {
         title: `Audit action ${marker}`, assigneeAgentId: agentId, status: "in_progress",
       });
@@ -464,7 +479,12 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
       adapterConfig: { command: deployedMode ? "node" : process.execPath, args: ["--input-type=module", "-e", activeRunner, connectionId, activeMarker], cwd: workspace },
       replaceAdapterConfig: true,
     });
-    expect(activeConfigured, JSON.stringify(activeConfigured)).toMatchObject({ status: 200 });
+    expect(activeConfigured, JSON.stringify(activeConfigured)).toMatchObject({
+      status: 200,
+      body: { status: "paused", lifecycleState: "pausing" },
+    });
+    expect(activeConfigured.body.lifecycleVersion).toBeGreaterThan(agentLifecycleVersions.get(activeAgentId)!);
+    await waitForAgentReady(activeAgentId);
     const activeIssue = await api("POST", `${companyPath}/issues`, {
       title: "Audit action active across controller restart", assigneeAgentId: activeAgentId, status: "in_progress",
     });
