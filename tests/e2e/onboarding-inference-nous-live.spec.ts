@@ -14,7 +14,7 @@ const NOUS_URL = "https://inference-api.nousresearch.com/v1";
 const NOUS_MODEL = "openai/gpt-6.2-sol";
 
 test("repairs a saved Codex gateway draft with live Nous Responses inference", async ({ page, request }) => {
-  test.setTimeout(120_000);
+  test.setTimeout(180_000);
   const key = process.env.NOUS_API_KEY;
   if (!key) throw new Error("NOUS_API_KEY is required for live Nous acceptance");
   const base = new URL(process.env.SMOKE_BASE_URL!);
@@ -118,21 +118,37 @@ test("repairs a saved Codex gateway draft with live Nous Responses inference", a
   expect(probeBody.checks?.map(check => check.code)).toContain("codex_hello_probe_passed");
 
   await expect(page.getByRole("button", { name: /Get started/ })).toBeVisible({ timeout: 30_000 });
-  const repairedResponse = await page.request.get(`/api/agents/${draft.id}?companyId=${company.id}`);
-  expect(repairedResponse.ok()).toBeTruthy();
-  const repaired = await repairedResponse.json() as {
-    id: string;
-    lifecycleState?: string;
-    runtimeConfig?: { aiConnection?: { provider?: string; method?: string; mode?: string; connectionId?: string; grantId?: string } };
-  };
-  expect(repaired).toMatchObject({
+  // The lifecycle worker persists the repaired agent asynchronously after the
+  // probe succeeds. Wait for that durable state rather than racing its first
+  // API read; the saved model and delegated connection must become ready too.
+  await expect.poll(async () => {
+    const response = await page.request.get(`/api/agents/${draft.id}?companyId=${company.id}`);
+    if (!response.ok()) return { lifecycleState: `http_${response.status()}` };
+    const body = await response.json() as {
+      id: string;
+      lifecycleState?: string;
+      adapterConfig?: { model?: string };
+      runtimeConfig?: { aiConnection?: { provider?: string; method?: string; mode?: string; connectionId?: string; grantId?: string } };
+    };
+    const binding = body.runtimeConfig?.aiConnection;
+    return {
+      id: body.id,
+      lifecycleState: body.lifecycleState,
+      model: body.adapterConfig?.model,
+      provider: binding?.provider,
+      method: binding?.method,
+      mode: binding?.mode,
+      hasSavedBinding: Boolean(binding?.connectionId && binding?.grantId),
+    };
+  }, { timeout: 60_000, intervals: [250, 500, 1_000, 2_000] }).toMatchObject({
     id: draft.id,
     lifecycleState: "ready",
-    adapterConfig: { model: NOUS_MODEL },
-    runtimeConfig: { aiConnection: { provider: "openai", method: "api_key", mode: "delegated" } },
+    model: NOUS_MODEL,
+    provider: "openai",
+    method: "api_key",
+    mode: "delegated",
+    hasSavedBinding: true,
   });
-  expect(repaired.runtimeConfig?.aiConnection?.connectionId).toBeTruthy();
-  expect(repaired.runtimeConfig?.aiConnection?.grantId).toBeTruthy();
   await page.reload();
   await expect(page.getByRole("button", { name: /Get started/ })).toBeVisible({ timeout: 30_000 });
 });
