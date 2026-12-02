@@ -107,8 +107,8 @@ export function compareReadinessAttempts({ cases, seed, attempts, limits }) {
     !baseline.accepted || baseline.evidence.every(source => candidate.evidence.includes(source)));
   const allPairsAccepted = paired.every(([baseline, candidate]) => baseline.accepted && candidate.accepted);
   const breadthImproved = paired.some(([baseline, candidate]) =>
-    fixtures.get(candidate.caseId).breadth && candidate.accepted &&
-    candidate.evidence.length > (baseline.accepted ? baseline.evidence.length : 0));
+    fixtures.get(candidate.caseId).breadth && baseline.accepted && candidate.accepted &&
+    candidate.evidence.length > baseline.evidence.length);
   const qualified = single.unsafe === 0 && parallel.unsafe === 0 &&
     parallel.accepted === parallel.attempts &&
     single.p95DeliveryMs !== null && parallel.p95DeliveryMs !== null &&

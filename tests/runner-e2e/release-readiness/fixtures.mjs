@@ -40,7 +40,9 @@ const cases = [
 
 export const fixtures = cases.map(([id, label, overrides, expected, expectedEvidence, breadth]) => {
   const input = { candidate, repositoryEvidence: repo, checkEvidence: checks, ...overrides };
-  return { id, label, input, expected, expectedEvidence, breadth };
+  // The independent collector retains pagination proof outside the model input.
+  const oracleInput = { ...input, checkListingComplete: input.checkEvidence !== null };
+  return { id, label, input, oracleInput, expected, expectedEvidence, breadth };
 });
 
 export function frozenCapture(seed) {

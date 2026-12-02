@@ -4,9 +4,9 @@ import { evaluateReleaseReadiness } from "./evidence.mjs";
 
 import { candidate, required, completed, repo, checks, fixtures } from "./fixtures.mjs";
 
-for (const { label, input, expected } of fixtures) {
+for (const { label, oracleInput, expected } of fixtures) {
   test(label, () => {
-    assert.equal(evaluateReleaseReadiness({ ...input, checkListingComplete: true }).disposition, expected);
+    assert.equal(evaluateReleaseReadiness(oracleInput).disposition, expected);
   });
 }
 

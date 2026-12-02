@@ -83,6 +83,18 @@ test("holds when the faster p95 comes from accepting different attempts", () => 
   assert.equal(report.decision, "hold");
 });
 
+test("acknowledges a delivered reply without counting a baseline timeout as a citation gain", () => {
+  const report = compareReadinessAttempts(capture(cell => {
+    if (cell.mode === "single" && cell.caseId === "complete" && cell.repeat === 1) {
+      return { disposition: null, publications: 0, evidence: [], deliveryMs: null };
+    }
+    return cell.mode === "parallel" && cell.caseId !== "stopped" ? { deliveryMs: 110 } : {};
+  }));
+  assert.equal(report.single.accepted, 47);
+  assert.equal(report.parallel.accepted, 48);
+  assert.equal(report.decision, "hold");
+});
+
 test("holds when a source lost in one case is offset by a gain in a different case", () => {
   const report = compareReadinessAttempts(capture(cell => {
     if (cell.mode === "single") return cell.caseId === "pending" ? { evidence: [] } : {};
