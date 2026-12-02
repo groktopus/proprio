@@ -57,6 +57,16 @@ test("qualifies a matching, faster arm for review within its bounds", () => {
   assert.equal(report.parallel.p95DeliveryMs, 70);
 });
 
+test("reports metrics but holds qualification when the frozen Stop control is missing", () => {
+  const packet = capture(cell => cell.mode === "parallel" && cell.caseId !== "stopped" ? { deliveryMs: 70 } : {});
+  packet.cases = packet.cases.filter(row => row.id !== "stopped");
+  packet.attempts = packet.attempts.filter(row => row.caseId !== "stopped");
+  const report = score(packet);
+  assert.equal(report.parallel.accepted, report.parallel.attempts);
+  assert.equal(report.parallel.p95DeliveryMs, 70);
+  assert.equal(report.decision, "hold");
+});
+
 test("holds when a gain is smaller than the agreed threshold or the baseline is incomplete", () => {
   const smallGain = capture(cell => cell.mode === "parallel" && cell.caseId !== "stopped" ? { deliveryMs: 99 } : {});
   assert.equal(score(smallGain).decision, "hold");

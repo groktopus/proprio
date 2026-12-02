@@ -22,18 +22,21 @@ export const checks = { ...scope, targetRef: candidate.targetRef, policyStatus: 
 
 export const oracleCandidate = {
   ...candidate,
-  acceptedAttemptIds: { repository: "repository-attempt-1", requiredChecks: "checks-attempt-1" },
+  acceptedEvidence: {
+    repository: { attemptId: "repository-attempt-1", receivedAt: "2026-12-02T09:03:00Z" },
+    requiredChecks: { attemptId: "checks-attempt-1", receivedAt: "2026-12-02T09:03:00Z" },
+  },
 };
 
 export function oracleRepositoryEvidence(evidence) {
-  return evidence ? { attemptId: oracleCandidate.acceptedAttemptIds.repository, ...evidence } : null;
+  return evidence ? { attemptId: oracleCandidate.acceptedEvidence.repository.attemptId, ...evidence } : null;
 }
 
 export function oracleCheckEvidence(evidence) {
   if (!evidence) return null;
   const { requiredChecks, ...observation } = evidence;
   return {
-    attemptId: oracleCandidate.acceptedAttemptIds.requiredChecks,
+    attemptId: oracleCandidate.acceptedEvidence.requiredChecks.attemptId,
     ...observation,
     checkRuns: evidence.checkRuns.map(run => ({ completedAt: scope.observedAt, ...run })),
     legacyStatusListingComplete: true,

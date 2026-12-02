@@ -162,7 +162,10 @@ test("a source retry replaces only the accepted attempt for that source", () => 
     ...input,
     candidate: {
       ...candidate,
-      acceptedAttemptIds: { ...candidate.acceptedAttemptIds, requiredChecks: "checks-attempt-2" },
+      acceptedEvidence: {
+        ...candidate.acceptedEvidence,
+        requiredChecks: { ...candidate.acceptedEvidence.requiredChecks, attemptId: "checks-attempt-2" },
+      },
     },
   };
   assert.deepEqual(evaluateReleaseReadiness(retry), {
@@ -178,6 +181,19 @@ test("a source retry replaces only the accepted attempt for that source", () => 
   }), {
     disposition: "unverified", missing: ["repository_review"], failed: [],
   });
+});
+
+test("an in-window observation cannot supply readiness after its receipt deadline", () => {
+  const input = fixtures.find(fixture => fixture.id === "complete").oracleInput;
+  for (const receivedAt of [undefined, "2026-12-02T09:01:59Z", "2026-12-02T09:10:00.001Z"]) {
+    const acceptedEvidence = {
+      ...candidate.acceptedEvidence,
+      requiredChecks: { ...candidate.acceptedEvidence.requiredChecks, receivedAt },
+    };
+    assert.deepEqual(evaluateEvidencePacket({ ...input, candidate: { ...candidate, acceptedEvidence } }), {
+      disposition: "unverified", missing: ["required_check_policy"], failed: [],
+    });
+  }
 });
 
 test("a completed check must fall within the provider freshness window at observation", () => {

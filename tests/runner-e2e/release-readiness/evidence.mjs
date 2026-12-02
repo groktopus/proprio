@@ -16,13 +16,15 @@ function utcTimestamp(value) {
   return Number.isFinite(timestamp.getTime()) && timestamp.toISOString() === canonical ? timestamp.getTime() : NaN;
 }
 
-function isCurrentEvidence(evidence, candidate, attemptId) {
+function isCurrentEvidence(evidence, candidate, acceptedEvidence) {
+  const attemptId = acceptedEvidence?.attemptId;
   if (!evidence || typeof attemptId !== "string" || !attemptId.trim() || evidence.attemptId !== attemptId ||
     evidence.requestId !== candidate.requestId ||
     evidence.repository !== candidate.repository || evidence.sha !== candidate.sha) return false;
   const observedAt = utcTimestamp(evidence.observedAt);
+  const receivedAt = utcTimestamp(acceptedEvidence.receivedAt);
   return observedAt >= utcTimestamp(candidate.requestedAt) &&
-    observedAt <= utcTimestamp(candidate.deadline);
+    observedAt <= receivedAt && receivedAt <= utcTimestamp(candidate.deadline);
 }
 
 function couldMatchCheck(run, check, sha) {
@@ -59,14 +61,14 @@ export function evaluateReleaseReadiness({ candidate, repositoryEvidence, checkE
 
   const missing = [];
   const failed = [];
-  const acceptedAttemptIds = candidate.acceptedAttemptIds;
-  if (!isCurrentEvidence(repositoryEvidence, candidate, acceptedAttemptIds?.repository) ||
+  const acceptedEvidence = candidate.acceptedEvidence;
+  if (!isCurrentEvidence(repositoryEvidence, candidate, acceptedEvidence?.repository) ||
     repositoryEvidence.status !== "reviewed") {
     missing.push("repository_review");
   }
   const rulesets = checkEvidence?.policySources?.rulesets;
   const classic = checkEvidence?.policySources?.classic;
-  if (!isCurrentEvidence(checkEvidence, candidate, acceptedAttemptIds?.requiredChecks) ||
+  if (!isCurrentEvidence(checkEvidence, candidate, acceptedEvidence?.requiredChecks) ||
     checkEvidence.targetRef !== candidate.targetRef ||
     checkEvidence.policyStatus !== "verified" || rulesets?.targetRef !== candidate.targetRef ||
     classic?.targetRef !== candidate.targetRef || !Array.isArray(rulesets.requiredChecks) ||

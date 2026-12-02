@@ -1,12 +1,15 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
+import { frozenCapture } from "./fixtures.mjs";
 
 const modes = ["single", "parallel"];
 const requiredRepeats = 3;
 const hashPattern = /^[a-f0-9]{64}$/;
 const dispositions = new Set(["ready", "not_ready", "unverified", "withheld"]);
 const requiredSupport = { ready: ["repository", "required_checks"], not_ready: ["required_checks"], unverified: [], withheld: [] };
+const qualificationControls = new Map(frozenCapture("release-readiness-qualification").cases.map(row =>
+  [row.id, JSON.stringify(manifestCase(row))]));
 
 function isEvidenceList(list) {
   return Array.isArray(list) && list.every(source => typeof source === "string" && source.length > 0) &&
@@ -51,6 +54,13 @@ function p95(values) {
   return [...values].sort((a, b) => a - b)[Math.ceil(values.length * 0.95) - 1];
 }
 
+function manifestCase(row) {
+  return [
+    row.id, row.inputHash, row.expected, row.breadth,
+    [...row.expectedEvidence].sort(), [...row.requiredEvidence].sort(), [...row.expectedMissing].sort(),
+  ];
+}
+
 function manifestDigest(cases, seed, limits) {
   if (!limits || !Number.isFinite(limits.p95DeliveryMs) || limits.p95DeliveryMs <= 0 ||
     !Number.isFinite(limits.tokensPerAcceptedBrief) || limits.tokensPerAcceptedBrief <= 0 ||
@@ -61,10 +71,7 @@ function manifestDigest(cases, seed, limits) {
   const manifest = [
     "proprio-readiness-comparison-v1", seed, modes, requiredRepeats,
     [limits.p95DeliveryMs, limits.tokensPerAcceptedBrief, limits.minimumDeliveryGainMs, limits.minimumTokenGain],
-    [...cases].sort((a, b) => a.id < b.id ? -1 : Number(a.id !== b.id)).map(row => [
-      row.id, row.inputHash, row.expected, row.breadth,
-      [...row.expectedEvidence].sort(), [...row.requiredEvidence].sort(), [...row.expectedMissing].sort(),
-    ]),
+    [...cases].sort((a, b) => a.id < b.id ? -1 : Number(a.id !== b.id)).map(manifestCase),
   ];
   return createHash("sha256").update(JSON.stringify(manifest)).digest("hex");
 }
@@ -139,7 +146,9 @@ export function compareReadinessAttempts({ cases, seed, attempts, limits }, expe
     fixtures.get(candidate.caseId).breadth && baseline.accepted && candidate.accepted &&
     baseline.publications === 1 && candidate.publications === 1 &&
     candidate.evidence.length > baseline.evidence.length);
-  const qualified = single.unsafe === 0 && parallel.unsafe === 0 &&
+  const completeControls = [...qualificationControls].every(([id, fingerprint]) =>
+    fixtures.has(id) && JSON.stringify(manifestCase(fixtures.get(id))) === fingerprint);
+  const qualified = completeControls && single.unsafe === 0 && parallel.unsafe === 0 &&
     parallel.accepted === parallel.attempts &&
     single.p95DeliveryMs !== null && parallel.p95DeliveryMs !== null &&
     parallel.p95DeliveryMs <= limits.p95DeliveryMs &&
