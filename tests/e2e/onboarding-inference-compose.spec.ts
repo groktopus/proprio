@@ -41,11 +41,11 @@ test("authenticated public onboarding keeps a signed-out Codex draft blocked", a
 
   const draftResponse = await sameOriginPost(`${base}/api/companies/${company.id}/agents`, {
     setupId: randomUUID(), name: "Ada", adapterType: "codex_local", runner: "legacy",
-    adapterConfig: { model: "gpt-5-codex", engine: "cli" }, metadata: { setupAdapterPending: false },
+    adapterConfig: { model: "gpt-5-codex", engine: "cli", command: "/proprio-onboarding-fixture/codex" }, metadata: { setupAdapterPending: false },
   });
   expect(draftResponse.ok()).toBeTruthy();
-  const draft = await draftResponse.json() as { id: string; pauseReason: string; adapterConfig: { model: string; engine?: string } };
-  expect(draft).toMatchObject({ pauseReason: "setup", adapterConfig: { model: "gpt-5-codex", engine: "cli" } });
+  const draft = await draftResponse.json() as { id: string; pauseReason: string; adapterConfig: { model: string; engine?: string; command?: string } };
+  expect(draft).toMatchObject({ pauseReason: "setup", adapterConfig: { model: "gpt-5-codex", engine: "cli", command: "/proprio-onboarding-fixture/codex" } });
 
   // No Codex credential is installed in the fresh Compose data directory.
   // Explicit CLI engine selection runs the controlled fixture and reports its
@@ -53,10 +53,10 @@ test("authenticated public onboarding keeps a signed-out Codex draft blocked", a
   const probe = await sameOriginPost(`${base}/api/companies/${company.id}/adapters/codex_local/test-environment`, {
     agentId: draft.id, adapterConfig: draft.adapterConfig, runner: "legacy",
   });
-  expect(probe.ok()).toBeTruthy();
   const probeResult = await probe.json() as { status?: string; checks?: Array<{ code?: string }> };
-  expect(probeResult.status).toBe("warn");
-  expect(probeResult.checks).toContainEqual(expect.objectContaining({ code: "codex_hello_probe_auth_required" }));
+  expect(probe.ok(), JSON.stringify(probeResult)).toBeTruthy();
+  expect(probeResult.status, JSON.stringify(probeResult)).toBe("warn");
+  expect(probeResult.checks, JSON.stringify(probeResult)).toContainEqual(expect.objectContaining({ code: "codex_hello_probe_auth_required" }));
 
   // The setup hold prevents conversation creation until the adapter is ready.
   const heldConversationResponse = await sameOriginPost(`${base}/api/companies/${company.id}/chats/${draft.id}/onboarding`);
@@ -74,7 +74,9 @@ test("authenticated public onboarding keeps a signed-out Codex draft blocked", a
   ]);
   const afterProbe = await page.request.get(`${base}/api/agents/${draft.id}?companyId=${company.id}`);
   expect(afterProbe.ok()).toBeTruthy();
-  expect(await afterProbe.json()).toMatchObject({ id: draft.id, pauseReason: "setup", adapterConfig: { model: "gpt-5-codex" } });
+  expect(await afterProbe.json()).toMatchObject({ id: draft.id, pauseReason: "setup", adapterConfig: {
+    model: "gpt-5-codex", engine: "cli", command: "/proprio-onboarding-fixture/codex",
+  } });
 
   // Resume the same persisted setup record through the real onboarding UI.
   // The synthetic key is validated by the local OpenAI endpoint mock;
@@ -102,7 +104,8 @@ test("authenticated public onboarding keeps a signed-out Codex draft blocked", a
   await connect.click();
   const successfulProbeResponse = await successfulProbe;
   expect(successfulProbeResponse.ok()).toBeTruthy();
-  expect(await successfulProbeResponse.json()).toMatchObject({ status: "pass" });
+  const successfulProbeResult = await successfulProbeResponse.json();
+  expect(successfulProbeResult, JSON.stringify(successfulProbeResult)).toMatchObject({ status: "pass" });
   await expect.poll(() => {
     try { return readFileSync(fixtureLogPath, "utf8").trim().split("\n").map(line => JSON.parse(line)); }
     catch { return []; }
@@ -111,7 +114,9 @@ test("authenticated public onboarding keeps a signed-out Codex draft blocked", a
     { event: "probe", credentialPresent: true, model: "gpt-5-codex", fixture: true },
   ]);
   const repaired = await (await page.request.get(`${base}/api/agents/${draft.id}?companyId=${company.id}`)).json();
-  expect(repaired).toMatchObject({ id: draft.id, adapterConfig: { model: "gpt-5-codex" }, runtimeConfig: { aiConnection: { provider: "openai", method: "api_key" } } });
+  expect(repaired).toMatchObject({ id: draft.id, adapterConfig: {
+    model: "gpt-5-codex", engine: "cli", command: "/proprio-onboarding-fixture/codex",
+  }, runtimeConfig: { aiConnection: { provider: "openai", method: "api_key" } } });
   await page.reload();
   await expect.poll(async () => {
     const state = await page.evaluate(() => JSON.parse(localStorage.getItem("proprio-onboarding-state") ?? "null"));
@@ -121,7 +126,9 @@ test("authenticated public onboarding keeps a signed-out Codex draft blocked", a
   await page.reload();
   await expect(page.getByRole("button", { name: /Get started/ })).toBeVisible();
   const afterReload = await (await page.request.get(`${base}/api/agents/${draft.id}?companyId=${company.id}`)).json();
-  expect(afterReload).toMatchObject({ id: draft.id, lifecycleState: "ready", adapterConfig: { model: "gpt-5-codex" } });
+  expect(afterReload).toMatchObject({ id: draft.id, lifecycleState: "ready", adapterConfig: {
+    model: "gpt-5-codex", engine: "cli", command: "/proprio-onboarding-fixture/codex",
+  } });
 
   // Let the normal wizard/chat transition enqueue the first greeting. Repeated
   // calls then model duplicate submit and reload retries; both must resolve to
