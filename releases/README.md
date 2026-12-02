@@ -11,3 +11,7 @@ See the [0.0.4 qualification record](v0.0.4-qualification.md) for the milestone 
 
 See the [Milestone 04 rehearsal evidence](milestone-04-rehearsal.md) for the
 integration checkpoint and outstanding promotion gates.
+
+See the [v0.0.6 candidate qualification record](v0.0.6-qualification.md) for
+the exact source, image, and live Nous evidence, including the remaining source
+qualification and publication gates.
