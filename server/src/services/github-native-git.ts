@@ -8,7 +8,7 @@ import {
 } from "@groktopus/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
-import { githubAppJwt, requestGitHubApp } from "./github-app-client.js";
+import { githubAppJwt, mintGitHubRepositoryToken, requestGitHubApp, retireGitHubInstallationToken } from "./github-app-client.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { NativeRuntimeEligibilityError, resolveNativeRuntimeMode } from "./native-runtime/runtime-mode.js";
 import { parseGitHubRepository } from "./github-repository.js";
@@ -19,7 +19,6 @@ import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 type Grant = typeof githubNativeGrants.$inferSelect;
 type Permissions = Pick<Grant, "push" | "pullRequests">;
 type TokenMode = "terminal" | "checkout" | "verify_pull_request";
-type Repository = { id: number; full_name: string };
 
 export function supportsNativeGitBackend(backend: string | null) {
   return backend === "codex_app_server" || backend === "opencode_server" || backend === "acpx_runtime";
@@ -51,42 +50,14 @@ function appJwt(appId: string, privateKey: string) {
   }
 }
 
-async function retireToken(token: string) {
-  await requestGitHubApp(fetch, token, "/installation/token", { method: "DELETE" });
-}
-
 async function mintToken(jwt: string, installationId: string,
   repository: string, permissions: Permissions, repositoryId?: string, mode: TokenMode = "terminal") {
-  const scope = {
+  const scope: Record<string, "read" | "write"> = {
     contents: mode === "terminal" && permissions.push ? "write" : "read",
-    ...(mode === "verify_pull_request" ? { pull_requests: "read" }
-      : mode === "terminal" && permissions.pullRequests ? { pull_requests: "write" } : {}),
+    ...(mode === "verify_pull_request" ? { pull_requests: "read" as const }
+      : mode === "terminal" && permissions.pullRequests ? { pull_requests: "write" as const } : {}),
   };
-  const result = await requestGitHubApp<{
-    token?: string; expires_at?: string; permissions?: Record<string, string>; repositories?: Repository[];
-  }>(fetch, jwt, `/app/installations/${installationId}/access_tokens`, {
-    method: "POST",
-    body: {
-      ...(repositoryId ? { repository_ids: [Number(repositoryId)] } : { repositories: [repository.split("/")[1]] }),
-      permissions: scope,
-    },
-  });
-  const granted = result.permissions ?? {};
-  const [selected] = result.repositories ?? [];
-  if (!result.token || result.token.length > 4096 || /[\s\0]/.test(result.token)
-    || !(Date.parse(result.expires_at ?? "") > Date.now())
-    || result.repositories?.length !== 1 || selected?.full_name?.toLowerCase() !== repository
-    || !Number.isSafeInteger(selected.id) || selected.id < 1
-    || (repositoryId && String(selected.id) !== repositoryId)
-    || Object.entries(scope).some(([key, value]) => granted[key] !== value)
-    || Object.entries(granted).some(([key, value]) =>
-      !(key in scope) && !(key === "metadata" && value === "read"))) {
-    if (result.token && result.token.length <= 4096 && !/[\s\0]/.test(result.token)) {
-      await retireToken(result.token).catch(() => undefined);
-    }
-    throw unprocessable("GitHub did not return a token restricted to the selected repository and permissions.");
-  }
-  return { token: result.token, repositoryId: String(selected.id) };
+  return mintGitHubRepositoryToken(fetch, jwt, { installationId, repository, repositoryId, permissions: scope });
 }
 
 export function normalizeGitHubNativeRepositoryUrl(value: string | null | undefined) {
@@ -259,7 +230,7 @@ export function githubNativeGitService(db: Db) {
       const installationId = String(installation.id);
       const verification = await mintToken(jwt, installationId, repository, input);
       // This setup token never leaves the server. Its only purpose is verifying the grant.
-      await retireToken(verification.token);
+      await retireGitHubInstallationToken(fetch, verification.token);
       return change(companyId, input.agentId, repository, userId, "configured", async (tx, current) => {
         await reauthorize?.();
         const [lockedAgent] = await tx.select().from(agents)
@@ -331,7 +302,7 @@ export function githubNativeGitService(db: Db) {
         }
         return { token, grant: summarize(grant) };
       } catch (error) {
-        await retireToken(token).catch(() => undefined);
+        await retireGitHubInstallationToken(fetch, token).catch(() => undefined);
         throw error;
       }
     },
