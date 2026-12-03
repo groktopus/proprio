@@ -126,10 +126,24 @@ test("an optional in-container runner API URL reaches the smoke container", () =
   );
 });
 
+test("managed audit export scope passes only paired smoke settings to the container", () => {
+  assert.match(script, /SMOKE_MANAGED_AUDIT_SOURCE_EPOCH="\$\{SMOKE_MANAGED_AUDIT_SOURCE_EPOCH:-\}"/);
+  assert.match(script, /SMOKE_MANAGED_AUDIT_CAPTURE_FROM="\$\{SMOKE_MANAGED_AUDIT_CAPTURE_FROM:-\}"/);
+  assert.match(script, /MANAGED_AUDIT_RUN_ARGS=\(\)/);
+  assert.match(script, /if \[\[ -n "\$SMOKE_MANAGED_AUDIT_SOURCE_EPOCH" \|\| -n "\$SMOKE_MANAGED_AUDIT_CAPTURE_FROM" \]\]; then/);
+  assert.match(script, /managed audit source epoch and capture start must be set together/);
+  assert.match(script, /-e "PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH=\$SMOKE_MANAGED_AUDIT_SOURCE_EPOCH"/);
+  assert.match(script, /-e "PROPRIO_MANAGED_AUDIT_CAPTURE_FROM=\$SMOKE_MANAGED_AUDIT_CAPTURE_FROM"/);
+  assert.match(script, /\$\{MANAGED_AUDIT_RUN_ARGS\[@\]\+"\$\{MANAGED_AUDIT_RUN_ARGS\[@\]\}"\}/);
+  assert.match(deployedAuditWorkflow, /Configure run-scoped managed audit export window[\s\S]*?SMOKE_MANAGED_AUDIT_SOURCE_EPOCH=[\s\S]*?SMOKE_MANAGED_AUDIT_CAPTURE_FROM=/);
+});
+
 test("deployed audit uses the trusted launcher and verifies its internal API URL", () => {
   assert.match(deployedAuditWorkflow, /Build the exact candidate production image[\s\S]*?Use the trusted smoke launcher[\s\S]*?cp "\$GITHUB_WORKSPACE\/scripts\/docker-onboard-smoke\.sh" "\$RUNNER_TEMP\/candidate-source\/scripts\/docker-onboard-smoke\.sh"/);
   assert.match(deployedAuditWorkflow, /SMOKE_PROPRIO_API_URL: http:\/\/127\.0\.0\.1:3100/);
   assert.match(deployedAuditWorkflow, /Verify deployed runner and public API URLs[\s\S]*?printenv PROPRIO_API_URL[\s\S]*?printenv PROPRIO_PUBLIC_URL[\s\S]*?\/api\/health/);
+  assert.match(deployedAuditWorkflow, /PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH=\$\{sourceEpoch\}/);
+  assert.match(deployedAuditWorkflow, /PROPRIO_MANAGED_AUDIT_CAPTURE_FROM=\$\{captureFrom\}/);
 });
 
 test("the smoke container gets a generated test-only auth secret", () => {
