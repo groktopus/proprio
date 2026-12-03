@@ -20,22 +20,30 @@ const runner = `
 const [connectionId, marker] = process.argv.slice(1);
 const base = process.env.PROPRIO_API_URL.replace(/\\/api\\/?$/, "");
 const api = (path, init) => fetch(base + "/api" + path, init);
+const stage = (name, phase, status) => console.log(JSON.stringify({ fixture: "managed-audit-reconstruction", stage: name, phase, ...(status === undefined ? {} : { status }) }));
+stage("gateway_session", "request");
 const session = await api("/tool-gateway/sessions", {
   method: "POST",
   headers: { authorization: "Bearer " + process.env.PROPRIO_API_KEY, "content-type": "application/json" },
   body: JSON.stringify({ ttlMs: 60000 }),
 });
+stage("gateway_session", "response", session.status);
 if (!session.ok) throw new Error("Gateway session failed: " + session.status);
 const headers = { "x-proprio-tool-gateway-token": (await session.json()).token, "content-type": "application/json" };
+stage("catalog", "request");
 const listed = await api("/tool-gateway/tools", { headers });
+stage("catalog", "response", listed.status);
 if (!listed.ok) throw new Error("Gateway catalog failed: " + listed.status);
 const tool = (await listed.json()).find(item => item.connectionId === connectionId);
-if (!tool) throw new Error("Managed fixture tool unavailable");
+if (!tool) { stage("tool_lookup", "missing"); throw new Error("Managed fixture tool unavailable"); }
+stage("tool_lookup", "found");
+stage("tool_call", "request");
 const call = await api("/tool-gateway/tools/call", {
   method: "POST", headers, body: JSON.stringify({ tool: tool.name, parameters: { marker }, idempotencyKey: marker }),
 });
 const result = await call.json();
-console.log(JSON.stringify({ runId: process.env.PROPRIO_RUN_ID, status: call.status, reason: result.reasonCode ?? null }));
+stage("tool_call", "response", call.status);
+console.log(JSON.stringify({ fixture: "managed-audit-reconstruction", stage: "tool_call_result", reason: result.reasonCode === "approval_required" ? result.reasonCode : null }));
 if (call.status !== 200 && (call.status !== 409 || result.reasonCode !== "approval_required")) throw new Error("Expected a governed action");
 `;
 const activeRunner = `${runner}
@@ -45,6 +53,52 @@ await new Promise(() => {});
 
 type ProcessIdentity = { pid: number; ps: string };
 type AuditController = { pid: string | number; close(): Promise<void>; crash(): Promise<void>; restart?(): Promise<void> };
+
+type ManagedAuditRunnerStage = {
+  stage: "gateway_session" | "catalog" | "tool_lookup" | "tool_call" | "tool_call_result";
+  phase: "request" | "response" | "found" | "missing";
+  status: number | null;
+  reason?: "approval_required" | null;
+};
+
+function safeManagedAuditRunnerStages(content: string): ManagedAuditRunnerStage[] {
+  const stages: ManagedAuditRunnerStage[] = [];
+  const stdoutChunks: string[] = [];
+  for (const line of content.split(/\r?\n/)) {
+    try {
+      const record = JSON.parse(line);
+      if (record?.stream === "stdout" && typeof record.chunk === "string") stdoutChunks.push(record.chunk);
+    } catch { /* Ignore non-fixture output and malformed lines. */ }
+  }
+  for (const outputLine of stdoutChunks.join("").split(/\r?\n/)) {
+    try {
+      const entry = JSON.parse(outputLine);
+      if (entry?.fixture !== "managed-audit-reconstruction") continue;
+      if (!["gateway_session", "catalog", "tool_lookup", "tool_call", "tool_call_result"].includes(entry.stage)) continue;
+      const phase = entry.phase ?? (entry.stage === "tool_call_result" ? "response" : "");
+      if (!["request", "response", "found", "missing"].includes(phase)) continue;
+      stages.push({
+        stage: entry.stage,
+        phase,
+        status: Number.isInteger(entry.status) && entry.status >= 100 && entry.status <= 599 ? entry.status : null,
+        ...(entry.stage === "tool_call_result" ? { reason: entry.reason === "approval_required" ? entry.reason : null } : {}),
+      });
+    } catch { /* Ignore non-fixture output and malformed lines. */ }
+  }
+  return stages;
+}
+
+it("extracts only allowlisted managed audit runner stage markers from run logs", () => {
+  const marker = JSON.stringify({ fixture: "managed-audit-reconstruction", stage: "gateway_session", phase: "response", status: 401 });
+  const rawLog = [
+    JSON.stringify({ stream: "stdout", chunk: marker.slice(0, 14) }),
+    JSON.stringify({ stream: "stderr", chunk: "ignored stderr" }),
+    JSON.stringify({ stream: "stdout", chunk: `${marker.slice(14)}\nsecret-value-not-retained\n` }),
+  ].join("\n");
+  const stages = safeManagedAuditRunnerStages(rawLog);
+  expect(stages).toEqual([{ stage: "gateway_session", phase: "response", status: 401 }]);
+  expect(JSON.stringify(stages)).not.toContain("secret-value-not-retained");
+});
 
 const deployedUrl = process.env.PROPRIO_AUDIT_DEPLOYED_URL;
 const deployedContainer = process.env.PROPRIO_AUDIT_DEPLOYED_CONTAINER;
@@ -415,13 +469,30 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
         try {
           const runsResponse = await api("GET", `/issues/${issue.body.id}/runs`);
           const runRecords = Array.isArray(runsResponse.body) ? runsResponse.body as Array<Record<string, unknown>> : [];
-          const runnerRuns = runRecords.map(run => ({
-            runId: run.runId,
-            status: run.status,
-            errorCode: run.errorCode,
-            executionStage: run.executionStage,
-            exitCode: run.exitCode,
-            signal: run.signal,
+          const runnerRuns = await Promise.all(runRecords.map(async run => {
+            const runId = typeof run.runId === "string" ? run.runId : null;
+            const safeRunnerStages: ManagedAuditRunnerStage[] = [];
+            let logStatus: number | null = null;
+            if (runId && run.adapterType === "process" && run.status === "failed") {
+              try {
+                const logResponse = await api("GET", `/heartbeat-runs/${runId}/log?limitBytes=16384`);
+                logStatus = logResponse.status;
+                const content = logResponse.status === 200 && typeof logResponse.body.content === "string"
+                  ? logResponse.body.content as string
+                  : "";
+                safeRunnerStages.push(...safeManagedAuditRunnerStages(content));
+              } catch { /* Keep the original assertion and basic run evidence. */ }
+            }
+            return {
+              runId,
+              adapterType: typeof run.adapterType === "string" ? run.adapterType : null,
+              status: typeof run.status === "string" ? run.status : null,
+              errorCode: typeof run.errorCode === "string" ? run.errorCode : null,
+              failureCause: typeof run.failureCause === "string" ? run.failureCause : null,
+              logBytes: Number.isInteger(run.logBytes) ? run.logBytes as number : null,
+              logStatus,
+              runnerStages: safeRunnerStages,
+            };
           }));
           const failureEvidence = {
             schemaVersion: 1,
