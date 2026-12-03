@@ -115,3 +115,42 @@ export async function requestGitHubApp<T>(
     reader.releaseLock();
   }
 }
+
+export async function retireGitHubInstallationToken(fetchImpl: typeof fetch, token: string) {
+  await requestGitHubApp(fetchImpl, token, "/installation/token", { method: "DELETE" });
+}
+
+/** Obtain a token that GitHub confirms is limited to the requested repository and permissions. */
+export async function mintGitHubRepositoryToken(fetchImpl: typeof fetch, jwt: string, input: {
+  installationId: string;
+  repository: string;
+  repositoryId?: string;
+  permissions: Readonly<Record<string, "read" | "write">>;
+}) {
+  const { installationId, repository, repositoryId, permissions: scope } = input;
+  const result = await requestGitHubApp<{
+    token?: string; expires_at?: string; permissions?: Record<string, string>; repositories?: Array<{ id: number; full_name: string }>;
+  }>(fetchImpl, jwt, `/app/installations/${installationId}/access_tokens`, {
+    method: "POST",
+    body: {
+      ...(repositoryId ? { repository_ids: [Number(repositoryId)] } : { repositories: [repository.split("/")[1]] }),
+      permissions: scope,
+    },
+  });
+  const granted = result.permissions ?? {};
+  const [selected] = result.repositories ?? [];
+  if (!result.token || result.token.length > 4096 || /[\s\0]/.test(result.token)
+    || !(Date.parse(result.expires_at ?? "") > Date.now())
+    || result.repositories?.length !== 1 || selected?.full_name?.toLowerCase() !== repository
+    || !Number.isSafeInteger(selected.id) || selected.id < 1
+    || (repositoryId && String(selected.id) !== repositoryId)
+    || Object.entries(scope).some(([key, value]) => granted[key] !== value)
+    || Object.entries(granted).some(([key, value]) =>
+      !(key in scope) && !(key === "metadata" && value === "read"))) {
+    if (result.token && result.token.length <= 4096 && !/[\s\0]/.test(result.token)) {
+      await retireGitHubInstallationToken(fetchImpl, result.token).catch(() => undefined);
+    }
+    throw unprocessable("GitHub did not return a token restricted to the selected repository and permissions.");
+  }
+  return { token: result.token, repositoryId: String(selected.id) };
+}
