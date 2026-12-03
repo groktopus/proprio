@@ -50,3 +50,28 @@ it("verifies the named agent and selected permissions and clears the private key
     vi.unstubAllGlobals();
   }
 });
+
+it("explains unsupported direct Codex setup before asking for credentials", async () => {
+  mocks.get.mockResolvedValue([]);
+  mocks.list.mockResolvedValue([{ id: "codex", name: "Codex", adapterType: "codex_local", status: "active" }]);
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  try {
+    await act(async () => root.render(
+      <QueryClientProvider client={queryClient}><GitHubNativeGitSetup companyId="company" /></QueryClientProvider>,
+    ));
+    await act(async () => {
+      await vi.waitFor(() => expect(container.textContent).toContain("It cannot grant terminal access to a direct Codex agent."));
+    });
+    expect(container.querySelector("form")).toBeNull();
+    expect(container.querySelector('a[href="/apps/connect?source=github"]')?.textContent).toBe("Back to GitHub setup");
+  } finally {
+    await act(async () => root.unmount());
+    queryClient.clear();
+    container.remove();
+    vi.unstubAllGlobals();
+  }
+});

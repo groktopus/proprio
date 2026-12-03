@@ -74,7 +74,10 @@ export function GitHubNativeGitSetup({ companyId }: { companyId: string }) {
     {grants.isError || agents.isError || eligible.isError
       ? <p role="alert">{describeError(grants.error ?? agents.error ?? eligible.error).body}</p> : null}
     {grants.isPending || agents.isPending || eligible.isPending ? <output>Loading grants and agents…</output> : null}
-    {grants.data && agents.data && eligible.data && <form className="flex flex-col gap-4" onSubmit={submit}>
+    {agents.data && eligible.data && runners.length === 0 && <p role="status" className="text-sm text-muted-foreground">
+      This setup requires an eligible Proprio Runner. It cannot grant terminal access to a direct Codex agent.
+    </p>}
+    {grants.data && agents.data && eligible.data && runners.length > 0 && <form className="flex flex-col gap-4" onSubmit={submit}>
       <label className="flex flex-col gap-2 text-sm font-medium">
         Agent
         <select name="agent" required className={`rounded-md border border-input bg-background p-2 ${ANALYTICS_MASK_CLASS}`}>
@@ -82,7 +85,6 @@ export function GitHubNativeGitSetup({ companyId }: { companyId: string }) {
           {runners.map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
         </select>
       </label>
-      {runners.length === 0 && <p className="text-sm text-muted-foreground">No active Proprio Runner agents support terminal Git.</p>}
       <div className="flex flex-col gap-2">
         <Label htmlFor="github-native-repository">Repository</Label>
         <Input id="github-native-repository" name="repository" placeholder="owner/repo" required className={ANALYTICS_MASK_CLASS} />
@@ -121,10 +123,10 @@ export function GitHubNativeGitSetup({ companyId }: { companyId: string }) {
         <label><input type="checkbox" name="pullRequests" /> Open pull requests</label>
       </fieldset>
       <div className="flex items-center justify-between gap-2">
-        <Button asChild variant="ghost"><Link to="/apps">Back to Connectors</Link></Button>
-        <Button type="submit" disabled={pending || !runners.length}>Verify and save grant</Button>
+        <Button type="submit" disabled={pending}>Verify and save grant</Button>
       </div>
     </form>}
+    <Button asChild variant="ghost"><Link to="/apps/connect?source=github">Back to GitHub setup</Link></Button>
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
     {message && <output className="text-sm">{message}</output>}
     {!!grants.data?.length && <section className="flex flex-col gap-2">
