@@ -123,11 +123,15 @@ export function AppsConnect({ byoOnly = false, credentialSource = "proprio_vault
     return <GitHubNativeGitSetup key={selectedCompanyId} companyId={selectedCompanyId} />;
   }
   return <>
-    {showGitHubNativeGit && <Button asChild variant="outline">
-      <Link to="/apps/connect?source=github&nativeGit=1">Configure a GitHub App for terminal Git</Link>
-    </Button>}
     <ConnectionSetupFlow byoOnly={byoOnly} credentialSource={credentialSource} host="page"
-    onComplete={returningToSkills ? returnToSkills : undefined}
-    onCancel={returningToSkills ? returnToSkills : undefined} />
+      onComplete={returningToSkills ? returnToSkills : undefined}
+      onCancel={returningToSkills ? returnToSkills : undefined} />
+    {showGitHubNativeGit && <details className="mx-auto w-full max-w-xl text-sm">
+      <summary className="cursor-pointer font-medium">Other GitHub setup options</summary>
+      <p className="text-muted-foreground">Set up a repository-specific GitHub App grant for an eligible Proprio Runner.</p>
+      <Button asChild variant="outline">
+        <Link to="/apps/connect?source=github&nativeGit=1">Use your own GitHub App</Link>
+      </Button>
+    </details>}
   </>;
 }

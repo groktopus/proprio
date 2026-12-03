@@ -77,7 +77,7 @@ repeat an existing instance approval.
 
 ## GitHub App for terminal Git
 
-In **Connectors → GitHub**, open **Configure a GitHub App for terminal Git**.
+In **Connectors → GitHub**, expand **Other GitHub setup options** and select **Use your own GitHub App**.
 A company connection manager selects an active Proprio Runner agent that
 supports terminal Git and enters the repository, numeric GitHub App ID, and
 PEM private key. Install the App on the selected repository and use that
