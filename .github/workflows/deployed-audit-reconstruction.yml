@@ -83,6 +83,9 @@ jobs:
             "$RUNNER_TEMP/candidate-source"
           docker image inspect -f '{{.Id}}' proprio-audit-candidate > "$RUNNER_TEMP/audit-image-id.txt"
 
+      - name: Use the trusted smoke launcher with an internal runner API URL
+        run: cp "$GITHUB_WORKSPACE/scripts/docker-onboard-smoke.sh" "$RUNNER_TEMP/candidate-source/scripts/docker-onboard-smoke.sh"
+
       - name: Start authenticated candidate with disposable PostgreSQL
         working-directory: ${{ runner.temp }}/candidate-source
         env:
@@ -97,6 +100,7 @@ jobs:
           SMOKE_READY_TIMEOUT_SECONDS: '180'
           SMOKE_AUTO_BOOTSTRAP: 'true'
           SMOKE_BOOTSTRAP_CLI_FROM_WORKSPACE: 'true'
+          SMOKE_PROPRIO_API_URL: http://127.0.0.1:3100
           PROPRIO_DEPLOYMENT_MODE: authenticated
           PROPRIO_DEPLOYMENT_EXPOSURE: private
           PROPRIO_PUBLIC_URL: http://localhost:3131
@@ -104,6 +108,13 @@ jobs:
           SMOKE_ADMIN_EMAIL: audit-admin@proprio.invalid
           SMOKE_ADMIN_PASSWORD: disposable-audit-password
         run: bash scripts/docker-onboard-smoke.sh
+
+      - name: Verify deployed runner and public API URLs
+        run: |
+          set -euo pipefail
+          test "$(docker exec "$AUDIT_CONTAINER" printenv PROPRIO_API_URL)" = 'http://127.0.0.1:3100'
+          test "$(docker exec "$AUDIT_CONTAINER" printenv PROPRIO_PUBLIC_URL)" = 'http://localhost:3131'
+          docker exec "$AUDIT_CONTAINER" node -e 'fetch(process.env.PROPRIO_API_URL + "/api/health").then(async response => { if (!response.ok || (await response.json()).status !== "ok") process.exitCode = 1; }).catch(() => { process.exitCode = 1; })'
 
       - name: Install test harness dependencies
         run: pnpm install --frozen-lockfile --ignore-scripts

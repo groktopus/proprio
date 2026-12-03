@@ -14,6 +14,7 @@ PROPRIO_DEPLOYMENT_EXPOSURE="${PROPRIO_DEPLOYMENT_EXPOSURE:-private}"
 SMOKE_DATABASE_URL="${SMOKE_DATABASE_URL:-}"
 SMOKE_BOOTSTRAP_CLI_FROM_WORKSPACE="${SMOKE_BOOTSTRAP_CLI_FROM_WORKSPACE:-false}"
 SMOKE_BOOTSTRAP_HOST_DATABASE_URL="${SMOKE_BOOTSTRAP_HOST_DATABASE_URL:-}"
+SMOKE_PROPRIO_API_URL="${SMOKE_PROPRIO_API_URL:-}"
 . "$REPO_ROOT/scripts/docker-onboard-smoke-bootstrap.sh"
 # Authenticated smoke runs need a secret, but must not depend on a real one.
 # Generate a fresh local-only value unless the caller supplies a smoke fixture.
@@ -316,6 +317,13 @@ fi
 PROVIDER_MOCK_RUN_ARGS=()
 # An explicit disposable database URL opts the container into external Postgres.
 DATABASE_RUN_ARGS=()
+PROPRIO_API_RUN_ARGS=()
+
+if [[ -n "$SMOKE_PROPRIO_API_URL" ]]; then
+  # A child agent runs in the container and must use the container listener,
+  # even when the browser/public URL uses a host-published port.
+  PROPRIO_API_RUN_ARGS=(-e "PROPRIO_API_URL=$SMOKE_PROPRIO_API_URL")
+fi
 
 if [[ -n "$SMOKE_DATABASE_URL" ]]; then
   # The workflow's disposable PostgreSQL service is published on the runner
@@ -458,6 +466,7 @@ docker run -d \
   -e PROPRIO_DEPLOYMENT_EXPOSURE="$PROPRIO_DEPLOYMENT_EXPOSURE" \
   -e PROPRIO_PUBLIC_URL="$PROPRIO_PUBLIC_URL" \
   -e "BETTER_AUTH_SECRET=$SMOKE_AUTH_SECRET" \
+  ${PROPRIO_API_RUN_ARGS[@]+"${PROPRIO_API_RUN_ARGS[@]}"} \
   ${DATABASE_RUN_ARGS[@]+"${DATABASE_RUN_ARGS[@]}"} \
   -v "$DATA_DIR:/proprio" \
   ${PROVIDER_MOCK_RUN_ARGS[@]+"${PROVIDER_MOCK_RUN_ARGS[@]}"} \

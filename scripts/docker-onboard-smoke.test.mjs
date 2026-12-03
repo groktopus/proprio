@@ -24,6 +24,10 @@ const qualificationWorkflow = readFileSync(
   join(repoRoot, ".github", "workflows", "linux-source-qualification.yml"),
   "utf8",
 );
+const deployedAuditWorkflow = readFileSync(
+  join(repoRoot, ".github", "workflows", "deployed-audit-reconstruction.yml"),
+  "utf8",
+);
 function dockerSmokeJob() {
   const workflow = readExternalReleaseFile(".github/workflows/release-smoke.yml");
   return workflow.split(/^  smoke:$/m)[1] ?? "";
@@ -110,6 +114,22 @@ test("an optional disposable database URL reaches the smoke container", () => {
     script,
     /\$\{DATABASE_RUN_ARGS\[@\]\+"\$\{DATABASE_RUN_ARGS\[@\]\}"\}/,
   );
+});
+
+test("an optional in-container runner API URL reaches the smoke container", () => {
+  assert.match(script, /SMOKE_PROPRIO_API_URL="\$\{SMOKE_PROPRIO_API_URL:-\}"/);
+  assert.match(script, /PROPRIO_API_RUN_ARGS=\(\)/);
+  assert.match(script, /if \[\[ -n "\$SMOKE_PROPRIO_API_URL" \]\]; then[\s\S]*?PROPRIO_API_RUN_ARGS=\(-e "PROPRIO_API_URL=\$SMOKE_PROPRIO_API_URL"\)/);
+  assert.match(
+    script,
+    /\$\{PROPRIO_API_RUN_ARGS\[@\]\+"\$\{PROPRIO_API_RUN_ARGS\[@\]\}"\}/,
+  );
+});
+
+test("deployed audit uses the trusted launcher and verifies its internal API URL", () => {
+  assert.match(deployedAuditWorkflow, /Build the exact candidate production image[\s\S]*?Use the trusted smoke launcher[\s\S]*?cp "\$GITHUB_WORKSPACE\/scripts\/docker-onboard-smoke\.sh" "\$RUNNER_TEMP\/candidate-source\/scripts\/docker-onboard-smoke\.sh"/);
+  assert.match(deployedAuditWorkflow, /SMOKE_PROPRIO_API_URL: http:\/\/127\.0\.0\.1:3100/);
+  assert.match(deployedAuditWorkflow, /Verify deployed runner and public API URLs[\s\S]*?printenv PROPRIO_API_URL[\s\S]*?printenv PROPRIO_PUBLIC_URL[\s\S]*?\/api\/health/);
 });
 
 test("the smoke container gets a generated test-only auth secret", () => {
