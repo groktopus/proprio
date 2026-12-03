@@ -62,14 +62,19 @@ try {
   fail(`qualification record is unreadable JSON: ${error instanceof Error ? error.message : String(error)}`);
 }
 
-if (!qualification || typeof qualification !== "object" || Array.isArray(qualification)
-  || Object.keys(qualification).sort().join(",") !== "attempt,digest,run_id,source_sha") {
+const qualificationShape = qualification && typeof qualification === "object" && !Array.isArray(qualification)
+  ? Object.keys(qualification).sort().join(",") : "";
+if (qualificationShape !== "attempt,digest,run_id,source_sha"
+  && qualificationShape !== "attempt,digest,prior_digest,run_id,source_sha") {
   fail("qualification record has an unexpected shape");
 }
 if (!/^[0-9a-f]{40}$/.test(qualification.source_sha)
   || !Number.isSafeInteger(qualification.run_id) || qualification.run_id < 1
   || !Number.isSafeInteger(qualification.attempt) || qualification.attempt < 1
-  || !/^sha256:[0-9a-f]{64}$/.test(qualification.digest)) {
+  || !/^sha256:[0-9a-f]{64}$/.test(qualification.digest)
+  || Object.hasOwn(qualification, "prior_digest")
+    && (typeof qualification.prior_digest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(qualification.prior_digest)
+      || qualification.prior_digest === qualification.digest)) {
   fail("qualification record has invalid source, run, attempt, or digest fields");
 }
 if (qualification.source_sha !== expectedSourceSha

@@ -51,6 +51,12 @@ test("accepts only a successful exact main qualification attempt and its tested 
   assert.match(result.stdout, /123456 attempt 2/);
 });
 
+test("accepts the exact writer shape when a prior image digest is present", t => {
+  const priorDigest = `sha256:${"b".repeat(64)}`;
+  const result = verify(t, { metadataValue: { ...metadata(), prior_digest: priorDigest } });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+});
+
 test("rejects qualification evidence from a different source, ref, workflow, run, or attempt", t => {
   const cases = [
     { ...run(), id: 654321 },
@@ -80,6 +86,14 @@ test("requires every qualification record identity field to match", t => {
     const value = { ...metadata(), [field]: field === "source_sha" ? "d".repeat(40) : 999999 };
     assert.notEqual(verify(t, { metadataValue: value }).status, 0, field);
   }
+});
+
+test("accepts only a valid optional prior digest and exact four- or five-key shape", t => {
+  for (const prior_digest of [null, "", 123, digest, "sha512:" + "b".repeat(64), `sha256:${"B".repeat(64)}`]) {
+    assert.notEqual(verify(t, { metadataValue: { ...metadata(), prior_digest } }).status, 0, String(prior_digest));
+  }
+  assert.notEqual(verify(t, { metadataValue: { ...metadata(), unexpected: true } }).status, 0);
+  assert.notEqual(verify(t, { metadataValue: { ...metadata(), prior_digest: digest, unexpected: true } }).status, 0);
 });
 
 test("validates run metadata without reading a qualification artifact", t => {

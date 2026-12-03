@@ -53,7 +53,10 @@ The promotion job requires that exact prior run to be a successful
 `workflow_dispatch` from `main` for the same SHA and attempt; it also requires
 its Compose qualification job to have succeeded and its retained build
 qualification record artifact (`qualification.json`) to contain the selected
-digest. It verifies the published source release and lightweight or annotated
+digest. The record adds `prior_digest` only when the candidate was tested
+against a supplied previous image. Promotion accepts only that exact five-field
+shape or the four-field shape without a prior image. It verifies the published
+source release and lightweight or annotated
 tag, both attestations, and anonymous candidate access before tagging the same
 digest. Promotion does not build or substitute an image. Main may advance
 between the two dispatches because the promotion inputs and retained evidence
