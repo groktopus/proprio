@@ -86,6 +86,18 @@ jobs:
       - name: Use the trusted smoke launcher with an internal runner API URL
         run: cp "$GITHUB_WORKSPACE/scripts/docker-onboard-smoke.sh" "$RUNNER_TEMP/candidate-source/scripts/docker-onboard-smoke.sh"
 
+      - name: Configure run-scoped managed audit export window
+        run: |
+          node --input-type=module <<'NODE' >> "$GITHUB_ENV"
+          import { randomUUID } from 'node:crypto';
+          const sourceEpoch = randomUUID();
+          const captureFrom = new Date().toISOString();
+          console.log(`SMOKE_MANAGED_AUDIT_SOURCE_EPOCH=${sourceEpoch}`);
+          console.log(`SMOKE_MANAGED_AUDIT_CAPTURE_FROM=${captureFrom}`);
+          console.log(`PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH=${sourceEpoch}`);
+          console.log(`PROPRIO_MANAGED_AUDIT_CAPTURE_FROM=${captureFrom}`);
+          NODE
+
       - name: Start authenticated candidate with disposable PostgreSQL
         working-directory: ${{ runner.temp }}/candidate-source
         env:
@@ -162,6 +174,7 @@ jobs:
           if (evidence.missingLateEvidence?.status !== 'executing' || evidence.missingLateEvidence?.terminalOutcomeRecorded !== false) throw new Error('Missing terminal evidence was not recorded');
           if (evidence.missingLateEvidence?.observedAuditPhases?.includes('terminal_outcome')) throw new Error('An unexpected terminal outcome was recorded for the interrupted action');
           if (!evidence.auditExport?.exportId || !evidence.auditExport?.watermark) throw new Error('Managed audit export evidence is missing');
+          if (evidence.auditExport?.sourceEpoch !== evidence.auditExport?.configuredSourceEpoch || evidence.auditExport?.configPersistedAfterRestart !== true || !Number.isFinite(Date.parse(evidence.auditExport?.configuredCaptureFrom)) || Date.parse(evidence.auditExport.configuredCaptureFrom) > Date.parse(evidence.auditExport.evidenceWindow?.from)) throw new Error('Managed audit export scope did not persist across restart');
           NODE
 
       - name: Retain deployed acceptance evidence

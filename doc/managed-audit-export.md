@@ -15,6 +15,13 @@ before enabling export. Record which intervals require reconciliation. The
 database and these settings cannot tell an archive that an event was lost before
 it was first collected.
 
+For a disposable Docker smoke run, pass the paired
+`SMOKE_MANAGED_AUDIT_SOURCE_EPOCH` and `SMOKE_MANAGED_AUDIT_CAPTURE_FROM`
+variables to `scripts/docker-onboard-smoke.sh`. The launcher forwards them as
+the API settings above. Generate a unique epoch for the run and set the capture
+time before the candidate starts. These values define an evidence scope; they
+are not credentials.
+
 Set `PROPRIO_MANAGED_AUDIT_RETAIN_AFTER` to the earliest event time allowed by
 the deployment's data retention policy, if it has an expiry boundary. Set the
 same cutoff on every API instance that serves export creation or page reads.

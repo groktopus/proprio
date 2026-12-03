@@ -285,9 +285,20 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
   try {
     vi.stubEnv("PROPRIO_HOME", home);
     const exportFrom = new Date().toISOString();
-    vi.stubEnv("PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH", randomUUID());
-    vi.stubEnv("PROPRIO_MANAGED_AUDIT_CAPTURE_FROM", exportFrom);
+    const managedAuditSourceEpoch = deployedMode ? process.env.PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH : randomUUID();
+    const managedAuditCaptureFrom = deployedMode ? process.env.PROPRIO_MANAGED_AUDIT_CAPTURE_FROM : exportFrom;
+    if (deployedMode && (!managedAuditSourceEpoch || !managedAuditCaptureFrom)) {
+      throw new Error("The deployed audit export window must be configured before the candidate starts");
+    }
+    expect(Date.parse(managedAuditCaptureFrom!)).toBeLessThanOrEqual(Date.parse(exportFrom));
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH", managedAuditSourceEpoch);
+    vi.stubEnv("PROPRIO_MANAGED_AUDIT_CAPTURE_FROM", managedAuditCaptureFrom);
     vi.stubEnv("PROPRIO_MANAGED_AUDIT_RETAIN_AFTER", undefined);
+    const assertDeployedAuditConfig = () => {
+      const observed = JSON.parse(execFileSync("docker", ["exec", deployedContainer!, "node", "-e",
+        "process.stdout.write(JSON.stringify({sourceEpoch:process.env.PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH??null,captureFrom:process.env.PROPRIO_MANAGED_AUDIT_CAPTURE_FROM??null}))"], { encoding: "utf8" }));
+      expect(observed).toEqual({ sourceEpoch: managedAuditSourceEpoch, captureFrom: managedAuditCaptureFrom });
+    };
     const workspace = deployedMode ? "/tmp/proprio-audit-runner" : join(home, "runner");
     if (deployedMode) execFileSync("docker", ["exec", deployedContainer!, "mkdir", "-p", workspace]);
     else {
@@ -349,6 +360,7 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
         expect(await response.json()).toMatchObject({ status: "ok" });
       }, { timeout: 60_000, interval: 500 });
       await waitForDeployment();
+      assertDeployedAuditConfig();
       controller = {
         pid: inspectStartedAt(),
         async close() {},
@@ -618,6 +630,7 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
     if (deployedMode) {
       await controller.restart?.();
       expect(controller.pid).not.toBe(firstControllerPid);
+      assertDeployedAuditConfig();
     }
     else {
       await controller.crash();
@@ -673,6 +686,7 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
     const exportTo = new Date().toISOString();
     const snapshot = await api("POST", exportPath, { from: exportFrom, to: exportTo });
     expect(snapshot.status, JSON.stringify(snapshot.body)).toBe(201);
+    expect(snapshot.body.sourceEpoch).toBe(managedAuditSourceEpoch);
     const page = await api("GET", `${exportPath}/${snapshot.body.exportId}`);
     expect(page.status, JSON.stringify(page.body)).toBe(200);
     expect(page.body).toMatchObject({
@@ -854,6 +868,10 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
         companyId: companyId,
         auditExport: {
           exportId: snapshot.body.exportId,
+          sourceEpoch: snapshot.body.sourceEpoch,
+          configuredSourceEpoch: managedAuditSourceEpoch,
+          configuredCaptureFrom: managedAuditCaptureFrom,
+          configPersistedAfterRestart: deployedMode,
           eventCount: page.body.eventCount,
           watermark: page.body.watermark,
           evidenceWindow: { from: exportFrom, to: exportTo },

@@ -14,6 +14,8 @@ PROPRIO_DEPLOYMENT_EXPOSURE="${PROPRIO_DEPLOYMENT_EXPOSURE:-private}"
 SMOKE_DATABASE_URL="${SMOKE_DATABASE_URL:-}"
 SMOKE_BOOTSTRAP_CLI_FROM_WORKSPACE="${SMOKE_BOOTSTRAP_CLI_FROM_WORKSPACE:-false}"
 SMOKE_BOOTSTRAP_HOST_DATABASE_URL="${SMOKE_BOOTSTRAP_HOST_DATABASE_URL:-}"
+SMOKE_MANAGED_AUDIT_SOURCE_EPOCH="${SMOKE_MANAGED_AUDIT_SOURCE_EPOCH:-}"
+SMOKE_MANAGED_AUDIT_CAPTURE_FROM="${SMOKE_MANAGED_AUDIT_CAPTURE_FROM:-}"
 SMOKE_PROPRIO_API_URL="${SMOKE_PROPRIO_API_URL:-}"
 . "$REPO_ROOT/scripts/docker-onboard-smoke-bootstrap.sh"
 # Authenticated smoke runs need a secret, but must not depend on a real one.
@@ -318,11 +320,26 @@ PROVIDER_MOCK_RUN_ARGS=()
 # An explicit disposable database URL opts the container into external Postgres.
 DATABASE_RUN_ARGS=()
 PROPRIO_API_RUN_ARGS=()
+MANAGED_AUDIT_RUN_ARGS=()
 
 if [[ -n "$SMOKE_PROPRIO_API_URL" ]]; then
   # A child agent runs in the container and must use the container listener,
   # even when the browser/public URL uses a host-published port.
   PROPRIO_API_RUN_ARGS=(-e "PROPRIO_API_URL=$SMOKE_PROPRIO_API_URL")
+fi
+
+# Managed audit export is scoped by a source epoch and capture boundary. These
+# values are metadata, not credentials. Forward only the two named settings
+# and never print them in smoke logs.
+if [[ -n "$SMOKE_MANAGED_AUDIT_SOURCE_EPOCH" || -n "$SMOKE_MANAGED_AUDIT_CAPTURE_FROM" ]]; then
+  if [[ -z "$SMOKE_MANAGED_AUDIT_SOURCE_EPOCH" || -z "$SMOKE_MANAGED_AUDIT_CAPTURE_FROM" ]]; then
+    echo "Smoke configuration failed: managed audit source epoch and capture start must be set together" >&2
+    exit 1
+  fi
+  MANAGED_AUDIT_RUN_ARGS=(
+    -e "PROPRIO_MANAGED_AUDIT_SOURCE_EPOCH=$SMOKE_MANAGED_AUDIT_SOURCE_EPOCH"
+    -e "PROPRIO_MANAGED_AUDIT_CAPTURE_FROM=$SMOKE_MANAGED_AUDIT_CAPTURE_FROM"
+  )
 fi
 
 if [[ -n "$SMOKE_DATABASE_URL" ]]; then
@@ -466,6 +483,7 @@ docker run -d \
   -e PROPRIO_DEPLOYMENT_EXPOSURE="$PROPRIO_DEPLOYMENT_EXPOSURE" \
   -e PROPRIO_PUBLIC_URL="$PROPRIO_PUBLIC_URL" \
   -e "BETTER_AUTH_SECRET=$SMOKE_AUTH_SECRET" \
+  ${MANAGED_AUDIT_RUN_ARGS[@]+"${MANAGED_AUDIT_RUN_ARGS[@]}"} \
   ${PROPRIO_API_RUN_ARGS[@]+"${PROPRIO_API_RUN_ARGS[@]}"} \
   ${DATABASE_RUN_ARGS[@]+"${DATABASE_RUN_ARGS[@]}"} \
   -v "$DATA_DIR:/proprio" \
