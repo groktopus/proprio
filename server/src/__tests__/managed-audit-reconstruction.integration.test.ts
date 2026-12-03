@@ -342,40 +342,21 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
     }).onConflictDoNothing();
     if (deployedMode) {
       const healthUrl = `${origin.replace(/\/$/, "")}/api/health`;
-      const inspectContainer = () => {
-        const result = execFileSync("docker", ["inspect", "-f", "{{.State.Running}}|{{.State.ExitCode}}|{{.State.StartedAt}}", deployedContainer!], { encoding: "utf8" }).trim();
-        const [running, exitCodeText, startedAt] = result.split("|");
-        const exitCode = Number(exitCodeText);
-        if (!startedAt || !["true", "false"].includes(running) || !Number.isInteger(exitCode)) {
-          throw new Error("Docker returned an invalid controller lifecycle state");
-        }
-        return { running: running === "true", exitCode, startedAt };
-      };
+      const inspectStartedAt = () => execFileSync("docker", ["inspect", "-f", "{{.State.StartedAt}}", deployedContainer!], { encoding: "utf8" }).trim();
       const waitForDeployment = async () => vi.waitFor(async () => {
         const response = await fetch(healthUrl);
         expect(response.status).toBe(200);
         expect(await response.json()).toMatchObject({ status: "ok" });
       }, { timeout: 60_000, interval: 500 });
       await waitForDeployment();
-      const initialContainer = inspectContainer();
-      expect(initialContainer.running).toBe(true);
       controller = {
-        pid: initialContainer.startedAt,
+        pid: inspectStartedAt(),
         async close() {},
         async crash() { throw new Error("Use restart() for a deployed controller"); },
         async restart() {
-          const previous = inspectContainer();
-          execFileSync("docker", ["kill", "--signal=KILL", deployedContainer!], { stdio: "pipe" });
-          await vi.waitFor(() => {
-            const stopped = inspectContainer();
-            expect(stopped).toMatchObject({ running: false, exitCode: 137, startedAt: previous.startedAt });
-          }, { timeout: 15_000, interval: 250 });
-          execFileSync("docker", ["start", deployedContainer!], { stdio: "pipe" });
+          execFileSync("docker", ["restart", "--time", "90", deployedContainer!], { stdio: "pipe" });
           await waitForDeployment();
-          const restarted = inspectContainer();
-          expect(restarted.running).toBe(true);
-          expect(restarted.startedAt).not.toBe(previous.startedAt);
-          this.pid = restarted.startedAt;
+          this.pid = inspectStartedAt();
         },
       };
     } else controller = await startController(home, config, database.connectionString, port);
@@ -644,6 +625,24 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
       expect(controller.pid).not.toBe(firstControllerPid);
     }
     cookie = reviewerCookie;
+    const interruptedCase = cases.get("interrupted");
+    if (!interruptedCase) throw new Error("The ambiguous target action fixture is missing");
+    const interruptedTargetReceipts = (await effects()).filter(effect => effect === "interrupted");
+    expect(interruptedTargetReceipts).toEqual(["interrupted"]);
+    const interruptedAttemptsBeforeRetryDecision = targetRequestAttempts.get("interrupted") ?? 0;
+    expect(interruptedAttemptsBeforeRetryDecision).toBe(1);
+    const interruptedRetryDecision = interruptedTargetReceipts.length === 1 ? "withhold_retry" : "reconcile_target_before_retry";
+    const targetReconciliation = {
+      ambiguousMarker: "interrupted",
+      invocationId: interruptedCase.invocationId,
+      observedEffectCount: interruptedTargetReceipts.length,
+      attemptsBeforeDecision: interruptedAttemptsBeforeRetryDecision,
+      retryDecision: interruptedRetryDecision,
+      retrySubmitted: false,
+      attemptsAfterDecision: null as number | null,
+      disposition: "the independent target ledger confirms the effect; withhold retry to avoid duplicating it",
+    };
+    expect(targetReconciliation.retryDecision).toBe("withhold_retry");
     if (!deployedMode) await vi.waitFor(async () => {
       const runs = await api("GET", `/issues/${activeIssue.body.id}/runs`);
       const recovered = (runs.body as Array<{ runId: string; status: string }>).find(run => run.runId === activeRunId);
@@ -661,10 +660,13 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
       policyProvenance: { captureStatus: "recorded" },
     });
     if (!deployedMode && activeAdapterIdentity) expect(signalProcessIfIdentityMatches(activeAdapterIdentity, "SIGKILL")).toBe(true);
+    const expectedActiveRecovery = deployedMode
+      ? { runId: activeRunId, status: "interrupted", errorCode: "server_shutdown_interrupted" }
+      : { runId: activeRunId, status: "failed", errorCode: "process_lost" };
     await vi.waitFor(async () => {
       const runs = await api("GET", `/issues/${activeIssue.body.id}/runs`);
       const recovered = (runs.body as Array<{ runId: string; status: string; errorCode?: string | null }>).find(run => run.runId === activeRunId);
-      expect(recovered).toMatchObject({ runId: activeRunId, status: "failed", errorCode: "process_lost" });
+      expect(recovered).toMatchObject(expectedActiveRecovery);
       expect((runs.body as Array<{ status: string }>).every(run => run.status !== "queued" && run.status !== "running")).toBe(true);
     }, { timeout: 30_000, interval: 500 });
     const exportPath = `${companyPath}/audit/managed-exports`;
@@ -698,7 +700,7 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
     expect(recoveredRuns, JSON.stringify(recoveredRuns.body)).toMatchObject({ status: 200 });
     const recoveredRun = (recoveredRuns.body as Array<{ runId: string; status: string; errorCode?: string | null }>)
       .find(run => run.runId === activeRunId);
-    expect(recoveredRun).toMatchObject({ runId: activeRunId, status: "failed", errorCode: "process_lost" });
+    expect(recoveredRun).toMatchObject(expectedActiveRecovery);
     const executedRequests = await api("GET", `${companyPath}/tools/action-requests?status=executed`);
     expect(executedRequests, JSON.stringify(executedRequests.body)).toMatchObject({ status: 200 });
     const recoveredRequest = (executedRequests.body.actionRequests as ToolActionRequestListItem[])
@@ -788,6 +790,8 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
     expect(fingerprints.get("approved")).not.toBe(fingerprints.get("denied"));
     expect(fingerprints.get("denied")).toBe(fingerprints.get("interrupted"));
     const observedTargetEffects = await effects();
+    targetReconciliation.attemptsAfterDecision = targetRequestAttempts.get("interrupted") ?? 0;
+    expect(targetReconciliation.attemptsAfterDecision).toBe(1);
     expect(observedTargetEffects).toEqual(["approved", "interrupted", activeMarker]);
     expect(Object.fromEntries(targetRequestAttempts)).toEqual({ approved: 1, denied: 0, interrupted: 1, active: 1 });
     const pending = await api("GET", `${companyPath}/tools/action-requests?status=pending`);
@@ -813,7 +817,7 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
           identityKind: deployedMode ? "Docker container StartedAt" : "controller process PID",
           beforeIdentity: firstControllerPid,
           afterIdentity: controller.pid,
-          termination: deployedMode ? "Docker SIGKILL then start" : "controller process SIGKILL",
+          termination: deployedMode ? "Docker graceful restart" : "controller process SIGKILL",
         },
         activeRunRecovery: {
           issueId: activeIssue.body.id,
@@ -821,8 +825,8 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
           invocationId: activeInvocationId,
           actionRequestId: activeRequestId,
           processPid: activeProcessPid,
-          terminalStatus: "failed",
-          errorCode: "process_lost",
+          terminalStatus: expectedActiveRecovery.status,
+          errorCode: expectedActiveRecovery.errorCode,
           invocationStatus: activeAfterRecoveryRecord?.invocation.status ?? null,
           actionRequestStatus: recoveredRequest?.request.status ?? null,
           auditPhases: activeEvents.map(event => event.phase).sort(),
@@ -841,8 +845,11 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
           image: process.env.PROPRIO_AUDIT_IMAGE ?? null,
           mode: "authenticated",
           exposure: "private",
-          restart: "Docker SIGKILL then start on disposable GitHub-hosted runner",
+          restart: "Docker graceful restart on disposable GitHub-hosted runner",
         } : null,
+        qualificationGaps: deployedMode ? [
+          "SIGKILL across Docker's default private PID namespace remains unqualified because child ownership is unprovable across namespace replacement.",
+        ] : [],
         reviewer: "separate company operator with default audit role grants",
         companyId: companyId,
         auditExport: {
@@ -867,15 +874,12 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
           disposition: "the managed audit export does not claim completion; the reviewer holds retries until the target receipt is reconciled",
         },
         targetReconciliation: {
-          ambiguousMarker: "interrupted",
-          observedEffectCount: observedTargetEffects.filter(effect => effect === "interrupted").length,
+          ...targetReconciliation,
           invocationStatus: interruptedInvocationStatus,
-          retrySubmitted: false,
-          disposition: "hold retry; reconcile the independent target ledger with the unresolved invocation first",
         },
         outcomes: { approved: "success receipt and one target effect", denied: "denied with zero target effects", interrupted: "target effect durable; response lost; no retry submitted" },
         scope: deployedMode
-          ? "authenticated production Docker image restarted on a disposable GitHub-hosted runner against the same disposable PostgreSQL database"
+          ? "authenticated production Docker image gracefully restarted on a disposable GitHub-hosted runner against the same disposable PostgreSQL database"
           : "authenticated controller process restart against the same disposable PostgreSQL database",
       }, null, 2) + "\n", { mode: 0o600 });
     }
