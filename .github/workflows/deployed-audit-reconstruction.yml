@@ -149,8 +149,9 @@ jobs:
           const evidence = JSON.parse(readFileSync(path, 'utf8'));
           if (evidence.testedRevision !== expectedRevision) throw new Error('Evidence revision does not match the requested candidate');
           if (evidence.deploymentProfile?.boundary !== 'authenticated production Docker image') throw new Error('Evidence does not identify the deployed boundary');
-          if (!evidence.deploymentProfile.image || evidence.deploymentProfile.restart !== 'full app container restart on disposable GitHub-hosted runner') throw new Error('Deployment image or restart profile is missing');
+          if (!evidence.deploymentProfile.image || evidence.deploymentProfile.restart !== 'Docker SIGKILL then start on disposable GitHub-hosted runner') throw new Error('Deployment image or restart profile is missing');
           if (evidence.controllerRestart?.identityKind !== 'Docker container StartedAt' || evidence.controllerRestart?.beforeIdentity === evidence.controllerRestart?.afterIdentity) throw new Error('The deployed app container did not restart');
+          if (evidence.controllerRestart?.termination !== 'Docker SIGKILL then start') throw new Error('The deployed controller was not stopped abruptly');
           if (!evidence.runnerProfile?.includes('production container') || !evidence.modelProfile?.includes('no model')) throw new Error('Runner/model profile is missing');
           if (evidence.cases?.approved?.targetEffects?.length !== 1) throw new Error('Approved action lacks one target receipt');
           if (evidence.cases?.denied?.targetEffects?.length !== 0) throw new Error('Denied action had a target effect');

@@ -342,19 +342,40 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
     }).onConflictDoNothing();
     if (deployedMode) {
       const healthUrl = `${origin.replace(/\/$/, "")}/api/health`;
+      const inspectContainer = () => {
+        const result = execFileSync("docker", ["inspect", "-f", "{{.State.Running}}|{{.State.ExitCode}}|{{.State.StartedAt}}", deployedContainer!], { encoding: "utf8" }).trim();
+        const [running, exitCodeText, startedAt] = result.split("|");
+        const exitCode = Number(exitCodeText);
+        if (!startedAt || !["true", "false"].includes(running) || !Number.isInteger(exitCode)) {
+          throw new Error("Docker returned an invalid controller lifecycle state");
+        }
+        return { running: running === "true", exitCode, startedAt };
+      };
       const waitForDeployment = async () => vi.waitFor(async () => {
         const response = await fetch(healthUrl);
         expect(response.status).toBe(200);
+        expect(await response.json()).toMatchObject({ status: "ok" });
       }, { timeout: 60_000, interval: 500 });
       await waitForDeployment();
+      const initialContainer = inspectContainer();
+      expect(initialContainer.running).toBe(true);
       controller = {
-        pid: execFileSync("docker", ["inspect", "-f", "{{.State.StartedAt}}", deployedContainer!], { encoding: "utf8" }).trim(),
+        pid: initialContainer.startedAt,
         async close() {},
         async crash() { throw new Error("Use restart() for a deployed controller"); },
         async restart() {
-          execFileSync("docker", ["restart", deployedContainer!], { stdio: "pipe" });
+          const previous = inspectContainer();
+          execFileSync("docker", ["kill", "--signal=KILL", deployedContainer!], { stdio: "pipe" });
+          await vi.waitFor(() => {
+            const stopped = inspectContainer();
+            expect(stopped).toMatchObject({ running: false, exitCode: 137, startedAt: previous.startedAt });
+          }, { timeout: 15_000, interval: 250 });
+          execFileSync("docker", ["start", deployedContainer!], { stdio: "pipe" });
           await waitForDeployment();
-          this.pid = execFileSync("docker", ["inspect", "-f", "{{.State.StartedAt}}", deployedContainer!], { encoding: "utf8" }).trim();
+          const restarted = inspectContainer();
+          expect(restarted.running).toBe(true);
+          expect(restarted.startedAt).not.toBe(previous.startedAt);
+          this.pid = restarted.startedAt;
         },
       };
     } else controller = await startController(home, config, database.connectionString, port);
@@ -792,6 +813,7 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
           identityKind: deployedMode ? "Docker container StartedAt" : "controller process PID",
           beforeIdentity: firstControllerPid,
           afterIdentity: controller.pid,
+          termination: deployedMode ? "Docker SIGKILL then start" : "controller process SIGKILL",
         },
         activeRunRecovery: {
           issueId: activeIssue.body.id,
@@ -819,7 +841,7 @@ it.skipIf(!recoveryPostgresSupport.supported)("reconstructs managed effects afte
           image: process.env.PROPRIO_AUDIT_IMAGE ?? null,
           mode: "authenticated",
           exposure: "private",
-          restart: "full app container restart on disposable GitHub-hosted runner",
+          restart: "Docker SIGKILL then start on disposable GitHub-hosted runner",
         } : null,
         reviewer: "separate company operator with default audit role grants",
         companyId: companyId,
