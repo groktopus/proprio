@@ -13,7 +13,7 @@ const path = (companyId: string) => `/companies/${companyId}/github-device`;
 const attemptPath = (companyId: string, id: string) => `${path(companyId)}/attempts/${id}`;
 
 export const githubDeviceRepositoriesKey = (companyId: string) => ["github-device", companyId, "repositories"] as const;
-export type GitHubDeviceRepository = { repository: string; appId: string; authorizedAt: string };
+export type GitHubDeviceRepository = { repository: string; appId: string; authorizedAt: string; ready: boolean };
 
 export const githubDeviceApi = {
   availability: (companyId: string) => api.get<{ available: boolean }>(path(companyId)),

@@ -36,7 +36,10 @@ export function GitHubDeviceRepositories({ companyId }: { companyId: string }) {
       )}
       {repositories.data?.map(binding => (
         <div key={`${binding.appId}:${binding.repository}`} className="flex flex-wrap items-center justify-between gap-2">
-          <span className="min-w-0 break-all text-sm">{binding.repository}</span>
+          <div className="min-w-0 break-all text-sm">
+            <div>{binding.repository}</div>
+            {!binding.ready && <div className="text-muted-foreground">Reconnect from project settings</div>}
+          </div>
           <Button type="button" size="sm" variant="outline" onClick={() => { disconnect.reset(); setSelected(binding); }}>
             Disconnect
           </Button>

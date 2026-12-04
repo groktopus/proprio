@@ -13,7 +13,7 @@ vi.mock("@/api/github-device", async (importOriginal) => ({
 }));
 
 it("disconnects a repository even when new authorizations are disabled", async () => {
-  const binding = { repository: "acme/project", appId: "24", authorizedAt: new Date().toISOString() };
+  const binding = { repository: "acme/project", appId: "24", ready: false, authorizedAt: new Date().toISOString() };
   vi.mocked(githubDeviceApi.availability).mockResolvedValue({ available: false });
   vi.mocked(githubDeviceApi.repositories).mockResolvedValueOnce([binding]).mockResolvedValue([]);
   vi.mocked(githubDeviceApi.disconnect).mockResolvedValue({ disconnected: true });

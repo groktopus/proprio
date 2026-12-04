@@ -595,7 +595,7 @@ export function ProjectWorkspaceDetail() {
                     />
                   </Field>
                   {githubRepository && deviceSetup.data?.available && deviceRepositories.isSuccess && (
-                    deviceRepositories.data.some(binding => binding.repository === githubRepository)
+                    deviceRepositories.data.some(binding => binding.ready && binding.repository === githubRepository)
                       ? <p role="status" className="text-sm text-muted-foreground">GitHub connected</p>
                       : <Button ref={connectButton} type="button" variant="outline" size="sm" className="self-start"
                           onClick={() => setConnectRepository({ workspaceId: routeWorkspaceId, repository: githubRepository })}>

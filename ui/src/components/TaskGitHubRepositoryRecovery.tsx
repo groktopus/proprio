@@ -40,7 +40,7 @@ export function TaskGitHubRepositoryRecovery({ companyId, repository }: { compan
     enabled: availability.data?.available === true,
     retry: false,
   });
-  const connected = repositories.data?.some(binding => binding.repository === repository) === true;
+  const connected = repositories.data?.some(binding => binding.ready && binding.repository === repository) === true;
   if (!availability.data?.available || !repositories.isSuccess) return null;
 
   return (

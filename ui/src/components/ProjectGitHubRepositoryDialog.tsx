@@ -31,7 +31,7 @@ export function ProjectGitHubRepositoryDialog({ companyId, initialRepository, on
     queryFn: () => githubDeviceApi.repositories(companyId),
     retry: false,
   });
-  const alreadyConnected = connected.data?.some(binding => binding.repository === repository) === true;
+  const alreadyConnected = connected.data?.some(binding => binding.ready && binding.repository === repository) === true;
   const authorizing = attempt?.status === "pending" || attempt?.status === "awaiting_installation";
   const installUrl = attempt?.installationUrl;
   const save = useMutation({ mutationFn: (name: string) => onSave(name) });

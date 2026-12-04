@@ -18,7 +18,9 @@ it("keeps the repository draft through device authorization and adds that reposi
   const root = createRoot(host);
   const client = new QueryClient();
   const save = vi.fn(async () => {});
-  vi.mocked(githubDeviceApi.repositories).mockResolvedValue([]);
+  vi.mocked(githubDeviceApi.repositories).mockResolvedValue([{
+    repository: "octo/private", appId: "24", authorizedAt: new Date().toISOString(), ready: false,
+  }]);
   const timing = { id: "attempt", nextPollAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 60_000).toISOString() };
   vi.mocked(githubDeviceApi.start).mockResolvedValue({ ...timing, status: "pending", userCode: "ABCD-1234" });
   vi.mocked(githubDeviceApi.poll)

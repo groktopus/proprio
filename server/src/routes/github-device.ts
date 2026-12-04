@@ -45,7 +45,12 @@ export function githubDeviceRoutes(db: Db, env = process.env) {
 
   router.get(`${path}/repositories`, async (req, res) => {
     const owner = await authorize(req);
-    res.json(await service.listRepositories(owner.companyId));
+    const app = githubDeviceAppConfig(env);
+    const repositories = await service.listRepositories(owner.companyId);
+    res.json(repositories.map(binding => ({
+      ...binding,
+      ready: app !== null && binding.appId === String(app.appId),
+    })));
   });
 
   router.post(`${path}/attempts`, async (req, res) => {
