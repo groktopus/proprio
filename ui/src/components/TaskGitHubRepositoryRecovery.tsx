@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { githubDeviceApi } from "@/api/github-device";
+import { githubDeviceApi, githubDeviceRepositoriesKey } from "@/api/github-device";
 import { Button } from "./ui/button";
 import { parseProjectGitHubRepository, ProjectGitHubRepositoryDialog, projectGitHubAvailabilityKey } from "./ProjectGitHubRepositoryDialog";
 
@@ -33,7 +33,7 @@ export function TaskGitHubRepositoryRecovery({ companyId, repository }: { compan
     queryFn: () => githubDeviceApi.availability(companyId),
     retry: false,
   });
-  const repositoriesKey = ["github-device", companyId, "repositories"];
+  const repositoriesKey = githubDeviceRepositoriesKey(companyId);
   const repositories = useQuery({
     queryKey: repositoriesKey,
     queryFn: () => githubDeviceApi.repositories(companyId),

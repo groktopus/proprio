@@ -11,7 +11,7 @@ import { Tabs } from "@/components/ui/tabs";
 import { ChoosePathButton } from "../components/PathInstructionsModal";
 import { MissingPluginTabPlaceholder } from "../components/MissingPluginTabPlaceholder";
 import { projectsApi } from "../api/projects";
-import { githubDeviceApi } from "../api/github-device";
+import { githubDeviceApi, githubDeviceRepositoriesKey } from "../api/github-device";
 import { parseProjectGitHubRepository, ProjectGitHubRepositoryDialog, projectGitHubAvailabilityKey } from "../components/ProjectGitHubRepositoryDialog";
 import { PageTabBar } from "../components/PageTabBar";
 import { PluginSlotMount, usePluginSlots } from "@/plugins/slots";
@@ -294,7 +294,7 @@ export function ProjectWorkspaceDetail() {
     retry: false,
   });
   const deviceRepositories = useQuery({
-    queryKey: ["github-device", deviceCompanyId, "repositories"],
+    queryKey: githubDeviceRepositoriesKey(deviceCompanyId),
     queryFn: () => githubDeviceApi.repositories(deviceCompanyId),
     enabled: deviceSetup.data?.available === true,
     retry: false,
@@ -617,7 +617,7 @@ export function ProjectWorkspaceDetail() {
                   onClose={() => setConnectRepository(null)}
                   onReturnFocus={() => (connectButton.current ?? repoUrlInput.current)?.focus()}
                   onSave={async () => {
-                    await queryClient.invalidateQueries({ queryKey: ["github-device", deviceCompanyId, "repositories"] });
+                    await queryClient.invalidateQueries({ queryKey: githubDeviceRepositoriesKey(deviceCompanyId) });
                     setConnectRepository(null);
                   }} />
               )}

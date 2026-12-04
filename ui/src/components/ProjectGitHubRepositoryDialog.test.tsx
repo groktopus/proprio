@@ -7,7 +7,8 @@ import { expect, it, vi } from "vitest";
 import { githubDeviceApi } from "@/api/github-device";
 import { ProjectGitHubRepositoryDialog } from "./ProjectGitHubRepositoryDialog";
 
-vi.mock("@/api/github-device", () => ({
+vi.mock("@/api/github-device", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/api/github-device")>(),
   githubDeviceApi: { repositories: vi.fn(), start: vi.fn(), poll: vi.fn(), cancel: vi.fn() },
 }));
 

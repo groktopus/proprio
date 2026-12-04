@@ -2,7 +2,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { githubNativeRepositorySchema } from "@groktopus/shared";
 import { describeError } from "@/api/errors";
-import { githubDeviceApi, type GitHubDeviceAttempt } from "@/api/github-device";
+import { githubDeviceApi, githubDeviceRepositoriesKey, type GitHubDeviceAttempt } from "@/api/github-device";
 import { Button } from "./ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "./ui/dialog";
 import { Input } from "./ui/input";
@@ -27,7 +27,7 @@ export function ProjectGitHubRepositoryDialog({ companyId, initialRepository, on
   const [pollError, setPollError] = useState(false);
   const repository = parseProjectGitHubRepository(draft);
   const connected = useQuery({
-    queryKey: ["github-device", companyId, "repositories"],
+    queryKey: githubDeviceRepositoriesKey(companyId),
     queryFn: () => githubDeviceApi.repositories(companyId),
     retry: false,
   });

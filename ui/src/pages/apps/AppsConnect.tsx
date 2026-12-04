@@ -1,3 +1,4 @@
+import { GitHubDeviceRepositories } from "./GitHubDeviceRepositories";
 import { GitHubNativeGitSetup } from "./GitHubNativeGitSetup";
 import { describeError } from "@/api/errors";
 import { useQuery } from "@tanstack/react-query";
@@ -126,6 +127,7 @@ export function AppsConnect({ byoOnly = false, credentialSource = "proprio_vault
     <ConnectionSetupFlow byoOnly={byoOnly} credentialSource={credentialSource} host="page"
       onComplete={returningToSkills ? returnToSkills : undefined}
       onCancel={returningToSkills ? returnToSkills : undefined} />
+    {showGitHubNativeGit && <GitHubDeviceRepositories companyId={selectedCompanyId} />}
     {showGitHubNativeGit && <details className="mx-auto w-full max-w-xl text-sm">
       <summary className="cursor-pointer font-medium">Other GitHub setup options</summary>
       <p className="text-muted-foreground">Set up a repository-specific GitHub App grant for an eligible Proprio Runner.</p>

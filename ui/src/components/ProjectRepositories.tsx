@@ -9,7 +9,7 @@ import { ConnectionSetupFlow } from "@/features/connections/ConnectionSetupFlow"
 import { ProjectRepositoryInput, repositoryOptionsKey } from "./ProjectRepositoryInput";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
 import { Button } from "./ui/button";
-import { githubDeviceApi } from "@/api/github-device";
+import { githubDeviceApi, githubDeviceRepositoriesKey } from "@/api/github-device";
 import { ProjectGitHubRepositoryDialog, projectGitHubAvailabilityKey } from "./ProjectGitHubRepositoryDialog";
 
 export function ProjectRepositories({ project }: { project: Project }) {
@@ -56,7 +56,7 @@ export function ProjectRepositories({ project }: { project: Project }) {
         ...[...new Set([project.id, project.urlKey])].map(ref =>
           client.invalidateQueries({ queryKey: queryKeys.projects.detail(ref) })),
         client.invalidateQueries({ queryKey: queryKeys.projects.all(project.companyId) }),
-        client.invalidateQueries({ queryKey: ["github-device", project.companyId, "repositories"] }),
+        client.invalidateQueries({ queryKey: githubDeviceRepositoriesKey(project.companyId) }),
       ]);
       setAddingGitHubRepository(false);
     }} />}
