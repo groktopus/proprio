@@ -4,6 +4,7 @@ import { githubNativeRepositorySchema, isUuidLike } from "@groktopus/shared";
 import { z } from "zod";
 import { forbidden, notFound } from "../errors.js";
 import { accessService } from "../services/access.js";
+import { githubDeviceAppConfig } from "../services/github-device-runtime-credentials.js";
 import { githubDeviceAttempts } from "../services/github-device-attempts.js";
 import { assertBoard, assertCompanyAccess } from "./authz.js";
 
@@ -14,16 +15,6 @@ export function githubDeviceRoutes(db: Db, env = process.env) {
   const service = githubDeviceAttempts(db);
   const access = accessService(db);
   const path = "/companies/:companyId/github-device";
-
-  function configuredApp() {
-    if (env.PROPRIO_GITHUB_DEVICE_ENABLED !== "true" || !env.PROPRIO_GITHUB_DEVICE_PRIVATE_KEY) return null;
-    const clientId = env.PROPRIO_GITHUB_DEVICE_CLIENT_ID?.trim();
-    const rawAppId = env.PROPRIO_GITHUB_DEVICE_APP_ID?.trim();
-    const appId = Number(rawAppId);
-    if (!clientId || !/^[A-Za-z0-9]+$/.test(clientId) || !rawAppId || !/^[1-9][0-9]*$/.test(rawAppId)
-      || !Number.isSafeInteger(appId)) return null;
-    return { clientId, appId };
-  }
 
   async function authorize(req: Request) {
     const companyId = String(req.params.companyId);
@@ -46,7 +37,7 @@ export function githubDeviceRoutes(db: Db, env = process.env) {
 
   router.get(path, async (req, res) => {
     await authorize(req);
-    res.json({ available: configuredApp() !== null });
+    res.json({ available: githubDeviceAppConfig(env) !== null });
   });
 
   router.get(`${path}/repositories`, async (req, res) => {
@@ -56,7 +47,7 @@ export function githubDeviceRoutes(db: Db, env = process.env) {
 
   router.post(`${path}/attempts`, async (req, res) => {
     const owner = await authorize(req);
-    const app = configuredApp();
+    const app = githubDeviceAppConfig(env);
     if (!app) throw notFound("GitHub device authorization is unavailable.");
     res.set("Cache-Control", "no-store");
     res.status(201).json(await service.start(owner, app, startSchema.parse(req.body)));
@@ -64,7 +55,7 @@ export function githubDeviceRoutes(db: Db, env = process.env) {
 
   router.post(`${path}/attempts/:attemptId/poll`, async (req, res) => {
     const owner = await authorize(req);
-    const app = configuredApp();
+    const app = githubDeviceAppConfig(env);
     if (!app) throw notFound("GitHub device authorization is unavailable.");
     const id = attemptId(req);
     res.set("Cache-Control", "no-store");
