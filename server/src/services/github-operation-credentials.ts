@@ -244,7 +244,7 @@ async function resolveDeviceGitHubCredentials(db: Db, run: GitHubCredentialRun,
   if (!app || await githubNativeGitService(db).hasBinding(run.companyId, run.agentId)) return null;
 
   const currentRepository = () => authorizedRunGitHubRepository(db, run, {
-    projectCheckoutSourceId: options.projectCheckoutSourceId, allowFinishedRun: options.verifyPullRequest,
+    projectCheckoutSourceId: options.projectCheckoutSourceId, allowFinishedRun: options.verifyPullRequest, allowDirectCodex: true,
   });
   const repository = await currentRepository();
   if (!repository) return null;

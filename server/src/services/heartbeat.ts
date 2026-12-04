@@ -2,6 +2,8 @@ import { registerHeldPreparationResumer } from "./interrupted-preparation-hold-s
 import { registerCompletedTurnCleanupResumer } from "./native-runtime/completed-turn-cleanup-hold-settlement.js";
 import { endStorageOutageWaitOn, reportStorageOutageWaitsTo, runInOwnStorageScope } from "../storage/storage-unavailable.js";
 import { createStorageWaitNotice } from "./heartbeat/storage-wait-notice.js";
+import { githubDeviceAppConfig } from "./github-device-runtime-credentials.js";
+import { normalizeGitHubNativeRepositoryUrl } from "./github-native-git.js";
 import { createStalledQueuedRunCancel } from "./heartbeat/stalled-queued-run.js";
 import { resolveProviderApiPlacement } from "./native-runtime/provider-api-placement.js";
 import { isProcessRunAdmissionClosed } from "./heartbeat/run-admission.js";
@@ -3446,6 +3448,10 @@ export function heartbeatService(
       } = { current: null };
       try {
         const startedAt = run.startedAt ?? new Date();
+        const directGitHubEnabled = agent.adapterType === "codex_local" && githubDeviceAppConfig() !== null;
+        const directRepository = directGitHubEnabled ? normalizeGitHubNativeRepositoryUrl(executionWorkspace.repoUrl) : null;
+        const directGitHubWorkspace = directRepository && persistedExecutionWorkspace
+          ? { repository: directRepository, workspaceId: persistedExecutionWorkspace.id } : null;
         const runningWithSession = await timePreparation("execution_start", () => db
           .update(heartbeatRuns)
           .set({
@@ -3453,6 +3459,9 @@ export function heartbeatService(
             sessionIdBefore:
               runtimeForAdapter.sessionDisplayId ?? runtimeForAdapter.sessionId,
             contextSnapshot: context,
+            ...(directGitHubEnabled ? {
+              runnerProfileJson: sql`coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb) || ${JSON.stringify({ directGitHubWorkspace })}::jsonb`,
+            } : {}),
             updatedAt: new Date(),
           })
           .where(eq(heartbeatRuns.id, run.id))

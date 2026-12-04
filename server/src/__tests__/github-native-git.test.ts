@@ -1,7 +1,7 @@
 import express from "express";
 import request from "supertest";
 import { generateKeyPairSync } from "node:crypto";
-import { agents, agentWakeupRequests, authUsers, connectionGrants, connectionIntentDeliveries, createDb, executionWorkspaces, githubNativeGrants, heartbeatRuns, issues, projectAccessMembers, projects, projectWorkspaces, runIdentityContexts, toolApplications, toolConnectionInstalls, toolConnections } from "@groktopus/db";
+import { agents, agentWakeupRequests, authUsers, connectionGrants, connectionIntentDeliveries, createDb, executionWorkspaces, githubDeviceRepositoryBindings, githubNativeGrants, heartbeatRuns, issues, projectAccessMembers, projects, projectWorkspaces, runIdentityContexts, toolApplications, toolConnectionInstalls, toolConnections } from "@groktopus/db";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { githubNativeGitService } from "../services/github-native-git.js";
@@ -31,7 +31,10 @@ describe.skipIf(!support.supported)("self-hosted GitHub App for terminal Git", (
       id: "A", name: "A", email: "a@example.invalid", createdAt: new Date(), updatedAt: new Date(),
     });
   });
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
   afterAll(async () => { await cleanup?.(); });
 
   async function seed({ push = true, pullRequests = true } = {}) {
@@ -86,6 +89,37 @@ describe.skipIf(!support.supported)("self-hosted GitHub App for terminal Git", (
       targetType: "company", targetId: companyId });
     return connection;
   }
+
+  it("issues direct Codex credentials for the admitted workspace and denies a later repository change", async () => {
+    const f = await seed();
+    vi.stubEnv("PROPRIO_GITHUB_DEVICE_ENABLED", "true");
+    vi.stubEnv("PROPRIO_GITHUB_DEVICE_APP_ID", "123");
+    vi.stubEnv("PROPRIO_GITHUB_DEVICE_CLIENT_ID", "fixtureApp");
+    vi.stubEnv("PROPRIO_GITHUB_DEVICE_PRIVATE_KEY", key);
+    await db.update(agents).set({ adapterType: "codex_local" }).where(eq(agents.id, f.agentId));
+    await db.update(heartbeatRuns).set({
+      runtimeMode: "legacy", runnerProfileJson: { directGitHubWorkspace: { repository, workspaceId: f.execution.id } },
+    }).where(eq(heartbeatRuns.id, f.runId));
+    await db.insert(githubDeviceRepositoryBindings).values({
+      companyId: f.companyId, appId: "123", ownerId: "321", repositoryId: "789",
+      repository, installationId: "456", authorizedByUserId: "A", authorizedAt: new Date(),
+    });
+    const provider = vi.fn(async (_url: string, init: RequestInit) => {
+      expect(JSON.parse(String(init.body))).toEqual({
+        repository_ids: [789], permissions: { contents: "write", issues: "write", pull_requests: "write" },
+      });
+      return Response.json({ token: "ghs_device", expires_at: new Date(Date.now() + 60_000).toISOString(),
+        permissions: { contents: "write", issues: "write", pull_requests: "write" },
+        repositories: [{ id: 789, full_name: repository }] });
+    });
+    vi.stubGlobal("fetch", provider);
+    await expect(resolveGitHubOperationCredentials(db, f)).resolves.toMatchObject({
+      status: "available", repository, env: { GH_TOKEN: "ghs_device" },
+    });
+    await db.update(executionWorkspaces).set({ repoUrl: "https://github.com/acme/other" }).where(eq(executionWorkspaces.id, f.execution.id));
+    await expect(resolveGitHubOperationCredentials(db, f)).resolves.toMatchObject({ env: {} });
+    expect(provider).toHaveBeenCalledTimes(1);
+  });
 
   it("admits the scoped token alongside the MCP PAT and rejects a different repository, agent or revoked grant", async () => {
     const f = await seed();
