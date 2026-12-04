@@ -31,7 +31,12 @@ const installationSchema = z.object({
 });
 const installationListSchema = z.object({ installations: z.array(z.unknown()) });
 const installationRepositorySchema = z.object({
-  repositories: z.array(z.object({ id: githubId })),
+  repositories: z.array(z.object({
+    id: githubId,
+    full_name: z.string(),
+    owner: z.object({ id: githubId }).optional(),
+    permissions: z.object({ admin: z.boolean() }).optional(),
+  })),
 });
 
 async function exchange(fetchImpl: typeof fetch, path: "/login/device/code" | "/login/oauth/access_token", body: URLSearchParams): Promise<unknown> {
@@ -105,9 +110,9 @@ export async function pollGitHubDeviceAuthorization(fetchImpl: typeof fetch, inp
 export async function findGitHubDeviceInstallation(fetchImpl: typeof fetch, input: {
   userAccessToken: string;
   appId: number;
-  ownerId: number;
+  ownerLogin: string;
 }) {
-  if (!githubId.safeParse(input.appId).success || !githubId.safeParse(input.ownerId).success) {
+  if (!githubId.safeParse(input.appId).success) {
     throw unprocessable("Invalid GitHub App or account.");
   }
   for (let page = 1; page <= 100; page++) {
@@ -119,7 +124,7 @@ export async function findGitHubDeviceInstallation(fetchImpl: typeof fetch, inpu
       const installation = installationSchema.safeParse(item);
       if (!installation.success) continue;
       const data = installation.data;
-      if (data.app_id === input.appId && data.account.id === input.ownerId && data.suspended_at === null) {
+      if (data.app_id === input.appId && data.account.login.toLowerCase() === input.ownerLogin && data.suspended_at === null) {
         return {
           installationId: data.id,
           ownerId: data.account.id,
@@ -134,13 +139,14 @@ export async function findGitHubDeviceInstallation(fetchImpl: typeof fetch, inpu
   throw unprocessable("GitHub installation verification exceeded the page limit.");
 }
 
-/** Verify a repository under the installation using the authorizing user's App token. */
+/** Check that the GitHub user has authority to grant Proprio access to this repository. */
 export async function verifyGitHubDeviceRepository(fetchImpl: typeof fetch, input: {
   userAccessToken: string;
   installationId: number;
-  repositoryId: number;
+  ownerId: number;
+  repository: string;
 }) {
-  if (!githubId.safeParse(input.installationId).success || !githubId.safeParse(input.repositoryId).success) {
+  if (![input.installationId, input.ownerId].every(id => githubId.safeParse(id).success)) {
     throw unprocessable("Invalid GitHub installation or repository.");
   }
   for (let page = 1; page <= 100; page++) {
@@ -149,8 +155,12 @@ export async function verifyGitHubDeviceRepository(fetchImpl: typeof fetch, inpu
       `/user/installations/${input.installationId}/repositories?per_page=100&page=${page}`,
     ));
     if (!result.success) throw unprocessable("GitHub could not verify repository access.");
-    if (result.data.repositories.some(repository => repository.id === input.repositoryId)) return true;
-    if (result.data.repositories.length < 100) return false;
+    const repository = result.data.repositories.find(candidate => candidate.full_name.toLowerCase() === input.repository);
+    if (repository) {
+      return repository.owner?.id === input.ownerId && repository.permissions?.admin === true
+        ? { status: "authorized", repositoryId: repository.id } as const : { status: "denied" } as const;
+    }
+    if (result.data.repositories.length < 100) return { status: "unavailable" } as const;
   }
   throw unprocessable("GitHub repository verification exceeded the page limit.");
 }
