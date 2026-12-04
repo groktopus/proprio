@@ -49,6 +49,11 @@ export function githubDeviceRoutes(db: Db, env = process.env) {
     res.json({ available: configuredApp() !== null });
   });
 
+  router.get(`${path}/repositories`, async (req, res) => {
+    const owner = await authorize(req);
+    res.json(await service.listRepositories(owner.companyId));
+  });
+
   router.post(`${path}/attempts`, async (req, res) => {
     const owner = await authorize(req);
     const app = configuredApp();
@@ -73,6 +78,13 @@ export function githubDeviceRoutes(db: Db, env = process.env) {
     const owner = await authorize(req);
     res.set("Cache-Control", "no-store");
     res.json(await service.cancel(owner, attemptId(req)));
+  });
+
+  router.delete(`${path}/repositories/:owner/:repository`, async (req, res) => {
+    const owner = await authorize(req);
+    const repository = githubNativeRepositorySchema.parse(`${req.params.owner}/${req.params.repository}`);
+    const appId = z.string().regex(/^[1-9][0-9]*$/).parse(req.query.appId);
+    res.json(await service.disconnect(owner, appId, repository));
   });
 
   return router;
