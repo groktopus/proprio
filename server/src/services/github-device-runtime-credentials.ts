@@ -1,7 +1,7 @@
 import { githubDeviceRepositoryBindings as bindings, type Db } from "@groktopus/db";
 import { and, eq } from "drizzle-orm";
-import { conflict, forbidden } from "../errors.js";
-import { githubAppJwt, mintGitHubRepositoryToken, retireGitHubInstallationToken } from "./github-app-client.js";
+import { conflict, forbidden, unprocessable } from "../errors.js";
+import { githubAppJwt, mintGitHubRepositoryToken, requestGitHubApp, retireGitHubInstallationToken } from "./github-app-client.js";
 
 export function githubDeviceAppConfig(env: NodeJS.ProcessEnv = process.env) {
   if (env.PROPRIO_GITHUB_DEVICE_ENABLED !== "true") return null;
@@ -16,6 +16,24 @@ export function githubDeviceAppConfig(env: NodeJS.ProcessEnv = process.env) {
 
 type AppConfig = NonNullable<ReturnType<typeof githubDeviceAppConfig>>;
 type GitHubCredentialMode = "checkout" | "verify_pull_request" | "terminal";
+
+export async function verifyGitHubDeviceAppConfiguration(app: AppConfig, slug: string, fetchImpl: typeof fetch = fetch) {
+  let jwt: string;
+  try {
+    jwt = githubAppJwt(String(app.appId), app.privateKey);
+  } catch {
+    throw unprocessable("GitHub App signing configuration is invalid.");
+  }
+  const identity = await requestGitHubApp<{ id?: number; slug?: string; permissions?: Record<string, string> }>(
+    fetchImpl, jwt, "/app",
+  );
+  if (identity?.id !== app.appId || identity.slug !== slug) {
+    throw unprocessable("GitHub App configuration does not match the installation link.");
+  }
+  if (!["contents", "issues", "pull_requests"].every(permission => identity.permissions?.[permission] === "write")) {
+    throw unprocessable("The GitHub App must have write access to contents, issues and pull requests.");
+  }
+}
 
 export function githubDeviceRuntimeCredentials(db: Db, app: AppConfig, fetchImpl: typeof fetch = fetch) {
   async function find(companyId: string, repository: string) {

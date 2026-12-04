@@ -4,7 +4,7 @@ import { githubNativeRepositorySchema, isUuidLike } from "@groktopus/shared";
 import { z } from "zod";
 import { forbidden, notFound } from "../errors.js";
 import { accessService } from "../services/access.js";
-import { githubDeviceAppConfig } from "../services/github-device-runtime-credentials.js";
+import { githubDeviceAppConfig, verifyGitHubDeviceAppConfiguration } from "../services/github-device-runtime-credentials.js";
 import { githubDeviceAttempts } from "../services/github-device-attempts.js";
 import { assertBoard, assertCompanyAccess } from "./authz.js";
 
@@ -51,9 +51,11 @@ export function githubDeviceRoutes(db: Db, env = process.env) {
   router.post(`${path}/attempts`, async (req, res) => {
     const owner = await authorize(req);
     const app = githubDeviceAppConfig(env);
-    if (!app || !installationUrl) throw notFound("GitHub device authorization is unavailable.");
+    if (!app || !appSlug) throw notFound("GitHub device authorization is unavailable.");
+    const input = startSchema.parse(req.body);
+    await verifyGitHubDeviceAppConfiguration(app, appSlug);
     res.set("Cache-Control", "no-store");
-    res.status(201).json(await service.start(owner, app, startSchema.parse(req.body)));
+    res.status(201).json(await service.start(owner, app, input));
   });
 
   router.post(`${path}/attempts/:attemptId/poll`, async (req, res) => {
