@@ -14,9 +14,39 @@ vi.mock("@/api/projects", () => ({
     setGitAuthorization: vi.fn(),
   },
 }));
+vi.mock("@/features/connections/ConnectionSetupFlow", () => ({
+  ConnectionSetupFlow: ({ onComplete }: { onComplete: () => void }) =>
+    <button type="button" onClick={onComplete}>Finish GitHub setup</button>,
+}));
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 describe("ProjectGitAuthorization", () => {
+  it("starts GitHub setup instead of rendering an empty selector and reloads eligible accounts", async () => {
+    const empty = { grantId: null, authorizedByUserId: null, options: [] };
+    const connected = { ...empty, options: [{ grantId: "grant-a", connectionName: "Work GitHub", login: "octo" }] };
+    vi.mocked(projectsApi.gitAuthorization).mockReset().mockResolvedValueOnce(empty).mockResolvedValue(connected);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const button = (label: string) => [...document.querySelectorAll("button")].find(item => item.textContent === label);
+    try {
+      await act(async () => root.render(<QueryClientProvider client={client}>
+        <ProjectGitAuthorization project={{ id: "project-empty", companyId: "company-a" } as Project} />
+      </QueryClientProvider>));
+      await vi.waitFor(() => expect(button("Connect GitHub account")).toBeDefined());
+      expect(container.querySelector('[role="combobox"]')).toBeNull();
+      await act(async () => button("Connect GitHub account")!.click());
+      await act(async () => button("Finish GitHub setup")!.click());
+      await vi.waitFor(() => expect(button("Authorize project")?.disabled).toBe(false));
+      expect(projectsApi.gitAuthorization).toHaveBeenCalledTimes(2);
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+      client.clear();
+    }
+  });
+
   it("explains standing credential consent and revokes without retaining task context", async () => {
     const saved = {
       grantId: "grant-a",
