@@ -20,6 +20,7 @@ import { secretService } from "./secrets.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 import { isLowTrustQuarantined } from "./source-trust.js";
 import { authorizedRunGitHubRepository, githubNativeGitService, supportsNativeGitBackend } from "./github-native-git.js";
+import { githubDeviceAppConfig, githubDeviceRuntimeCredentials } from "./github-device-runtime-credentials.js";
 
 export type GitHubCredentialSummary = {
   status: "available" | "absent" | "unavailable";
@@ -236,6 +237,44 @@ export async function resolveGitHubCompletionCredentials(
   return resolveCapturedGitHubCredentials(db, run, context, { verifyPullRequest: true });
 }
 
+async function resolveDeviceGitHubCredentials(db: Db, run: GitHubCredentialRun,
+  options: { expectedRepository?: string | null; projectCheckoutSourceId?: string; verifyPullRequest?: boolean },
+): Promise<{ summary: GitHubCredentialSummary; env: Record<string, string> } | null> {
+  const app = githubDeviceAppConfig();
+  if (!app || await githubNativeGitService(db).hasBinding(run.companyId, run.agentId)) return null;
+
+  const currentRepository = () => authorizedRunGitHubRepository(db, run, {
+    projectCheckoutSourceId: options.projectCheckoutSourceId, allowFinishedRun: options.verifyPullRequest,
+  });
+  const repository = await currentRepository();
+  if (!repository) return null;
+  const issuer = githubDeviceRuntimeCredentials(db, app);
+  const binding = await issuer.find(run.companyId, repository);
+  if (!binding) return null;
+  if (binding.revokedAt || (options.expectedRepository !== undefined && options.expectedRepository !== repository)) {
+    return {
+      summary: { status: "unavailable", source: "dedicated", reason: "This run cannot use the GitHub connection for its repository." },
+      env: {},
+    };
+  }
+
+  const issued = await issuer.issue({
+    companyId: run.companyId,
+    repository,
+    mode: options.projectCheckoutSourceId ? "checkout" : options.verifyPullRequest ? "verify_pull_request" : "terminal",
+    reauthorize: async () => {
+      if (await currentRepository() !== repository || !await allowsGitHubCredentialExport(db, run)
+        || await githubNativeGitService(db).hasBinding(run.companyId, run.agentId)) {
+        throw forbidden("Access to the task repository changed during credential issuance.");
+      }
+    },
+  });
+  return {
+    summary: { status: "available", source: "dedicated", repository, authenticationMode: "managed" },
+    env: buildGitAuthInvocation({ token: issued.token, source: "managed_connection", secretName: null }).env,
+  };
+}
+
 async function resolveCapturedGitHubCredentials(db: Db, run: GitHubCredentialRun, context: RunIdentityContext,
   options: { expectedRepository?: string | null; projectCheckoutSourceId?: string; verifyPullRequest?: boolean }) {
   let summary: GitHubCredentialSummary;
@@ -259,6 +298,11 @@ async function resolveCapturedGitHubCredentials(db: Db, run: GitHubCredentialRun
     };
   }
   try {
+    const device = await resolveDeviceGitHubCredentials(db, run, options);
+    if (device) {
+      await saveGitHubSummary(db, context, device.summary);
+      return { identityContextId: context.id, revision: context.revision, ...device.summary, env: device.env };
+    }
     const resolved = await resolveManagedGitHubCredential(
       db,
       secretService(db),

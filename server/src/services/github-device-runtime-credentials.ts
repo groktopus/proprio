@@ -29,6 +29,12 @@ export function githubDeviceRuntimeCredentials(db: Db, app: AppConfig, fetchImpl
 
   return {
     find,
+    async hasCompanyBinding(companyId: string) {
+      const [binding] = await db.select({ appId: bindings.appId }).from(bindings).where(and(
+        eq(bindings.companyId, companyId), eq(bindings.appId, String(app.appId)),
+      )).limit(1);
+      return Boolean(binding);
+    },
     async issue(input: {
       companyId: string;
       repository: string;
