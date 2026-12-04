@@ -1,0 +1,135 @@
+import { randomUUID } from "node:crypto";
+import { githubDeviceAuthorizations as attempts, type Db } from "@groktopus/db";
+import { and, eq, gt, isNull, lte, or } from "drizzle-orm";
+import { notFound, unprocessable } from "../errors.js";
+import { createLocalEncryptedCipher } from "../secrets/local-encrypted-provider.js";
+import { pollGitHubDeviceAuthorization, startGitHubDeviceAuthorization } from "./github-device-authorization.js";
+
+type Attempt = typeof attempts.$inferSelect;
+type AttemptOwner = { companyId: string; userId: string };
+type AppIdentity = { clientId: string; appId: number };
+type TerminalStatus = "denied" | "expired" | "cancelled";
+const pollLeaseMs = 60_000;
+
+function ownedAttempt(owner: AttemptOwner, id: string) {
+  return and(eq(attempts.id, id), eq(attempts.companyId, owner.companyId), eq(attempts.initiatedByUserId, owner.userId));
+}
+
+function finish(status: TerminalStatus, now: Date) {
+  return {
+    status, finishedAt: now, userCode: null, credentialMaterial: null,
+    pollLeaseId: null, pollLeaseExpiresAt: null,
+  };
+}
+
+function publicAttempt(row: Attempt) {
+  return {
+    id: row.id,
+    status: row.status,
+    expiresAt: row.expiresAt,
+    nextPollAt: row.pollLeaseExpiresAt ?? row.nextPollAt,
+    ...(row.status === "pending" ? {
+      userCode: row.userCode,
+      verificationUrl: "https://github.com/login/device",
+    } : {}),
+  };
+}
+
+function encryptCredential(row: { id: string; companyId: string }, kind: "device" | "user", value: string) {
+  return createLocalEncryptedCipher("write").encrypt(JSON.stringify([row.companyId, row.id, kind, value]));
+}
+
+function readDeviceCode(row: Attempt) {
+  const material = row.credentialMaterial;
+  if (!material) throw unprocessable("GitHub device authorization needs to be restarted.");
+  const decoded: unknown = JSON.parse(createLocalEncryptedCipher("read").decrypt(material));
+  if (!Array.isArray(decoded) || decoded.length !== 4 || decoded[0] !== row.companyId
+    || decoded[1] !== row.id || decoded[2] !== "device" || typeof decoded[3] !== "string") {
+    throw unprocessable("GitHub device authorization needs to be restarted.");
+  }
+  return decoded[3];
+}
+
+export function githubDeviceAttempts(db: Db, fetchImpl: typeof fetch = fetch, now = () => new Date()) {
+  async function get(owner: AttemptOwner, id: string) {
+    const scope = ownedAttempt(owner, id);
+    const time = now();
+    await db.update(attempts).set(finish("expired", time)).where(and(scope, isNull(attempts.finishedAt), lte(attempts.expiresAt, time)));
+    const [row] = await db.select().from(attempts).where(scope);
+    if (!row) throw notFound("GitHub authorization attempt not found.");
+    return publicAttempt(row);
+  }
+
+  return {
+    get,
+    async start(owner: AttemptOwner, app: AppIdentity, input: { ownerId: number; repositoryId: number }) {
+      if (![app.appId, input.ownerId, input.repositoryId].every(id => Number.isSafeInteger(id) && id > 0)) {
+        throw unprocessable("Invalid GitHub App, owner or repository.");
+      }
+      const time = now();
+      const challenge = await startGitHubDeviceAuthorization(fetchImpl, app.clientId);
+      const id = randomUUID();
+      const [row] = await db.insert(attempts).values({
+        id, companyId: owner.companyId, initiatedByUserId: owner.userId,
+        appClientId: app.clientId, appId: String(app.appId), ownerId: String(input.ownerId),
+        repositoryId: String(input.repositoryId), userCode: challenge.userCode,
+        credentialMaterial: encryptCredential({ id, companyId: owner.companyId }, "device", challenge.deviceCode),
+        pollIntervalSeconds: challenge.intervalSeconds,
+        nextPollAt: new Date(now().getTime() + challenge.intervalSeconds * 1000),
+        expiresAt: new Date(time.getTime() + challenge.expiresInSeconds * 1000),
+      }).returning();
+      return publicAttempt(row!);
+    },
+
+    async cancel(owner: AttemptOwner, id: string) {
+      const time = now();
+      await db.update(attempts).set(finish("cancelled", time)).where(and(
+        ownedAttempt(owner, id), isNull(attempts.finishedAt), gt(attempts.expiresAt, time),
+      ));
+      return get(owner, id);
+    },
+
+    async pollDevice(owner: AttemptOwner, app: AppIdentity, id: string) {
+      const time = now();
+      const leaseId = randomUUID();
+      const scope = ownedAttempt(owner, id);
+      const pending = and(scope, eq(attempts.status, "pending"), eq(attempts.appClientId, app.clientId), eq(attempts.appId, String(app.appId)));
+      const [row] = await db.update(attempts).set({
+        pollLeaseId: leaseId,
+        pollLeaseExpiresAt: new Date(time.getTime() + pollLeaseMs),
+      }).where(and(pending, gt(attempts.expiresAt, time), lte(attempts.nextPollAt, time),
+        or(isNull(attempts.pollLeaseId), lte(attempts.pollLeaseExpiresAt, time)),
+      )).returning();
+      if (!row) return get(owner, id);
+
+      const lease = and(pending, eq(attempts.pollLeaseId, leaseId));
+      let interval = row.pollIntervalSeconds;
+      try {
+        const result = await pollGitHubDeviceAuthorization(fetchImpl, {
+          clientId: app.clientId, deviceCode: readDeviceCode(row), intervalSeconds: interval,
+        });
+        const completedAt = now();
+        if (result.status === "pending") {
+          interval = result.intervalSeconds;
+        } else {
+          const update = result.status === "authorized" ? {
+            status: "awaiting_installation" as const,
+            credentialMaterial: encryptCredential(row, "user", result.userAccessToken),
+            userCode: null,
+            nextPollAt: completedAt,
+          } : finish(result.status, completedAt);
+          await db.update(attempts).set({ ...update, pollLeaseId: null, pollLeaseExpiresAt: null })
+            .where(and(lease, gt(attempts.expiresAt, completedAt)));
+        }
+      } finally {
+        await db.update(attempts).set({
+          pollIntervalSeconds: interval,
+          nextPollAt: new Date(now().getTime() + interval * 1000),
+          pollLeaseId: null,
+          pollLeaseExpiresAt: null,
+        }).where(lease);
+      }
+      return get(owner, id);
+    },
+  };
+}
