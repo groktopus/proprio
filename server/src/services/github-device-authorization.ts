@@ -17,8 +17,21 @@ const tokenSchema = z.object({
   scope: z.literal(""),
 });
 const errorSchema = z.object({ error: z.string(), interval: positiveSeconds.optional() });
+const githubId = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
+const installationSchema = z.object({
+  id: githubId,
+  app_id: githubId,
+  repository_selection: z.enum(["all", "selected"]),
+  suspended_at: z.string().nullable(),
+  account: z.object({
+    id: githubId,
+    login: z.string().min(1),
+    type: z.enum(["User", "Organization"]),
+  }),
+});
+const installationListSchema = z.object({ installations: z.array(z.unknown()) });
 const installationRepositorySchema = z.object({
-  repositories: z.array(z.object({ id: z.number().int().positive().max(Number.MAX_SAFE_INTEGER) })),
+  repositories: z.array(z.object({ id: githubId })),
 });
 
 async function exchange(fetchImpl: typeof fetch, path: "/login/device/code" | "/login/oauth/access_token", body: URLSearchParams): Promise<unknown> {
@@ -88,14 +101,46 @@ export async function pollGitHubDeviceAuthorization(fetchImpl: typeof fetch, inp
   return { status: "authorized", userAccessToken: token.data.access_token } as const;
 }
 
+/** Discover an active installation of this App through the authorizing user's GitHub session. */
+export async function findGitHubDeviceInstallation(fetchImpl: typeof fetch, input: {
+  userAccessToken: string;
+  appId: number;
+  ownerId: number;
+}) {
+  if (!githubId.safeParse(input.appId).success || !githubId.safeParse(input.ownerId).success) {
+    throw unprocessable("Invalid GitHub App or account.");
+  }
+  for (let page = 1; page <= 100; page++) {
+    const list = installationListSchema.safeParse(await requestGitHubApp<unknown>(
+      fetchImpl, input.userAccessToken, `/user/installations?per_page=100&page=${page}`,
+    ));
+    if (!list.success) throw unprocessable("GitHub could not verify installation access.");
+    for (const item of list.data.installations) {
+      const installation = installationSchema.safeParse(item);
+      if (!installation.success) continue;
+      const data = installation.data;
+      if (data.app_id === input.appId && data.account.id === input.ownerId && data.suspended_at === null) {
+        return {
+          installationId: data.id,
+          ownerId: data.account.id,
+          ownerLogin: data.account.login,
+          ownerType: data.account.type,
+          repositorySelection: data.repository_selection,
+        };
+      }
+    }
+    if (list.data.installations.length < 100) return null;
+  }
+  throw unprocessable("GitHub installation verification exceeded the page limit.");
+}
+
 /** Verify a repository under the installation using the authorizing user's App token. */
 export async function verifyGitHubDeviceRepository(fetchImpl: typeof fetch, input: {
   userAccessToken: string;
   installationId: number;
   repositoryId: number;
 }) {
-  const id = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
-  if (!id.safeParse(input.installationId).success || !id.safeParse(input.repositoryId).success) {
+  if (!githubId.safeParse(input.installationId).success || !githubId.safeParse(input.repositoryId).success) {
     throw unprocessable("Invalid GitHub installation or repository.");
   }
   for (let page = 1; page <= 100; page++) {

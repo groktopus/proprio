@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  findGitHubDeviceInstallation,
   pollGitHubDeviceAuthorization,
   startGitHubDeviceAuthorization,
   verifyGitHubDeviceRepository,
@@ -42,6 +43,29 @@ describe("GitHub App device authorization", () => {
       access_token: "gho_test", token_type: "bearer", scope: "repo",
     }));
     await expect(pollGitHubDeviceAuthorization(provider, pollInput)).rejects.toThrow("GitHub did not return a GitHub App user credential.");
+  });
+
+  it("selects only a visible, active installation of the configured App for the exact owner", async () => {
+    const installation = {
+      id: 321, app_id: 42, repository_selection: "selected", suspended_at: null,
+      account: { id: 5, login: "example-org", type: "Organization" },
+    };
+    const provider = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ installations: [
+        { ...installation, app_id: 99 },
+        { ...installation, suspended_at: "2026-12-01T00:00:00Z" },
+        { ...installation, account: { ...installation.account, id: 9 } },
+        installation,
+      ] }))
+      .mockResolvedValueOnce(Response.json({ installations: [
+        { ...installation, suspended_at: "2026-12-01T00:00:00Z" },
+      ] }));
+    const input = { userAccessToken: "ghu_test", appId: 42, ownerId: 5 };
+    await expect(findGitHubDeviceInstallation(provider, input)).resolves.toEqual({
+      installationId: 321, ownerId: 5, ownerLogin: "example-org",
+      ownerType: "Organization", repositorySelection: "selected",
+    });
+    await expect(findGitHubDeviceInstallation(provider, input)).resolves.toBeNull();
   });
 
   it("checks the exact repository through the authorizing user's installation", async () => {
