@@ -61,6 +61,20 @@ describe.skipIf(!support.supported)("GitHub device attempt persistence", () => {
     await expect(firstPoll).resolves.toMatchObject({ status: "cancelled" });
     const [cancelled] = await db.select().from(githubDeviceAuthorizations).where(eq(githubDeviceAuthorizations.id, attempt.id));
     expect(cancelled).toMatchObject({ credentialMaterial: null, pollLeaseId: null, userCode: null });
+
+    provider.mockResolvedValueOnce(Response.json({
+      device_code: "abandoned-device-code", user_code: "ZXCV-1234",
+      verification_uri: "https://github.com/login/device", expires_in: 10, interval: 5,
+    }));
+    const abandoned = await service.start(owner, app, { repository: "example-org/project" });
+    time += 10_000;
+    provider.mockResolvedValueOnce(Response.json({
+      device_code: "next-device-code", user_code: "ASDF-1234",
+      verification_uri: "https://github.com/login/device", expires_in: 90, interval: 5,
+    }));
+    await service.start(owner, app, { repository: "example-org/another-project" });
+    const [expired] = await db.select().from(githubDeviceAuthorizations).where(eq(githubDeviceAuthorizations.id, abandoned.id));
+    expect(expired).toMatchObject({ status: "expired", credentialMaterial: null, userCode: null });
   });
 
   it("binds a verified installation once, audits completion and drops the user credential", async () => {
