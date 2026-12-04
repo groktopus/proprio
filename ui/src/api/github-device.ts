@@ -6,6 +6,7 @@ export type GitHubDeviceAttempt = {
   expiresAt: string;
   nextPollAt: string;
   userCode?: string;
+  installationUrl?: string | null;
 };
 
 const path = (companyId: string) => `/companies/${companyId}/github-device`;

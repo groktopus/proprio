@@ -20,7 +20,9 @@ it("keeps the repository draft through device authorization and adds that reposi
   vi.mocked(githubDeviceApi.repositories).mockResolvedValue([]);
   const timing = { id: "attempt", nextPollAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 60_000).toISOString() };
   vi.mocked(githubDeviceApi.start).mockResolvedValue({ ...timing, status: "pending", userCode: "ABCD-1234" });
-  vi.mocked(githubDeviceApi.poll).mockResolvedValue({ ...timing, status: "completed" });
+  vi.mocked(githubDeviceApi.poll)
+    .mockResolvedValueOnce({ ...timing, status: "awaiting_installation", installationUrl: "https://github.com/apps/proprio-test/installations/new" })
+    .mockResolvedValue({ ...timing, status: "completed" });
   const button = (label: string) => [...document.querySelectorAll("button")].find(el => el.textContent === label)!;
 
   try {
@@ -39,6 +41,8 @@ it("keeps the repository draft through device authorization and adds that reposi
     await vi.waitFor(() => expect(document.body.textContent).toContain("ABCD-1234"));
     expect(githubDeviceApi.start).toHaveBeenCalledWith("company", "octo/private");
     expect(document.querySelector("a")?.href).toBe("https://github.com/login/device");
+    await vi.waitFor(() => expect(document.querySelector<HTMLAnchorElement>("a")?.href)
+      .toBe("https://github.com/apps/proprio-test/installations/new"), { timeout: 3000 });
     await vi.waitFor(() => expect(button("Add repository")).toBeDefined(), { timeout: 3000 });
     expect(input.value).toBe("https://github.com/Octo/Private.git");
     await act(async () => button("Add repository").click());

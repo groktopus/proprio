@@ -32,6 +32,7 @@ export function ProjectGitHubRepositoryDialog({ companyId, onClose, onSave, onRe
   });
   const alreadyConnected = connected.data?.some(binding => binding.repository === repository) === true;
   const authorizing = attempt?.status === "pending" || attempt?.status === "awaiting_installation";
+  const installUrl = attempt?.installationUrl;
   const save = useMutation({ mutationFn: (name: string) => onSave(name) });
   const start = useMutation({
     mutationFn: (name: string) => githubDeviceApi.start(companyId, name),
@@ -89,9 +90,13 @@ export function ProjectGitHubRepositoryDialog({ companyId, onClose, onSave, onRe
             <code className="font-mono">{attempt.userCode}</code>
             <Button asChild><a href="https://github.com/login/device" target="_blank" rel="noreferrer">Open GitHub</a></Button>
           </div>}
-          {attempt?.status === "awaiting_installation" && <p role="status" className="text-sm">
-            Waiting for GitHub to grant the app access to this repository. An organization administrator may need to approve it.
-          </p>}
+          {attempt?.status === "awaiting_installation" && <div className="flex flex-col items-start gap-2">
+            <p role="status" className="text-sm">
+              GitHub hasn’t granted access to {repository} yet. Install the app or give it access to this repository. An organization administrator may need to approve the request.
+            </p>
+            {installUrl && /^https:\/\/github\.com\/apps\/[a-z0-9][a-z0-9-]*\/installations\/new$/.test(installUrl) &&
+              <Button asChild><a href={installUrl} target="_blank" rel="noreferrer">Manage access on GitHub</a></Button>}
+          </div>}
           {(alreadyConnected || attempt?.status === "completed") && <p role="status" className="text-sm">GitHub connected</p>}
           {attempt?.status === "denied" && <p role="alert" className="text-sm text-destructive">GitHub access was denied. Try again with a repository administrator account.</p>}
           {attempt?.status === "expired" && <p role="alert" className="text-sm text-destructive">The GitHub code expired. Start again to get a new code.</p>}

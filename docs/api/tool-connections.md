@@ -103,7 +103,8 @@ Errors: `404` when the connection does not exist or is not accessible, and `422`
 The board connection manager can check availability at
 `GET /api/companies/:companyId/github-device`. Deployment operators enable
 the flow with `PROPRIO_GITHUB_DEVICE_ENABLED=true` and configure
-`PROPRIO_GITHUB_DEVICE_CLIENT_ID`, `PROPRIO_GITHUB_DEVICE_APP_ID`, and
+`PROPRIO_GITHUB_DEVICE_CLIENT_ID`, `PROPRIO_GITHUB_DEVICE_APP_ID`,
+`PROPRIO_GITHUB_DEVICE_APP_SLUG`, and
 `PROPRIO_GITHUB_DEVICE_PRIVATE_KEY` for the same GitHub App. The App must
 allow device authorization. The signing key is server configuration.
 
@@ -112,7 +113,8 @@ allow device authorization. The signing key is server configuration.
   verification URL, a user code, and polling and expiry timestamps.
 - `POST /api/companies/:companyId/github-device/attempts/:attemptId/poll`
   advances the attempt when polling is due. Status progresses through
-  `pending`, `awaiting_installation`, and `completed`. The terminal failure
+  `pending`, `awaiting_installation`, and `completed`. While waiting for
+  installation access, the API includes the app's GitHub installation URL. The terminal failure
   states are `denied`, `expired`, and `cancelled`.
 - `DELETE /api/companies/:companyId/github-device/attempts/:attemptId`
   cancels a pending attempt and clears its temporary credential.
