@@ -1,5 +1,5 @@
 import { Check, ChevronsUpDown, X } from "lucide-react";
-import { useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import {
   Command,
@@ -66,6 +66,8 @@ export interface SearchableSelectProps<
   modal?: boolean;
   contentStyle?: CSSProperties;
   listFooter?: ReactNode;
+  openRequest?: number;
+  focusSearchOnOpen?: boolean;
   /**
    * Optional pinned "creatable" item rendered at the bottom of the list,
    * regardless of the query (used e.g. by the secret picker's
@@ -119,10 +121,14 @@ export function SearchableSelect<
   modal,
   contentStyle,
   listFooter,
+  openRequest = 0,
+  focusSearchOnOpen = false,
   createItem,
 }: SearchableSelectProps<TValue, TOption>) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(openRequest > 0);
+  useEffect(() => { if (openRequest > 0) setOpen(true); }, [openRequest]);
   const [query, setQuery] = useState("");
+  const searchInput = useRef<HTMLInputElement>(null);
   const mobileViewportStyle = useMobileEntityPickerViewportStyle();
   const pointerFocusRef = useRef(false);
   const suppressNextTriggerFocusRef = useRef(false);
@@ -188,12 +194,11 @@ export function SearchableSelect<
 
   function selectOption(option: TOption) {
     if (option.disabled) return;
-    suppressNextTriggerFocusRef.current = true;
     const result = onValueChange(option.value, option);
     if (result === false || (typeof result === "object" && result?.close === false)) {
       return;
     }
-    closePopover();
+    closePopover({ suppressTriggerFocus: true });
   }
 
   return (
@@ -266,6 +271,12 @@ export function SearchableSelect<
           suppressNextTriggerFocusRef.current = true;
           queueMicrotask(() => { suppressNextTriggerFocusRef.current = false; });
         }}
+        onOpenAutoFocus={(event) => {
+          if (focusSearchOnOpen && searchInput.current) {
+            event.preventDefault();
+            searchInput.current.focus();
+          }
+        }}
       >
         <div data-mobile-entity-picker-header="" className="hidden items-center justify-between border-b border-border px-4 py-3">
           <span className="text-base font-semibold text-foreground">{mobileTitle ?? placeholder}</span>
@@ -280,6 +291,7 @@ export function SearchableSelect<
         </div>
         <Command shouldFilter={false}>
           <CommandInput
+            ref={searchInput}
             value={query}
             onValueChange={setQuery}
             placeholder={searchPlaceholder}
