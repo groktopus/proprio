@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useParams } from "@/lib/router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { isUuidLike, type ProjectWorkspace } from "@groktopus/shared";
@@ -11,6 +11,8 @@ import { Tabs } from "@/components/ui/tabs";
 import { ChoosePathButton } from "../components/PathInstructionsModal";
 import { MissingPluginTabPlaceholder } from "../components/MissingPluginTabPlaceholder";
 import { projectsApi } from "../api/projects";
+import { githubDeviceApi } from "../api/github-device";
+import { parseProjectGitHubRepository, ProjectGitHubRepositoryDialog, projectGitHubAvailabilityKey } from "../components/ProjectGitHubRepositoryDialog";
 import { PageTabBar } from "../components/PageTabBar";
 import { PluginSlotMount, usePluginSlots } from "@/plugins/slots";
 import {
@@ -259,6 +261,9 @@ export function ProjectWorkspaceDetail() {
   const queryClient = useQueryClient();
   const { hideHostPaths } = useManagedSandboxOnly();
   const [form, setForm] = useState<WorkspaceFormState | null>(null);
+  const [connectRepository, setConnectRepository] = useState<{ workspaceId: string; repository: string } | null>(null);
+  const connectButton = useRef<HTMLButtonElement>(null);
+  const repoUrlInput = useRef<HTMLInputElement>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [runtimeActionMessage, setRuntimeActionMessage] = useState<string | null>(null);
   const routeProjectRef = projectId ?? "";
@@ -281,6 +286,20 @@ export function ProjectWorkspaceDetail() {
   const projectView = useQueryView(projectQuery);
 
   const project = projectQuery.data ?? null;
+  const deviceCompanyId = project?.companyId ?? "";
+  const deviceSetup = useQuery({
+    queryKey: projectGitHubAvailabilityKey(deviceCompanyId),
+    queryFn: () => githubDeviceApi.availability(deviceCompanyId),
+    enabled: Boolean(deviceCompanyId),
+    retry: false,
+  });
+  const deviceRepositories = useQuery({
+    queryKey: ["github-device", deviceCompanyId, "repositories"],
+    queryFn: () => githubDeviceApi.repositories(deviceCompanyId),
+    enabled: deviceSetup.data?.available === true,
+    retry: false,
+  });
+  const githubRepository = form?.repoUrl ? parseProjectGitHubRepository(form.repoUrl) : undefined;
   const workspace = useMemo(
     () => project?.workspaces.find((item) => item.id === routeWorkspaceId) ?? null,
     [project, routeWorkspaceId],
@@ -565,14 +584,25 @@ export function ProjectWorkspaceDetail() {
               )}
 
               <div className="grid gap-4 md:grid-cols-2">
-                <Field label="Repo URL">
-                  <input
-                    className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm outline-none"
-                    value={form.repoUrl}
-                    onChange={(event) => setForm((current) => current ? { ...current, repoUrl: event.target.value } : current)}
-                    placeholder="https://github.com/org/repo"
-                  />
-                </Field>
+                <div className="flex flex-col gap-2">
+                  <Field label="Repo URL">
+                    <input
+                      ref={repoUrlInput}
+                      className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm outline-none"
+                      value={form.repoUrl}
+                      onChange={(event) => setForm((current) => current ? { ...current, repoUrl: event.target.value } : current)}
+                      placeholder="https://github.com/org/repo"
+                    />
+                  </Field>
+                  {githubRepository && deviceSetup.data?.available && deviceRepositories.isSuccess && (
+                    deviceRepositories.data.some(binding => binding.repository === githubRepository)
+                      ? <p role="status" className="text-sm text-muted-foreground">GitHub connected</p>
+                      : <Button ref={connectButton} type="button" variant="outline" size="sm" className="self-start"
+                          onClick={() => setConnectRepository({ workspaceId: routeWorkspaceId, repository: githubRepository })}>
+                          Connect GitHub
+                        </Button>
+                  )}
+                </div>
                 <Field label="Repo ref">
                   <input
                     className="w-full rounded-lg border border-border bg-background px-3 py-2 font-mono text-sm outline-none"
@@ -582,6 +612,15 @@ export function ProjectWorkspaceDetail() {
                   />
                 </Field>
               </div>
+              {connectRepository?.workspaceId === routeWorkspaceId && (
+                <ProjectGitHubRepositoryDialog companyId={deviceCompanyId} initialRepository={connectRepository.repository}
+                  onClose={() => setConnectRepository(null)}
+                  onReturnFocus={() => (connectButton.current ?? repoUrlInput.current)?.focus()}
+                  onSave={async () => {
+                    await queryClient.invalidateQueries({ queryKey: ["github-device", deviceCompanyId, "repositories"] });
+                    setConnectRepository(null);
+                  }} />
+              )}
 
               <div className="grid gap-4 md:grid-cols-2">
                 <Field label="Default ref">

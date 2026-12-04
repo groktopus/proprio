@@ -8,23 +8,24 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } f
 import { Input } from "./ui/input";
 import { Label } from "./ui/label";
 
-function parseRepository(input: string) {
+export function parseProjectGitHubRepository(input: string) {
   const candidate = input.trim().replace(/^https:\/\/github\.com\//i, "").replace(/\/$/, "").replace(/\.git$/i, "");
   return githubNativeRepositorySchema.safeParse(candidate).data;
 }
 
 export const projectGitHubAvailabilityKey = (companyId: string) => ["github-device", companyId, "availability"];
 
-export function ProjectGitHubRepositoryDialog({ companyId, onClose, onSave, onReturnFocus }: {
+export function ProjectGitHubRepositoryDialog({ companyId, initialRepository, onClose, onSave, onReturnFocus }: {
   companyId: string;
+  initialRepository?: string;
   onClose: () => void;
   onSave: (repository: string) => Promise<void>;
   onReturnFocus?: () => void;
 }) {
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft] = useState(initialRepository ?? "");
   const [attempt, setAttempt] = useState<GitHubDeviceAttempt | null>(null);
   const [pollError, setPollError] = useState(false);
-  const repository = parseRepository(draft);
+  const repository = parseProjectGitHubRepository(draft);
   const connected = useQuery({
     queryKey: ["github-device", companyId, "repositories"],
     queryFn: () => githubDeviceApi.repositories(companyId),
@@ -76,13 +77,13 @@ export function ProjectGitHubRepositoryDialog({ companyId, onClose, onSave, onRe
       <DialogContent showCloseButton={false} onCloseAutoFocus={(event) => {
         if (onReturnFocus) { event.preventDefault(); onReturnFocus(); }
       }}>
-        <DialogTitle>Add GitHub repository</DialogTitle>
+        <DialogTitle>{initialRepository ? "Connect GitHub repository" : "Add GitHub repository"}</DialogTitle>
         <DialogDescription>Connect a repository for agents in this project.</DialogDescription>
         <form className="flex flex-col gap-4" onSubmit={submit}>
           <div className="flex flex-col gap-2">
             <Label htmlFor="project-github-repo">GitHub repository</Label>
             <Input id="project-github-repo" value={draft} placeholder="https://github.com/owner/repository"
-              disabled={busy || authorizing || attempt?.status === "completed"}
+              disabled={Boolean(initialRepository) || busy || authorizing || attempt?.status === "completed"}
               onChange={(event) => { setDraft(event.target.value); setAttempt(null); start.reset(); save.reset(); }} />
           </div>
           {attempt?.status === "pending" && <div className="flex flex-col items-start gap-2">
@@ -107,7 +108,7 @@ export function ProjectGitHubRepositoryDialog({ companyId, onClose, onSave, onRe
             {pollError && authorizing
               ? <Button type="button" disabled={busy} onClick={() => setPollError(false)}>Check again</Button>
               : !authorizing && <Button type="submit" disabled={!repository || busy || connected.isPending}>
-                {alreadyConnected || attempt?.status === "completed" ? "Add repository" : "Connect GitHub"}
+                {alreadyConnected || attempt?.status === "completed" ? initialRepository ? "Done" : "Add repository" : "Connect GitHub"}
               </Button>}
           </DialogFooter>
         </form>
