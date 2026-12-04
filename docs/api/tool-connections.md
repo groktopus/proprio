@@ -97,3 +97,26 @@ Otherwise the `200` response is `{ "available": false, "reason": "<reason>" }`:
 | `address_changed` | The instance address changed after this draft was saved. Saving the draft again uses the current address. A finished connection is set up for the current address instead, since reconnecting records it. |
 
 Errors: `404` when the connection does not exist or is not accessible, and `422` with code `aws_role_setup_unavailable` when the connection does not use an AWS role.
+
+## GitHub device authorization
+
+The board connection manager can check availability at
+`GET /api/companies/:companyId/github-device`. Deployment operators enable
+the flow with `PROPRIO_GITHUB_DEVICE_ENABLED=true` and configure
+`PROPRIO_GITHUB_DEVICE_CLIENT_ID`, `PROPRIO_GITHUB_DEVICE_APP_ID`, and
+`PROPRIO_GITHUB_DEVICE_PRIVATE_KEY` for the same GitHub App. The App must
+allow device authorization. The signing key is server configuration.
+
+- `POST /api/companies/:companyId/github-device/attempts` accepts
+  `{"repository":"owner/repository"}` and returns an attempt ID, the GitHub
+  verification URL, a user code, and polling and expiry timestamps.
+- `POST /api/companies/:companyId/github-device/attempts/:attemptId/poll`
+  advances the attempt when polling is due. Status progresses through
+  `pending`, `awaiting_installation`, and `completed`. The terminal failure
+  states are `denied`, `expired`, and `cancelled`.
+- `DELETE /api/companies/:companyId/github-device/attempts/:attemptId`
+  cancels a pending attempt and clears its temporary credential.
+
+Only the initiating board user can advance or cancel an attempt. Proprio
+verifies the installation and repository with GitHub and stores stable IDs
+when authorization completes.
