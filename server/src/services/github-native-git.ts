@@ -71,8 +71,8 @@ type NativeGitRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" |
   "activeIdentityContextId" | "nativeIssueId" | "issueId" | "runtimeMode" | "contextSnapshot" | "responsibleUserId">;
 
 export async function authorizedRunGitHubRepository(db: Db, run: NativeGitRun,
-  { projectCheckoutSourceId, allowFinishedRun, lockWorkspace }: {
-    projectCheckoutSourceId?: string; allowFinishedRun?: boolean; lockWorkspace?: boolean;
+  { projectCheckoutSourceId, allowFinishedRun, lockWorkspace, allowDirectCodex }: {
+    projectCheckoutSourceId?: string; allowFinishedRun?: boolean; lockWorkspace?: boolean; allowDirectCodex?: boolean;
   } = {}) {
   const { companyId, agentId } = run;
   const issueId = run.nativeIssueId ?? run.issueId ?? run.contextSnapshot?.issueId ?? run.contextSnapshot?.taskId;
@@ -80,6 +80,7 @@ export async function authorizedRunGitHubRepository(db: Db, run: NativeGitRun,
   const [current] = await db.select({
     status: heartbeatRuns.status, identityContextId: heartbeatRuns.activeIdentityContextId,
     driverKind: heartbeatRuns.driverKind,
+    directGitHub: sql<Record<string, unknown> | null>`${heartbeatRuns.runnerProfileJson} -> 'directGitHubWorkspace'`,
     binding: sql<Record<string, unknown> | null>`${heartbeatRuns.runnerProfileJson} #> '{nativeExecutionInput,binding}'`,
     repoUrl: sql<string | null>`${heartbeatRuns.runnerProfileJson} #>> '{nativeExecutionInput,workspace,repoUrl}'`,
   }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, companyId),
@@ -97,6 +98,33 @@ export async function authorizedRunGitHubRepository(db: Db, run: NativeGitRun,
     onBehalfOfUserId: run.responsibleUserId === "local-board" ? null : run.responsibleUserId,
   };
   const binding = current.binding;
+  if (allowDirectCodex && run.runtimeMode === "legacy") {
+    const [agent] = await db.select({ adapterType: agents.adapterType, status: agents.status }).from(agents)
+      .where(and(eq(agents.id, agentId), eq(agents.companyId, companyId)));
+    if (agent?.adapterType !== "codex_local" || !isAgentStatusInvokable(agent.status)) return null;
+    const selection = task.workspaceSelection?.selection;
+    if (selection?.kind === "task_directory") return null;
+    if (projectCheckoutSourceId) {
+      const { source } = await assertTaskWorkspaceExecutionAccess(db, actor, companyId, {
+        issueId, workspaceId: task.executionWorkspaceId, projectWorkspaceId: projectCheckoutSourceId,
+      });
+      if (source?.id !== projectCheckoutSourceId) return null;
+      const [row] = await db.select({ repoUrl: projectWorkspaces.repoUrl }).from(projectWorkspaces)
+        .where(and(eq(projectWorkspaces.id, source.id), eq(projectWorkspaces.companyId, companyId)));
+      return normalizeGitHubNativeRepositoryUrl(row?.repoUrl);
+    }
+    const admitted = current.directGitHub;
+    if (!admitted || typeof admitted.repository !== "string"
+      || typeof admitted.workspaceId !== "string" || admitted.workspaceId !== task.executionWorkspaceId) return null;
+    const { workspace, source } = await assertTaskWorkspaceExecutionAccess(db, actor, companyId, {
+      issueId, workspaceId: admitted.workspaceId, lockWorkspace,
+    });
+    const repository = normalizeGitHubNativeRepositoryUrl(workspace?.repoUrl);
+    if (!source || repository !== admitted.repository) return null;
+    const [repositorySource] = await db.select({ repoUrl: projectWorkspaces.repoUrl }).from(projectWorkspaces)
+      .where(and(eq(projectWorkspaces.id, source.id), eq(projectWorkspaces.companyId, companyId)));
+    return normalizeGitHubNativeRepositoryUrl(repositorySource?.repoUrl) === repository ? repository : null;
+  }
   if (!projectCheckoutSourceId || binding) {
     if (run.runtimeMode !== "native" || !supportsNativeGitBackend(current.driverKind)
       || !binding || binding.companyId !== companyId || binding.agentId !== agentId

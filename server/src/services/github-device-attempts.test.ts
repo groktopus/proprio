@@ -1,8 +1,10 @@
+import { generateKeyPairSync } from "node:crypto";
 import { activityLog, companies, createDb, githubDeviceAuthorizations, githubDeviceRepositoryBindings } from "@groktopus/db";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { githubDeviceAttempts } from "./github-device-attempts.js";
+import { githubDeviceRuntimeCredentials } from "./github-device-runtime-credentials.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 describe.skipIf(!support.supported)("GitHub device attempt persistence", () => {
@@ -115,5 +117,38 @@ describe.skipIf(!support.supported)("GitHub device attempt persistence", () => {
     expect(disconnects).toMatchObject([{
       actorId: "other-admin", details: { revokedBindings: 1, cancelledAttempts: 1 },
     }]);
+  });
+
+  it("limits minted tokens to the verified repository and retires a token if access changes", async () => {
+    const [company] = await db.insert(companies).values({ name: "GitHub token test", issuePrefix: "GHT" }).returning();
+    const companyId = company!.id;
+    const repository = "example-org/project";
+    const privateKey = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey
+      .export({ format: "pem", type: "pkcs8" }).toString();
+    await db.insert(githubDeviceRepositoryBindings).values({
+      companyId, appId: "75", repository, repositoryId: "30", installationId: "42",
+      ownerId: "25", authorizedByUserId: "board-admin", authorizedAt: new Date(),
+    });
+    const provider = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({
+        token: "ghs_test", expires_at: new Date(Date.now() + 60_000).toISOString(),
+        repositories: [{ id: 30, full_name: repository }], permissions: { contents: "read", metadata: "read" },
+      }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    const issuer = githubDeviceRuntimeCredentials(db, { appId: 75, clientId: "configured-app", privateKey }, provider);
+    const reauthorize = async () => {
+      await githubDeviceAttempts(db).disconnect({ companyId, userId: "board-admin" }, "75", repository);
+    };
+    await expect(issuer.issue({ companyId, repository, mode: "checkout", reauthorize })).rejects.toMatchObject({ status: 409 });
+    expect(provider.mock.calls[0]).toEqual([
+      "https://api.github.com/app/installations/42/access_tokens",
+      expect.objectContaining({ body: JSON.stringify({ repository_ids: [30], permissions: { contents: "read" } }) }),
+    ]);
+    expect(provider.mock.calls[1]).toEqual([
+      "https://api.github.com/installation/token",
+      expect.objectContaining({ method: "DELETE", headers: expect.objectContaining({ authorization: "Bearer ghs_test" }) }),
+    ]);
+    await expect(issuer.issue({ companyId, repository, mode: "terminal", reauthorize })).rejects.toMatchObject({ status: 403 });
+    expect(provider).toHaveBeenCalledTimes(2);
   });
 });
