@@ -14,6 +14,13 @@ type AppIdentity = { clientId: string; appId: number };
 type TerminalStatus = "completed" | "denied" | "expired" | "cancelled";
 const pollLeaseMs = 60_000;
 
+async function auditAttempt(db: Db, owner: AttemptOwner, id: string, action: "started" | "cancelled", publications: ActivityPublication[]) {
+  await logActivity(db, {
+    companyId: owner.companyId, actorType: "user", actorId: owner.userId,
+    action: `github_device.authorization_${action}`, entityType: "github_device_authorization", entityId: id,
+  }, publications);
+}
+
 function ownedAttempt(owner: AttemptOwner, id: string) {
   return and(eq(attempts.id, id), eq(attempts.companyId, owner.companyId), eq(attempts.initiatedByUserId, owner.userId));
 }
@@ -65,30 +72,41 @@ export function githubDeviceAttempts(db: Db, fetchImpl: typeof fetch = fetch, no
 
   return {
     get,
-    async start(owner: AttemptOwner, app: AppIdentity, input: { ownerId: number; repositoryId: number }) {
-      if (![app.appId, input.ownerId, input.repositoryId].every(id => Number.isSafeInteger(id) && id > 0)) {
-        throw unprocessable("Invalid GitHub App, owner or repository.");
+    async start(owner: AttemptOwner, app: AppIdentity, input: { repository: string }) {
+      if (!Number.isSafeInteger(app.appId) || app.appId <= 0) {
+        throw unprocessable("Invalid GitHub App.");
       }
       const time = now();
       const challenge = await startGitHubDeviceAuthorization(fetchImpl, app.clientId);
       const id = randomUUID();
-      const [row] = await db.insert(attempts).values({
+      const seed = {
         id, companyId: owner.companyId, initiatedByUserId: owner.userId,
-        appClientId: app.clientId, appId: String(app.appId), ownerId: String(input.ownerId),
-        repositoryId: String(input.repositoryId), userCode: challenge.userCode,
+        appClientId: app.clientId, appId: String(app.appId), repository: input.repository, userCode: challenge.userCode,
         credentialMaterial: encryptCredential({ id, companyId: owner.companyId }, "device", challenge.deviceCode),
         pollIntervalSeconds: challenge.intervalSeconds,
         nextPollAt: new Date(now().getTime() + challenge.intervalSeconds * 1000),
         expiresAt: new Date(time.getTime() + challenge.expiresInSeconds * 1000),
-      }).returning();
-      return publicAttempt(row!);
+      };
+      const publications: ActivityPublication[] = [];
+      const row = await db.transaction(async tx => {
+        const [created] = await tx.insert(attempts).values(seed).returning();
+        await auditAttempt(tx as unknown as Db, owner, id, "started", publications);
+        return created!;
+      });
+      publications.forEach(publishActivity);
+      return publicAttempt(row);
     },
 
     async cancel(owner: AttemptOwner, id: string) {
       const time = now();
-      await db.update(attempts).set(finish("cancelled", time)).where(and(
-        ownedAttempt(owner, id), isNull(attempts.finishedAt), gt(attempts.expiresAt, time),
-      ));
+      const publications: ActivityPublication[] = [];
+      await db.transaction(async tx => {
+        const [cancelled] = await tx.update(attempts).set(finish("cancelled", time)).where(and(
+          ownedAttempt(owner, id), isNull(attempts.finishedAt), gt(attempts.expiresAt, time),
+        )).returning({ id: attempts.id });
+        if (cancelled) await auditAttempt(tx as unknown as Db, owner, id, "cancelled", publications);
+      });
+      publications.forEach(publishActivity);
       return get(owner, id);
     },
 
@@ -156,32 +174,32 @@ export function githubDeviceAttempts(db: Db, fetchImpl: typeof fetch = fetch, no
         });
         const userAccessToken = readCredential(row, "user");
         const installation = await findGitHubDeviceInstallation(boundedFetch, {
-          userAccessToken, appId: app.appId, ownerId: Number(row.ownerId),
+          userAccessToken, appId: app.appId, ownerLogin: row.repository.split("/")[0]!,
         });
         const access = installation && await verifyGitHubDeviceRepository(boundedFetch, {
           userAccessToken, installationId: installation.installationId,
-          ownerId: installation.ownerId, repositoryId: Number(row.repositoryId),
+          ownerId: installation.ownerId, repository: row.repository,
         });
-        if (installation && access !== "unavailable") {
+        if (installation && access && access.status !== "unavailable") {
           await reauthorize();
           const finishedAt = now();
           const publications: ActivityPublication[] = [];
           await db.transaction(async tx => {
             const [finished] = await tx.update(attempts).set(finish(
-              access === "authorized" ? "completed" : "denied", finishedAt,
+              access.status === "authorized" ? "completed" : "denied", finishedAt,
             )).where(and(lease, gt(attempts.expiresAt, finishedAt), gt(attempts.pollLeaseExpiresAt, finishedAt))).returning();
-            if (!finished || access !== "authorized") return;
+            if (!finished || access.status !== "authorized") return;
             const proof = {
-              installationId: String(installation.installationId), ownerId: row.ownerId,
+              installationId: String(installation.installationId), ownerId: String(installation.ownerId), repository: row.repository,
               authorizedByUserId: owner.userId, authorizedAt: finishedAt, revokedAt: null,
             };
             await tx.insert(bindings).values({
-              companyId: owner.companyId, appId: row.appId, repositoryId: row.repositoryId, ...proof,
+              companyId: owner.companyId, appId: row.appId, repositoryId: String(access.repositoryId), ...proof,
             }).onConflictDoUpdate({ target: [bindings.companyId, bindings.appId, bindings.repositoryId], set: proof });
             await logActivity(tx as unknown as Db, {
               companyId: owner.companyId, actorType: "user", actorId: owner.userId,
               action: "github_device.repository_authorized", entityType: "github_device_authorization",
-              entityId: row.id, details: { repositoryId: row.repositoryId, installationId: proof.installationId },
+              entityId: row.id, details: { repositoryId: String(access.repositoryId), installationId: proof.installationId },
             }, publications);
           });
           publications.forEach(publishActivity);

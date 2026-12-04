@@ -1,5 +1,5 @@
 import { activityLog, companies, createDb, githubDeviceAuthorizations, githubDeviceRepositoryBindings } from "@groktopus/db";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { githubDeviceAttempts } from "./github-device-attempts.js";
@@ -36,7 +36,7 @@ describe.skipIf(!support.supported)("GitHub device attempt persistence", () => {
       .mockResolvedValueOnce(Response.json({ error: "slow_down" }))
       .mockReturnValueOnce(response);
     const service = githubDeviceAttempts(db, provider, () => new Date(time));
-    const attempt = await service.start(owner, app, { ownerId: 25, repositoryId: 30 });
+    const attempt = await service.start(owner, app, { repository: "example-org/project" });
     expect(attempt).toMatchObject({ status: "pending", userCode: "ABCD-1234" });
     expect(JSON.stringify(attempt)).not.toContain("private-device-code");
     const [stored] = await db.select().from(githubDeviceAuthorizations).where(eq(githubDeviceAuthorizations.id, attempt.id));
@@ -76,9 +76,9 @@ describe.skipIf(!support.supported)("GitHub device attempt persistence", () => {
         id: 42, app_id: 75, repository_selection: "selected", suspended_at: null,
         account: { id: 25, login: "example-org", type: "Organization" },
       }] }))
-      .mockResolvedValueOnce(Response.json({ repositories: [{ id: 30, owner: { id: 25 }, permissions: { admin: true } }] }));
+      .mockResolvedValueOnce(Response.json({ repositories: [{ id: 30, full_name: "Example-Org/Project", owner: { id: 25 }, permissions: { admin: true } }] }));
     const service = githubDeviceAttempts(db, provider, () => new Date(time));
-    const { id } = await service.start(owner, app, { ownerId: 25, repositoryId: 30 });
+    const { id } = await service.start(owner, app, { repository: "example-org/project" });
     time += 5_000;
     await expect(service.pollDevice(owner, app, id)).resolves.toMatchObject({ status: "awaiting_installation" });
     const reauthorize = vi.fn(async () => {});
@@ -90,7 +90,9 @@ describe.skipIf(!support.supported)("GitHub device attempt persistence", () => {
     const bindings = await db.select().from(githubDeviceRepositoryBindings)
       .where(eq(githubDeviceRepositoryBindings.companyId, owner.companyId));
     expect(bindings).toMatchObject([{ appId: "75", ownerId: "25", repositoryId: "30", installationId: "42", revokedAt: null }]);
-    const audit = await db.select().from(activityLog).where(eq(activityLog.entityId, id));
+    const audit = await db.select().from(activityLog).where(and(
+      eq(activityLog.entityId, id), eq(activityLog.action, "github_device.repository_authorized"),
+    ));
     expect(audit).toMatchObject([{ action: "github_device.repository_authorized", actorId: owner.userId }]);
     const [row] = await db.select().from(githubDeviceAuthorizations).where(eq(githubDeviceAuthorizations.id, id));
     expect(row).toMatchObject({ credentialMaterial: null, pollLeaseId: null });

@@ -4,6 +4,7 @@ import { companies } from "./companies.js";
 export const githubDeviceRepositoryBindings = pgTable("github_device_repository_bindings", {
   companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
   appId: text("app_id").notNull(),
+  repository: text("repository").notNull(),
   repositoryId: text("repository_id").notNull(),
   installationId: text("installation_id").notNull(),
   ownerId: text("owner_id").notNull(),

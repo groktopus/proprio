@@ -8,8 +8,7 @@ export const githubDeviceAuthorizations = pgTable("github_device_authorizations"
   initiatedByUserId: text("initiated_by_user_id").notNull(),
   appClientId: text("app_client_id").notNull(),
   appId: text("app_id").notNull(),
-  ownerId: text("owner_id").notNull(),
-  repositoryId: text("repository_id").notNull(),
+  repository: text("repository").notNull(),
   userCode: text("user_code"),
   credentialMaterial: jsonb("credential_material").$type<Record<string, unknown>>(),
   status: text("status", {
