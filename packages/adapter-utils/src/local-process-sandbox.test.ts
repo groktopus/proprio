@@ -98,6 +98,8 @@ describe("local process sandbox", () => {
 
     expect(target.command).toBe("bwrap");
     expect(target.args).toContain("--tmpfs");
+    expect(target.args).toContain("--unshare-pid");
+    expect(target.args.slice(target.args.indexOf("--proc"), target.args.indexOf("--proc") + 2)).toEqual(["--proc", "/proc"]);
     expect(target.args).toContain(workspace);
     expect(target.args).toContain(managedHome);
     expect(target.args.slice(-3)).toEqual([process.execPath, "-e", "console.log('ok')"]);
@@ -297,12 +299,12 @@ describe("local process sandbox", () => {
   });
 
   it.runIf(Boolean(process.env.PROPRIO_TEST_BWRAP))(
-    "prevents reads outside the workspace while allowing workspace writes",
+    "keeps controller files and process state outside the workspace while allowing workspace writes",
     async () => {
       const root = await fs.mkdtemp(path.join(os.tmpdir(), "proprio-fs-sandbox-integration-"));
       cleanup.push(root);
       const workspace = path.join(root, "workspace");
-      const outside = path.join(root, "canary.txt");
+      const outside = path.join(root, "controller-signing-key.txt");
       const allowed = path.join(root, "allowed.txt");
       await fs.mkdir(workspace);
       await fs.writeFile(outside, "host-secret", "utf8");
@@ -310,6 +312,10 @@ describe("local process sandbox", () => {
 
       const script = [
         "const fs = require('node:fs');",
+        "if (process.env.PROPRIO_GITHUB_DEVICE_PRIVATE_KEY) process.exit(7);",
+        `try { fs.readFileSync('/proc/${process.pid}/environ'); process.exit(6); } catch (error) {`,
+        "  if (!['ENOENT', 'EACCES', 'EPERM'].includes(error.code)) throw error;",
+        "}",
         `try { fs.readFileSync(${JSON.stringify(outside)}, 'utf8'); process.exit(9); } catch (error) {`,
         "  if (!['ENOENT', 'EACCES'].includes(error.code)) throw error;",
         "}",
@@ -318,7 +324,7 @@ describe("local process sandbox", () => {
       ].join("\n");
       const result = await runChildProcess("filesystem-sandbox-test", process.execPath, ["-e", script], {
         cwd: workspace,
-        env: {},
+        env: { PROPRIO_GITHUB_DEVICE_PRIVATE_KEY: "controller-environment-canary" },
         timeoutSec: 10,
         graceSec: 1,
         onLog: async () => {},
