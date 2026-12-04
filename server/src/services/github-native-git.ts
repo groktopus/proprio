@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { agents, executionWorkspaces, githubNativeGrants, heartbeatRuns, issues, projects, projectWorkspaces, type Db, type DbTransaction } from "@groktopus/db";
 import { withAccountHomeSecretMutationLock } from "@groktopus/adapter-codex-local/server";
 import {
@@ -80,6 +80,7 @@ export async function authorizedRunGitHubRepository(db: Db, run: NativeGitRun,
   const [current] = await db.select({
     status: heartbeatRuns.status, identityContextId: heartbeatRuns.activeIdentityContextId,
     driverKind: heartbeatRuns.driverKind,
+    directGitHub: sql<Record<string, unknown> | null>`${heartbeatRuns.runnerProfileJson} -> 'directGitHubWorkspace'`,
     binding: sql<Record<string, unknown> | null>`${heartbeatRuns.runnerProfileJson} #> '{nativeExecutionInput,binding}'`,
     repoUrl: sql<string | null>`${heartbeatRuns.runnerProfileJson} #>> '{nativeExecutionInput,workspace,repoUrl}'`,
   }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, companyId),
@@ -97,6 +98,34 @@ export async function authorizedRunGitHubRepository(db: Db, run: NativeGitRun,
     onBehalfOfUserId: run.responsibleUserId === "local-board" ? null : run.responsibleUserId,
   };
   const binding = current.binding;
+  const directAgent = run.runtimeMode === "legacy" ? (await db.select({
+    adapterType: agents.adapterType, status: agents.status,
+  }).from(agents).where(and(eq(agents.id, agentId), eq(agents.companyId, companyId))))[0] : undefined;
+  if (directAgent?.adapterType === "codex_local") {
+    if (!isAgentStatusInvokable(directAgent.status)) return null;
+    const selection = task.workspaceSelection?.selection;
+    if (selection?.kind === "task_directory") return null;
+    if (projectCheckoutSourceId) {
+      const { source } = await assertTaskWorkspaceExecutionAccess(db, actor, companyId, {
+        issueId, workspaceId: task.executionWorkspaceId, projectWorkspaceId: projectCheckoutSourceId,
+      });
+      if (source?.id !== projectCheckoutSourceId) return null;
+      const [row] = await db.select({ repoUrl: projectWorkspaces.repoUrl }).from(projectWorkspaces)
+        .where(and(eq(projectWorkspaces.id, source.id), eq(projectWorkspaces.companyId, companyId)));
+      return normalizeGitHubNativeRepositoryUrl(row?.repoUrl);
+    }
+    const admitted = current.directGitHub;
+    if (!admitted || typeof admitted.repository !== "string"
+      || typeof admitted.workspaceId !== "string" || admitted.workspaceId !== task.executionWorkspaceId) return null;
+    const { workspace, source } = await assertTaskWorkspaceExecutionAccess(db, actor, companyId, {
+      issueId, workspaceId: admitted.workspaceId, lockWorkspace,
+    });
+    const repository = normalizeGitHubNativeRepositoryUrl(workspace?.repoUrl);
+    if (!source || repository !== admitted.repository) return null;
+    const [repositorySource] = await db.select({ repoUrl: projectWorkspaces.repoUrl }).from(projectWorkspaces)
+      .where(and(eq(projectWorkspaces.id, source.id), eq(projectWorkspaces.companyId, companyId)));
+    return normalizeGitHubNativeRepositoryUrl(repositorySource?.repoUrl) === repository ? repository : null;
+  }
   if (!projectCheckoutSourceId || binding) {
     if (run.runtimeMode !== "native" || !supportsNativeGitBackend(current.driverKind)
       || !binding || binding.companyId !== companyId || binding.agentId !== agentId
@@ -136,6 +165,7 @@ export async function authorizedRunGitHubRepository(db: Db, run: NativeGitRun,
 
 function supportsNativeGit(agent: typeof agents.$inferSelect | undefined, enabled: boolean) {
   if (!agent || !isAgentStatusInvokable(agent.status)) return false;
+  if (agent.adapterType === "codex_local") return true;
   try {
     const runtime = resolveNativeRuntimeMode({
       enabled, runtimeConfig: agent.runtimeConfig, adapterConfig: agent.adapterConfig,
@@ -201,7 +231,7 @@ export function githubNativeGitService(db: Db) {
     async eligibleAgentIds(companyId: string) {
       const { enableNativeRunner } = await instanceSettingsService(db).getExperimental();
       const candidates = await db.select().from(agents)
-        .where(and(eq(agents.companyId, companyId), eq(agents.adapterType, "proprio_runner")));
+        .where(and(eq(agents.companyId, companyId), inArray(agents.adapterType, ["proprio_runner", "codex_local"])));
       return candidates.filter(agent => supportsNativeGit(agent, enableNativeRunner)).map(agent => agent.id);
     },
     async removeAgentBindings(companyId: string, agentId: string) {
@@ -212,7 +242,7 @@ export function githubNativeGitService(db: Db) {
       const [agent] = await db.select().from(agents)
         .where(and(eq(agents.companyId, companyId), eq(agents.id, input.agentId)));
       if (!supportsNativeGit(agent, (await instanceSettingsService(db).getExperimental()).enableNativeRunner)) {
-        throw unprocessable("Choose an active Proprio Runner agent with terminal Git support.");
+        throw unprocessable("Choose an active Codex or Proprio Runner agent with terminal Git support.");
       }
       const before = await find(companyId, input.agentId, repository);
       const jwt = appJwt(input.appId, input.privateKey);
@@ -236,7 +266,7 @@ export function githubNativeGitService(db: Db) {
         const [lockedAgent] = await tx.select().from(agents)
           .where(and(eq(agents.companyId, companyId), eq(agents.id, input.agentId))).for("update");
         if (!supportsNativeGit(lockedAgent, (await instanceSettingsService(tx).getExperimental()).enableNativeRunner)) {
-          throw unprocessable("Choose an active Proprio Runner agent with terminal Git support.");
+          throw unprocessable("Choose an active Codex or Proprio Runner agent with terminal Git support.");
         }
         if (current?.id !== before?.id || current?.secretId !== before?.secretId
           || current?.revokedAt?.getTime() !== before?.revokedAt?.getTime()) {
