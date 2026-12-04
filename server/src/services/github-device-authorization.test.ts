@@ -69,16 +69,29 @@ describe("GitHub App device authorization", () => {
   });
 
   it("checks the exact repository through the authorizing user's installation", async () => {
-    const input = { userAccessToken: "ghu_test", installationId: 123, repositoryId: 102 };
+    const input = { userAccessToken: "ghu_test", installationId: 123, ownerId: 5, repositoryId: 102 };
     const provider = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(Response.json({ repositories: Array.from({ length: 100 }, (_, i) => ({ id: i + 1 })) }))
-      .mockResolvedValueOnce(Response.json({ repositories: [{ id: 102 }] }))
+      .mockResolvedValueOnce(Response.json({ repositories: [{ id: 102, owner: { id: 5 }, permissions: { admin: true } }] }))
       .mockResolvedValueOnce(Response.json({ repositories: [{ id: 103 }] }));
-    await expect(verifyGitHubDeviceRepository(provider, input)).resolves.toBe(true);
+    await expect(verifyGitHubDeviceRepository(provider, input)).resolves.toBe("authorized");
     expect(provider.mock.calls[1]).toEqual([
       "https://api.github.com/user/installations/123/repositories?per_page=100&page=2",
       expect.objectContaining({ headers: expect.objectContaining({ authorization: "Bearer ghu_test" }) }),
     ]);
-    await expect(verifyGitHubDeviceRepository(provider, input)).resolves.toBe(false);
+    await expect(verifyGitHubDeviceRepository(provider, input)).resolves.toBe("unavailable");
+  });
+
+  it.each([
+    { owner: { id: 5 }, permissions: { admin: false, push: true } },
+    { owner: { id: 5 } },
+    { owner: { id: 6 }, permissions: { admin: true } },
+  ])("denies a visible repository without exact ownership and explicit admin authority %#", async (repository) => {
+    const provider = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
+      repositories: [{ id: 102, ...repository }],
+    }));
+    await expect(verifyGitHubDeviceRepository(provider, {
+      userAccessToken: "ghu_test", installationId: 123, ownerId: 5, repositoryId: 102,
+    })).resolves.toBe("denied");
   });
 });
