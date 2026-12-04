@@ -120,3 +120,8 @@ allow device authorization. The signing key is server configuration.
 Only the initiating board user can advance or cancel an attempt. Proprio
 verifies the installation and repository with GitHub and stores stable IDs
 when authorization completes.
+
+`GET /api/companies/:companyId/github-device/repositories` lists active
+repository bindings. `DELETE /api/companies/:companyId/github-device/repositories/:owner/:repository?appId=<id>`
+disconnects a repository and cancels its outstanding authorization attempts.
+Connection managers can disconnect even when device setup is disabled.

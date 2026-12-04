@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { githubDeviceAuthorizations as attempts, githubDeviceRepositoryBindings as bindings, type Db } from "@groktopus/db";
-import { and, eq, gt, isNull, lte, or } from "drizzle-orm";
+import { githubDeviceAuthorizations as attempts, githubDeviceRepositoryBindings as bindings, type Db, type DbTransaction } from "@groktopus/db";
+import { and, eq, gt, isNull, lte, or, sql } from "drizzle-orm";
 import { notFound, unprocessable } from "../errors.js";
 import { createLocalEncryptedCipher } from "../secrets/local-encrypted-provider.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
@@ -13,6 +13,11 @@ type AttemptOwner = { companyId: string; userId: string };
 type AppIdentity = { clientId: string; appId: number };
 type TerminalStatus = "completed" | "denied" | "expired" | "cancelled";
 const pollLeaseMs = 60_000;
+
+function lockCompanyApp(tx: DbTransaction, companyId: string, appId: string) {
+  const resource = `github-device:${companyId}:${appId}`;
+  return tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${resource}, 0))`);
+}
 
 async function auditAttempt(db: Db, owner: AttemptOwner, id: string, action: "started" | "cancelled", publications: ActivityPublication[]) {
   await logActivity(db, {
@@ -72,6 +77,13 @@ export function githubDeviceAttempts(db: Db, fetchImpl: typeof fetch = fetch, no
 
   return {
     get,
+    async listRepositories(companyId: string) {
+      return db.select({
+        appId: bindings.appId, repository: bindings.repository, authorizedAt: bindings.authorizedAt,
+      }).from(bindings).where(and(eq(bindings.companyId, companyId), isNull(bindings.revokedAt)))
+        .orderBy(bindings.repository, bindings.appId);
+    },
+
     async start(owner: AttemptOwner, app: AppIdentity, input: { repository: string }) {
       if (!Number.isSafeInteger(app.appId) || app.appId <= 0) {
         throw unprocessable("Invalid GitHub App.");
@@ -89,6 +101,7 @@ export function githubDeviceAttempts(db: Db, fetchImpl: typeof fetch = fetch, no
       };
       const publications: ActivityPublication[] = [];
       const row = await db.transaction(async tx => {
+        await lockCompanyApp(tx, owner.companyId, seed.appId);
         const [created] = await tx.insert(attempts).values(seed).returning();
         await auditAttempt(tx as unknown as Db, owner, id, "started", publications);
         return created!;
@@ -108,6 +121,32 @@ export function githubDeviceAttempts(db: Db, fetchImpl: typeof fetch = fetch, no
       });
       publications.forEach(publishActivity);
       return get(owner, id);
+    },
+
+    async disconnect(owner: AttemptOwner, appId: string, repository: string) {
+      const publications: ActivityPublication[] = [];
+      const result = await db.transaction(async tx => {
+        await lockCompanyApp(tx, owner.companyId, appId);
+        const time = now();
+        const cancelled = await tx.update(attempts).set(finish("cancelled", time)).where(and(
+          eq(attempts.companyId, owner.companyId), eq(attempts.appId, appId),
+          eq(attempts.repository, repository), isNull(attempts.finishedAt),
+        )).returning({ id: attempts.id });
+        const revoked = await tx.update(bindings).set({ revokedAt: time }).where(and(
+          eq(bindings.companyId, owner.companyId), eq(bindings.appId, appId),
+          eq(bindings.repository, repository), isNull(bindings.revokedAt),
+        )).returning({ repositoryId: bindings.repositoryId });
+        if (cancelled.length || revoked.length) {
+          await logActivity(tx as unknown as Db, {
+            companyId: owner.companyId, actorType: "user", actorId: owner.userId,
+            action: "github_device.repository_disconnected", entityType: "github_device_repository_binding",
+            entityId: repository, details: { appId, cancelledAttempts: cancelled.length, revokedBindings: revoked.length },
+          }, publications);
+        }
+        return { disconnected: true };
+      });
+      publications.forEach(publishActivity);
+      return result;
     },
 
     async pollDevice(owner: AttemptOwner, app: AppIdentity, id: string) {
@@ -185,6 +224,7 @@ export function githubDeviceAttempts(db: Db, fetchImpl: typeof fetch = fetch, no
           const finishedAt = now();
           const publications: ActivityPublication[] = [];
           await db.transaction(async tx => {
+            await lockCompanyApp(tx, owner.companyId, row.appId);
             const [finished] = await tx.update(attempts).set(finish(
               access.status === "authorized" ? "completed" : "denied", finishedAt,
             )).where(and(lease, gt(attempts.expiresAt, finishedAt), gt(attempts.pollLeaseExpiresAt, finishedAt))).returning();

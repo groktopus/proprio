@@ -96,5 +96,24 @@ describe.skipIf(!support.supported)("GitHub device attempt persistence", () => {
     expect(audit).toMatchObject([{ action: "github_device.repository_authorized", actorId: owner.userId }]);
     const [row] = await db.select().from(githubDeviceAuthorizations).where(eq(githubDeviceAuthorizations.id, id));
     expect(row).toMatchObject({ credentialMaterial: null, pollLeaseId: null });
+
+    provider.mockResolvedValueOnce(Response.json({
+      device_code: "reconnect-code", user_code: "EFGH-5678",
+      verification_uri: "https://github.com/login/device", expires_in: 900, interval: 5,
+    }));
+    const next = await service.start(owner, app, { repository: "example-org/project" });
+    expect(await service.listRepositories(owner.companyId)).toMatchObject([{
+      appId: "75", repository: "example-org/project",
+    }]);
+    await service.disconnect({ ...owner, userId: "other-admin" }, "75", "example-org/project");
+    expect(await service.listRepositories(owner.companyId)).toEqual([]);
+    await expect(service.pollDevice(owner, app, next.id)).resolves.toMatchObject({ status: "cancelled" });
+    await service.disconnect(owner, "75", "example-org/project");
+    const disconnects = await db.select().from(activityLog).where(and(
+      eq(activityLog.companyId, owner.companyId), eq(activityLog.action, "github_device.repository_disconnected"),
+    ));
+    expect(disconnects).toMatchObject([{
+      actorId: "other-admin", details: { revokedBindings: 1, cancelledAttempts: 1 },
+    }]);
   });
 });
