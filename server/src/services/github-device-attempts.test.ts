@@ -1,0 +1,63 @@
+import { companies, createDb, githubDeviceAuthorizations } from "@groktopus/db";
+import { eq } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
+import { githubDeviceAttempts } from "./github-device-attempts.js";
+
+const support = await getEmbeddedPostgresTestSupport();
+describe.skipIf(!support.supported)("GitHub device attempt persistence", () => {
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+
+  beforeAll(async () => {
+    vi.stubEnv("PROPRIO_SECRETS_MASTER_KEY", "a".repeat(32));
+    database = await startEmbeddedPostgresTestDatabase("proprio-github-device-");
+    db = createDb(database.connectionString);
+  });
+
+  afterAll(async () => {
+    await db?.$client.end({ timeout: 1 });
+    await database?.cleanup();
+    vi.unstubAllEnvs();
+  });
+
+  it("scopes the attempt, throttles polling and clears credentials when cancelled during an exchange", async () => {
+    const [company] = await db.insert(companies).values({ name: "GitHub device test" }).returning();
+    const owner = { companyId: company!.id, userId: "board-admin" };
+    const app = { clientId: "configured-app", appId: 75 };
+    let time = Date.now();
+    let respond!: (response: Response) => void;
+    const response = new Promise<Response>(resolve => { respond = resolve; });
+    const provider = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({
+        device_code: "private-device-code", user_code: "ABCD-1234",
+        verification_uri: "https://github.com/login/device", expires_in: 900, interval: 5,
+      }))
+      .mockResolvedValueOnce(Response.json({ error: "slow_down" }))
+      .mockReturnValueOnce(response);
+    const service = githubDeviceAttempts(db, provider, () => new Date(time));
+    const attempt = await service.start(owner, app, { ownerId: 25, repositoryId: 30 });
+    expect(attempt).toMatchObject({ status: "pending", userCode: "ABCD-1234" });
+    expect(JSON.stringify(attempt)).not.toContain("private-device-code");
+    const [stored] = await db.select().from(githubDeviceAuthorizations).where(eq(githubDeviceAuthorizations.id, attempt.id));
+    expect(stored?.credentialMaterial).toMatchObject({ scheme: "local_encrypted_v1" });
+    expect(JSON.stringify(stored)).not.toContain("private-device-code");
+
+    await expect(service.get({ ...owner, userId: "other-admin" }, attempt.id)).rejects.toMatchObject({ status: 404 });
+    await service.pollDevice(owner, app, attempt.id);
+    expect(provider).toHaveBeenCalledTimes(1);
+    time += 5_000;
+    await expect(service.pollDevice(owner, app, attempt.id)).resolves.toMatchObject({ nextPollAt: new Date(time + 10_000) });
+    time += 10_000;
+
+    const firstPoll = service.pollDevice(owner, app, attempt.id);
+    await vi.waitFor(() => expect(provider).toHaveBeenCalledTimes(3));
+    await expect(service.pollDevice(owner, app, attempt.id)).resolves.toMatchObject({ status: "pending" });
+    expect(provider).toHaveBeenCalledTimes(3);
+    await expect(service.cancel(owner, attempt.id)).resolves.toMatchObject({ status: "cancelled" });
+    respond(Response.json({ access_token: "ghu_test", token_type: "bearer", scope: "" }));
+    await expect(firstPoll).resolves.toMatchObject({ status: "cancelled" });
+    const [cancelled] = await db.select().from(githubDeviceAuthorizations).where(eq(githubDeviceAuthorizations.id, attempt.id));
+    expect(cancelled).toMatchObject({ credentialMaterial: null, pollLeaseId: null, userCode: null });
+  });
+});
