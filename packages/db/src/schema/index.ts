@@ -36,6 +36,7 @@ export { documentMemberships } from "./document_memberships.js";
 export { projectWorkspaces } from "./project_workspaces.js";
 export { githubNativeGrants } from "./github_native_grants.js";
 export { githubDeviceAuthorizations } from "./github_device_authorizations.js";
+export { githubDeviceRepositoryBindings } from "./github_device_repository_bindings.js";
 export { executionWorkspaces } from "./execution_workspaces.js";
 export { executionWorkspaceSnapshots } from "./execution_workspace_snapshots.js";
 export {
