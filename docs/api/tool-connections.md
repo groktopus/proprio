@@ -131,3 +131,19 @@ when authorization completes.
 repository bindings. `DELETE /api/companies/:companyId/github-device/repositories/:owner/:repository?appId=<id>`
 disconnects a repository and cancels its outstanding authorization attempts.
 Connection managers can disconnect even when device setup is disabled.
+
+### Verify a test registration
+
+Install a device-enabled GitHub App on disposable personal and organization
+repositories. Supply the App settings through the test controller's secret
+configuration. Run the following command once for each owner type.
+
+```bash
+pnpm --filter @groktopus/server exec tsx scripts/qualify-github-device.ts owner/repository Organization
+```
+
+Use `User` for a personal owner. Enter the displayed device code on GitHub.
+The command verifies the installation owner and repository, then issues and
+revokes a read-only token. It reports repository and installation IDs and
+the installation's repository selection. Run the actual agent checkout, push,
+issue, and pull request separately on the qualified deployment.
