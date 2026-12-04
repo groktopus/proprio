@@ -107,6 +107,10 @@ the flow with `PROPRIO_GITHUB_DEVICE_ENABLED=true` and configure
 `PROPRIO_GITHUB_DEVICE_APP_SLUG`, and
 `PROPRIO_GITHUB_DEVICE_PRIVATE_KEY` for the same GitHub App. The App must
 allow device authorization. The signing key is server configuration.
+Keep the signing key in a controller execution boundary that agent processes
+cannot read. Environment filtering prevents accidental inheritance. A
+deployment with agents that can read controller process state or files needs
+an isolated signing boundary before enabling the flow.
 
 - `POST /api/companies/:companyId/github-device/attempts` accepts
   `{"repository":"owner/repository"}` and returns an attempt ID, the GitHub
