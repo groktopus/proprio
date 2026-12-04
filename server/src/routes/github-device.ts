@@ -4,17 +4,20 @@ import { githubNativeRepositorySchema, isUuidLike } from "@groktopus/shared";
 import { z } from "zod";
 import { forbidden, notFound } from "../errors.js";
 import { accessService } from "../services/access.js";
-import { githubDeviceAppConfig } from "../services/github-device-runtime-credentials.js";
+import { githubDeviceAppConfig, verifyGitHubDeviceAppConfiguration } from "../services/github-device-runtime-credentials.js";
 import { githubDeviceAttempts } from "../services/github-device-attempts.js";
 import { assertBoard, assertCompanyAccess } from "./authz.js";
 
 const startSchema = z.object({ repository: githubNativeRepositorySchema }).strict();
+const appSlugSchema = z.string().trim().toLowerCase().regex(/^[a-z0-9][a-z0-9-]{0,99}$/);
 
 export function githubDeviceRoutes(db: Db, env = process.env) {
   const router = Router();
   const service = githubDeviceAttempts(db);
   const access = accessService(db);
   const path = "/companies/:companyId/github-device";
+  const appSlug = appSlugSchema.safeParse(env.PROPRIO_GITHUB_DEVICE_APP_SLUG).data;
+  const installationUrl = appSlug ? `https://github.com/apps/${appSlug}/installations/new` : null;
 
   async function authorize(req: Request) {
     const companyId = String(req.params.companyId);
@@ -37,20 +40,27 @@ export function githubDeviceRoutes(db: Db, env = process.env) {
 
   router.get(path, async (req, res) => {
     await authorize(req);
-    res.json({ available: githubDeviceAppConfig(env) !== null });
+    res.json({ available: githubDeviceAppConfig(env) !== null && installationUrl !== null });
   });
 
   router.get(`${path}/repositories`, async (req, res) => {
     const owner = await authorize(req);
-    res.json(await service.listRepositories(owner.companyId));
+    const app = githubDeviceAppConfig(env);
+    const repositories = await service.listRepositories(owner.companyId);
+    res.json(repositories.map(binding => ({
+      ...binding,
+      ready: app !== null && binding.appId === String(app.appId),
+    })));
   });
 
   router.post(`${path}/attempts`, async (req, res) => {
     const owner = await authorize(req);
     const app = githubDeviceAppConfig(env);
-    if (!app) throw notFound("GitHub device authorization is unavailable.");
+    if (!app || !appSlug) throw notFound("GitHub device authorization is unavailable.");
+    const input = startSchema.parse(req.body);
+    await verifyGitHubDeviceAppConfiguration(app, appSlug);
     res.set("Cache-Control", "no-store");
-    res.status(201).json(await service.start(owner, app, startSchema.parse(req.body)));
+    res.status(201).json(await service.start(owner, app, input));
   });
 
   router.post(`${path}/attempts/:attemptId/poll`, async (req, res) => {
@@ -60,9 +70,10 @@ export function githubDeviceRoutes(db: Db, env = process.env) {
     const id = attemptId(req);
     res.set("Cache-Control", "no-store");
     const attempt = await service.pollDevice(owner, app, id);
-    res.json(attempt.status === "awaiting_installation"
+    const result = attempt.status === "awaiting_installation"
       ? await service.verifyInstallation(owner, app, id, async () => { await authorize(req); })
-      : attempt);
+      : attempt;
+    res.json(result.status === "awaiting_installation" ? { ...result, installationUrl } : result);
   });
 
   router.delete(`${path}/attempts/:attemptId`, async (req, res) => {

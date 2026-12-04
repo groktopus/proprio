@@ -66,6 +66,13 @@ function readCredential(row: Attempt, kind: "device" | "user"): string {
 }
 
 export function githubDeviceAttempts(db: Db, fetchImpl: typeof fetch = fetch, now = () => new Date()) {
+  async function expireCompanyAttempts(companyId: string) {
+    const time = now();
+    await db.update(attempts).set(finish("expired", time)).where(and(
+      eq(attempts.companyId, companyId), isNull(attempts.finishedAt), lte(attempts.expiresAt, time),
+    ));
+  }
+
   async function get(owner: AttemptOwner, id: string) {
     const scope = ownedAttempt(owner, id);
     const time = now();
@@ -88,6 +95,7 @@ export function githubDeviceAttempts(db: Db, fetchImpl: typeof fetch = fetch, no
       if (!Number.isSafeInteger(app.appId) || app.appId <= 0) {
         throw unprocessable("Invalid GitHub App.");
       }
+      await expireCompanyAttempts(owner.companyId);
       const time = now();
       const challenge = await startGitHubDeviceAuthorization(fetchImpl, app.clientId);
       const id = randomUUID();

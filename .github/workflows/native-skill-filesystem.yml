@@ -19,6 +19,8 @@ on:
       - server/src/services/native-runtime/local-codex-repository-cache.ts
       - server/src/services/native-runtime/local-codex-repository-cache.test.ts
       - packages/proprio-runner/runner/crates/runner-core/src/bin/fake-codex-app-server.rs
+      - packages/adapter-utils/src/local-process-sandbox.ts
+      - packages/adapter-utils/src/local-process-sandbox.test.ts
 
 permissions:
   contents: read
@@ -52,6 +54,10 @@ jobs:
           timeout 10s /usr/bin/bwrap --unshare-user --ro-bind / / --cap-drop ALL /bin/true
       - name: Verify controller repository cache scope, cleanup, and archive
         run: pnpm --filter @groktopus/server exec vitest run src/services/native-runtime/local-codex-repository-cache.test.ts
+      - name: Verify controller signing material stays outside the local workspace
+        env:
+          PROPRIO_TEST_BWRAP: /usr/bin/bwrap
+        run: pnpm --filter @groktopus/adapter-utils exec vitest run src/local-process-sandbox.test.ts -t 'keeps controller files and process state outside the workspace'
       - name: Build the native runner and synthetic Codex provider
         run: |
           pnpm --filter @groktopus/proprio-runner build:typescript

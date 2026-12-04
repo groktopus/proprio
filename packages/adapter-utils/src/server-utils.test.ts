@@ -844,10 +844,10 @@ describe("runChildProcess", () => {
     expect(finishedAt - startedAt).toBeGreaterThanOrEqual(spawnDelayMs);
   });
 
-  it("strips systemd service-manager vars (NOTIFY_SOCKET/LISTEN_FDS/LISTEN_PID/LISTEN_FDNAMES) from both inherited and caller-supplied env", async () => {
-    const SERVICE_MANAGER_VARS = ["NOTIFY_SOCKET", "LISTEN_FDS", "LISTEN_PID", "LISTEN_FDNAMES"] as const;
+  it("strips systemd and GitHub controller variables from inherited and caller-supplied env", async () => {
+    const controllerKeys = ["NOTIFY_SOCKET", "LISTEN_FDS", "LISTEN_PID", "LISTEN_FDNAMES", "PROPRIO_GITHUB_DEVICE_PRIVATE_KEY"] as const;
     const originalValues: Record<string, string | undefined> = {};
-    for (const key of SERVICE_MANAGER_VARS) {
+    for (const key of controllerKeys) {
       originalValues[key] = process.env[key];
       process.env[key] = `inherited-${key}`;
     }
@@ -864,6 +864,7 @@ describe("runChildProcess", () => {
             LISTEN_FDS: "1",
             LISTEN_PID: "12345",
             LISTEN_FDNAMES: "caller",
+            PROPRIO_GITHUB_DEVICE_PRIVATE_KEY: "caller-fixture",
           },
           timeoutSec: 5,
           graceSec: 1,
@@ -873,11 +874,11 @@ describe("runChildProcess", () => {
 
       expect(result.exitCode).toBe(0);
       const childEnv = JSON.parse(result.stdout) as Record<string, string | undefined>;
-      for (const key of SERVICE_MANAGER_VARS) {
+      for (const key of controllerKeys) {
         expect(childEnv[key]).toBeUndefined();
       }
     } finally {
-      for (const key of SERVICE_MANAGER_VARS) {
+      for (const key of controllerKeys) {
         if (originalValues[key] === undefined) {
           delete process.env[key];
         } else {

@@ -18,6 +18,7 @@ import { liveRunRefetchInterval } from "../lib/live-runs-cache";
 import { useTaskRetry } from "../hooks/useTaskRetry";
 import { grokBotApi } from "@/api/grokBot";
 import { WorkspaceBaseRefRecoveryProvider } from "../components/WorkspaceBaseRefRecovery";
+import { TaskGitHubRepositoryRecovery, taskGitHubRecoveryRepository } from "../components/TaskGitHubRepositoryRecovery";
 import { WorkspaceRetryControl } from "../components/WorkspaceRetryButton";
 import { isLockedIssueStub, LockedIssueChip } from "@/components/LockedIssueChip";
 import { canManageIssuePrivacy } from "../lib/issuePrivacy";
@@ -7403,6 +7404,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     }
   }
   if (!issue) return null;
+  const blockedGitHubRun = issue.executionBlocker?.runId
+    ? linkedRuns.find(run => run.runId === issue.executionBlocker?.runId && run.status === "failed")
+    : undefined;
+  const gitHubRecoveryRepository = taskGitHubRecoveryRepository(
+    blockedGitHubRun?.resultJson, issue.currentExecutionWorkspace?.repoUrl,
+  );
   // Do not expose a file chooser on the outgoing UUID/company/interface
   // branch: its input can be detached before the chosen file is returned.
   // Keep the existing metadata/header skeleton until the canonical view owns
@@ -8221,6 +8228,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               canRetry={canResolveBoardRecoveryAction && !(issue.executionBlocker?.workspaceRepairRequired
                 && isRetainedWorkspaceExportCause(issue.executionBlocker.cause) && retainedRecoveryOwnsRetry)} onRetry={taskRetry.retry}
               optimistic={taskRetry.optimistic} takingLonger={taskRetry.takingLonger} error={taskRetry.error} />
+          )}
+          {resolvedDetailTab === "chat" && canResolveBoardRecoveryAction && gitHubRecoveryRepository && (
+            <div className={shellSectionClass}>
+              <TaskGitHubRepositoryRecovery key={`${issue.id}:${gitHubRecoveryRepository}`} companyId={issue.companyId}
+                repository={gitHubRecoveryRepository} />
+            </div>
           )}
 
           {issue.status === "in_review" && issue.externalConversationState === "waiting" && (

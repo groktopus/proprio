@@ -103,16 +103,22 @@ Errors: `404` when the connection does not exist or is not accessible, and `422`
 The board connection manager can check availability at
 `GET /api/companies/:companyId/github-device`. Deployment operators enable
 the flow with `PROPRIO_GITHUB_DEVICE_ENABLED=true` and configure
-`PROPRIO_GITHUB_DEVICE_CLIENT_ID`, `PROPRIO_GITHUB_DEVICE_APP_ID`, and
+`PROPRIO_GITHUB_DEVICE_CLIENT_ID`, `PROPRIO_GITHUB_DEVICE_APP_ID`,
+`PROPRIO_GITHUB_DEVICE_APP_SLUG`, and
 `PROPRIO_GITHUB_DEVICE_PRIVATE_KEY` for the same GitHub App. The App must
 allow device authorization. The signing key is server configuration.
+Keep the signing key in a controller execution boundary that agent processes
+cannot read. Environment filtering prevents accidental inheritance. A
+deployment with agents that can read controller process state or files needs
+an isolated signing boundary before enabling the flow.
 
 - `POST /api/companies/:companyId/github-device/attempts` accepts
   `{"repository":"owner/repository"}` and returns an attempt ID, the GitHub
   verification URL, a user code, and polling and expiry timestamps.
 - `POST /api/companies/:companyId/github-device/attempts/:attemptId/poll`
   advances the attempt when polling is due. Status progresses through
-  `pending`, `awaiting_installation`, and `completed`. The terminal failure
+  `pending`, `awaiting_installation`, and `completed`. While waiting for
+  installation access, the API includes the app's GitHub installation URL. The terminal failure
   states are `denied`, `expired`, and `cancelled`.
 - `DELETE /api/companies/:companyId/github-device/attempts/:attemptId`
   cancels a pending attempt and clears its temporary credential.
@@ -125,3 +131,19 @@ when authorization completes.
 repository bindings. `DELETE /api/companies/:companyId/github-device/repositories/:owner/:repository?appId=<id>`
 disconnects a repository and cancels its outstanding authorization attempts.
 Connection managers can disconnect even when device setup is disabled.
+
+### Verify a test registration
+
+Install a device-enabled GitHub App on disposable personal and organization
+repositories. Supply the App settings through the test controller's secret
+configuration. Run the following command once for each owner type.
+
+```bash
+pnpm --filter @groktopus/server exec tsx scripts/qualify-github-device.ts owner/repository Organization
+```
+
+Use `User` for a personal owner. Enter the displayed device code on GitHub.
+The command verifies the installation owner and repository, then issues and
+revokes a read-only token. It reports repository and installation IDs and
+the installation's repository selection. Run the actual agent checkout, push,
+issue, and pull request separately on the qualified deployment.
