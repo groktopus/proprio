@@ -86,7 +86,7 @@ jobs:
           }
           FACTORY_JSON
       - name: Run Droid Exec
-        uses: Factory-AI/droid-action@260eac443df653198ed70e9ea9d32980cfabde23 # v13
+        uses: Factory-AI/droid-action@035954f0d86a72304d87a75a8625aa34699e1274 # v14
         with:
           github_token: ${{ github.token }}
           factory_api_key: ${{ secrets.FACTORY_API_KEY }}
