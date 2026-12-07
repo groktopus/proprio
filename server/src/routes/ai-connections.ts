@@ -6,6 +6,7 @@ import { supportsLocalAiLogin, supportsLocalCodexLogin } from "../services/local
 import { localAiLoginService } from "../services/local-ai-login.js";
 import { z } from "zod";
 import { Router, type Request } from "express";
+import { ipKeyGenerator, rateLimit } from "express-rate-limit";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import {
   type Db,
@@ -159,6 +160,23 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
   const managementGuard = connectionManagementGuard(db, "ai");
   const service = aiConnectionService(db);
   const localLogin = localAiLoginService(db);
+  // Apply before permission/database work. Use authenticated identity across
+  // company paths, or the socket peer if no verified identity exists.
+  const signInRateLimitOptions = {
+    windowMs: 60_000,
+    keyGenerator: (req: Request) => {
+      if (req.actor?.type === "board" && req.actor.userId) return `user:${req.actor.userId}`;
+      if (req.actor?.type === "agent" && req.actor.agentId) return `agent:${req.actor.agentId}`;
+      return `ip:${ipKeyGenerator(req.socket.remoteAddress ?? "0.0.0.0")}`;
+    },
+    standardHeaders: "draft-7" as const,
+    legacyHeaders: false,
+    message: { error: "Too many subscription sign-in requests. Try again shortly." },
+  };
+  const signInMutationRateLimit = rateLimit({ ...signInRateLimitOptions, limit: 12 });
+  // The browser polls every five seconds and also checks on focus. Keep
+  // polling separate so it cannot consume the budget for completing sign-in.
+  const signInPollRateLimit = rateLimit({ ...signInRateLimitOptions, limit: 36 });
   const pools = aiConnectionRouterService(db);
   router.get("/companies/:companyId/ai-connection-pools", managementGuard("connections:read", "GET /companies/:companyId/ai-connection-pools", { personal: true }), async (req, res) => {
     const companyId = req.params.companyId as string;
@@ -189,7 +207,7 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
     const { expectedRevision } = z.object({ expectedRevision: z.number().int().positive() }).strict().parse(req.body);
     res.json(await pools.remove(companyId, poolId, expectedRevision, responsibleUserForAiRequest(req)!, connectionRequestContext(req)));
   });
-  router.post("/companies/:companyId/ai-connections/local/attempts", managementGuard("connections:configure", "POST /companies/:companyId/ai-connections/local/attempts", { personal: true }), validate(localAiLoginStartSchema), async (req, res) => {
+  router.post("/companies/:companyId/ai-connections/local/attempts", signInMutationRateLimit, managementGuard("connections:configure", "POST /companies/:companyId/ai-connections/local/attempts", { personal: true }), validate(localAiLoginStartSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
     const { restart, ...intent } = localAiLoginStartSchema.parse(req.body);
     assertLocalLoginAvailable(req, intent.provider);
@@ -198,7 +216,7 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
     const attempt = await localLogin.start(companyId, userId, intent, restart, connectionRequestContext(req));
     res.status(201).json({ ...attempt, ...await aiLoginUserAction(db, req, companyId, attempt.sessionId) });
   });
-  router.post("/companies/:companyId/ai-connections/local/check", managementGuard("connections:configure", "POST /companies/:companyId/ai-connections/local/check", { personal: true }), validate(localAiConnectionSchema), async (req, res) => {
+  router.post("/companies/:companyId/ai-connections/local/check", signInPollRateLimit, managementGuard("connections:configure", "POST /companies/:companyId/ai-connections/local/check", { personal: true }), validate(localAiConnectionSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
     const { localSessionId, ...intent } = localAiConnectionSchema.parse(req.body);
     assertLocalLoginAvailable(req, intent.provider);
@@ -213,7 +231,7 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
     await localLogin.cancel(req.params.companyId as string, responsibleUserForAiRequest(req)!, id, connectionRequestContext(req));
     res.json({ ok: true });
   });
-  router.post("/companies/:companyId/ai-connections/local/attempts/:sessionId/code", validate(z.object({ browserCode: browserCodeSchema })), async (req, res) => {
+  router.post("/companies/:companyId/ai-connections/local/attempts/:sessionId/code", signInMutationRateLimit, validate(z.object({ browserCode: browserCodeSchema })), async (req, res) => {
     const companyId = req.params.companyId as string;
     assertLocalLoginAvailable(req);
     assertBoard(req);
@@ -360,7 +378,7 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
     },
   );
   router.post(
-    "/companies/:companyId/ai-connections/local", managementGuard("connections:configure", "POST /companies/:companyId/ai-connections/local", { personal: true }),
+    "/companies/:companyId/ai-connections/local", signInMutationRateLimit, managementGuard("connections:configure", "POST /companies/:companyId/ai-connections/local", { personal: true }),
     validate(localAiConnectionSchema),
     async (req, res) => {
       const companyId = req.params.companyId as string;
