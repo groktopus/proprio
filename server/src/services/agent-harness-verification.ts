@@ -5,7 +5,7 @@ import { createHash, createHmac } from "node:crypto";
 import { and, eq, inArray } from "drizzle-orm";
 import { agents, aiConnectionPools, aiConnectionTaskPins, aiProviderDefaults, companies, companySecrets, connectionGrants, environments as environmentRows, toolConnections, type Db } from "@groktopus/db";
 import type { AdapterEnvironmentTestResult } from "@groktopus/adapter-utils";
-import { ADAPTER_AUTH_MISSING_CHECK_CODE, aiRuntimeConnectionBindingSchema } from "@groktopus/shared";
+import { ADAPTER_AUTH_MISSING_CHECK_CODE, agentHarnessType, aiRuntimeConnectionBindingSchema } from "@groktopus/shared";
 import { isForbiddenConfigEnvKey, parseObject } from "@groktopus/adapter-utils/server-utils";
 import { requireServerAdapter } from "../adapters/index.js";
 import { agentEnvironmentTestService } from "./agent-environment-test.js";
@@ -344,6 +344,9 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
     // configuration names, so such a pass is never reused.
     if (runner?.kind === "local" && !binding) runner = null;
     const unboundHostProbe = agent.adapterType !== "process" && !binding && runner === null;
+    if (unboundHostProbe && agentHarnessType(agent.adapterType, config) === "codex_local") {
+      throw Object.assign(new Error("A saved Codex AI connection is required"), { code: "harness_saved_ai_connection_required" });
+    }
     const runnerRevision = resolvedEnvironmentRevision?.toISOString() ?? null;
     const configurationRevision = agentConfigurationRevision(agent);
     const digest = harnessVerificationDigest({ adapterType: agent.adapterType, config, account: accountWith(credentialVersions), environmentId, runner,
