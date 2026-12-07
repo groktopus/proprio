@@ -563,6 +563,21 @@ describePostgres("saved harness account preflight", () => {
     expect(verified!.harnessVerifiedAt).toBeNull();
   });
 
+  it.each([
+    ["codex_local", {}], ["proprio_runner", { provider: "codex" }],
+  ] as const)("reports a missing saved connection for %s without probing the host login", async (adapterType, adapterConfig) => {
+    const localProbe = vi.fn().mockResolvedValue(passed);
+    vi.spyOn(serverAdapters, "requireServerAdapter").mockReturnValue({ testEnvironment: localProbe } as never);
+    [agent] = await db.update(agents).set({ adapterType, adapterConfig, runtimeConfig: {} })
+      .where(eq(agents.id, agent.id)).returning();
+    await expect(verify()).rejects.toMatchObject({ code: "harness_saved_ai_connection_required" });
+    expect(localProbe).not.toHaveBeenCalled();
+    expect(allocate).not.toHaveBeenCalled();
+    const [verified] = await db.select().from(agents).where(eq(agents.id, agent.id));
+    expect(verified!.harnessVerifiedDigest).toBeNull();
+    expect(verified!.harnessVerifiedAt).toBeNull();
+  });
+
   it("admits an unbound process command without waiting for an AI account", async () => {
     [agent] = await db.update(agents).set({
       adapterType: "process",
