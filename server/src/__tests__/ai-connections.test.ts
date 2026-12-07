@@ -2651,6 +2651,12 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     const app = express();
     app.use(express.json());
     app.use((req, _res, next) => {
+      if (req.headers["x-agent"]) {
+        req.actor = { type: "agent", source: "agent_jwt", companyId, agentId, onBehalfOfUserId: owner,
+          onBehalfOfMemberships: [{ companyId, status: "active", membershipRole: "member" }] };
+        next();
+        return;
+      }
       req.actor = { type: "board", source: "session", userId: String(req.headers["x-test-user"] ?? owner), companyIds: [companyId], memberships: [{ companyId, status: "active", membershipRole: req.headers["x-viewer"] ? "viewer" : "member" }] };
       next();
     });
@@ -2666,6 +2672,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
         const claude = { ...intent, provider: "anthropic" };
         for (const endpoint of [base, `${base}/attempts`, `${base}/check`]) {
           expect((await request(app).post(endpoint).send(claude)).status).toBe(422);
+          expect((await request(app).post(endpoint).set("x-agent", "yes").send(intent)).status).toBe(403);
         }
       }
       expect((await request(app).post(`${base}/attempts`).set("x-viewer", "yes").send(intent)).status).toBe(403);
