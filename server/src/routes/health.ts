@@ -7,7 +7,7 @@ import {
   managedRestartProbeMessage,
 } from "@groktopus/shared/service-restart-probe";
 import { resolveProprioInstanceRoot } from "../home-paths.js";
-import { supportsLocalAiLogin } from "../services/local-ai-login-policy.js";
+import { supportsLocalAiLogin, supportsLocalCodexLogin } from "../services/local-ai-login-policy.js";
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { Router } from "express";
 import { ipKeyGenerator, rateLimit } from "express-rate-limit";
@@ -445,6 +445,11 @@ export function healthRoutes(
         })
       : undefined;
 
+    const localAiLoginSupported = supportsLocalAiLogin(opts);
+    const localLoginCapabilities = {
+      localAiLoginSupported,
+      ...(!localAiLoginSupported && supportsLocalCodexLogin(opts) ? { localCodexLoginSupported: true } : {}),
+    };
     if (!exposeFullDetails) {
       const redactedDatabaseBackup = databaseBackup?.enabled ? redactedDatabaseBackupHealth(databaseBackup) : undefined;
       const redactedWarnings = redactedDatabaseBackup?.warnings.length ? redactedDatabaseBackup.warnings : undefined;
@@ -452,7 +457,7 @@ export function healthRoutes(
         status: healthStatus,
         deploymentMode: opts.deploymentMode,
         deploymentExposure: opts.deploymentExposure,
-        localAiLoginSupported: supportsLocalAiLogin(opts),
+        ...localLoginCapabilities,
         commit,
         bootstrapStatus,
         bootstrapInviteActive,
@@ -476,7 +481,7 @@ export function healthRoutes(
       commit,
       deploymentMode: opts.deploymentMode,
       deploymentExposure: opts.deploymentExposure,
-        localAiLoginSupported: supportsLocalAiLogin(opts),
+      ...localLoginCapabilities,
       authReady: opts.authReady,
       bootstrapStatus,
       bootstrapInviteActive,

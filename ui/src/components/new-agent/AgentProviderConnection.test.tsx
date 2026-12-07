@@ -57,6 +57,7 @@ async function mount(
   localAiLoginSupported = true,
   advancedConnection?: Parameters<typeof AgentProviderConnection>[0]["advancedConnection"],
   requiresAgent = false,
+  localCodexLoginSupported?: boolean,
 ) {
   const key =
     adapterType === "claude_local" ? "ANTHROPIC_API_KEY" : "OPENAI_API_KEY";
@@ -109,7 +110,7 @@ async function mount(
     client.setQueryData(["claude-oauth-token-status", "c1"], { secretId: "cached-claude", latestVersion: 1 });
     mocks.auth.mockResolvedValue({ status: "absent" });
   }
-  client.setQueryData(["health"], { deploymentMode, localAiLoginSupported });
+  client.setQueryData(["health"], { deploymentMode, localAiLoginSupported, localCodexLoginSupported });
   client.setQueryDefaults(["health"], { staleTime: Infinity });
   host = document.createElement("div");
   document.body.appendChild(host);
@@ -317,6 +318,18 @@ describe("AgentProviderConnection reuse", () => {
     click("Connect");
     expect(managedApi.connectLocal).not.toHaveBeenCalled();
     expect(onComplete).not.toHaveBeenCalled();
+  });
+  it.each(["claude_local", "codex_local"] as const)("honors the Codex-only capability for %s", async adapterType => {
+    managedApi.checkLocalLogin.mockResolvedValue({ status: "ready" });
+    const intent = { provider: adapterType === "claude_local" ? "anthropic" as const : "openai" as const, method: "subscription" as const, name: "Hosted account", ownership: "personal" as const, agentIds: [], allAgents: false };
+    await mount(adapterType, false, false, false, false, false, { intent, onComplete: vi.fn() }, true, "authenticated", false, undefined, false, true);
+    openProvider();
+    if (adapterType === "codex_local") {
+      await vi.waitFor(() => expect(managedApi.startLocalLogin).toHaveBeenCalledWith("c1", intent));
+    } else {
+      expect(host.textContent).toContain("This environment does not support browser sign-in");
+      expect(managedApi.startLocalLogin).not.toHaveBeenCalled();
+    }
   });
   it.each(["claude_local", "codex_local"] as const)("prepares and completes an isolated subscription on an authenticated self-hosted instance: %s", async adapterType => {
     const onComplete = vi.fn();
