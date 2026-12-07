@@ -445,6 +445,11 @@ export function healthRoutes(
         })
       : undefined;
 
+    const localAiLoginSupported = supportsLocalAiLogin(opts);
+    const localLoginCapabilities = {
+      localAiLoginSupported,
+      ...(!localAiLoginSupported && supportsLocalCodexLogin(opts) ? { localCodexLoginSupported: true } : {}),
+    };
     if (!exposeFullDetails) {
       const redactedDatabaseBackup = databaseBackup?.enabled ? redactedDatabaseBackupHealth(databaseBackup) : undefined;
       const redactedWarnings = redactedDatabaseBackup?.warnings.length ? redactedDatabaseBackup.warnings : undefined;
@@ -452,8 +457,7 @@ export function healthRoutes(
         status: healthStatus,
         deploymentMode: opts.deploymentMode,
         deploymentExposure: opts.deploymentExposure,
-        localAiLoginSupported: supportsLocalAiLogin(opts),
-        localCodexLoginSupported: supportsLocalCodexLogin(opts),
+        ...localLoginCapabilities,
         commit,
         bootstrapStatus,
         bootstrapInviteActive,
@@ -477,8 +481,7 @@ export function healthRoutes(
       commit,
       deploymentMode: opts.deploymentMode,
       deploymentExposure: opts.deploymentExposure,
-      localAiLoginSupported: supportsLocalAiLogin(opts),
-      localCodexLoginSupported: supportsLocalCodexLogin(opts),
+      ...localLoginCapabilities,
       authReady: opts.authReady,
       bootstrapStatus,
       bootstrapInviteActive,

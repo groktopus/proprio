@@ -499,6 +499,14 @@ describe("GET /health", () => {
       bootstrapInviteActive: false,
     });
     expect(res.body.serverInfo).toBeUndefined();
+
+    vi.stubEnv("PROPRIO_ENABLE_LOCAL_CODEX_SUBSCRIPTION_LOGIN", "true");
+    try {
+      const optedIn = await request(app).get("/health");
+      expect(optedIn.body).toEqual({ ...res.body, localCodexLoginSupported: true });
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("keeps detailed metadata for authenticated requests in authenticated mode", async () => {
