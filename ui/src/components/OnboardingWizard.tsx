@@ -6,7 +6,8 @@ import { needsClaudeSetupQualification, qualifyClaudeSetup } from "../lib/qualif
 import { runOnboardingConnectionTest } from "../lib/onboarding-connection-test";
 import { agentHarnessType, agentRunner } from "@groktopus/shared";
 import { adaptersApi, type AdapterInfo } from "../api/adapters";
-import { healthApi, healthSupportsLocalSubscriptionLogin } from "@/api/health";
+import { healthApi } from "@/api/health";
+import { healthSupportsLocalSubscriptionLogin } from "./ai-connections/local-subscription-policy";
 import { describeError } from "@/api/errors";
 import { LocalProviderLoginInstructions } from "./AdapterLoginChrome";
 import { useLocalAiLogin } from "./ai-connections/useLocalAiLogin";

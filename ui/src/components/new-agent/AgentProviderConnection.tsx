@@ -1,4 +1,5 @@
-import { healthApi, healthSupportsLocalSubscriptionLogin } from "@/api/health";
+import { healthApi } from "@/api/health";
+import { healthSupportsLocalSubscriptionLogin } from "../ai-connections/local-subscription-policy";
 import { aiConnectionsApi } from "@/api/ai-connections";
 import { useLocalAiLogin } from "../ai-connections/useLocalAiLogin";
 import type { AiConnectionBinding, AiConnectionLoginIntent } from "@groktopus/shared";
