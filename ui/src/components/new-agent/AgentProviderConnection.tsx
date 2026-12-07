@@ -1,4 +1,4 @@
-import { healthApi } from "@/api/health";
+import { healthApi, healthSupportsLocalSubscriptionLogin } from "@/api/health";
 import { aiConnectionsApi } from "@/api/ai-connections";
 import { useLocalAiLogin } from "../ai-connections/useLocalAiLogin";
 import type { AiConnectionBinding, AiConnectionLoginIntent } from "@groktopus/shared";
@@ -79,7 +79,7 @@ export function AgentProviderConnection({
   // local-login path usable,anda no-data failure shows readable copy.
 
   const healthView = useQueryView(health);
-  const canUseLocalLogin = localEnvironment && (health.data?.localAiLoginSupported ?? health.data?.deploymentMode === "local_trusted");
+  const canUseLocalLogin = localEnvironment && healthSupportsLocalSubscriptionLogin(health.data, adapterType === "codex_local" ? "openai" : undefined);
   const epoch = useRef(0);
   useEffect(
     () => () => {

@@ -7,7 +7,7 @@ import {
   managedRestartProbeMessage,
 } from "@groktopus/shared/service-restart-probe";
 import { resolveProprioInstanceRoot } from "../home-paths.js";
-import { supportsLocalAiLogin } from "../services/local-ai-login-policy.js";
+import { supportsLocalAiLogin, supportsLocalCodexLogin } from "../services/local-ai-login-policy.js";
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { Router } from "express";
 import { ipKeyGenerator, rateLimit } from "express-rate-limit";
@@ -453,6 +453,7 @@ export function healthRoutes(
         deploymentMode: opts.deploymentMode,
         deploymentExposure: opts.deploymentExposure,
         localAiLoginSupported: supportsLocalAiLogin(opts),
+        localCodexLoginSupported: supportsLocalCodexLogin(opts),
         commit,
         bootstrapStatus,
         bootstrapInviteActive,
@@ -476,7 +477,8 @@ export function healthRoutes(
       commit,
       deploymentMode: opts.deploymentMode,
       deploymentExposure: opts.deploymentExposure,
-        localAiLoginSupported: supportsLocalAiLogin(opts),
+      localAiLoginSupported: supportsLocalAiLogin(opts),
+      localCodexLoginSupported: supportsLocalCodexLogin(opts),
       authReady: opts.authReady,
       bootstrapStatus,
       bootstrapInviteActive,

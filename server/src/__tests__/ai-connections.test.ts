@@ -2642,8 +2642,10 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       expect(reader).not.toHaveBeenCalled();
     } finally { reader.mockRestore(); }
   });
-  it.each(["anthropic", "openai"] as const)("lets authenticated users connect only their own isolated %s login", async provider => {
-    const owner = `self-hosted-${provider}`;
+  it.each([
+    ["anthropic", false], ["openai", false], ["openai", true],
+  ] as const)("lets authenticated users connect only their own isolated %s login (public Codex opt-in: %s)", async (provider, publicCodexOptIn) => {
+    const owner = `self-hosted-${provider}-${publicCodexOptIn}`;
     await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
     const reader = vi.spyOn(localCredentials, "readVerifiedLocalAiCredentialDetails").mockResolvedValue({ credential: "isolated-fixture-token", accountLabel: undefined });
     const app = express();
@@ -2652,11 +2654,20 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       req.actor = { type: "board", source: "session", userId: String(req.headers["x-test-user"] ?? owner), companyIds: [companyId], memberships: [{ companyId, status: "active", membershipRole: req.headers["x-viewer"] ? "viewer" : "member" }] };
       next();
     });
-    app.use("/api", aiConnectionRoutes(db));
+    app.use("/api", aiConnectionRoutes(db, publicCodexOptIn ? {
+      deploymentMode: "authenticated", deploymentExposure: "public",
+      trustedLocalStdioRuntimeHost: "", enableLocalCodexSubscriptionLogin: true,
+    } : {}));
     app.use((error: { status?: number; message: string }, _req: express.Request, res: express.Response, _next: express.NextFunction) => { res.status(error.status ?? 500).json({ error: error.message }); });
     const base = `/api/companies/${companyId}/ai-connections/local`;
     const intent = { provider, method: "subscription", ownership: "personal", name: `Self-hosted ${provider}`, allAgents: false, agentIds: [] };
     try {
+      if (publicCodexOptIn) {
+        const claude = { ...intent, provider: "anthropic" };
+        for (const endpoint of [base, `${base}/attempts`, `${base}/check`]) {
+          expect((await request(app).post(endpoint).send(claude)).status).toBe(422);
+        }
+      }
       expect((await request(app).post(`${base}/attempts`).set("x-viewer", "yes").send(intent)).status).toBe(403);
       const started = await request(app).post(`${base}/attempts`).send(intent);
       expect(started.status).toBe(201);
