@@ -248,22 +248,46 @@ export async function findGitHubDeviceInstallation(fetchImpl: typeof fetch, inpu
   return installations.find(installation => installation.installationId === input.installationId) ?? null;
 }
 
+function classifyCatalogError(response: Response, secondaryRateLimit: boolean) {
+  const { status, headers } = response;
+  if (status >= 500 || status === 429 || (status === 403 && (secondaryRateLimit
+    || headers.get("x-ratelimit-remaining") === "0" || headers.has("retry-after")))) {
+    throw unprocessable("GitHub is temporarily unavailable. Try again later.",
+      { code: "github_bot_temporarily_unavailable", retryable: true });
+  }
+  if (status === 404) {
+    throw unprocessable("GitHub could not find this installation. Check the installation and reconnect GitHub.",
+      { code: "github_installation_unavailable", retryable: false });
+  }
+  if (status === 403) {
+    throw unprocessable("GitHub denied repository access. Review the App installation and its permissions.",
+      { code: "github_installation_denied", retryable: false });
+  }
+  return { code: "github_catalog_request_failed", retryable: false };
+}
+
 /** List repositories available to a persisted company-approved installation using a short-lived App token. */
 export async function listGitHubAppInstallationRepositories(fetchImpl: typeof fetch, input: {
   appId: string; privateKey: string; installationId: string;
 }) {
   const jwt = githubAppJwt(input.appId, input.privateKey);
-  const tokenResult = mintedInstallationTokenSchema.safeParse(await requestGitHubApp<unknown>(
-    fetchImpl, jwt, `/app/installations/${encodeURIComponent(input.installationId)}/access_tokens`, { method: "POST", body: {} },
-  ));
-  if (!tokenResult.success) throw unprocessable("GitHub could not refresh the approved installation catalog.");
-  const token = tokenResult.data.token;
-  const permissions = tokenResult.data.permissions;
-  const repositories: Array<{ repositoryId: string; fullName: string; private: boolean; ownerType?: "personal" | "organization" }> = [];
+  const result = await requestGitHubApp<unknown>(
+    fetchImpl, jwt, `/app/installations/${encodeURIComponent(input.installationId)}/access_tokens`,
+    { method: "POST", body: {} }, { classifyError: classifyCatalogError },
+  );
+  const credential = z.object({ token: opaqueCredential }).safeParse(result);
+  if (!credential.success) throw unprocessable("GitHub could not refresh the approved installation catalog.");
+  const token = credential.data.token;
   try {
+    const tokenResult = mintedInstallationTokenSchema.safeParse(result);
+    if (!tokenResult.success || Date.parse(tokenResult.data.expires_at) <= Date.now()) {
+      throw unprocessable("GitHub could not refresh the approved installation catalog.");
+    }
+    const permissions = tokenResult.data.permissions;
+    const repositories: Array<{ repositoryId: string; fullName: string; private: boolean; ownerType?: "personal" | "organization" }> = [];
     for (let page = 1; page <= 100; page++) {
       const parsed = appRepositoryPageSchema.safeParse(await requestGitHubApp<unknown>(
-        fetchImpl, token, `/installation/repositories?per_page=100&page=${page}`,
+        fetchImpl, token, `/installation/repositories?per_page=100&page=${page}`, {}, { classifyError: classifyCatalogError },
       ));
       if (!parsed.success) throw unprocessable("GitHub returned an invalid approved repository catalog.");
       repositories.push(...parsed.data.repositories.map(repo => ({
