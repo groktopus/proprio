@@ -2,7 +2,9 @@ import { describe, expect, it, vi } from "vitest";
 import { generateKeyPairSync } from "node:crypto";
 import {
   findGitHubDeviceInstallation,
+  inspectGitHubDeviceInstallations,
   listGitHubDeviceInstallations,
+  listGitHubAppInstallationRepositories,
   pollGitHubDeviceAuthorization,
   startGitHubDeviceAuthorization,
   verifyGitHubDeviceRepository,
@@ -104,6 +106,22 @@ describe("GitHub App device authorization", () => {
     ]);
   });
 
+  it("reports a visible organization installation requiring an org admin without treating it as approved", async () => {
+    const provider = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ installations: [{
+        id: 321, app_id: 42, repository_selection: "selected", suspended_at: null,
+        account: { id: 5, login: "example-org", type: "Organization" },
+      }] }))
+      .mockResolvedValueOnce(Response.json({ state: "active", role: "member" }));
+    await expect(inspectGitHubDeviceInstallations(provider, {
+      userAccessToken: "ghu_test", appId: 42,
+    })).resolves.toEqual({
+      eligible: [], awaitingOrgApproval: [{
+        installationId: 321, ownerId: 5, accountLogin: "example-org", ownerType: "Organization",
+      }],
+    });
+  });
+
   it("returns no eligible installations while the user is waiting for the App to be installed", async () => {
     const provider = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ installations: [] }));
     await expect(listGitHubDeviceInstallations(provider, { userAccessToken: "ghu_test", appId: 42 })).resolves.toEqual([]);
@@ -121,6 +139,70 @@ describe("GitHub App device authorization", () => {
       expect.objectContaining({ headers: expect.objectContaining({ authorization: "Bearer ghu_test" }) }),
     ]);
     await expect(verifyGitHubDeviceRepository(provider, input)).resolves.toEqual({ status: "unavailable" });
+  });
+
+  it.each([
+    [404, "github_installation_unavailable", false],
+    [403, "github_installation_denied", false],
+    [429, "github_bot_temporarily_unavailable", true],
+    [503, "github_bot_temporarily_unavailable", true],
+  ] as const)("distinguishes GitHub catalog failure %s without exposing provider output", async (status, code, retryable) => {
+    const provider = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response("private provider output", { status }));
+    await expect(listGitHubAppInstallationRepositories(provider, {
+      appId: "42", privateKey: testPrivateKey, installationId: "123",
+    })).rejects.toMatchObject({ message: expect.not.stringContaining("private provider output"), details: { code, retryable } });
+  });
+
+  it("retires a catalog credential even if GitHub returns malformed permission metadata", async () => {
+    const provider = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ token: "ghs_malformed", expires_at: "invalid", permissions: [] }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await expect(listGitHubAppInstallationRepositories(provider, {
+      appId: "42", privateKey: testPrivateKey, installationId: "123",
+    })).rejects.toThrow("could not refresh");
+    expect(provider).toHaveBeenLastCalledWith("https://api.github.com/installation/token", expect.objectContaining({
+      method: "DELETE", headers: expect.objectContaining({ authorization: "Bearer ghs_malformed" }),
+    }));
+  });
+
+  it("returns only GitHub-confirmed installation permission levels and keeps unknown permissions unknown", async () => {
+    const provider = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({
+        token: "ghs_catalog", expires_at: new Date(Date.now() + 60_000).toISOString(),
+        permissions: { contents: "write", pull_requests: "read", metadata: "read" },
+      }))
+      .mockResolvedValueOnce(Response.json({ repositories: [{
+        id: 102, full_name: "example-org/project", private: true,
+      }] }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await expect(listGitHubAppInstallationRepositories(provider, {
+      appId: "42", privateKey: testPrivateKey, installationId: "123",
+    })).resolves.toEqual({
+      repositories: [{ repositoryId: "102", fullName: "example-org/project", private: true }],
+      capabilities: { contents: "write", pullRequests: "read" },
+    });
+
+    const noGrantedPermissions = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({
+        token: "ghs_catalog", expires_at: new Date(Date.now() + 60_000).toISOString(), permissions: {},
+      }))
+      .mockResolvedValueOnce(Response.json({ repositories: [] }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await expect(listGitHubAppInstallationRepositories(noGrantedPermissions, {
+      appId: "42", privateKey: testPrivateKey, installationId: "123",
+    })).resolves.toEqual({ repositories: [], capabilities: { contents: "none", pullRequests: "none" } });
+    expect(noGrantedPermissions.mock.calls[2]?.[1]).toMatchObject({
+      method: "DELETE",
+      headers: expect.objectContaining({ authorization: "Bearer ghs_catalog" }),
+    });
+
+    const unknown = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ token: "ghs_catalog", expires_at: new Date(Date.now() + 60_000).toISOString() }))
+      .mockResolvedValueOnce(Response.json({ repositories: [] }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await expect(listGitHubAppInstallationRepositories(unknown, {
+      appId: "42", privateKey: testPrivateKey, installationId: "123",
+    })).resolves.toEqual({ repositories: [], capabilities: null });
   });
 
   it.each([
