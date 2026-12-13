@@ -1,4 +1,8 @@
 import { githubNativeGitService } from "../github-native-git.js";
+import { githubDeviceAppConfig } from "../github-device-config.js";
+import { githubDeviceAgentGrantService } from "../github-device-agent-grants.js";
+import { supportsGitHubShellAgent } from "../github-shell-adapters.js";
+import { instanceSettingsService } from "../instance-settings.js";
 import { supportsProprioRunnerPreconfiguredHome } from "../native-runtime/provider-profile.js";
 import { agentHarnessType } from "@groktopus/shared";
 import { observabilitySecretValues } from "@groktopus/adapter-utils/agent-observability";
@@ -209,12 +213,19 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     !acceptedPlanWakeRoutingDecision?.suppressAcceptedContinuation
       ? [...eligibleMentionedSkillKeys, ACCEPTED_PLAN_CONVERSION_SKILL_KEY]
       : eligibleMentionedSkillKeys;
-  const githubSelection = githubIdentity.value.configured
-    || !(await githubNativeGitService(db).hasBinding(agent.companyId, agent.id))
-    ? githubIdentity.value
-    : { ...githubIdentity.value, configured: true };
+  const deviceApp = githubDeviceAppConfig();
+  const { enableNativeRunner } = await instanceSettingsService(db).getExperimental();
+  const deviceShellAgent = deviceApp !== null && supportsGitHubShellAgent(agent, enableNativeRunner);
+  const deviceGrantService = githubDeviceAgentGrantService(db);
+  const deviceGitHubEnrolled = deviceShellAgent && await deviceGrantService.hasAgentGrant(agent.companyId, agent.id);
+  const deviceGitHubActive = deviceShellAgent && await deviceGrantService.hasActiveAgentGrant(agent.companyId, agent.id);
+  const githubConfigured = githubIdentity.value.configured
+    || await githubNativeGitService(db).hasBinding(agent.companyId, agent.id)
+    || deviceGitHubEnrolled;
+  const githubSelection = { ...githubIdentity.value, configured: githubConfigured };
   const useHostGitHub =
     !githubSelection.configured &&
+    deviceApp === null &&
     trustPreset.kind === "standard" &&
     ["local", "ssh"].includes(
       selectedEnvironmentForConfig?.driver ?? "local",
@@ -497,6 +508,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   return {
     prepared: true as const,
     mergedConfig, configSnapshot, runScopedMentionedSkillKeys, githubSelection, useHostGitHub,
+    githubDeviceCliPreflight: deviceGitHubActive,
     resolvedConfig, configuredTaskEnvironment, secretKeys, secretManifest,
     runtimeSkillEntries, nativeRunnerPreparationSpans, runtimeConfig, agentIdentity, observability,
   };

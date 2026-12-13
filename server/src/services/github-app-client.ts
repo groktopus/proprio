@@ -139,8 +139,11 @@ export async function mintGitHubRepositoryToken(fetchImpl: typeof fetch, jwt: st
   });
   const granted = result.permissions ?? {};
   const [selected] = result.repositories ?? [];
+  const expiresAt = Date.parse(result.expires_at ?? "");
+  const now = Date.now();
+  const maximumLifetimeMs = 61 * 60 * 1_000;
   if (!result.token || result.token.length > 4096 || /[\s\0]/.test(result.token)
-    || !(Date.parse(result.expires_at ?? "") > Date.now())
+    || !(expiresAt > now) || expiresAt - now > maximumLifetimeMs
     || result.repositories?.length !== 1 || selected?.full_name?.toLowerCase() !== repository
     || !Number.isSafeInteger(selected.id) || selected.id < 1
     || (repositoryId && String(selected.id) !== repositoryId)
@@ -152,5 +155,7 @@ export async function mintGitHubRepositoryToken(fetchImpl: typeof fetch, jwt: st
     }
     throw unprocessable("GitHub did not return a token restricted to the selected repository and permissions.");
   }
-  return { token: result.token, repositoryId: String(selected.id) };
+  // GitHub installation tokens last one hour. Refuse implausibly long
+  // expirations so an upstream response cannot silently widen this bound.
+  return { token: result.token, repositoryId: String(selected.id), expiresAt: result.expires_at! };
 }

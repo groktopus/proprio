@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { unprocessable } from "../errors.js";
-import { githubAppJwt, requestGitHubApp } from "./github-app-client.js";
+import { githubAppJwt, requestGitHubApp, retireGitHubInstallationToken } from "./github-app-client.js";
 
 const positiveSeconds = z.number().int().positive().max(86_400);
 const opaqueCredential = z.string().min(1).max(4096).regex(/^[^\s\0]+$/);
@@ -245,7 +245,8 @@ export async function listGitHubAppInstallationRepositories(fetchImpl: typeof fe
     }
     throw unprocessable("GitHub repository catalog exceeded the page limit.");
   } finally {
-    // Installation tokens expire quickly, and are intentionally never persisted.
+    // The server-only catalog token is short-lived and never leaves this request.
+    await retireGitHubInstallationToken(fetchImpl, token).catch(() => undefined);
   }
 }
 

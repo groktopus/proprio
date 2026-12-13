@@ -129,7 +129,8 @@ it("keeps Claude draft defaults and explicit model selection", () => {
 });
 
 it("reserves identity credentials even for mixed-case inherited or configured keys", () => {
-  const keys = ["PROPRIO_AGENT_KEY_ID", "Proprio_Agent_Public_Key", "proprio_agent_private_key"];
+  const keys = ["PROPRIO_AGENT_KEY_ID", "Proprio_Agent_Public_Key", "proprio_agent_private_key",
+    "PROPRIO_GITHUB_DEVICE_PRIVATE_KEY", "proprio_github_device_private_key"];
   const inherited = Object.fromEntries(keys.map(key => [key, "host-override"]));
   expect(sanitizeInheritedProprioEnv({ ...inherited, PATH: "/usr/bin" })).toEqual({ PATH: "/usr/bin" });
   for (const key of keys) expect(isForbiddenConfigEnvKey(key)).toBe(true);
@@ -318,6 +319,7 @@ describe("sanitizeSshRemoteEnv", () => {
           NVM_DIR: "/Users/local/.nvm",
           TMPDIR: "/var/folders/local/T",
           XDG_CONFIG_HOME: "/Users/local/.config",
+          PROPRIO_GITHUB_DEVICE_PRIVATE_KEY: "controller-signing-key",
           SAFE_VALUE: "visible",
         },
         {
@@ -326,6 +328,7 @@ describe("sanitizeSshRemoteEnv", () => {
           NVM_DIR: "/Users/local/.nvm",
           TMPDIR: "/var/folders/local/T",
           XDG_CONFIG_HOME: "/Users/local/.config",
+          PROPRIO_GITHUB_DEVICE_PRIVATE_KEY: "controller-signing-key",
         },
       ),
     ).toEqual({
@@ -340,12 +343,14 @@ describe("sanitizeSshRemoteEnv", () => {
           PATH: "/custom/remote/bin:/usr/bin",
           HOME: "/home/agent",
           TMPDIR: "/tmp",
+          proprio_github_device_signing_key: "controller-secret",
           SAFE_VALUE: "visible",
         },
         {
           PATH: "/host/bin:/usr/bin",
           HOME: "/Users/local",
           TMPDIR: "/var/folders/local/T",
+          PROPRIO_GITHUB_DEVICE_SIGNING_KEY: "host-controller-secret",
         },
       ),
     ).toEqual({
@@ -844,8 +849,9 @@ describe("runChildProcess", () => {
     expect(finishedAt - startedAt).toBeGreaterThanOrEqual(spawnDelayMs);
   });
 
-  it("strips systemd service-manager vars (NOTIFY_SOCKET/LISTEN_FDS/LISTEN_PID/LISTEN_FDNAMES) from both inherited and caller-supplied env", async () => {
-    const SERVICE_MANAGER_VARS = ["NOTIFY_SOCKET", "LISTEN_FDS", "LISTEN_PID", "LISTEN_FDNAMES"] as const;
+  it("strips systemd and GitHub controller vars from inherited and caller-supplied env", async () => {
+    const SERVICE_MANAGER_VARS = ["NOTIFY_SOCKET", "LISTEN_FDS", "LISTEN_PID", "LISTEN_FDNAMES",
+      "PROPRIO_GITHUB_DEVICE_PRIVATE_KEY", "proprio_github_device_client_secret"] as const;
     const originalValues: Record<string, string | undefined> = {};
     for (const key of SERVICE_MANAGER_VARS) {
       originalValues[key] = process.env[key];
@@ -864,6 +870,8 @@ describe("runChildProcess", () => {
             LISTEN_FDS: "1",
             LISTEN_PID: "12345",
             LISTEN_FDNAMES: "caller",
+            PROPRIO_GITHUB_DEVICE_PRIVATE_KEY: "caller-fixture",
+            proprio_github_device_client_secret: "caller-fixture",
           },
           timeoutSec: 5,
           graceSec: 1,

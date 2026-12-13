@@ -1,8 +1,22 @@
 import { createHash } from "node:crypto";
 import { githubBrokerEnvironment } from "@groktopus/adapter-utils/github-launcher";
-import { cleanupGitHubOperationLaunchers, prepareGitHubOperationLaunchers } from "@groktopus/adapter-utils/execution-target";
+import { cleanupGitHubOperationLaunchers, prepareGitHubOperationLaunchers, runAdapterExecutionTargetProcess } from "@groktopus/adapter-utils/execution-target";
 
 type LauncherInput = Parameters<typeof prepareGitHubOperationLaunchers>[0];
+
+export async function preflightGitHubCli(input: Pick<LauncherInput, "runId" | "target" | "cwd" | "env">,
+  run = runAdapterExecutionTargetProcess) {
+  const result = await run(input.runId, input.target, "sh", ["-c", "command -v gh >/dev/null 2>&1 && gh --version"], {
+    cwd: input.cwd,
+    env: input.env.PATH ? { PATH: input.env.PATH } : {},
+    timeoutSec: 15,
+    graceSec: 1,
+    onLog: async () => {},
+  });
+  if (result.exitCode !== 0 || result.timedOut) {
+    throw new Error("GitHub CLI (gh) is not available on the selected execution host. Install gh and make it available on PATH, then retry.");
+  }
+}
 
 export async function prepareHeartbeatGitHubLaunchers(
   input: LauncherInput & {

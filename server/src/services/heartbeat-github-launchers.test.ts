@@ -6,11 +6,27 @@ import { promisify } from "node:util";
 import { cleanupGitHubOperationLaunchers } from "@groktopus/adapter-utils/execution-target";
 import type { CommandManagedRuntimeRunner } from "@groktopus/adapter-utils/command-managed-runtime";
 import { describe, expect, it, vi } from "vitest";
-import { prepareHeartbeatGitHubLaunchers } from "./heartbeat-github-launchers.js";
+import { preflightGitHubCli, prepareHeartbeatGitHubLaunchers } from "./heartbeat-github-launchers.js";
 
 const target = { kind: "remote" as const, transport: "sandbox" as const, providerKey: "daytona", remoteCwd: "/workspace" };
 
 describe("heartbeat GitHub launcher lifetime", () => {
+  it("preflights gh on the selected host without forwarding runtime credentials", async () => {
+    const run = vi.fn(async () => ({ exitCode: 0, signal: null, timedOut: false, stdout: "gh version 2.80.0",
+      stderr: "", pid: 1, startedAt: null }));
+    await expect(preflightGitHubCli({ runId: "run", target: null, cwd: "/workspace",
+      env: { PATH: "/usr/bin", GH_TOKEN: "must-not-be-forwarded" } }, run)).resolves.toBeUndefined();
+    expect(run).toHaveBeenCalledWith("run", null, "sh", ["-c", "command -v gh >/dev/null 2>&1 && gh --version"],
+      expect.objectContaining({ cwd: "/workspace", env: { PATH: "/usr/bin" } }));
+  });
+
+  it("fails with an install hint when gh is absent on the selected host", async () => {
+    const run = vi.fn(async () => ({ exitCode: 127, signal: null, timedOut: false, stdout: "", stderr: "",
+      pid: 1, startedAt: null }));
+    await expect(preflightGitHubCli({ runId: "run", target: null, cwd: "/workspace", env: { PATH: "/usr/bin" } }, run))
+      .rejects.toThrow("Install gh and make it available on PATH");
+  });
+
   it.each([true, false])("delegates task staging with configured GitHub: %s", async (githubConfigured) => {
     const prepare = vi.fn(), mint = vi.fn(() => "run-capability");
     const env = { OPENAI_API_KEY: "selected-credential" };
@@ -122,11 +138,11 @@ process.stdout.write(JSON.stringify({token:process.env.GH_TOKEN || '', githubTok
     const result = JSON.parse(command.stdout);
     expect(result).toEqual({ token: "", githubToken: "", ssh: "", imageConfig: false,
       global: expect.stringMatching(/\/proprio-github-operation-[^/]+\/gitconfig$/),
-      globalConfig: "[user]\n\tname = Proprio\n\temail = noreply@paperclip.ing\n" });
+      globalConfig: "[user]\n\tname = Proprio\n\temail = proprio@users.noreply.github.com\n" });
     await expect(readFile(result.global)).rejects.toMatchObject({ code: "ENOENT" });
     const commit = await execute({ command: "bash", args: ["--noprofile", "--norc", "-c",
       "git init -q && git commit --allow-empty -qm 'Local work' && git log -1 --format='%an <%ae>|%cn <%ce>'"], env: first.env });
-    expect(commit.stdout.trim()).toBe("Proprio <noreply@paperclip.ing>|Proprio <noreply@paperclip.ing>");
+    expect(commit.stdout.trim()).toBe("Proprio <proprio@users.noreply.github.com>|Proprio <proprio@users.noreply.github.com>");
     const changedPath = await prepareHeartbeatGitHubLaunchers({ ...base, runId: "run-three", env: { ...imageEnv, PATH: `${imageEnv.PATH}:/extra` } });
     expect(changedPath.env.PROPRIO_GITHUB_LAUNCHER_DIR).not.toBe(first.env.PROPRIO_GITHUB_LAUNCHER_DIR);
   } finally {
