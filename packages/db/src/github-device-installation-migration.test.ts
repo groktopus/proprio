@@ -60,7 +60,7 @@ describePostgres("GitHub installation migration", () => {
 
     const otherCompanyId = randomUUID();
     const otherAgentId = randomUUID();
-    await sql`INSERT INTO companies (id, name) VALUES (${otherCompanyId}, 'Unrelated company')`;
+    await sql`INSERT INTO companies (id, name, issue_prefix) VALUES (${otherCompanyId}, 'Unrelated company', 'OTH')`;
     await sql`INSERT INTO agents (id, company_id, name, lifecycle_state)
       VALUES (${otherAgentId}, ${otherCompanyId}, 'Unrelated agent', 'ready')`;
     await sql`INSERT INTO github_device_installations (
@@ -74,6 +74,6 @@ describePostgres("GitHub installation migration", () => {
       company_id, agent_id, app_id, installation_id, installation_authorized_at, authorized_by_user_id
     ) VALUES (
       ${companyId}, ${otherAgentId}, '75', '9001', now(), ${userId}
-    )`).rejects.toMatchObject({ code: "23503" });
+    )`).rejects.toMatchObject({ code: "23503", constraint_name: "github_device_agent_grants_company_agent_fk" });
   }, 30_000);
 });
