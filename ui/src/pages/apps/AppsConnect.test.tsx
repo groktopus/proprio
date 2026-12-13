@@ -1385,8 +1385,9 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
     expect(accessCard?.classList.contains("shadow-sm")).toBe(false);
   });
 
-  it("defaults to every agent and states an empty explicit selection", async () => {
+  it("manual GitHub setup defaults to every agent and states an empty explicit selection", async () => {
     mockParams.appKey = "github";
+    mockSearch.value = "manual=1";
     await render();
     await openAccessAdvanced();
 
@@ -1404,8 +1405,9 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
     expect(container.textContent).toContain("no agents selected yet.");
   });
 
-  it("reflects a changed access selection in the stated default", async () => {
+  it("manual GitHub setup reflects a changed access selection in the stated default", async () => {
     mockParams.appKey = "github";
+    mockSearch.value = "manual=1";
     await render();
     await openAccessAdvanced();
 
@@ -1434,8 +1436,9 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
     expect(skillSourceReturnPath("company-1")).toBeNull();
   });
 
-  it("uses Cancel to exit while the bottom Back button stays in the wizard", async () => {
+  it("manual GitHub setup uses Cancel to exit while the bottom Back button stays in the wizard", async () => {
     mockParams.appKey = "github";
+    mockSearch.value = "manual=1";
     await render();
 
     await act(async () => {
@@ -2384,8 +2387,9 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
     );
   });
 
-  it("opens the selected app directly on its setup route", async () => {
+  it("manual GitHub setup opens the selected app directly on its setup route", async () => {
     mockParams.appKey = "github";
+    mockSearch.value = "manual=1";
     await render();
 
     // PAP-659: a deep-linked app lands on its one connect screen. Identity and
@@ -4548,9 +4552,9 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
     expect(mockNavigate).not.toHaveBeenCalledWith("/apps");
   });
 
-  it("steps back from the single connect screen straight to Connectors", async () => {
-    mockSearch.value = "";
+  it("manual GitHub setup steps back from the single connect screen straight to Connectors", async () => {
     mockParams.appKey = "github";
+    mockSearch.value = "manual=1";
     await render();
     await passAccessStep();
     expect(container.textContent).toContain("Connect GitHub");
