@@ -29,7 +29,7 @@ export function GitHubConnectedAccounts({ companyId }: { companyId: string }) {
     {accounts.data.map(account => <div key={account.installationId} className="flex flex-wrap items-center gap-2">
       <span className={ANALYTICS_MASK_CLASS}>{account.ownerLogin}</span>
       {confirming === account.installationId ? <>
-        <p>Disconnect this account from all projects in this company?</p>
+        <p>Disconnect this account from all projects in this company? Previously issued GitHub tokens can remain valid for up to one hour.</p>
         <Button type="button" variant="outline" disabled={disconnect.isPending}
           onClick={() => disconnect.mutate(account.installationId)}>Confirm disconnect</Button>
         <Button type="button" variant="ghost" disabled={disconnect.isPending} onClick={() => setConfirming(undefined)}>Cancel</Button>

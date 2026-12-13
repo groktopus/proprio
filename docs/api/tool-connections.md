@@ -111,7 +111,12 @@ the installation on GitHub, and choose **Refresh repos** in Proprio. GitHub
 organization policy may require an owner to approve the installation.
 
 **Connectors → GitHub** shows the connected accounts and lets a connection
-manager disconnect an account for the company. GitHub installation access sets
+manager disconnect an account for the company. Disconnection stops new managed
+credentials from being issued. A token already issued to a command can remain
+usable until its expiry, up to one hour after issuance.
+[GitHub installation token lifetime](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app)
+
+GitHub installation access sets
 the limit on which repositories Proprio can use. Project selection identifies
 the repository for a run. Agent access controls which agents can use it.
 
