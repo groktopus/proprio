@@ -129,7 +129,8 @@ it("keeps Claude draft defaults and explicit model selection", () => {
 });
 
 it("reserves identity credentials even for mixed-case inherited or configured keys", () => {
-  const keys = ["PROPRIO_AGENT_KEY_ID", "Proprio_Agent_Public_Key", "proprio_agent_private_key"];
+  const keys = ["PROPRIO_AGENT_KEY_ID", "Proprio_Agent_Public_Key", "proprio_agent_private_key",
+    "PROPRIO_GITHUB_DEVICE_PRIVATE_KEY", "proprio_github_device_private_key"];
   const inherited = Object.fromEntries(keys.map(key => [key, "host-override"]));
   expect(sanitizeInheritedProprioEnv({ ...inherited, PATH: "/usr/bin" })).toEqual({ PATH: "/usr/bin" });
   for (const key of keys) expect(isForbiddenConfigEnvKey(key)).toBe(true);

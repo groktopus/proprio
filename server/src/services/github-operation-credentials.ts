@@ -19,8 +19,9 @@ import {
 import { secretService } from "./secrets.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 import { isLowTrustQuarantined } from "./source-trust.js";
-import { authorizedRunGitHubRepository, githubNativeGitService, supportsNativeGitBackend } from "./github-native-git.js";
-import { githubDeviceAppConfig, githubDeviceRuntimeCredentials } from "./github-device-runtime-credentials.js";
+import { authorizedRunGitHubRepository, githubNativeGitService, githubPermissionScope, supportsNativeGitBackend } from "./github-native-git.js";
+import { githubDeviceAgentGrantService } from "./github-device-agent-grants.js";
+import { githubDeviceRuntimeCredentials } from "./github-device-runtime-credentials.js";
 
 export type GitHubCredentialSummary = {
   status: "available" | "absent" | "unavailable";
@@ -240,31 +241,43 @@ export async function resolveGitHubCompletionCredentials(
 async function resolveDeviceGitHubCredentials(db: Db, run: GitHubCredentialRun,
   options: { expectedRepository?: string | null; projectCheckoutSourceId?: string; verifyPullRequest?: boolean },
 ): Promise<{ summary: GitHubCredentialSummary; env: Record<string, string> } | null> {
-  const app = githubDeviceAppConfig();
-  if (!app || await githubNativeGitService(db).hasBinding(run.companyId, run.agentId)) return null;
-
   const currentRepository = () => authorizedRunGitHubRepository(db, run, {
-    projectCheckoutSourceId: options.projectCheckoutSourceId, allowFinishedRun: options.verifyPullRequest, allowDirectCodex: true,
+    projectCheckoutSourceId: options.projectCheckoutSourceId, allowFinishedRun: options.verifyPullRequest, allowDirectShell: true,
   });
   const repository = await currentRepository();
   if (!repository) return null;
-  const issuer = githubDeviceRuntimeCredentials(db, app);
-  const binding = await issuer.find(run.companyId, repository);
-  if (!binding) return null;
-  if (binding.revokedAt || (options.expectedRepository !== undefined && options.expectedRepository !== repository)) {
+  const grants = githubDeviceAgentGrantService(db);
+  const grant = await grants.resolveRepositoryAccess(run.companyId, run.agentId, repository);
+  if (!grant) return null;
+  if (grant.status === "denied" || (options.expectedRepository !== undefined && options.expectedRepository !== repository)) {
     return {
-      summary: { status: "unavailable", source: "dedicated", reason: "This run cannot use the GitHub connection for its repository." },
+      summary: { status: "unavailable", source: "dedicated", reason: grant.status === "denied"
+        ? grant.reason : "This run cannot use the GitHub connection for its repository." },
       env: {},
     };
   }
 
-  const issued = await issuer.issue({
+  const mode = options.projectCheckoutSourceId ? "checkout" : options.verifyPullRequest ? "verify_pull_request" : "terminal";
+  if (mode === "verify_pull_request" && !grant.pullRequests) {
+    return { summary: { status: "unavailable", source: "dedicated", reason: "This agent is not granted GitHub pull request access for this repository." }, env: {} };
+  }
+  const permissions = githubPermissionScope(mode, grant);
+
+  const issued = await githubDeviceRuntimeCredentials(db, grant.app).issue({
     companyId: run.companyId,
     repository,
-    mode: options.projectCheckoutSourceId ? "checkout" : options.verifyPullRequest ? "verify_pull_request" : "terminal",
+    repositoryId: grant.repositoryId,
+    installationId: grant.installationId,
+    mode,
+    permissions,
     reauthorize: async () => {
+      const currentGrant = await grants.resolveRepositoryAccess(run.companyId, run.agentId, repository);
       if (await currentRepository() !== repository || !await allowsGitHubCredentialExport(db, run)
-        || await githubNativeGitService(db).hasBinding(run.companyId, run.agentId)) {
+        || !currentGrant || currentGrant.status !== "available" || currentGrant.grantId !== grant.grantId
+        || currentGrant.installationId !== grant.installationId || currentGrant.repositoryId !== grant.repositoryId
+        || currentGrant.push !== grant.push || currentGrant.pullRequests !== grant.pullRequests
+        || currentGrant.installationAuthorizedAt.getTime() !== grant.installationAuthorizedAt.getTime()
+        || JSON.stringify(currentGrant.repositoryGrantSnapshot ?? null) !== JSON.stringify(grant.repositoryGrantSnapshot ?? null)) {
         throw forbidden("Access to the task repository changed during credential issuance.");
       }
     },

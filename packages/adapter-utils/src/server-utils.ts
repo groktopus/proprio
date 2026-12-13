@@ -171,7 +171,7 @@ export function isProprioRuntimeEnvKey(key: string): boolean {
 // Other PROPRIO_*-named config keys are allowed as long as Proprio has
 // not assigned the same key for the run (runtime vars always win).
 export function isForbiddenConfigEnvKey(key: string): boolean {
-  return key === "PROPRIO_API_KEY" || key === "PROPRIO_WAKE_PAYLOAD_JSON" ||
+  return ["PROPRIO_API_KEY", "PROPRIO_WAKE_PAYLOAD_JSON", "PROPRIO_GITHUB_DEVICE_PRIVATE_KEY"].includes(key.toUpperCase()) ||
     AGENT_IDENTITY_ENV_KEYS.includes(key.toUpperCase());
 }
 const PROPRIO_SKILL_ROOT_RELATIVE_CANDIDATES = [
@@ -3642,7 +3642,7 @@ export function sanitizeInheritedProprioEnv(
   const env: NodeJS.ProcessEnv = { ...baseEnv };
   delete env.PROPRIO_CMD;
   for (const key of Object.keys(env)) {
-    if (AGENT_IDENTITY_ENV_KEYS.includes(key.toUpperCase())) {
+    if (isForbiddenConfigEnvKey(key)) {
       delete env[key];
       continue;
     }

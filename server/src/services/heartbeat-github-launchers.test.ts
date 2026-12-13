@@ -6,11 +6,27 @@ import { promisify } from "node:util";
 import { cleanupGitHubOperationLaunchers } from "@groktopus/adapter-utils/execution-target";
 import type { CommandManagedRuntimeRunner } from "@groktopus/adapter-utils/command-managed-runtime";
 import { describe, expect, it, vi } from "vitest";
-import { prepareHeartbeatGitHubLaunchers } from "./heartbeat-github-launchers.js";
+import { preflightGitHubCli, prepareHeartbeatGitHubLaunchers } from "./heartbeat-github-launchers.js";
 
 const target = { kind: "remote" as const, transport: "sandbox" as const, providerKey: "daytona", remoteCwd: "/workspace" };
 
 describe("heartbeat GitHub launcher lifetime", () => {
+  it("preflights gh on the selected host without forwarding runtime credentials", async () => {
+    const run = vi.fn(async () => ({ exitCode: 0, signal: null, timedOut: false, stdout: "gh version 2.80.0",
+      stderr: "", pid: 1, startedAt: null }));
+    await expect(preflightGitHubCli({ runId: "run", target: null, cwd: "/workspace",
+      env: { PATH: "/usr/bin", GH_TOKEN: "must-not-be-forwarded" } }, run)).resolves.toBeUndefined();
+    expect(run).toHaveBeenCalledWith("run", null, "sh", ["-c", "command -v gh >/dev/null 2>&1 && gh --version"],
+      expect.objectContaining({ cwd: "/workspace", env: { PATH: "/usr/bin" } }));
+  });
+
+  it("fails with an install hint when gh is absent on the selected host", async () => {
+    const run = vi.fn(async () => ({ exitCode: 127, signal: null, timedOut: false, stdout: "", stderr: "",
+      pid: 1, startedAt: null }));
+    await expect(preflightGitHubCli({ runId: "run", target: null, cwd: "/workspace", env: { PATH: "/usr/bin" } }, run))
+      .rejects.toThrow("Install gh and make it available on PATH");
+  });
+
   it.each([true, false])("delegates task staging with configured GitHub: %s", async (githubConfigured) => {
     const prepare = vi.fn(), mint = vi.fn(() => "run-capability");
     const env = { OPENAI_API_KEY: "selected-credential" };

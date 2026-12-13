@@ -3641,6 +3641,13 @@
       "when": 1797168224774,
       "tag": "0521_jazzy_natasha_romanoff",
       "breakpoints": true
+    },
+    {
+      "idx": 522,
+      "version": "7",
+      "when": 1797168924788,
+      "tag": "0522_aromatic_firestar",
+      "breakpoints": true
     }
   ]
 }

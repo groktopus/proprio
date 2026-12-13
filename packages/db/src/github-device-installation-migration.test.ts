@@ -8,6 +8,8 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 const migrationFile = "0521_jazzy_natasha_romanoff.sql";
 const migrationSql = await readFile(new URL(`./migrations/${migrationFile}`, import.meta.url), "utf8");
 const migrationHash = createHash("sha256").update(migrationSql).digest("hex");
+const managedGrantMigrationSql = await readFile(new URL("./migrations/0522_aromatic_firestar.sql", import.meta.url), "utf8");
+const managedGrantMigrationHash = createHash("sha256").update(managedGrantMigrationSql).digest("hex");
 const cleanups: Array<() => Promise<void>> = [];
 const support = await getEmbeddedPostgresTestSupport();
 const describePostgres = support.supported ? describe : describe.skip;
@@ -17,7 +19,7 @@ afterEach(async () => {
 });
 
 describePostgres("GitHub installation migration", () => {
-  it("upgrades with an active awaiting-installation authorization in place", async () => {
+  it("replays the installation and dependent agent-grant migrations with an active attempt", async () => {
     const database = await startEmbeddedPostgresTestDatabase("proprio-github-installation-migration-");
     cleanups.push(database.cleanup);
     const sql = postgres(database.connectionString, { max: 1, onnotice: () => {} });
@@ -29,6 +31,8 @@ describePostgres("GitHub installation migration", () => {
     await sql`INSERT INTO companies (id, name) VALUES (${companyId}, 'GitHub installation migration')`;
     await sql.begin(async tx => {
       await tx`DELETE FROM drizzle.__drizzle_migrations WHERE hash = ${migrationHash}`;
+      await tx`DELETE FROM drizzle.__drizzle_migrations WHERE hash = ${managedGrantMigrationHash}`;
+      await tx`DROP TABLE github_device_agent_grants`;
       await tx`DROP TABLE github_device_installations`;
       await tx`ALTER TABLE github_device_authorizations DROP CONSTRAINT github_device_auth_state_ck`;
       await tx`ALTER TABLE github_device_authorizations ALTER COLUMN repository SET NOT NULL`;
@@ -51,5 +55,7 @@ describePostgres("GitHub installation migration", () => {
     expect(row).toMatchObject({ status: "awaiting_installation", repository: "example-org/project", credential_material: { scheme: "migration-fixture" } });
     const [installationTable] = await sql`SELECT to_regclass('github_device_installations') AS name`;
     expect(installationTable?.name).toBe("github_device_installations");
+    const [agentGrantTable] = await sql`SELECT to_regclass('github_device_agent_grants') AS name`;
+    expect(agentGrantTable?.name).toBe("github_device_agent_grants");
   }, 30_000);
 });

@@ -4,6 +4,7 @@ import { endStorageOutageWaitOn, reportStorageOutageWaitsTo, runInOwnStorageScop
 import { createStorageWaitNotice } from "./heartbeat/storage-wait-notice.js";
 import { githubDeviceAppConfig } from "./github-device-runtime-credentials.js";
 import { normalizeGitHubNativeRepositoryUrl } from "./github-native-git.js";
+import { supportsDirectGitHubShellAdapter } from "./github-shell-adapters.js";
 import { createStalledQueuedRunCancel } from "./heartbeat/stalled-queued-run.js";
 import { resolveProviderApiPlacement } from "./native-runtime/provider-api-placement.js";
 import { isProcessRunAdmissionClosed } from "./heartbeat/run-admission.js";
@@ -355,7 +356,7 @@ import {
 import {
   authorizeFailedChatRunRetryWake,
 } from "./durable-chat-wakeup.js";
-import { prepareHeartbeatGitHubLaunchers } from "./heartbeat-github-launchers.js";
+import { preflightGitHubCli, prepareHeartbeatGitHubLaunchers } from "./heartbeat-github-launchers.js";
 import {
   cleanupGitHubOperationLaunchers,
   prepareGitHubExecutionEnvironment,
@@ -3274,6 +3275,11 @@ export function heartbeatService(
       for (const key of MANAGED_GITHUB_TOKEN_KEYS) secretKeys.add(key);
       context.githubAuthenticationMode = useHostGitHub ? "host" : "managed";
       if (!useHostGitHub && !providerApiPlacement) {
+        if (githubSelection.configured) {
+          await timePreparation("github_cli_preflight", () => preflightGitHubCli({
+            runId: run.id, target: executionTarget, cwd: executionWorkspace.cwd, env: gitExecutionEnv,
+          }));
+        }
         const githubLaunchers = await timePreparation("github_launchers", () => prepareHeartbeatGitHubLaunchers({
           native: agent.adapterType === "proprio_runner",
           githubConfigured: githubSelection.configured,
@@ -3448,7 +3454,7 @@ export function heartbeatService(
       } = { current: null };
       try {
         const startedAt = run.startedAt ?? new Date();
-        const directGitHubEnabled = agent.adapterType === "codex_local" && githubDeviceAppConfig() !== null;
+        const directGitHubEnabled = supportsDirectGitHubShellAdapter(agent.adapterType) && githubDeviceAppConfig() !== null;
         const directRepository = directGitHubEnabled ? normalizeGitHubNativeRepositoryUrl(executionWorkspace.repoUrl) : null;
         const directGitHubWorkspace = directRepository && persistedExecutionWorkspace
           ? { repository: directRepository, workspaceId: persistedExecutionWorkspace.id } : null;

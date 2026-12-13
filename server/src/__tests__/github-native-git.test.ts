@@ -1,10 +1,11 @@
 import express from "express";
 import request from "supertest";
 import { generateKeyPairSync } from "node:crypto";
-import { agents, agentWakeupRequests, authUsers, connectionGrants, connectionIntentDeliveries, createDb, executionWorkspaces, githubDeviceRepositoryBindings, githubNativeGrants, heartbeatRuns, issues, projectAccessMembers, projects, projectWorkspaces, runIdentityContexts, toolApplications, toolConnectionInstalls, toolConnections } from "@groktopus/db";
+import { agents, agentWakeupRequests, authUsers, connectionGrants, connectionIntentDeliveries, createDb, executionWorkspaces, githubDeviceInstallations, githubDeviceRepositoryBindings, githubNativeGrants, heartbeatRuns, issues, projectAccessMembers, projects, projectWorkspaces, runIdentityContexts, toolApplications, toolConnectionInstalls, toolConnections } from "@groktopus/db";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { githubNativeGitService } from "../services/github-native-git.js";
+import { githubNativeGitService, githubPermissionScope } from "../services/github-native-git.js";
+import { githubDeviceAgentGrantService } from "../services/github-device-agent-grants.js";
 import { resolveGitHubOperationCredentials } from "../services/github-operation-credentials.js";
 import { connectionIntentBoardRoutes } from "../routes/connection-intents.js";
 import { errorHandler } from "../middleware/error-handler.js";
@@ -16,6 +17,19 @@ import { githubCredentialsFixture } from "./helpers/github-credentials-fixture.j
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 const support = await getEmbeddedPostgresTestSupport();
+describe("GitHub App runtime permission scope", () => {
+  it("limits checkout, read, push, and pull request access to explicit grant choices", () => {
+    expect(githubPermissionScope("checkout", { push: true, pullRequests: true })).toEqual({ contents: "read" });
+    expect(githubPermissionScope("terminal", { push: false, pullRequests: false })).toEqual({ contents: "read" });
+    expect(githubPermissionScope("terminal", { push: true, pullRequests: false })).toEqual({ contents: "write" });
+    expect(githubPermissionScope("terminal", { push: false, pullRequests: true })).toEqual({
+      contents: "read", pull_requests: "write",
+    });
+    expect(githubPermissionScope("verify_pull_request", { push: false, pullRequests: true })).toEqual({
+      contents: "read", pull_requests: "read",
+    });
+  });
+});
 describe.skipIf(!support.supported)("self-hosted GitHub App for terminal Git", () => {
   let db: ReturnType<typeof createDb>;
   let cleanup: (() => Promise<void>) | undefined;
@@ -96,29 +110,74 @@ describe.skipIf(!support.supported)("self-hosted GitHub App for terminal Git", (
     vi.stubEnv("PROPRIO_GITHUB_DEVICE_APP_ID", "123");
     vi.stubEnv("PROPRIO_GITHUB_DEVICE_CLIENT_ID", "fixtureApp");
     vi.stubEnv("PROPRIO_GITHUB_DEVICE_PRIVATE_KEY", key);
+    vi.stubEnv("PROPRIO_GITHUB_DEVICE_APP_SLUG", "fixture-app");
     await db.update(agents).set({ adapterType: "codex_local" }).where(eq(agents.id, f.agentId));
     await db.update(heartbeatRuns).set({
       runtimeMode: "legacy", runnerProfileJson: { directGitHubWorkspace: { repository, workspaceId: f.execution.id } },
     }).where(eq(heartbeatRuns.id, f.runId));
-    await db.insert(githubDeviceRepositoryBindings).values({
-      companyId: f.companyId, appId: "123", ownerId: "321", repositoryId: "789",
-      repository, installationId: "456", authorizedByUserId: "A", authorizedAt: new Date(),
+    const installationAuthorizedAt = new Date();
+    await db.insert(githubDeviceInstallations).values({
+      companyId: f.companyId, appId: "123", ownerId: "321", ownerLogin: "acme", ownerType: "Organization",
+      repositorySelection: "all", installationId: "456", authorizedByUserId: "A", authorizedAt: installationAuthorizedAt,
     });
+    const managedGrants = githubDeviceAgentGrantService(db);
+    await expect(managedGrants.configure(f.companyId, "A", {
+      agentId: f.agentId, appId: "123", installationId: "456", push: true, pullRequests: true,
+    })).resolves.toMatchObject({ status: "active", ownerLogin: "acme", push: true, pullRequests: true });
+    await expect(managedGrants.hasActiveAgentGrant(f.companyId, f.agentId)).resolves.toBe(true);
     const provider = vi.fn(async (_url: string, init: RequestInit) => {
-      expect(JSON.parse(String(init.body))).toEqual({
-        repository_ids: [789], permissions: { contents: "write", issues: "write", pull_requests: "write" },
-      });
+      const pathname = new URL(_url).pathname;
+      if (pathname === "/installation/token") return new Response(null, { status: 204 });
+      const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+      if (pathname === "/installation/repositories") {
+        return Response.json({ repositories: [
+          { id: 789, full_name: "Acme/Fixture", private: true, owner: { type: "Organization" } },
+          { id: 790, full_name: "Acme/Second", private: true, owner: { type: "Organization" } },
+        ] });
+      }
+      if (pathname.endsWith("/access_tokens") && !("permissions" in body)) {
+        return Response.json({ token: "ghs_catalog", expires_at: new Date(Date.now() + 60_000).toISOString() });
+      }
+      const repositoryId = (body.repository_ids as number[])[0];
+      expect(body).toEqual({ repository_ids: [repositoryId], permissions: { contents: "write", pull_requests: "write" } });
       return Response.json({ token: "ghs_device", expires_at: new Date(Date.now() + 60_000).toISOString(),
-        permissions: { contents: "write", issues: "write", pull_requests: "write" },
-        repositories: [{ id: 789, full_name: repository }] });
+        permissions: { contents: "write", pull_requests: "write" },
+        repositories: [{ id: repositoryId, full_name: repositoryId === 789 ? "Acme/Fixture" : "Acme/Second" }] });
     });
     vi.stubGlobal("fetch", provider);
     await expect(resolveGitHubOperationCredentials(db, f)).resolves.toMatchObject({
       status: "available", repository, env: { GH_TOKEN: "ghs_device" },
     });
-    await db.update(executionWorkspaces).set({ repoUrl: "https://github.com/acme/other" }).where(eq(executionWorkspaces.id, f.execution.id));
-    await expect(resolveGitHubOperationCredentials(db, f)).resolves.toMatchObject({ env: {} });
-    expect(provider).toHaveBeenCalledTimes(1);
+
+    const [secondSource] = await db.insert(projectWorkspaces).values({ companyId: f.companyId,
+      projectId: f.workspace.projectId, name: "Second repository", repoUrl: "https://github.com/acme/second.git" }).returning();
+    const [secondExecution] = await db.insert(executionWorkspaces).values({ companyId: f.companyId,
+      projectId: f.workspace.projectId, projectWorkspaceId: secondSource!.id, mode: "isolated", strategyType: "git_worktree",
+      name: "Second execution", repoUrl: secondSource!.repoUrl }).returning();
+    await db.update(issues).set({ projectWorkspaceId: secondSource!.id, executionWorkspaceId: secondExecution!.id })
+      .where(eq(issues.id, f.issueId));
+    await db.update(heartbeatRuns).set({ runnerProfileJson: {
+      directGitHubWorkspace: { repository: "acme/second", workspaceId: secondExecution!.id },
+    } }).where(eq(heartbeatRuns.id, f.runId));
+    await expect(resolveGitHubOperationCredentials(db, { ...f, expectedRepository: "acme/second" })).resolves.toMatchObject({
+      status: "available", repository: "acme/second", env: { GH_TOKEN: "ghs_device" },
+    });
+
+    await db.update(executionWorkspaces).set({ repoUrl: "https://github.com/acme/other" }).where(eq(executionWorkspaces.id, secondExecution!.id));
+    await expect(resolveGitHubOperationCredentials(db, { ...f, expectedRepository: "acme/second" })).resolves.toMatchObject({ env: {} });
+    const mintCalls = provider.mock.calls.filter(([url, init]) => String(url).endsWith("/access_tokens")
+      && Boolean(JSON.parse(String(init.body ?? "{}")).permissions));
+    expect(mintCalls.map(([, init]) => JSON.parse(String(init.body)))).toEqual([
+      { repository_ids: [789], permissions: { contents: "write", pull_requests: "write" } },
+      { repository_ids: [790], permissions: { contents: "write", pull_requests: "write" } },
+    ]);
+    await db.update(githubDeviceInstallations).set({ authorizedAt: new Date(installationAuthorizedAt.getTime() + 1_000) })
+      .where(eq(githubDeviceInstallations.companyId, f.companyId));
+    await expect(managedGrants.list(f.companyId)).resolves.toMatchObject([{ status: "installation_changed" }]);
+    await expect(managedGrants.hasActiveAgentGrant(f.companyId, f.agentId)).resolves.toBe(false);
+    await expect(resolveGitHubOperationCredentials(db, { ...f, expectedRepository: "acme/second" })).resolves.toMatchObject({ env: {} });
+    expect(provider.mock.calls.filter(([url, init]) => String(url).endsWith("/access_tokens")
+      && Boolean(JSON.parse(String(init.body ?? "{}")).permissions))).toHaveLength(2);
   });
 
   it("admits the scoped token alongside the MCP PAT and rejects a different repository, agent or revoked grant", async () => {

@@ -4,7 +4,8 @@ import { agents, executionWorkspaces, githubNativeGrants, heartbeatRuns, issues,
 import { withAccountHomeSecretMutationLock } from "@groktopus/adapter-codex-local/server";
 import {
   githubNativeRepositorySchema, isAgentStatusInvokable, isUuidLike,
-  type GitHubNativeEligibility, type GitHubNativeGrantSummary, type GitHubNativeOperation, type GitHubNativeSetupInput,
+  type GitHubNativeEligibility, type GitHubNativeGrantSummary,
+  type GitHubNativeOperation, type GitHubNativeSetupInput,
 } from "@groktopus/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
@@ -13,12 +14,15 @@ import { instanceSettingsService } from "./instance-settings.js";
 import { NativeRuntimeEligibilityError, resolveNativeRuntimeMode } from "./native-runtime/runtime-mode.js";
 import { parseGitHubRepository } from "./github-repository.js";
 import { secretService } from "./secrets.js";
+import { supportsDirectGitHubShellAdapter } from "./github-shell-adapters.js";
+import { githubDeviceAgentGrantService } from "./github-device-agent-grants.js";
 import { assertTaskWorkspaceExecutionAccess, assertTaskWorkspaceSourceProjectAccess } from "./task-workspace-access.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 
 type Grant = typeof githubNativeGrants.$inferSelect;
+export type GitHubPermissionMode = "terminal" | "checkout" | "verify_pull_request";
 type Permissions = Pick<Grant, "push" | "pullRequests">;
-type TokenMode = "terminal" | "checkout" | "verify_pull_request";
+type TokenMode = GitHubPermissionMode;
 
 export function supportsNativeGitBackend(backend: string | null) {
   return backend === "codex_app_server" || backend === "opencode_server" || backend === "acpx_runtime";
@@ -52,12 +56,17 @@ function appJwt(appId: string, privateKey: string) {
 
 async function mintToken(jwt: string, installationId: string,
   repository: string, permissions: Permissions, repositoryId?: string, mode: TokenMode = "terminal") {
-  const scope: Record<string, "read" | "write"> = {
-    contents: mode === "terminal" && permissions.push ? "write" : "read",
-    ...(mode === "verify_pull_request" ? { pull_requests: "read" as const }
-      : mode === "terminal" && permissions.pullRequests ? { pull_requests: "write" as const } : {}),
-  };
+  const scope = githubPermissionScope(mode, permissions);
   return mintGitHubRepositoryToken(fetch, jwt, { installationId, repository, repositoryId, permissions: scope });
+}
+
+export function githubPermissionScope(mode: GitHubPermissionMode, permissions: Pick<Grant, "push" | "pullRequests">): Record<string, "read" | "write"> {
+  if (mode === "checkout") return { contents: "read" };
+  if (mode === "verify_pull_request") return { contents: "read", pull_requests: "read" };
+  return {
+    contents: permissions.push ? "write" : "read",
+    ...(permissions.pullRequests ? { pull_requests: "write" as const } : {}),
+  };
 }
 
 export function normalizeGitHubNativeRepositoryUrl(value: string | null | undefined) {
@@ -71,8 +80,8 @@ type NativeGitRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" |
   "activeIdentityContextId" | "nativeIssueId" | "issueId" | "runtimeMode" | "contextSnapshot" | "responsibleUserId">;
 
 export async function authorizedRunGitHubRepository(db: Db, run: NativeGitRun,
-  { projectCheckoutSourceId, allowFinishedRun, lockWorkspace, allowDirectCodex }: {
-    projectCheckoutSourceId?: string; allowFinishedRun?: boolean; lockWorkspace?: boolean; allowDirectCodex?: boolean;
+  { projectCheckoutSourceId, allowFinishedRun, lockWorkspace, allowDirectShell }: {
+    projectCheckoutSourceId?: string; allowFinishedRun?: boolean; lockWorkspace?: boolean; allowDirectShell?: boolean;
   } = {}) {
   const { companyId, agentId } = run;
   const issueId = run.nativeIssueId ?? run.issueId ?? run.contextSnapshot?.issueId ?? run.contextSnapshot?.taskId;
@@ -98,10 +107,10 @@ export async function authorizedRunGitHubRepository(db: Db, run: NativeGitRun,
     onBehalfOfUserId: run.responsibleUserId === "local-board" ? null : run.responsibleUserId,
   };
   const binding = current.binding;
-  if (allowDirectCodex && run.runtimeMode === "legacy") {
+  if (allowDirectShell && run.runtimeMode === "legacy") {
     const [agent] = await db.select({ adapterType: agents.adapterType, status: agents.status }).from(agents)
       .where(and(eq(agents.id, agentId), eq(agents.companyId, companyId)));
-    if (agent?.adapterType !== "codex_local" || !isAgentStatusInvokable(agent.status)) return null;
+    if (!agent || !supportsDirectGitHubShellAdapter(agent.adapterType) || !isAgentStatusInvokable(agent.status)) return null;
     const selection = task.workspaceSelection?.selection;
     if (selection?.kind === "task_directory") return null;
     if (projectCheckoutSourceId) {
@@ -196,6 +205,18 @@ export function githubNativeGitService(db: Db) {
     return grant;
   }
 
+  async function repositoryGrant(companyId: string, agentId: string, repository: string) {
+    const [grant] = await db.select({
+      appId: githubNativeGrants.appId,
+      installationId: githubNativeGrants.installationId,
+      repositoryId: githubNativeGrants.repositoryId,
+      push: githubNativeGrants.push,
+      pullRequests: githubNativeGrants.pullRequests,
+      revokedAt: githubNativeGrants.revokedAt,
+    }).from(githubNativeGrants).where(byRepository(companyId, agentId, repository));
+    return grant ?? null;
+  }
+
   async function change(companyId: string, agentId: string, repository: string, userId: string,
     action: "configured" | "revoked", write: (tx: Db, current: Grant | undefined) => Promise<Grant>) {
     const publications: ActivityPublication[] = [];
@@ -219,6 +240,7 @@ export function githubNativeGitService(db: Db) {
 
   return {
     hasBinding,
+    repositoryGrant,
     async get(companyId: string, id: string) {
       const [grant] = await db.select().from(githubNativeGrants).where(and(companyGrants(companyId), eq(githubNativeGrants.id, id)));
       return grant ? summarize(grant) : null;
@@ -228,9 +250,9 @@ export function githubNativeGitService(db: Db) {
     },
     async eligibleAgentIds(companyId: string) {
       const { enableNativeRunner } = await instanceSettingsService(db).getExperimental();
-      const candidates = await db.select().from(agents)
-        .where(and(eq(agents.companyId, companyId), eq(agents.adapterType, "proprio_runner")));
-      return candidates.filter(agent => supportsNativeGit(agent, enableNativeRunner)).map(agent => agent.id);
+      const candidates = await db.select().from(agents).where(eq(agents.companyId, companyId));
+      return candidates.filter(agent => supportsNativeGit(agent, enableNativeRunner)
+        || (supportsDirectGitHubShellAdapter(agent.adapterType) && isAgentStatusInvokable(agent.status))).map(agent => agent.id);
     },
     async removeAgentBindings(companyId: string, agentId: string) {
       await removeAgentNativeGitBindings(db, companyId, agentId);
@@ -239,8 +261,10 @@ export function githubNativeGitService(db: Db) {
       const repository = githubNativeRepositorySchema.parse(input.repository);
       const [agent] = await db.select().from(agents)
         .where(and(eq(agents.companyId, companyId), eq(agents.id, input.agentId)));
-      if (!supportsNativeGit(agent, (await instanceSettingsService(db).getExperimental()).enableNativeRunner)) {
-        throw unprocessable("Choose an active Proprio Runner agent with terminal Git support.");
+      const { enableNativeRunner } = await instanceSettingsService(db).getExperimental();
+      if (!(supportsNativeGit(agent, enableNativeRunner)
+        || (agent && supportsDirectGitHubShellAdapter(agent.adapterType) && isAgentStatusInvokable(agent.status)))) {
+        throw unprocessable("Choose an active Proprio agent with shell Git support.");
       }
       const before = await find(companyId, input.agentId, repository);
       const jwt = appJwt(input.appId, input.privateKey);
@@ -263,8 +287,10 @@ export function githubNativeGitService(db: Db) {
         await reauthorize?.();
         const [lockedAgent] = await tx.select().from(agents)
           .where(and(eq(agents.companyId, companyId), eq(agents.id, input.agentId))).for("update");
-        if (!supportsNativeGit(lockedAgent, (await instanceSettingsService(tx).getExperimental()).enableNativeRunner)) {
-          throw unprocessable("Choose an active Proprio Runner agent with terminal Git support.");
+        const stillEligible = supportsNativeGit(lockedAgent, (await instanceSettingsService(tx).getExperimental()).enableNativeRunner)
+          || (lockedAgent && supportsDirectGitHubShellAdapter(lockedAgent.adapterType) && isAgentStatusInvokable(lockedAgent.status));
+        if (!stillEligible) {
+          throw unprocessable("Choose an active Proprio agent with shell Git support.");
         }
         if (current?.id !== before?.id || current?.secretId !== before?.secretId
           || current?.revokedAt?.getTime() !== before?.revokedAt?.getTime()) {
@@ -303,23 +329,53 @@ export function githubNativeGitService(db: Db) {
       lock = false): Promise<GitHubNativeEligibility> {
       const grant = await find(companyId, agentId, repository, lock);
       if (!grant) {
+        if (repository) {
+          const installationGrant = await githubDeviceAgentGrantService(db).resolveRepositoryAccess(companyId, agentId, repository);
+          if (installationGrant?.status === "denied") {
+            return { status: "unavailable", code: "repository_denied", reason: installationGrant.reason };
+          }
+          if (installationGrant?.status === "available") {
+            if ((operation === "push" && !installationGrant.push)
+              || (operation === "create_pull_request" && !installationGrant.pullRequests)) {
+              return { status: "unavailable", code: "action_denied", reason: "The company installation grant does not allow this action." };
+            }
+            return { status: "available", grant: {
+              id: installationGrant.grantId, agentId, repository, appSlug: `${installationGrant.ownerLogin} company installation`,
+              push: installationGrant.push, pullRequests: installationGrant.pullRequests,
+              verifiedAt: installationGrant.installationAuthorizedAt.toISOString(), revokedAt: null,
+            } };
+          }
+        }
         const bound = await hasBinding(companyId, agentId);
         return bound
           ? { status: "unavailable", code: "repository_denied", reason: "No GitHub App grant covers this repository for this agent." }
           : { status: "unavailable", code: "no_identity", reason: "No eligible GitHub App identity is configured for this agent." };
       }
       if (grant.revokedAt) return { status: "unavailable", code: "revoked", reason: "The GitHub App grant for this repository was revoked." };
-      if ((operation === "push" && !grant.push) || (operation === "create_pull_request" && !grant.pullRequests)) {
+      let push = grant.push, pullRequests = grant.pullRequests;
+      if (repository) {
+        const installationGrant = await githubDeviceAgentGrantService(db).resolveRepositoryAccess(companyId, agentId, repository);
+        if (installationGrant?.status === "denied") {
+          return { status: "unavailable", code: "repository_denied", reason: installationGrant.reason };
+        }
+        if (installationGrant?.status === "available" && installationGrant.installationId === grant.installationId
+          && installationGrant.app.appId === Number(grant.appId)) {
+          push = push && installationGrant.push;
+          pullRequests = pullRequests && installationGrant.pullRequests;
+        }
+      }
+      if ((operation === "push" && !push) || (operation === "create_pull_request" && !pullRequests)) {
         return { status: "unavailable", code: "action_denied", reason: "The GitHub App grant does not allow this action." };
       }
-      return { status: "available", grant: summarize(grant) };
+      return { status: "available", grant: { ...summarize(grant), push, pullRequests } };
     },
     async issueToken(companyId: string, agentId: string, repository: string | null,
       options: { mode: TokenMode; reauthorize: () => Promise<void> }) {
       const grant = await find(companyId, agentId, repository);
-      if (!grant || grant.revokedAt || !grant.secretId || grant.secretVersion === null) {
+      if (!grant || grant.revokedAt) {
         throw forbidden("No active GitHub App grant for this agent and repository.");
       }
+      if (!grant.secretId || grant.secretVersion === null) throw forbidden("No active GitHub App credential is available for this grant.");
       const key = await secretService(db).resolveSystemSecretValue(companyId, grant.secretId, grant.secretVersion, "github_native_git", grant.id);
       const { token } = await mintToken(appJwt(grant.appId, key), grant.installationId, grant.repository, grant, grant.repositoryId, options.mode);
       try {
