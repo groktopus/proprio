@@ -5,7 +5,7 @@ import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import { githubDeviceApi, type GitHubDeviceAttempt } from "@/api/github-device";
 import { isBlockedFromReplay, replayLeaks } from "@/lib/analytics/replay-recording.test-utils";
-import { ProjectGitHubDeviceSignIn } from "./ProjectGitHubDeviceSignIn";
+import { ProjectGitHubDeviceSignIn } from "./ProjectGitHubDeviceSignInForm";
 
 vi.mock("@/api/github-device", () => ({ githubDeviceApi: { installations: vi.fn(), selectInstallation: vi.fn(), start: vi.fn(), cancel: vi.fn(), poll: vi.fn() } }));
 
