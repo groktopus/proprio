@@ -4,6 +4,7 @@ import { StrictMode, act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import { githubDeviceApi, type GitHubDeviceAttempt } from "@/api/github-device";
+import { isBlockedFromReplay, replayLeaks } from "@/lib/analytics/replay-recording.test-utils";
 import { ProjectGitHubDeviceSignIn } from "./ProjectGitHubDeviceSignIn";
 
 vi.mock("@/api/github-device", () => ({ githubDeviceApi: { installations: vi.fn(), selectInstallation: vi.fn(), start: vi.fn(), cancel: vi.fn(), poll: vi.fn() } }));
@@ -39,6 +40,7 @@ it("asks which account to connect when both personal and organization installati
       <ProjectGitHubDeviceSignIn companyId="company" onComplete={complete} onCancel={() => {}} />
     </QueryClientProvider>));
     await vi.waitFor(() => expect(host.textContent).toContain("octo-org"));
+    expect(replayLeaks("octo-org", host)).toEqual({ rendered: true, recorded: false });
     expect(githubDeviceApi.selectInstallation).not.toHaveBeenCalled();
     const org = [...host.querySelectorAll("button")].find(button => button.textContent === "octo-org")!;
     await act(async () => org.click());
@@ -65,6 +67,7 @@ it.each(["denied", "expired"] as const)("starts a new attempt after GitHub repor
     const retry = [...host.querySelectorAll("button")].find(button => button.textContent === "Try again")!;
     await act(async () => retry.click());
     expect(host.textContent).toContain("NEW-CODE");
+    expect(isBlockedFromReplay("NEW-CODE", host)).toBe(true);
     expect(githubDeviceApi.start).toHaveBeenCalledTimes(2);
     expect(complete).not.toHaveBeenCalled();
   } finally {

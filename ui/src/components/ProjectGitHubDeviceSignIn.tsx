@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { describeError } from "@/api/errors";
 import { githubDeviceApi, type GitHubDeviceAttempt } from "@/api/github-device";
+import { ANALYTICS_MASK_CLASS, ANALYTICS_NO_CAPTURE_CLASS } from "@/lib/analytics/privacy";
 import { Button } from "./ui/button";
 
 export function ProjectGitHubDeviceSignIn({ companyId, onComplete, onCancel, backLabel = "Back to project" }: {
@@ -80,7 +81,7 @@ export function ProjectGitHubDeviceSignIn({ companyId, onComplete, onCancel, bac
     {!attempt && !error && <p role="status">Getting your GitHub code…</p>}
     {attempt?.status === "pending" && <>
       <p>Enter this code on GitHub. Keep this window open while you authorize access.</p>
-      <code className="font-mono">{attempt.userCode}</code>
+      <code className={`font-mono ${ANALYTICS_NO_CAPTURE_CLASS}`}>{attempt.userCode}</code>
       <Button asChild><a href="https://github.com/login/device" target="_blank" rel="noreferrer">Open GitHub</a></Button>
     </>}
     {attempt?.status === "awaiting_installation" && <>
@@ -96,7 +97,7 @@ export function ProjectGitHubDeviceSignIn({ companyId, onComplete, onCancel, bac
       </p>}
       {installations.data?.map(account => <Button type="button" key={account.installationId}
         disabled={selectInstallation.isPending} onClick={() => selectInstallation.mutate(account.installationId)}>
-        {account.accountLogin}
+        <span className={ANALYTICS_MASK_CLASS}>{account.accountLogin}</span>
       </Button>)}
       {selectInstallation.isError && <p role="alert">{describeError(selectInstallation.error).body}</p>}
     </>}
