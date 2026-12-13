@@ -366,8 +366,8 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
   let mountedRoot: Root | null;
 
   beforeEach(() => {
-    vi.spyOn(githubDeviceApi, "availability").mockResolvedValue({ available: false });
     vi.resetAllMocks();
+    vi.spyOn(githubDeviceApi, "availability").mockResolvedValue({ available: false });
     popupAssignMock.mockReset();
     vi.spyOn(window, "open").mockReturnValue({ closed: false, location: { assign: popupAssignMock, href: "about:blank" }, focus: vi.fn(), close: vi.fn(), sessionStorage: window.sessionStorage } as unknown as Window);
 
