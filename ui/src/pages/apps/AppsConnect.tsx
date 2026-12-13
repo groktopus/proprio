@@ -1,5 +1,6 @@
 import { githubDeviceApi } from "@/api/github-device";
 import { ProjectGitHubDeviceSignIn } from "@/components/ProjectGitHubDeviceSignIn";
+import { GitHubConnectedAccounts } from "./GitHubConnectedAccounts";
 import { GitHubNativeGitSetup } from "./GitHubNativeGitSetup";
 import { describeError } from "@/api/errors";
 import { useQuery } from "@tanstack/react-query";
@@ -135,16 +136,17 @@ export function AppsConnect({ byoOnly = false, credentialSource = "proprio_vault
   if (useGuidedSetup && device.data?.available) {
     if (searchParams.get("signin") === "1") return <ProjectGitHubDeviceSignIn key={selectedCompanyId}
       companyId={selectedCompanyId} backLabel="Back to Connectors" onCancel={() => navigate("/apps")}
-      onComplete={() => navigate("/apps/connect?source=github&nativeGit=1", { replace: true })} />;
+      onComplete={() => navigate("/apps/connect?source=github", { replace: true })} />;
     return <section className="mx-auto flex w-full max-w-xl flex-col items-start gap-4">
       <h1 className="text-lg font-semibold">Connect GitHub</h1>
-      <p>Choose repositories for projects and give agents access to work on them.</p>
+      <p>Let authorized coding agents clone repositories, push branches, and open pull requests in the repositories you allow.</p>
       <Button asChild><Link to="/apps/connect?source=github&signin=1">Sign in with GitHub</Link></Button>
+      <GitHubConnectedAccounts companyId={selectedCompanyId} />
       <details className="w-full text-sm">
         <summary className="cursor-pointer font-medium">Other GitHub setup options</summary>
         <div className="flex flex-col items-start gap-2 py-2">
           <Button asChild variant="outline"><Link to="/apps/connect?source=github&manual=1">Use a personal access token</Link></Button>
-          <Button asChild variant="outline"><Link to="/apps/connect?source=github&nativeGit=1">Manage agent repository access</Link></Button>
+          <Button asChild variant="outline"><Link to="/apps/connect?source=github&nativeGit=1">Use your own GitHub App</Link></Button>
         </div>
       </details>
     </section>;

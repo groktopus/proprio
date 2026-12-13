@@ -24,6 +24,10 @@ const attemptsPath = (companyId: string) => `/companies/${companyId}/github-devi
 const attemptPath = (companyId: string, attemptId: string) => `${attemptsPath(companyId)}/${attemptId}`;
 
 export const githubDeviceApi = {
+  connectedAccounts: (companyId: string) =>
+    api.get<{ installationId: string; ownerLogin: string }[]>(`/companies/${companyId}/github-device/installations`),
+  disconnect: (companyId: string, installationId: string) =>
+    api.delete(`/companies/${companyId}/github-device/installations/${encodeURIComponent(installationId)}`),
   repositories: (companyId: string) =>
     api.get<GitHubDeviceRepository[]>(`/companies/${companyId}/github-device/repositories`),
   availability: (companyId: string) => api.get<{ available: boolean }>(`/companies/${companyId}/github-device`),

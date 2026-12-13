@@ -450,6 +450,8 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
   }
 
   it("waits for GitHub sign-in availability without showing a key form", async () => {
+    vi.spyOn(githubDeviceApi, "connectedAccounts").mockResolvedValueOnce([{ installationId: "24", ownerLogin: "octo-fixture" }]).mockResolvedValue([]);
+    const revoke = vi.spyOn(githubDeviceApi, "disconnect").mockResolvedValue({});
     let finish!: (result: { available: boolean }) => void;
     vi.spyOn(githubDeviceApi, "availability").mockReturnValue(new Promise(resolve => { finish = resolve; }));
     mockSearch.value = "source=github";
@@ -459,6 +461,13 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
     await act(async () => finish({ available: true }));
     await vi.waitFor(() => expect(container.querySelector('a[href*="signin=1"]')?.textContent).toBe("Sign in with GitHub"));
     expect(container.querySelector('input[type="password"]')).toBeNull();
+    await vi.waitFor(() => expect(container.textContent).toContain("octo-fixture"));
+    const button = (label: string) => [...container.querySelectorAll("button")].find(element => element.textContent === label)!;
+    await act(async () => button("Disconnect").click());
+    expect(revoke).not.toHaveBeenCalled();
+    await act(async () => button("Confirm disconnect").click());
+    await vi.waitFor(() => expect(container.textContent).not.toContain("octo-fixture"));
+    expect(revoke).toHaveBeenCalledWith("company-1", "24");
   });
 
   it("connects 1Password using only its service-account token and links official creation instructions", async () => {
