@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { droidRequest, resolveDroidRequest, reviewPullRequest } from "./review-pr-diff.mjs";
+import { droidRequest, resolveDroidRequest, resolveAutomaticReviewRequest, reviewPullRequest } from "./review-pr-diff.mjs";
 
 const repository = "groktopus/proprio";
 const head = "a".repeat(40);
@@ -156,14 +156,36 @@ test("a maintainer PR edit only triggers a command they introduced", async () =>
     { number: 123, head, mode: "security" });
 });
 
-test("workflow uses supported events without checking out the PR head", () => {
+test("only a successful same-repository signal can select its exact PR head", () => {
+  const run = {
+    event: "pull_request", conclusion: "success",
+    path: ".github/workflows/droid-auto-review-signal.yml",
+    head_repository: { full_name: repository, id: 100 },
+    display_title: `Droid automatic review PR 123 ${head}`, head_sha: head,
+    pull_requests: [{ number: 123, head: { sha: head, repo: { id: 100 } }, base: { ref: "main" } }],
+  };
+  const select = (overrides = {}) => resolveAutomaticReviewRequest({ repository, event: { workflow_run: { ...run, ...overrides } } });
+  assert.deepEqual(select(), { number: 123, head });
+  assert.equal(select({ head_repository: { full_name: "someone/proprio", id: 101 } }), null);
+  assert.equal(select({ conclusion: "skipped" }), null);
+  assert.equal(select({ path: ".github/workflows/unrelated.yml" }), null);
+  assert.equal(select({ head_sha: base }), null);
+  assert.equal(select({ pull_requests: [] }), null);
+  assert.equal(select({ display_title: `Droid automatic review PR 124 ${head}` }), null);
+});
+
+test("workflow keeps review secrets on main and uses a no-privilege PR signal", () => {
   const automatic = readFileSync(new URL("../../.github/workflows/droid-review.yml", import.meta.url), "utf8");
   const commands = readFileSync(new URL("../../.github/workflows/droid.yml", import.meta.url), "utf8");
-  assert.match(automatic, /^  pull_request:$/m);
-  assert.doesNotMatch(automatic + commands, /^  pull_request_target:$/m);
-  assert.match(automatic, /head\.repo\.full_name == github\.repository/);
-  assert.match(automatic, /ref: \$\{\{ github\.event\.pull_request\.base\.sha \}\}/);
+  const signal = readFileSync(new URL("../../.github/workflows/droid-auto-review-signal.yml", import.meta.url), "utf8");
+  assert.match(automatic, /^  workflow_run:$/m);
+  assert.match(automatic, /github\.ref == 'refs\/heads\/main'/);
+  assert.match(automatic, /ref: \$\{\{ github\.sha \}\}/);
   assert.match(automatic, /persist-credentials: false/);
+  assert.match(signal, /^  pull_request:$/m);
+  assert.match(signal, /^permissions: \{\}$/m);
+  assert.doesNotMatch(signal, /secrets\.|actions\/checkout|actions\/upload-artifact/);
+  assert.doesNotMatch(automatic + commands + signal, /^  pull_request_target:$/m);
   assert.match(commands, /github\.event_name == 'issue_comment'/);
   assert.match(commands, /github\.event_name == 'workflow_run'/);
 });

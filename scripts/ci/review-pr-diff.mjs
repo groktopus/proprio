@@ -87,6 +87,21 @@ export async function resolveDroidRequest({ eventName, event, githubToken, fetch
   return shaPattern.test(head ?? "") ? { number, head, mode, ...(requestMarker ? { requestMarker } : {}) } : null;
 }
 
+export function resolveAutomaticReviewRequest({ event, repository }) {
+  const run = event.workflow_run;
+  if (repository !== "groktopus/proprio" ||
+      run?.event !== "pull_request" || run.conclusion !== "success" ||
+      run.path !== ".github/workflows/droid-auto-review-signal.yml" ||
+      run.head_repository?.full_name !== repository) return null;
+  const match = /^Droid automatic review PR ([1-9][0-9]*) ([0-9a-f]{40})$/.exec(run.display_title ?? "");
+  if (!match) return null;
+  const number = Number(match[1]);
+  if (!Number.isSafeInteger(number) || run.head_sha !== match[2]) return null;
+  if (!run.pull_requests?.some((pr) => pr.number === number && pr.head?.sha === match[2] &&
+      pr.head?.repo?.id === run.head_repository?.id && pr.base?.ref === "main")) return null;
+  return { number, head: match[2] };
+}
+
 export async function reviewPullRequest({ repository, number, head, mode = "automatic", requestMarker, githubToken, reviewKey, fetchRequest = fetch }) {
   if (repository !== repo || !Number.isSafeInteger(number) || number < 1 || !shaPattern.test(head ?? "")) {
     throw new Error("Expected an exact Proprio pull request head");
@@ -170,7 +185,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const credentials = { githubToken: process.env.GITHUB_TOKEN, reviewKey: process.env.NOUS_API_KEY };
   const request = process.env.DROID_ON_DEMAND === "true"
     ? await resolveDroidRequest({ eventName: process.env.GITHUB_EVENT_NAME, event, githubToken: credentials.githubToken })
-    : { number: event.number, head: event.pull_request?.head?.sha };
+    : resolveAutomaticReviewRequest({ event, repository: process.env.GITHUB_REPOSITORY });
   if (!request) process.exit(0);
   const result = await reviewPullRequest({
     repository: process.env.GITHUB_REPOSITORY,
