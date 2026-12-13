@@ -77,7 +77,10 @@ own a workspace. The starting inventory comes from `server/src/adapters/registry
 | Existing `codex_local` | Compose, local and supported remote workers | Pending |
 | `claude_local`, `cursor`, `gemini_local`, `grok_local` | Each supported workspace target | Pending |
 | `hermes_local`, `kimi_local`, `opencode_local`, `pi_local` | Each supported workspace target | Pending |
-| `acpx_local`, `proprio_runner` | Each enabled backend, local, sandbox and SSH where supported | Pending |
+| `proprio_runner` with `codex_app_server` | Local, sandbox and SSH where supported | Pending |
+| `proprio_runner` with `opencode_server` | Local, sandbox and SSH where supported | Pending |
+| `proprio_runner` with `acpx_runtime` | Local, sandbox and SSH where supported | Pending |
+| `acpx_local` | Retired adapter, execution returns `acpx_local_retired` | Excluded |
 | Cursor Cloud, Hermes gateway, OpenClaw gateway and plugins | Determine who owns shell execution and qualify each supported path | Pending |
 
 For every row check read-only, contents write and PR write separately.
