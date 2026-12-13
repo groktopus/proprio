@@ -21,6 +21,7 @@ import {
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useCompany } from "../context/CompanyContext";
 import { useManagedSandboxOnly } from "../hooks/useManagedSandboxOnly";
+import { parseGitHubLink } from "@/lib/github-link";
 import { queryKeys } from "../lib/queryKeys";
 import { projectRouteRef, projectWorkspaceUrl } from "../lib/utils";
 
@@ -709,6 +710,11 @@ export function ProjectWorkspaceDetail() {
                 <span className="break-all font-mono text-xs">{workspace.repoUrl}</span>
               ) : "None"}
             </DetailRow>
+            {parseGitHubLink(workspace.repoUrl)?.kind === "repository" && <DetailRow label="Agent access">
+              <Button asChild variant="outline" size="sm">
+                <Link to="/apps/connect?source=github" target="_blank" rel="noreferrer">Manage GitHub connection <ExternalLink aria-hidden="true" /></Link>
+              </Button>
+            </DetailRow>}
             <DetailRow label="Default ref">{workspace.defaultRef ?? "None"}</DetailRow>
             <DetailRow label="Updated">{new Date(workspace.updatedAt).toLocaleString()}</DetailRow>
           </Card>

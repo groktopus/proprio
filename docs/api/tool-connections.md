@@ -24,6 +24,45 @@ DELETE /api/tool-connections/{connectionId}/grants/{grantId}
 
 The caller needs `connections:configure` for the connection, or must be the grant's own user. The `200` response is the revoked grant.
 
+## GitHub project repositories
+
+In **Create project** or **Project → Repositories**, choose **Add GitHub repo**.
+An existing connection opens the repository picker. For a new device connection,
+open GitHub, enter the displayed code, and approve access. Keep the project
+draft open. When GitHub confirms access, Proprio opens repository search.
+Select repositories and save the project.
+
+If a repository is missing, use **Manage GitHub access** in the picker, update
+the installation on GitHub, and choose **Refresh repos** in Proprio. GitHub
+organization policy may require an owner to approve the installation.
+
+**Connectors → GitHub** shows the connected accounts and lets a connection
+manager disconnect an account for the company. Disconnection stops new managed
+credentials from being issued. A token already issued to a command can remain
+usable until its expiry, up to one hour after issuance.
+[GitHub installation token lifetime](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app)
+
+GitHub installation access sets
+the limit on which repositories Proprio can use. Project selection identifies
+the repository for a run. Agent access controls which agents can use it.
+
+### Self-hosted device sign-in
+
+The deployment operator owns the GitHub App. Configure it once for the
+deployment and enable **Device Flow** on GitHub. The Proprio server communicates
+directly with GitHub for device authorization, installation verification,
+repository discovery, and installation tokens. This path needs no hosted
+Proprio authorization service or public callback URL.
+
+Set `PROPRIO_GITHUB_DEVICE_ENABLED=true` in the server environment. Supply
+`PROPRIO_GITHUB_DEVICE_APP_ID`, `PROPRIO_GITHUB_DEVICE_CLIENT_ID`,
+`PROPRIO_GITHUB_DEVICE_APP_SLUG`, and `PROPRIO_GITHUB_DEVICE_PRIVATE_KEY`
+for the same App. Keep signing material in the controller's secret store and
+outside agent process and filesystem access. Users enter the short-lived code
+on GitHub. They do not need to supply the App key when adding a project.
+
+Existing manual credentials remain available in **Other GitHub setup options**.
+
 ## Google Access (`providerAccess`)
 
 For a Google connection that Proprio Cloud manages, the connection response has `removal.providerAccess` and the grant response has `providerAccess`. Other connections do not have this field.

@@ -10,6 +10,7 @@ import { aiConnectionsApi } from "@/api/ai-connections";
 import { queryKeys } from "@/lib/queryKeys";
 import { ConnectionSetupFlow } from "@/features/connections/ConnectionSetupFlow";
 import { rememberSkillSourceReturn, skillSourceReturnPath } from "@/lib/skill-source-connect-return";
+import { githubDeviceApi } from "@/api/github-device";
 import { AppsConnect } from "./AppsConnect";
 import { TooltipProvider } from "@/components/ui/tooltip";
 
@@ -366,6 +367,7 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
 
   beforeEach(() => {
     vi.resetAllMocks();
+    vi.spyOn(githubDeviceApi, "availability").mockResolvedValue({ available: false });
     popupAssignMock.mockReset();
     vi.spyOn(window, "open").mockReturnValue({ closed: false, location: { assign: popupAssignMock, href: "about:blank" }, focus: vi.fn(), close: vi.fn(), sessionStorage: window.sessionStorage } as unknown as Window);
 
@@ -446,6 +448,43 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
     await flushReact();
     return root;
   }
+
+  it("keeps token entry optional when the deployment has no GitHub sign-in method", async () => {
+    mockSearch.value = "source=github";
+    listGalleryMock.mockResolvedValue({ apps: [{ slug: "github", methods: [{ key: "manual", auth: "api_key" }] }] });
+    await render();
+    await vi.waitFor(() => expect(container.textContent).toContain("GitHub sign-in is unavailable"));
+    expect(container.querySelector('input[type="password"]')).toBeNull();
+    expect(container.querySelector('details a[href*="manual=1"]')).not.toBeNull();
+  });
+
+  it("waits for GitHub sign-in availability without showing a key form", async () => {
+    vi.spyOn(githubDeviceApi, "connectedAccounts").mockResolvedValueOnce([{ installationId: "24", ownerLogin: "octo-fixture" }]).mockResolvedValue([]);
+    const revoke = vi.spyOn(githubDeviceApi, "disconnect").mockResolvedValue({});
+    let finish!: (result: { available: boolean }) => void;
+    vi.spyOn(githubDeviceApi, "availability").mockReturnValue(new Promise(resolve => { finish = resolve; }));
+    mockSearch.value = "source=github";
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const repositoryKey = ["github-device-repositories", "company-1"];
+    const grantKey = ["github-native-git", "company-1", "managed"];
+    client.setQueryData(repositoryKey, []);
+    client.setQueryData(grantKey, []);
+    await render(client);
+    expect(container.textContent).toContain("Checking GitHub sign-in");
+    expect(container.querySelector('input[type="password"]')).toBeNull();
+    await act(async () => finish({ available: true }));
+    await vi.waitFor(() => expect(container.querySelector('a[href*="signin=1"]')?.textContent).toBe("Sign in with GitHub"));
+    expect(container.querySelector('input[type="password"]')).toBeNull();
+    await vi.waitFor(() => expect(container.textContent).toContain("octo-fixture"));
+    const button = (label: string) => [...container.querySelectorAll("button")].find(element => element.textContent === label)!;
+    await act(async () => button("Disconnect").click());
+    expect(revoke).not.toHaveBeenCalled();
+    await act(async () => button("Confirm disconnect").click());
+    await vi.waitFor(() => expect(container.textContent).not.toContain("octo-fixture"));
+    expect(revoke).toHaveBeenCalledWith("company-1", "24");
+    expect(client.getQueryState(repositoryKey)?.isInvalidated).toBe(true);
+    expect(client.getQueryState(grantKey)?.isInvalidated).toBe(true);
+  });
 
   it("connects 1Password using only its service-account token and links official creation instructions", async () => {
     const app = CONNECTABLE_APP_DEFINITIONS.find(entry => entry.slug === "1password")!;
@@ -1353,8 +1392,9 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
     expect(accessCard?.classList.contains("shadow-sm")).toBe(false);
   });
 
-  it("defaults to every agent and states an empty explicit selection", async () => {
+  it("manual GitHub setup defaults to every agent and states an empty explicit selection", async () => {
     mockParams.appKey = "github";
+    mockSearch.value = "manual=1";
     await render();
     await openAccessAdvanced();
 
@@ -1372,8 +1412,9 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
     expect(container.textContent).toContain("no agents selected yet.");
   });
 
-  it("reflects a changed access selection in the stated default", async () => {
+  it("manual GitHub setup reflects a changed access selection in the stated default", async () => {
     mockParams.appKey = "github";
+    mockSearch.value = "manual=1";
     await render();
     await openAccessAdvanced();
 
@@ -1402,8 +1443,9 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
     expect(skillSourceReturnPath("company-1")).toBeNull();
   });
 
-  it("uses Cancel to exit while the bottom Back button stays in the wizard", async () => {
+  it("manual GitHub setup uses Cancel to exit while the bottom Back button stays in the wizard", async () => {
     mockParams.appKey = "github";
+    mockSearch.value = "manual=1";
     await render();
 
     await act(async () => {
@@ -2352,8 +2394,9 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
     );
   });
 
-  it("opens the selected app directly on its setup route", async () => {
+  it("manual GitHub setup opens the selected app directly on its setup route", async () => {
     mockParams.appKey = "github";
+    mockSearch.value = "manual=1";
     await render();
 
     // PAP-659: a deep-linked app lands on its one connect screen. Identity and
@@ -4516,9 +4559,9 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
     expect(mockNavigate).not.toHaveBeenCalledWith("/apps");
   });
 
-  it("steps back from the single connect screen straight to Connectors", async () => {
-    mockSearch.value = "";
+  it("manual GitHub setup steps back from the single connect screen straight to Connectors", async () => {
     mockParams.appKey = "github";
+    mockSearch.value = "manual=1";
     await render();
     await passAccessStep();
     expect(container.textContent).toContain("Connect GitHub");
@@ -4686,6 +4729,7 @@ describe("AppsConnect — guided generic MCP flow (PAP-17087)", () => {
   let mountedRoot: Root | null;
 
   beforeEach(() => {
+    vi.spyOn(githubDeviceApi, "availability").mockResolvedValue({ available: false });
     popupAssignMock.mockReset();
     vi.spyOn(window, "open").mockReturnValue({ closed: false, location: { assign: popupAssignMock, href: "about:blank" }, focus: vi.fn(), close: vi.fn(), sessionStorage: window.sessionStorage } as unknown as Window);
     mockSearch.value = "";
