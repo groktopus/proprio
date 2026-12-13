@@ -64,13 +64,20 @@ it.each(["create", "edit"])("resumes the real picker and persists the selection 
     await click("Back to project");
     await vi.waitFor(() => expect(githubDeviceApi.cancel).toHaveBeenCalledWith("company", "attempt"));
     await click("Add GitHub repo");
-    vi.mocked(projectsApi.repositoryOptions).mockResolvedValue({ repositories, connectionCount: 1, failedConnectionCount: 0 });
+    vi.mocked(projectsApi.repositoryOptions).mockResolvedValue({ repositories: repositories.slice(0, 1), connectionCount: 1, failedConnectionCount: 0 });
     await vi.waitFor(() => expect(document.querySelector('a[href="https://github.com/login/device"]')?.textContent).toBe("Open GitHub"));
 
     await vi.waitFor(() => expect(document.activeElement?.getAttribute("placeholder")).toBe("Search GitHub repos…"), { timeout: 4000 });
     for (const repo of repositories) {
       const option = () => [...document.querySelectorAll<HTMLElement>('[role="option"]')]
         .find(element => element.textContent?.includes(repo.fullName));
+      if (repo.id === "two") {
+        expect(option()).toBeUndefined();
+        const manage = document.querySelector<HTMLAnchorElement>('a[href="https://github.com/settings/installations"]');
+        expect(manage?.target).toBe("_blank");
+        vi.mocked(projectsApi.repositoryOptions).mockResolvedValue({ repositories, connectionCount: 1, failedConnectionCount: 0 });
+        await click("Refresh repos");
+      }
       await vi.waitFor(() => expect(option()).toBeDefined());
       await act(async () => option()!.click());
     }
