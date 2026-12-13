@@ -449,6 +449,15 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
     return root;
   }
 
+  it("keeps token entry optional when the deployment has no GitHub sign-in method", async () => {
+    mockSearch.value = "source=github";
+    listGalleryMock.mockResolvedValue({ apps: [{ slug: "github", methods: [{ key: "manual", auth: "api_key" }] }] });
+    await render();
+    await vi.waitFor(() => expect(container.textContent).toContain("GitHub sign-in is unavailable"));
+    expect(container.querySelector('input[type="password"]')).toBeNull();
+    expect(container.querySelector('details a[href*="manual=1"]')).not.toBeNull();
+  });
+
   it("waits for GitHub sign-in availability without showing a key form", async () => {
     vi.spyOn(githubDeviceApi, "connectedAccounts").mockResolvedValueOnce([{ installationId: "24", ownerLogin: "octo-fixture" }]).mockResolvedValue([]);
     const revoke = vi.spyOn(githubDeviceApi, "disconnect").mockResolvedValue({});

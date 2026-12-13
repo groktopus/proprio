@@ -48,7 +48,7 @@ export function AppsConnect({ byoOnly = false, credentialSource = "proprio_vault
   const aiAccountsView = useQueryView(aiAccounts);
   const aiReconnect = aiAccounts.data?.connections.find(c => c.id === reconnectId);
   const pluginApp = isPluginAppSlug(source);
-  const gallery = useQuery({ queryKey: queryKeys.apps.gallery(selectedCompanyId ?? "__none__"), queryFn: () => toolsApi.listGallery(selectedCompanyId!), enabled: !!selectedCompanyId && (!!source?.startsWith("ai-router-") || pluginApp) });
+  const gallery = useQuery({ queryKey: queryKeys.apps.gallery(selectedCompanyId ?? "__none__"), queryFn: () => toolsApi.listGallery(selectedCompanyId!), enabled: !!selectedCompanyId && (!!source?.startsWith("ai-router-") || pluginApp || (source === "github" && device.data?.available === false)) });
   const galleryView = useQueryView(gallery);
   const router = gallery.data?.apps.find(app => app.slug === source)?.aiConnectionRouter;
   const toolkit = searchParams.get("targetToolkit");
@@ -133,15 +133,24 @@ export function AppsConnect({ byoOnly = false, credentialSource = "proprio_vault
   if (useGuidedSetup && device.isPending) return <p role="status">Checking GitHub sign-in…</p>;
   if (useGuidedSetup && device.isError) return <QueryErrorState error={device.error}
     action="check GitHub sign-in" onRetry={() => void device.refetch()} retrying={device.isFetching} />;
-  if (useGuidedSetup && device.data?.available) {
-    if (searchParams.get("signin") === "1") return <ProjectGitHubDeviceSignIn key={selectedCompanyId}
+  const browserMethod = gallery.data?.apps.find(app => app?.slug === "github")?.methods
+    .find(method => method.auth === "oauth" && method.connectorProfile === "github.code");
+  if (useGuidedSetup && !device.data?.available && gallery.isPending) return <p role="status">Checking GitHub sign-in…</p>;
+  if (useGuidedSetup && !device.data?.available && gallery.isError) return <QueryErrorState error={gallery.error}
+    action="check GitHub sign-in" onRetry={() => void gallery.refetch()} retrying={gallery.isFetching} />;
+  if (useGuidedSetup && !device.data?.available && browserMethod) return <ConnectionSetupFlow
+    host="page" serviceSlug="github" requiredMethodKey={browserMethod.key} forceNewConnection />;
+  if (useGuidedSetup) {
+    if (device.data?.available && searchParams.get("signin") === "1") return <ProjectGitHubDeviceSignIn key={selectedCompanyId}
       companyId={selectedCompanyId} backLabel="Back to Connectors" onCancel={() => navigate("/apps")}
       onComplete={() => navigate("/apps/connect?source=github", { replace: true })} />;
     return <section className="mx-auto flex w-full max-w-xl flex-col items-start gap-4">
       <h1 className="text-lg font-semibold">Connect GitHub</h1>
       <p>Let authorized coding agents clone repositories, push branches, and open pull requests in the repositories you allow.</p>
-      <Button asChild><Link to="/apps/connect?source=github&signin=1">Sign in with GitHub</Link></Button>
-      <GitHubConnectedAccounts companyId={selectedCompanyId} />
+      {device.data?.available ? <>
+        <Button asChild><Link to="/apps/connect?source=github&signin=1">Sign in with GitHub</Link></Button>
+        <GitHubConnectedAccounts companyId={selectedCompanyId} />
+      </> : <p role="status">GitHub sign-in is unavailable. Ask your Proprio administrator to enable it for this deployment.</p>}
       <details className="w-full text-sm">
         <summary className="cursor-pointer font-medium">Other GitHub setup options</summary>
         <div className="flex flex-col items-start gap-2 py-2">
