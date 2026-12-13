@@ -1,5 +1,15 @@
 import { api } from "./client";
 
+export interface GitHubDeviceRepository {
+  appId: string;
+  installationId: string;
+  repository: string;
+  repositoryId: string;
+  fullName: string;
+  private: boolean;
+  url: string;
+}
+
 export type GitHubDeviceAttempt = {
   id: string;
   status: "pending" | "awaiting_installation" | "awaiting_installation_selection"
@@ -14,6 +24,8 @@ const attemptsPath = (companyId: string) => `/companies/${companyId}/github-devi
 const attemptPath = (companyId: string, attemptId: string) => `${attemptsPath(companyId)}/${attemptId}`;
 
 export const githubDeviceApi = {
+  repositories: (companyId: string) =>
+    api.get<GitHubDeviceRepository[]>(`/companies/${companyId}/github-device/repositories`),
   availability: (companyId: string) => api.get<{ available: boolean }>(`/companies/${companyId}/github-device`),
   start: (companyId: string) => api.post<GitHubDeviceAttempt>(attemptsPath(companyId), {}),
   poll: (companyId: string, attemptId: string) =>
