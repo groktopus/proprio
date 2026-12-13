@@ -95,6 +95,12 @@ export function ProjectGitHubDeviceSignIn({ companyId, onComplete, onCancel, bac
       {installations.isError && <p role="alert">{describeError(installations.error).body}
         <Button type="button" variant="ghost" onClick={() => void installations.refetch()}>Try again</Button>
       </p>}
+      {installations.data?.length === 0 && <>
+        <p role="status">No GitHub accounts are available for this connection. Check your installation access, then refresh.</p>
+        <Button asChild variant="outline"><a href="https://github.com/settings/installations" target="_blank" rel="noreferrer">Manage GitHub access</a></Button>
+        <Button type="button" variant="ghost" disabled={installations.isFetching}
+          onClick={() => void installations.refetch()}>Refresh accounts</Button>
+      </>}
       {installations.data?.map(account => <Button type="button" key={account.installationId}
         disabled={selectInstallation.isPending} onClick={() => selectInstallation.mutate(account.installationId)}>
         <span className={ANALYTICS_MASK_CLASS}>{account.accountLogin}</span>

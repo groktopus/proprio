@@ -27,7 +27,7 @@ it("cancels a late device code when the sign-in screen is dismissed", async () =
 it("asks which account to connect when both personal and organization installations are available", async () => {
   const attempt = { id: "multi", status: "awaiting_installation_selection" as const, nextPollAt: "", expiresAt: "" };
   vi.mocked(githubDeviceApi.start).mockResolvedValue(attempt);
-  vi.mocked(githubDeviceApi.installations).mockResolvedValue([
+  vi.mocked(githubDeviceApi.installations).mockResolvedValueOnce([]).mockResolvedValue([
     { installationId: "1", accountLogin: "octocat" },
     { installationId: "2", accountLogin: "octo-org" },
   ]);
@@ -39,6 +39,9 @@ it("asks which account to connect when both personal and organization installati
     await act(async () => root.render(<QueryClientProvider client={new QueryClient()}>
       <ProjectGitHubDeviceSignIn companyId="company" onComplete={complete} onCancel={() => {}} />
     </QueryClientProvider>));
+    await vi.waitFor(() => expect(host.textContent).toContain("No GitHub accounts are available"));
+    const refresh = [...host.querySelectorAll("button")].find(button => button.textContent === "Refresh accounts")!;
+    await act(async () => refresh.click());
     await vi.waitFor(() => expect(host.textContent).toContain("octo-org"));
     expect(replayLeaks("octo-org", host)).toEqual({ rendered: true, recorded: false });
     expect(githubDeviceApi.selectInstallation).not.toHaveBeenCalled();
