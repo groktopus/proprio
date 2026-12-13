@@ -176,7 +176,7 @@ describe.skipIf(!support.supported)("self-hosted GitHub App for terminal Git", (
     expect(github.scopedTokenRequests).toEqual([]);
 
     const first = await resolveGitHubOperationCredentials(db, f);
-    expect(first, JSON.stringify(first)).toMatchObject({ status: "available", deviceGrantId: grant.id, repository, env: { GH_TOKEN: "ghs_device_789" } });
+    expect(first).toMatchObject({ status: "available", deviceGrantId: grant.id, repository, env: { GH_TOKEN: "ghs_device_789" } });
     expect(first).not.toHaveProperty("grantId");
     expect(first).not.toHaveProperty("nativeGitGrantId");
     expect(github.scopedTokenRequests.at(-1)).toEqual({
