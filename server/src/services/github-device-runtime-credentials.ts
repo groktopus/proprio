@@ -62,7 +62,7 @@ export function githubDeviceRuntimeCredentials(db: Db, app: AppConfig, fetchImpl
           || current.authorizedAt.getTime() !== installation.authorizedAt.getTime()) {
           throw conflict("GitHub repository authorization changed during credential issuance.");
         }
-        return { token, repository, repositoryId, permissions: input.permissions, expiresAt: expiresAt.toISOString() };
+        return { token, repository, repositoryId, permissions: input.permissions, expiresAt };
       } catch (error) {
         await retireGitHubInstallationToken(fetchImpl, token).catch(() => undefined);
         throw error;

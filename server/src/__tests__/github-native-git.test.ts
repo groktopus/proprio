@@ -1,10 +1,11 @@
 import express from "express";
 import request from "supertest";
 import { generateKeyPairSync } from "node:crypto";
-import { agents, agentWakeupRequests, authUsers, connectionGrants, connectionIntentDeliveries, createDb, executionWorkspaces, githubNativeGrants, heartbeatRuns, issues, projectAccessMembers, projects, projectWorkspaces, runIdentityContexts, toolApplications, toolConnectionInstalls, toolConnections } from "@groktopus/db";
+import { agents, agentWakeupRequests, authUsers, connectionGrants, connectionIntentDeliveries, createDb, executionWorkspaces, githubDeviceAgentGrants, githubDeviceInstallations, githubNativeGrants, heartbeatRuns, issues, projectAccessMembers, projects, projectWorkspaces, runIdentityContexts, toolApplications, toolConnectionInstalls, toolConnections } from "@groktopus/db";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { githubNativeGitService } from "../services/github-native-git.js";
+import { githubDeviceAgentGrantService } from "../services/github-device-agent-grants.js";
 import { resolveGitHubOperationCredentials } from "../services/github-operation-credentials.js";
 import { connectionIntentBoardRoutes } from "../routes/connection-intents.js";
 import { errorHandler } from "../middleware/error-handler.js";
@@ -31,7 +32,7 @@ describe.skipIf(!support.supported)("self-hosted GitHub App for terminal Git", (
       id: "A", name: "A", email: "a@example.invalid", createdAt: new Date(), updatedAt: new Date(),
     });
   });
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
   afterAll(async () => { await cleanup?.(); });
 
   async function seed({ push = true, pullRequests = true } = {}) {
@@ -87,8 +88,59 @@ describe.skipIf(!support.supported)("self-hosted GitHub App for terminal Git", (
     return connection;
   }
 
+  function enableDeviceIssuer() {
+    vi.stubEnv("PROPRIO_GITHUB_DEVICE_ENABLED", "true");
+    vi.stubEnv("PROPRIO_GITHUB_DEVICE_CLIENT_ID", "IvFixture");
+    vi.stubEnv("PROPRIO_GITHUB_DEVICE_APP_ID", "123");
+    vi.stubEnv("PROPRIO_GITHUB_DEVICE_APP_SLUG", "fixture-app");
+    vi.stubEnv("PROPRIO_GITHUB_DEVICE_PRIVATE_KEY", key);
+  }
+
+  async function enrollDeviceAgent(f: Awaited<ReturnType<typeof seed>>, rights: { push: boolean; pullRequests: boolean }) {
+    const authorizedAt = new Date();
+    await db.insert(githubDeviceInstallations).values({
+      companyId: f.companyId, appId: "123", installationId: "456", ownerId: "1", ownerLogin: "Acme",
+      ownerType: "Organization", repositorySelection: "selected", authorizedByUserId: "A", authorizedAt,
+    });
+    return githubDeviceAgentGrantService(db).configure(f.companyId, "A", {
+      agentId: f.agentId, appId: "123", installationId: "456", ...rights,
+    });
+  }
+
+  function deviceGitHubFetch(repositories: Array<{ id: number; full_name: string; private: boolean; owner: { type: "Organization" } }>,
+    capabilities: { contents: "read" | "write" | "admin" | "none"; pull_requests: "read" | "write" | "admin" | "none" }) {
+    const scopedTokenRequests: Array<{ repository_ids?: number[]; permissions?: Record<string, string> }> = [];
+    const fetchImpl = vi.fn(async (url: string, init: RequestInit = {}) => {
+      const parsed = new URL(url);
+      expect(parsed.origin).toBe("https://api.github.com");
+      const method = init.method ?? "GET";
+      if (method === "DELETE" && parsed.pathname === "/installation/token") return new Response(null, { status: 204 });
+      if (method === "POST" && parsed.pathname === "/app/installations/456/access_tokens") {
+        const body = JSON.parse(String(init.body ?? "{}")) as { repository_ids?: number[]; permissions?: Record<string, string> };
+        if (body.permissions) {
+          scopedTokenRequests.push(body);
+          const selectedId = body.repository_ids?.[0] ?? 789;
+          const selected = repositories.find(repo => repo.id === selectedId);
+          return Response.json({ token: `ghs_device_${selectedId}`, expires_at: new Date(Date.now() + 60_000).toISOString(),
+            permissions: body.permissions, repositories: selected ? [{ id: selected.id, full_name: selected.full_name }] : [] });
+        }
+        return Response.json({ token: `ghs_catalog_${scopedTokenRequests.length}`,
+          expires_at: new Date(Date.now() + 60_000).toISOString(), permissions: capabilities });
+      }
+      if (method === "GET" && parsed.pathname === "/installation/repositories") {
+        return Response.json({ repositories });
+      }
+      throw new Error(`Unexpected GitHub request: ${method} ${parsed.pathname}`);
+    });
+    vi.stubGlobal("fetch", fetchImpl);
+    return { fetchImpl, scopedTokenRequests };
+  }
+
   it("grants direct Codex terminal access only to its admitted workspace repository", async () => {
     const f = await seed();
+    // The company issuer being configured must not disable a legacy-only agent
+    // that has not enrolled in its explicit installation grant.
+    enableDeviceIssuer();
     await db.update(agents).set({ adapterType: "codex_local" }).where(eq(agents.id, f.agentId));
     await db.update(heartbeatRuns).set({ runtimeMode: "legacy", runnerProfileJson: {
       directGitHubWorkspace: { workspaceId: f.execution.id, repository },
@@ -101,6 +153,76 @@ describe.skipIf(!support.supported)("self-hosted GitHub App for terminal Git", (
     });
     await db.update(projectWorkspaces).set({ repoUrl: "https://github.com/acme/other" }).where(eq(projectWorkspaces.id, f.workspace.id));
     await expect(resolveGitHubOperationCredentials(db, f)).resolves.toMatchObject({ status: "unavailable", env: {} });
+  });
+
+  it("reuses one company installation across repositories with read-only PR permission and revokes immediately", async () => {
+    const f = await seed();
+    enableDeviceIssuer();
+    const grant = await enrollDeviceAgent(f, { push: false, pullRequests: false });
+    expect(await githubDeviceAgentGrantService(db).eligibleAgentIds(f.companyId)).toContain(f.agentId);
+    expect(await db.select().from(githubDeviceAgentGrants)).toMatchObject([
+      { agentId: f.agentId, appId: "123", installationId: "456", push: false, pullRequests: false, revokedAt: null },
+    ]);
+    const secondRepository = "acme/second";
+    const catalog = [
+      { id: 789, full_name: "Acme/Fixture", private: true, owner: { type: "Organization" as const } },
+      { id: 790, full_name: "Acme/Second", private: true, owner: { type: "Organization" as const } },
+    ];
+    const github = deviceGitHubFetch(catalog, { contents: "read", pull_requests: "read" });
+    await expect(githubNativeGitService(db).eligibility(f.companyId, f.agentId, repository, "push"))
+      .resolves.toMatchObject({ status: "unavailable", code: "action_denied" });
+    await expect(githubNativeGitService(db).eligibility(f.companyId, f.agentId, repository, "read"))
+      .resolves.toMatchObject({ status: "available", grant: { id: grant.id, appSlug: "fixture-app" } });
+    expect(github.scopedTokenRequests).toEqual([]);
+
+    const first = await resolveGitHubOperationCredentials(db, f);
+    expect(first, JSON.stringify(first)).toMatchObject({ status: "available", deviceGrantId: grant.id, repository, env: { GH_TOKEN: "ghs_device_789" } });
+    expect(first).not.toHaveProperty("grantId");
+    expect(first).not.toHaveProperty("nativeGitGrantId");
+    expect(github.scopedTokenRequests.at(-1)).toEqual({
+      repository_ids: [789], permissions: { contents: "read", pull_requests: "read" },
+    });
+    const [identity] = await db.select().from(runIdentityContexts).where(eq(runIdentityContexts.runId, f.runId));
+    expect(identity.github).toMatchObject({ status: "available", deviceGrantId: grant.id, repository });
+    expect(identity.github).not.toHaveProperty("token");
+
+    await db.update(projectWorkspaces).set({ repoUrl: `https://github.com/${secondRepository}.git` })
+      .where(eq(projectWorkspaces.id, f.workspace.id));
+    await db.update(executionWorkspaces).set({ repoUrl: `https://github.com/${secondRepository}.git` })
+      .where(eq(executionWorkspaces.id, f.execution.id));
+    await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: {
+      binding: { companyId: f.companyId, agentId: f.agentId, runId: f.runId, issueId: f.issueId, executionWorkspaceId: f.execution.id },
+      workspace: { repoUrl: `https://github.com/${secondRepository}.git` },
+    } } }).where(eq(heartbeatRuns.id, f.runId));
+    await expect(resolveGitHubOperationCredentials(db, f)).resolves.toMatchObject({
+      status: "available", deviceGrantId: grant.id, repository: secondRepository, env: { GH_TOKEN: "ghs_device_790" },
+    });
+    expect(github.scopedTokenRequests.at(-1)).toEqual({
+      repository_ids: [790], permissions: { contents: "read", pull_requests: "read" },
+    });
+
+    await githubDeviceAgentGrantService(db).revoke(f.companyId, grant.id, "A");
+    const scopedCount = github.scopedTokenRequests.length;
+    await expect(resolveGitHubOperationCredentials(db, f)).resolves.toMatchObject({
+      status: "unavailable", env: {}, reason: expect.stringContaining("revoked"),
+    });
+    expect(github.scopedTokenRequests).toHaveLength(scopedCount);
+  });
+
+  it("keeps an existing managed identity authoritative over an enrolled company grant", async () => {
+    const f = await seed();
+    enableDeviceIssuer();
+    await enrollDeviceAgent(f, { push: true, pullRequests: true });
+    await f.fixture.grant(f, "first", true);
+    await f.fixture.grant(f, "second", true);
+    const github = deviceGitHubFetch([
+      { id: 789, full_name: "Acme/Fixture", private: true, owner: { type: "Organization" } },
+    ], { contents: "write", pull_requests: "write" });
+
+    await expect(resolveGitHubOperationCredentials(db, f)).resolves.toMatchObject({
+      status: "unavailable", env: {}, reason: expect.stringContaining("More than one"),
+    });
+    expect(github.fetchImpl).not.toHaveBeenCalled();
   });
 
   it("admits the scoped token alongside the MCP PAT and rejects a different repository, agent or revoked grant", async () => {
