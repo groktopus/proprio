@@ -16,12 +16,6 @@ export const githubNativeGitApi = {
     api.delete<GitHubNativeManagedGrantSummary>(`${grantPath(companyId)}/managed/${grantId}`),
   revoke: (companyId: string, grantId: string) =>
     api.delete<GitHubNativeGrantSummary>(`${grantPath(companyId)}/${grantId}`),
-  managedEligibleAgents: (companyId: string) => api.get<string[]>(`${grantPath(companyId)}/managed/eligible-agents`),
-  listManaged: (companyId: string) => api.get<GitHubNativeManagedGrantSummary[]>(`${grantPath(companyId)}/managed`),
-  configureManaged: (companyId: string, input: GitHubNativeManagedSetupInput) =>
-    api.post<GitHubNativeManagedGrantSummary>(`${grantPath(companyId)}/managed`, input),
-  revokeManaged: (companyId: string, grantId: string) =>
-    api.delete<GitHubNativeManagedGrantSummary>(`${grantPath(companyId)}/managed/${grantId}`),
 };
 
 export type { GitHubNativeManagedGrantSummary, GitHubNativeManagedSetupInput } from "@groktopus/shared";
