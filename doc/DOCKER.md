@@ -97,6 +97,14 @@ Compose configuration and container inspection output as sensitive.
 Only use this option where task processes are isolated from the controller
 environment and filesystem. Keep the signing key outside project directories.
 
+For an organization installation, set **Organization permissions → Members**
+to **Read-only**. Proprio checks that the person connecting the installation
+is an active organization administrator. This permission allows the App to
+read organization membership even when repository access is limited to selected
+repositories. If you change permissions after installation, an organization
+owner must approve the update on the installed App. Keep the repository
+selection unchanged. Personal account installations do not need this permission.
+
 The controller talks directly to GitHub. GitHub receives the device exchange,
 installation and repository requests and the actions issued by authorized runs.
 The deployment needs no public callback or hosted Proprio credential issuer.

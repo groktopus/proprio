@@ -11,6 +11,14 @@ Never collect tokens, device codes, environment dumps or raw request headers.
 
 ## Establish the workspace
 
+For organization testing, verify the owner accepts **Members → Read-only**
+at the organization level. Check the installed App's permissions as well as
+the registration. Before granting this permission, verify that a signed-in
+user cannot establish a new company connection without proof of admin status.
+After approval, retry the existing attempt if still valid, or start a new one.
+For the write tests, grant **Contents** and **Pull requests** read and write
+on just the two test repositories. Leave the third repository unselected.
+
 1. Start with an existing Codex agent. Record its runtime. As the workspace
    admin choose **Connect GitHub**, cancel, and verify no connection appeared.
    Repeat after expiry. Resume an approved flow twice and check there is only

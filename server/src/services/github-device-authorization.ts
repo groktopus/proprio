@@ -73,7 +73,7 @@ async function exchange(fetchImpl: typeof fetch, path: "/login/device/code" | "/
 /** A visible installation alone does not prove the user can delegate it to Proprio. */
 async function installationDelegationStatus(fetchImpl: typeof fetch, userAccessToken: string, installation: {
   ownerId: number; ownerLogin: string; ownerType: "User" | "Organization";
-}): Promise<"eligible" | "awaiting_org_admin" | "unavailable"> {
+}): Promise<"eligible" | "awaiting_org_admin" | "members_permission" | "unavailable"> {
   const path = installation.ownerType === "User"
     ? "/user"
     : `/user/memberships/orgs/${encodeURIComponent(installation.ownerLogin)}`;
@@ -91,6 +91,10 @@ async function installationDelegationStatus(fetchImpl: typeof fetch, userAccessT
   }
   if (response.status === 403 || response.status === 404) {
     await response.body?.cancel();
+    if (response.status === 403 && installation.ownerType === "Organization"
+      && response.headers.get("x-accepted-github-permissions")?.split(",").some(value => value.trim() === "members=read")) {
+      return "members_permission";
+    }
     return "unavailable";
   }
   if (!response.ok) {
@@ -189,7 +193,8 @@ export async function inspectGitHubDeviceInstallations(fetchImpl: typeof fetch, 
   const awaitingOrgApproval: Array<{
     installationId: number; ownerId: number; accountLogin: string; ownerType: "Organization";
   }> = [];
-  const authority = new Map<string, Promise<"eligible" | "awaiting_org_admin" | "unavailable">>();
+  const authority = new Map<string, ReturnType<typeof installationDelegationStatus>>();
+  let needsMembersPermission = false;
   for (let page = 1; page <= 100; page++) {
     const list = installationListSchema.safeParse(await requestGitHubApp<unknown>(
       fetchImpl, input.userAccessToken, `/user/installations?per_page=100&page=${page}`,
@@ -214,7 +219,8 @@ export async function inspectGitHubDeviceInstallations(fetchImpl: typeof fetch, 
           authority.set(key, status);
         }
         const eligibility = await status;
-        if (eligibility === "eligible") found.push(candidate);
+        if (eligibility === "members_permission") needsMembersPermission = true;
+        else if (eligibility === "eligible") found.push(candidate);
         else if (eligibility === "awaiting_org_admin") {
           awaitingOrgApproval.push({
             installationId: candidate.installationId,
@@ -225,7 +231,12 @@ export async function inspectGitHubDeviceInstallations(fetchImpl: typeof fetch, 
         }
       }
     }
-    if (list.data.installations.length < 100) return { eligible: found, awaitingOrgApproval };
+    if (list.data.installations.length < 100) {
+      if (needsMembersPermission && !found.length && !awaitingOrgApproval.length) {
+        throw unprocessable("GitHub could not verify your organization role. Check the GitHub App's Members read permission, approve the installation update in GitHub, then retry.");
+      }
+      return { eligible: found, awaitingOrgApproval };
+    }
   }
   throw unprocessable("GitHub installation verification exceeded the page limit.");
 }

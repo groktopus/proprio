@@ -74,10 +74,12 @@ describe("GitHub App device authorization", () => {
     const provider = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(Response.json({ installations: [
         { ...installation, app_id: 99 },
+        { ...installation, id: 323, account: { ...installation.account, id: 10, login: "pending-permission" } },
         { ...installation, suspended_at: "2026-12-01T00:00:00Z" },
         { ...installation, id: 322, account: { ...installation.account, id: 9, login: "another-org" } },
         installation,
       ] }))
+      .mockResolvedValueOnce(new Response(null, { status: 403, headers: { "x-accepted-github-permissions": "members=read" } }))
       .mockResolvedValueOnce(Response.json({ state: "active", role: "member" }))
       .mockResolvedValueOnce(Response.json({ state: "active", role: "admin" }))
       .mockResolvedValueOnce(Response.json({ installations: [
@@ -100,6 +102,34 @@ describe("GitHub App device authorization", () => {
       .mockResolvedValueOnce(Response.json({ installations: [installation] }))
       .mockResolvedValueOnce(Response.json({ state: "active", role: "member" }));
     await expect(listGitHubDeviceInstallations(provider, { userAccessToken: "ghu_test", appId: 42 })).resolves.toEqual([]);
+    expect(provider.mock.calls.map(([url]) => String(url))).toEqual([
+      "https://api.github.com/user/installations?per_page=100&page=1",
+      "https://api.github.com/user/memberships/orgs/example-org",
+    ]);
+  });
+
+  it.each([
+    [403, "members=read, issues=write", "operator-actionable"],
+    [403, "issues=read", "unavailable"],
+    [403, null, "unavailable"],
+    [404, "members=read", "unavailable"],
+  ] as const)("explains only a verified Members read denial (%s, %s)", async (status, acceptedPermissions, outcome) => {
+    const installation = {
+      id: 321, app_id: 42, repository_selection: "selected", suspended_at: null,
+      account: { id: 5, login: "example-org", type: "Organization" },
+    };
+    const provider = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ installations: [installation] }))
+      .mockResolvedValueOnce(new Response(null, {
+        status,
+        ...(acceptedPermissions ? { headers: { "x-accepted-github-permissions": acceptedPermissions } } : {}),
+      }));
+    const result = listGitHubDeviceInstallations(provider, { userAccessToken: "ghu_test", appId: 42 });
+    if (outcome === "operator-actionable") {
+      await expect(result).rejects.toThrow("Check the GitHub App's Members read permission, approve the installation update in GitHub, then retry.");
+    } else {
+      await expect(result).resolves.toEqual([]);
+    }
     expect(provider.mock.calls.map(([url]) => String(url))).toEqual([
       "https://api.github.com/user/installations?per_page=100&page=1",
       "https://api.github.com/user/memberships/orgs/example-org",
