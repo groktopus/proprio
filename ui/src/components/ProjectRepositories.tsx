@@ -5,7 +5,7 @@ import type { Project, ProjectRepository } from "@groktopus/shared";
 import { projectsApi } from "@/api/projects";
 import { describeError } from "@/api/errors";
 import { queryKeys } from "@/lib/queryKeys";
-import { ConnectionSetupFlow } from "@/features/connections/ConnectionSetupFlow";
+import { ProjectGitHubDeviceSignIn } from "./ProjectGitHubDeviceSignIn";
 import { ProjectRepositoryInput, repositoryOptionsKey } from "./ProjectRepositoryInput";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
 import { Button } from "./ui/button";
@@ -44,7 +44,7 @@ export function ProjectRepositories({ project }: { project: Project }) {
     <Dialog open={connecting} onOpenChange={setConnecting}><DialogContent showCloseButton={false} aria-describedby={undefined}
       onCloseAutoFocus={(event) => { if (resumeAfterConnection.current) event.preventDefault(); }} className="max-h-(--sz-calc-18) overflow-y-auto sm:max-w-2xl">
       <DialogTitle className="sr-only">Connect GitHub</DialogTitle>
-      <ConnectionSetupFlow host="dialog" serviceSlug="github" forceNewConnection onCancel={() => setConnecting(false)} onComplete={() => {
+      <ProjectGitHubDeviceSignIn companyId={project.companyId} onCancel={() => setConnecting(false)} onComplete={() => {
         resumeAfterConnection.current = true;
         void client.invalidateQueries({ queryKey: repositoryOptionsKey(project.companyId) });
         setPickerRequest((request) => request + 1);

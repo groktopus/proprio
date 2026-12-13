@@ -16,8 +16,8 @@ vi.mock("./ProjectRepositoryInput", () => ({
     <button type="button" onClick={onConnect} data-picker-request={openRequest}>Add GitHub repo</button>,
   repositoryOptionsKey: (companyId: string) => ["repositories", companyId],
 }));
-vi.mock("@/features/connections/ConnectionSetupFlow", () => ({
-  ConnectionSetupFlow: ({ onComplete, onCancel }: { onComplete: () => void; onCancel: () => void }) => <>
+vi.mock("./ProjectGitHubDeviceSignIn", () => ({
+  ProjectGitHubDeviceSignIn: ({ onComplete, onCancel }: { onComplete: () => void; onCancel: () => void }) => <>
     <button type="button" onClick={onComplete}>Authorize GitHub</button>
     <button type="button" onClick={onCancel}>Back to project</button>
   </>,

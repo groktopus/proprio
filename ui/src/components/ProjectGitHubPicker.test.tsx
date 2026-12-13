@@ -5,6 +5,7 @@ import type { Project } from "@groktopus/shared";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
+import { githubDeviceApi } from "@/api/github-device";
 import { projectsApi } from "@/api/projects";
 import { NewProjectForm } from "./NewProjectDialog";
 import { ProjectRepositories } from "./ProjectRepositories";
@@ -12,11 +13,8 @@ import { ProjectRepositories } from "./ProjectRepositories";
 vi.mock("@/api/projects", () => ({
   projectsApi: { repositoryOptions: vi.fn(), environmentOptions: vi.fn(), create: vi.fn(), setRepositories: vi.fn() },
 }));
-vi.mock("@/features/connections/ConnectionSetupFlow", () => ({
-  ConnectionSetupFlow: ({ onCancel, onComplete }: { onCancel: () => void; onComplete: () => void }) => <>
-    <button type="button" onClick={onCancel}>Back to draft</button>
-    <button type="button" onClick={onComplete}>Finish authorization</button>
-  </>,
+vi.mock("@/api/github-device", () => ({
+  githubDeviceApi: { start: vi.fn(), poll: vi.fn(), cancel: vi.fn() },
 }));
 
 it.each(["create", "edit"])("resumes the real picker and persists the selection in %s", async mode => {
@@ -25,6 +23,11 @@ it.each(["create", "edit"])("resumes the real picker and persists the selection 
     unobserve() {}
     disconnect() {}
   });
+  const attempt = { id: "attempt", status: "pending" as const, expiresAt: new Date(Date.now() + 60000).toISOString(),
+    nextPollAt: new Date().toISOString(), userCode: "TEST-CODE" };
+  vi.mocked(githubDeviceApi.start).mockReset().mockResolvedValue(attempt);
+  vi.mocked(githubDeviceApi.cancel).mockReset().mockResolvedValue({ ...attempt, status: "cancelled" });
+  vi.mocked(githubDeviceApi.poll).mockReset().mockResolvedValue({ ...attempt, status: "completed" });
   const project = { id: "project", name: "Project", urlKey: "project", companyId: "company", workspaces: [] } as unknown as Project;
   const repositories = ["one", "two"].map(id => ({ id, fullName: `octo/${id}`, url: `https://github.com/octo/${id}`, connections: [] }));
   vi.mocked(projectsApi.repositoryOptions)
@@ -57,12 +60,13 @@ it.each(["create", "edit"])("resumes the real picker and persists the selection 
     }
     await vi.waitFor(() => expect(button("Add GitHub repo")?.getAttribute("role")).toBeNull());
     await click("Add GitHub repo");
-    await click("Back to draft");
+    await click("Back to project");
+    await vi.waitFor(() => expect(githubDeviceApi.cancel).toHaveBeenCalledWith("company", "attempt"));
     await click("Add GitHub repo");
     vi.mocked(projectsApi.repositoryOptions).mockResolvedValue({ repositories, connectionCount: 1, failedConnectionCount: 0 });
-    await click("Finish authorization");
+    expect(document.querySelector('a[href="https://github.com/login/device"]')?.textContent).toBe("Open GitHub");
 
-    await vi.waitFor(() => expect(document.activeElement?.getAttribute("placeholder")).toBe("Search GitHub repos…"));
+    await vi.waitFor(() => expect(document.activeElement?.getAttribute("placeholder")).toBe("Search GitHub repos…"), { timeout: 4000 });
     for (const repo of repositories) {
       const option = () => [...document.querySelectorAll<HTMLElement>('[role="option"]')]
         .find(element => element.textContent?.includes(repo.fullName));
