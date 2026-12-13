@@ -29,7 +29,7 @@ it.each(["create", "edit"])("resumes the real picker and persists the selection 
   vi.mocked(githubDeviceApi.cancel).mockReset().mockResolvedValue({ ...attempt, status: "cancelled" });
   vi.mocked(githubDeviceApi.poll).mockReset().mockResolvedValue({ ...attempt, status: "completed" });
   const project = { id: "project", name: "Project", urlKey: "project", companyId: "company", workspaces: [] } as unknown as Project;
-  const repositories = ["one", "two"].map(id => ({ id, fullName: `octo/${id}`, url: `https://github.com/octo/${id}`, connections: [] }));
+  const repositories = ["one", "two"].map((name, index) => ({ id: String(201 + index), fullName: `octo/${name}`, url: `https://github.com/octo/${name}`, connections: [] }));
   vi.mocked(projectsApi.repositoryOptions)
     .mockReset()
     .mockResolvedValue({ repositories: [], connectionCount: 0, failedConnectionCount: 0 });
@@ -71,7 +71,7 @@ it.each(["create", "edit"])("resumes the real picker and persists the selection 
     for (const repo of repositories) {
       const option = () => [...document.querySelectorAll<HTMLElement>('[role="option"]')]
         .find(element => element.textContent?.includes(repo.fullName));
-      if (repo.id === "two") {
+      if (repo.id === "202") {
         expect(option()).toBeUndefined();
         const manage = document.querySelector<HTMLAnchorElement>('a[href="https://github.com/settings/installations"]');
         expect(manage?.target).toBe("_blank");
@@ -86,9 +86,9 @@ it.each(["create", "edit"])("resumes the real picker and persists the selection 
     await click(mode === "create" ? "Create project" : "Save changes");
     if (mode === "create") {
       await vi.waitFor(() => expect(projectsApi.create).toHaveBeenCalledWith("company",
-        expect.objectContaining({ name: "Kept draft", repositoryIds: ["one", "two"] })));
+        expect.objectContaining({ name: "Kept draft", repositoryIds: ["201", "202"] })));
     } else {
-      await vi.waitFor(() => expect(projectsApi.setRepositories).toHaveBeenCalledWith("project", ["one", "two"]));
+      await vi.waitFor(() => expect(projectsApi.setRepositories).toHaveBeenCalledWith("project", ["201", "202"]));
     }
   } finally {
     await act(async () => root.unmount());
