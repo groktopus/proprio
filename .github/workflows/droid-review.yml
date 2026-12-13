@@ -1,9 +1,9 @@
 name: Automatic PR Review
 
 on:
-  pull_request_target:
-    branches: [main]
-    types: [opened, synchronize, ready_for_review, reopened, edited]
+  workflow_run:
+    workflows: [Droid automatic review signal]
+    types: [completed]
 
 permissions: {}
 
@@ -11,11 +11,12 @@ jobs:
   review-pr-diff:
     if: >-
       github.repository == 'groktopus/proprio' &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      github.event.pull_request.draft == false &&
-      (github.event.action != 'edited' || github.event.changes.base.ref != null)
+      github.ref == 'refs/heads/main' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
     concurrency:
-      group: automatic-pr-review-${{ github.event.pull_request.number }}
+      group: automatic-pr-review-${{ github.event.workflow_run.display_title }}
       cancel-in-progress: true
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -24,12 +25,12 @@ jobs:
       contents: read
       pull-requests: write
     steps:
-      - name: Check out the trusted target commit only
+      - name: Check out the trusted default-branch commit only
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Review the diff from the GitHub API
+      - name: Review the validated diff from the GitHub API
         env:
           GITHUB_TOKEN: ${{ github.token }}
           NOUS_API_KEY: ${{ secrets.NOUS_API_KEY }}

@@ -1,0 +1,20 @@
+name: Droid automatic review signal
+run-name: Droid automatic review PR ${{ github.event.pull_request.number }} ${{ github.event.pull_request.head.sha }}
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, ready_for_review, reopened]
+
+permissions: {}
+
+jobs:
+  signal:
+    if: >-
+      github.repository == 'groktopus/proprio' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.draft == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: echo "An internal pull request is ready for advisory review"
