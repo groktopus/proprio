@@ -1,6 +1,6 @@
 {
-  "id": "db285270-0c53-48b1-96b9-da966f7bae2b",
-  "prevId": "0c935c1c-e423-43c7-8162-81ae11a3d2a1",
+  "id": "d8dae2d3-12cc-46b1-9e95-7f1a2d0af8a3",
+  "prevId": "e382413f-d3db-4976-ad10-1a6d463ded98",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -34142,6 +34142,536 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
+    "public.github_device_agent_grants": {
+      "name": "github_device_agent_grants",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "agent_id": {
+          "name": "agent_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "app_id": {
+          "name": "app_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "installation_id": {
+          "name": "installation_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "installation_authorized_at": {
+          "name": "installation_authorized_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "push": {
+          "name": "push",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "pull_requests": {
+          "name": "pull_requests",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "authorized_by_user_id": {
+          "name": "authorized_by_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "authorized_at": {
+          "name": "authorized_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "revoked_at": {
+          "name": "revoked_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {
+        "github_device_agent_grants_identity_uq": {
+          "name": "github_device_agent_grants_identity_uq",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "app_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "installation_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "github_device_agent_grants_company_id_companies_id_fk": {
+          "name": "github_device_agent_grants_company_id_companies_id_fk",
+          "tableFrom": "github_device_agent_grants",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "github_device_agent_grants_agent_id_agents_id_fk": {
+          "name": "github_device_agent_grants_agent_id_agents_id_fk",
+          "tableFrom": "github_device_agent_grants",
+          "tableTo": "agents",
+          "columnsFrom": [
+            "agent_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "github_device_agent_grants_installation_fk": {
+          "name": "github_device_agent_grants_installation_fk",
+          "tableFrom": "github_device_agent_grants",
+          "tableTo": "github_device_installations",
+          "columnsFrom": [
+            "company_id",
+            "app_id",
+            "installation_id"
+          ],
+          "columnsTo": [
+            "company_id",
+            "app_id",
+            "installation_id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.github_device_authorizations": {
+      "name": "github_device_authorizations",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "initiated_by_user_id": {
+          "name": "initiated_by_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "app_client_id": {
+          "name": "app_client_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "app_id": {
+          "name": "app_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "repository": {
+          "name": "repository",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "user_code": {
+          "name": "user_code",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "credential_material": {
+          "name": "credential_material",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "status": {
+          "name": "status",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'pending'"
+        },
+        "poll_interval_seconds": {
+          "name": "poll_interval_seconds",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "next_poll_at": {
+          "name": "next_poll_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "poll_lease_id": {
+          "name": "poll_lease_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "poll_lease_expires_at": {
+          "name": "poll_lease_expires_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "expires_at": {
+          "name": "expires_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "finished_at": {
+          "name": "finished_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {
+        "github_device_auth_company_user_idx": {
+          "name": "github_device_auth_company_user_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "initiated_by_user_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "github_device_auth_expiry_idx": {
+          "name": "github_device_auth_expiry_idx",
+          "columns": [
+            {
+              "expression": "expires_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"github_device_authorizations\".\"finished_at\" is null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "github_device_authorizations_company_id_companies_id_fk": {
+          "name": "github_device_authorizations_company_id_companies_id_fk",
+          "tableFrom": "github_device_authorizations",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "github_device_auth_positive_interval_ck": {
+          "name": "github_device_auth_positive_interval_ck",
+          "value": "\"github_device_authorizations\".\"poll_interval_seconds\" > 0"
+        },
+        "github_device_auth_lease_pair_ck": {
+          "name": "github_device_auth_lease_pair_ck",
+          "value": "(\"github_device_authorizations\".\"poll_lease_id\" is null) = (\"github_device_authorizations\".\"poll_lease_expires_at\" is null)"
+        },
+        "github_device_auth_state_ck": {
+          "name": "github_device_auth_state_ck",
+          "value": "\n    (\"github_device_authorizations\".\"status\" = 'pending'\n      and \"github_device_authorizations\".\"user_code\" is not null and \"github_device_authorizations\".\"credential_material\" is not null and \"github_device_authorizations\".\"finished_at\" is null)\n    or (\"github_device_authorizations\".\"status\" = 'awaiting_installation'\n      and \"github_device_authorizations\".\"user_code\" is null and \"github_device_authorizations\".\"credential_material\" is not null and \"github_device_authorizations\".\"finished_at\" is null)\n    or (\"github_device_authorizations\".\"status\" = 'awaiting_installation_selection'\n      and \"github_device_authorizations\".\"user_code\" is null and \"github_device_authorizations\".\"credential_material\" is not null and \"github_device_authorizations\".\"finished_at\" is null)\n    or (\"github_device_authorizations\".\"status\" in ('completed', 'denied', 'expired', 'cancelled')\n      and \"github_device_authorizations\".\"user_code\" is null and \"github_device_authorizations\".\"credential_material\" is null\n      and \"github_device_authorizations\".\"finished_at\" is not null and \"github_device_authorizations\".\"poll_lease_id\" is null)\n  "
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.github_device_installations": {
+      "name": "github_device_installations",
+      "schema": "",
+      "columns": {
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "app_id": {
+          "name": "app_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "installation_id": {
+          "name": "installation_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "owner_id": {
+          "name": "owner_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "owner_login": {
+          "name": "owner_login",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "owner_type": {
+          "name": "owner_type",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "repository_selection": {
+          "name": "repository_selection",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "authorized_by_user_id": {
+          "name": "authorized_by_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "authorized_at": {
+          "name": "authorized_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "revoked_at": {
+          "name": "revoked_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "github_device_installations_company_id_companies_id_fk": {
+          "name": "github_device_installations_company_id_companies_id_fk",
+          "tableFrom": "github_device_installations",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "github_device_installations_company_id_app_id_installation_id_pk": {
+          "name": "github_device_installations_company_id_app_id_installation_id_pk",
+          "columns": [
+            "company_id",
+            "app_id",
+            "installation_id"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.github_device_repository_bindings": {
+      "name": "github_device_repository_bindings",
+      "schema": "",
+      "columns": {
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "app_id": {
+          "name": "app_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "repository": {
+          "name": "repository",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "repository_id": {
+          "name": "repository_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "installation_id": {
+          "name": "installation_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "owner_id": {
+          "name": "owner_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "authorized_by_user_id": {
+          "name": "authorized_by_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "authorized_at": {
+          "name": "authorized_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "revoked_at": {
+          "name": "revoked_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "github_device_repository_bindings_company_id_companies_id_fk": {
+          "name": "github_device_repository_bindings_company_id_companies_id_fk",
+          "tableFrom": "github_device_repository_bindings",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "github_device_repository_bindings_company_id_app_id_repository_id_pk": {
+          "name": "github_device_repository_bindings_company_id_app_id_repository_id_pk",
+          "columns": [
+            "company_id",
+            "app_id",
+            "repository_id"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
     "public.github_native_grants": {
       "name": "github_native_grants",
       "schema": "",
@@ -46270,6 +46800,13 @@
           "primaryKey": false,
           "notNull": true
         },
+        "membership_cleared": {
+          "name": "membership_cleared",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
         "invalidated": {
           "name": "invalidated",
           "type": "boolean",
@@ -46318,6 +46855,34 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "managed_audit_exports_company_uncleared_expiry_idx": {
+          "name": "managed_audit_exports_company_uncleared_expiry_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "expires_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "not \"managed_audit_exports\".\"membership_cleared\"",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -46340,6 +46905,128 @@
       "policies": {},
       "checkConstraints": {},
       "isRLSEnabled": false
+    },
+    "public.managed_audit_transition_receipts": {
+      "name": "managed_audit_transition_receipts",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "transition": {
+          "name": "transition",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "actor_id": {
+          "name": "actor_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "export_id": {
+          "name": "export_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "record_count": {
+          "name": "record_count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "source": {
+          "name": "source",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "managed_audit_transition_receipts_company_created_idx": {
+          "name": "managed_audit_transition_receipts_company_created_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "managed_audit_transition_receipts_company_id_companies_id_fk": {
+          "name": "managed_audit_transition_receipts_company_id_companies_id_fk",
+          "tableFrom": "managed_audit_transition_receipts",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {
+        "managed_audit_transition_receipts_insert_only": {
+          "name": "managed_audit_transition_receipts_insert_only",
+          "as": "PERMISSIVE",
+          "for": "INSERT",
+          "to": [
+            "public"
+          ],
+          "withCheck": "true"
+        }
+      },
+      "checkConstraints": {
+        "managed_audit_transition_receipts_transition_check": {
+          "name": "managed_audit_transition_receipts_transition_check",
+          "value": "\"managed_audit_transition_receipts\".\"transition\" in ('export_invalidated', 'company_exports_retired')"
+        },
+        "managed_audit_transition_receipts_count_check": {
+          "name": "managed_audit_transition_receipts_count_check",
+          "value": "(\"managed_audit_transition_receipts\".\"transition\" = 'export_invalidated' and \"managed_audit_transition_receipts\".\"record_count\" = 1) or (\"managed_audit_transition_receipts\".\"transition\" = 'company_exports_retired' and \"managed_audit_transition_receipts\".\"record_count\" > 0)"
+        },
+        "managed_audit_transition_receipts_export_id_check": {
+          "name": "managed_audit_transition_receipts_export_id_check",
+          "value": "(\"managed_audit_transition_receipts\".\"transition\" = 'export_invalidated' and \"managed_audit_transition_receipts\".\"export_id\" is not null) or (\"managed_audit_transition_receipts\".\"transition\" = 'company_exports_retired' and \"managed_audit_transition_receipts\".\"export_id\" is null)"
+        }
+      },
+      "isRLSEnabled": true
     },
     "public.native_harness_backups": {
       "name": "native_harness_backups",
