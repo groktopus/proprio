@@ -97,3 +97,60 @@ Otherwise the `200` response is `{ "available": false, "reason": "<reason>" }`:
 | `address_changed` | The instance address changed after this draft was saved. Saving the draft again uses the current address. A finished connection is set up for the current address instead, since reconnecting records it. |
 
 Errors: `404` when the connection does not exist or is not accessible, and `422` with code `aws_role_setup_unavailable` when the connection does not use an AWS role.
+
+## GitHub device authorization
+
+The board connection manager can check availability at
+`GET /api/companies/:companyId/github-device`. Deployment operators enable
+the flow with `PROPRIO_GITHUB_DEVICE_ENABLED=true` and configure
+`PROPRIO_GITHUB_DEVICE_CLIENT_ID`, `PROPRIO_GITHUB_DEVICE_APP_ID`,
+`PROPRIO_GITHUB_DEVICE_APP_SLUG`, and `PROPRIO_GITHUB_DEVICE_PRIVATE_KEY` for
+the same GitHub App. The App must allow device authorization. The signing key
+is server configuration. Proprio verifies the key, slug, App ID, and client ID
+against GitHub before starting authorization.
+
+- `POST /api/companies/:companyId/github-device/attempts` accepts
+  an empty object and returns an attempt ID, the GitHub verification URL, a
+  user code, and polling and expiry timestamps. Repository selection happens
+  later in the regular project picker.
+- `POST /api/companies/:companyId/github-device/attempts/:attemptId/poll`
+  advances the attempt when polling is due. After GitHub device authorization,
+  Proprio verifies the user administers the selected organization (or owns the
+  personal account). With no eligible App installation, status is
+  `awaiting_installation` and the response includes a validated
+  `installationUrl`; polling rechecks after the user installs the App. One
+  visible organization installation where the signed-in GitHub user is a
+  non-admin returns `awaiting_org_approval` and a `pendingOrganizations` list
+  with account names. Keep polling for recheck; an organization admin must run
+  their own verified device flow before Proprio can approve that installation.
+  This does not transfer or infer the initiating user's authority. One eligible installation is approved automatically. Multiple eligible
+  installations require explicit choice, listed by
+  `GET .../attempts/:attemptId/installations` and submitted to
+  `POST .../attempts/:attemptId/installations` as `{ "installationId": "..." }`.
+  The terminal failure states are `denied`, `expired`, and `cancelled`.
+- `DELETE /api/companies/:companyId/github-device/attempts/:attemptId`
+  cancels a pending attempt and clears its temporary credential.
+
+Only the initiating board user can advance, select an installation, or cancel
+an attempt. Proprio stores company approval for the GitHub App installation,
+not an authorization token. The short-lived user token is cleared after the
+installation is approved or the attempt ends.
+
+`GET /api/companies/:companyId/github-device/repositories` is visible to active
+company members who can read project configuration. It lists repositories from
+active approved installations, refreshing GitHub's catalog with a short-lived
+installation token. Each repository includes `capabilities`, with the exact
+GitHub App installation-token permission levels for `contents` and
+`pullRequests` (`read`, `write`, `admin`, or `none`). A missing `capabilities`
+object means GitHub omitted permission data; that is unknown, not an empty
+repository list. Managers can authorize and revoke
+installations; read-only members can use the catalog when editing projects. The
+same entries are merged into
+`GET /api/companies/:companyId/project-repositories` and project validation, so
+selected repository IDs remain stable. `GET .../installations` returns `appId`,
+`installationId`, `ownerLogin`, `ownerType`, and `authorizedAt` for active
+company-approved installations, including those with no visible repositories.
+`DELETE .../installations/:installationId` revokes an
+approval and cancels outstanding attempts for that App. If device setup has
+been disabled, pass `?appId=<id>` so Proprio can identify which App's
+installation to disconnect.

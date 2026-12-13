@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { companies, companyMemberships, companySecrets, connectionGrants, connectionGrantMembers, toolApplications, toolConnections, createDb, projects as projectTable, userSecretDefinitions } from "@groktopus/db";
+import { generateKeyPairSync } from "node:crypto";
+import { companies, companyMemberships, companySecrets, connectionGrants, connectionGrantMembers, toolApplications, toolConnections, createDb, projects as projectTable, userSecretDefinitions, githubDeviceInstallations } from "@groktopus/db";
 import { eq } from "drizzle-orm";
 import { toolAccessService } from "../services/tool-access.js";
 import { projectService } from "../services/projects.js";
@@ -23,7 +24,7 @@ const support = await getEmbeddedPostgresTestSupport();
     [companyId] = (await db.insert(companies).values({ name: "Repositories", issuePrefix: "REPO" }).returning()).map((company) => company.id);
   }, 20_000);
   afterAll(async () => { await temp?.cleanup(); });
-  afterEach(() => { vi.unstubAllGlobals(); personalTokens.clear(); });
+  afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); personalTokens.clear(); });
 
   it("creates multiple source repos atomically and persists them across reads", async () => {
     const svc = projectService(db);
@@ -147,6 +148,40 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await toolAccessService(db).githubReadConnectionIds(companyId, "alice")).toEqual([]);
     expect((await toolAccessService(db).listProjectRepositories(companyId, "alice")).repositories).toEqual([]);
     expect(request).toHaveBeenCalledTimes(3);
+  });
+
+  it("counts approved device installations for members with empty, populated, and failed catalogs", async () => {
+    const [catalogCompany] = await db.insert(companies).values({ name: "Device catalog", issuePrefix: "DEVICE" }).returning();
+    await db.insert(companyMemberships).values({ companyId: catalogCompany!.id, principalType: "user", principalId: "catalog-user", membershipRole: "member" });
+    vi.stubEnv("PROPRIO_GITHUB_DEVICE_ENABLED", "true");
+    const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    vi.stubEnv("PROPRIO_GITHUB_DEVICE_PRIVATE_KEY", privateKey.export({ type: "pkcs8", format: "pem" }).toString());
+    vi.stubEnv("PROPRIO_GITHUB_DEVICE_CLIENT_ID", "Iv1test");
+    vi.stubEnv("PROPRIO_GITHUB_DEVICE_APP_ID", "12345");
+    vi.stubEnv("PROPRIO_GITHUB_DEVICE_APP_SLUG", "proprio-test");
+    await db.insert(githubDeviceInstallations).values({
+      companyId: catalogCompany!.id, appId: "12345", installationId: "987", ownerId: "88", ownerLogin: "org",
+      ownerType: "Organization", repositorySelection: "selected", authorizedByUserId: "catalog-user", authorizedAt: new Date(),
+    });
+    const request = vi.fn<typeof fetch>(async (url, init) => {
+      if (String(url).includes("/access_tokens")) return Response.json({ token: "install-token", expires_at: "2030-01-01T00:00:00Z" });
+      expect(new Headers(init?.headers).get("authorization")).toBe("Bearer install-token");
+      return Response.json({ total_count: 0, repositories: [] });
+    });
+    vi.stubGlobal("fetch", request);
+    const empty = await toolAccessService(db).listProjectRepositories(catalogCompany!.id, "catalog-user");
+    expect(empty).toMatchObject({ repositories: [], connectionCount: 1, failedConnectionCount: 0 });
+    expect(empty.connections).toContainEqual({ id: "github-app-installations", name: "GitHub App" });
+
+    request.mockImplementationOnce(async () => Response.json({ token: "install-token", expires_at: "2030-01-01T00:00:00Z" }))
+      .mockImplementationOnce(async () => Response.json({ total_count: 1, repositories: [{ id: 456, name: "repo", full_name: "org/repo", private: true, owner: { type: "Organization" } }] }));
+    const populated = await toolAccessService(db).listProjectRepositories(catalogCompany!.id, "catalog-user");
+    expect(populated).toMatchObject({ connectionCount: 1, failedConnectionCount: 0 });
+    expect(populated.repositories).toContainEqual(expect.objectContaining({ id: "456", fullName: "org/repo" }));
+
+    request.mockImplementationOnce(async () => new Response("unavailable", { status: 503 }));
+    const failed = await toolAccessService(db).listProjectRepositories(catalogCompany!.id, "catalog-user");
+    expect(failed).toMatchObject({ repositories: [], connectionCount: 1, failedConnectionCount: 1 });
   });
 
   it("rolls back the project if a later repository insert fails", async () => {
