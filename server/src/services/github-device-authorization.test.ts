@@ -141,6 +141,30 @@ describe("GitHub App device authorization", () => {
     await expect(verifyGitHubDeviceRepository(provider, input)).resolves.toEqual({ status: "unavailable" });
   });
 
+  it.each([
+    [404, "github_installation_unavailable", false],
+    [403, "github_installation_denied", false],
+    [429, "github_bot_temporarily_unavailable", true],
+    [503, "github_bot_temporarily_unavailable", true],
+  ] as const)("distinguishes GitHub catalog failure %s without exposing provider output", async (status, code, retryable) => {
+    const provider = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response("private provider output", { status }));
+    await expect(listGitHubAppInstallationRepositories(provider, {
+      appId: "42", privateKey: testPrivateKey, installationId: "123",
+    })).rejects.toMatchObject({ message: expect.not.stringContaining("private provider output"), details: { code, retryable } });
+  });
+
+  it("retires a catalog credential even if GitHub returns malformed permission metadata", async () => {
+    const provider = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ token: "ghs_malformed", expires_at: "invalid", permissions: [] }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await expect(listGitHubAppInstallationRepositories(provider, {
+      appId: "42", privateKey: testPrivateKey, installationId: "123",
+    })).rejects.toThrow("could not refresh");
+    expect(provider).toHaveBeenLastCalledWith("https://api.github.com/installation/token", expect.objectContaining({
+      method: "DELETE", headers: expect.objectContaining({ authorization: "Bearer ghs_malformed" }),
+    }));
+  });
+
   it("returns only GitHub-confirmed installation permission levels and keeps unknown permissions unknown", async () => {
     const provider = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(Response.json({
