@@ -40,8 +40,7 @@ function account(installationId: string, ownerLogin: string) {
 it("keeps agent and permission choices separate for each connected account", async () => {
   const view = setup();
   vi.mocked(githubNativeGitApi.configureManaged).mockClear();
-  const grants = [];
-  const common = { companyId: "company", agents: agentList, eligibleAgentIds: ["agent-one", "agent-two"], grants };
+  const common = { companyId: "company", agents: agentList, eligibleAgentIds: ["agent-one", "agent-two"], grants: [] };
   try {
     await act(async () => view.root.render(<QueryClientProvider client={view.client}>
       <GitHubInstallationAgentAccess {...common} account={account("one", "first-org")} repositories={[repo("one", "write", "write")] as GitHubDeviceRepository[]} />
