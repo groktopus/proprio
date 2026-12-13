@@ -16,7 +16,12 @@ export function GitHubConnectedAccounts({ companyId }: { companyId: string }) {
     mutationFn: (id: string) => githubDeviceApi.disconnect(companyId, id),
     onSuccess: async () => {
       setConfirming(undefined);
-      await Promise.all([key, repositoryOptionsKey(companyId)].map(queryKey => client.invalidateQueries({ queryKey })));
+      await Promise.all([
+        key,
+        repositoryOptionsKey(companyId),
+        ["github-device-repositories", companyId],
+        ["github-native-git", companyId],
+      ].map(queryKey => client.invalidateQueries({ queryKey })));
     },
   });
   if (accounts.isPending) return <p role="status">Checking connected accounts…</p>;
