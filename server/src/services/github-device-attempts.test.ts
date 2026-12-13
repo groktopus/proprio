@@ -116,6 +116,45 @@ describe.skipIf(!support.supported)("GitHub device attempt persistence", () => {
     const [row] = await db.select().from(githubDeviceAuthorizations).where(eq(githubDeviceAuthorizations.id, id));
     expect(row).toMatchObject({ credentialMaterial: null, pollLeaseId: null });
 
+    const secondOwner = { companyId: owner.companyId, userId: "another-workspace-admin" };
+    provider.mockResolvedValueOnce(Response.json({ id: 75, slug: "proprio-test", client_id: "configured-app" }))
+      .mockResolvedValueOnce(Response.json({
+        device_code: "member-device-code", user_code: "MNOP-1234",
+        verification_uri: "https://github.com/login/device", expires_in: 900, interval: 5,
+      }))
+      .mockResolvedValueOnce(Response.json({ access_token: "ghu_member", token_type: "bearer", scope: "" }))
+      .mockResolvedValueOnce(Response.json({ installations: [{
+        id: 42, app_id: 75, repository_selection: "selected", suspended_at: null,
+        account: { id: 25, login: "example-org", type: "Organization" },
+      }] }))
+      .mockResolvedValueOnce(Response.json({ state: "active", role: "member" }))
+      .mockResolvedValueOnce(Response.json({ installations: [{
+        id: 42, app_id: 75, repository_selection: "selected", suspended_at: null,
+        account: { id: 25, login: "example-org", type: "Organization" },
+      }] }))
+      .mockResolvedValueOnce(Response.json({ state: "active", role: "member" }))
+      .mockResolvedValueOnce(Response.json({
+        token: "ghs_recheck", expires_at: new Date(Date.now() + 60_000).toISOString(),
+        permissions: { contents: "write", pull_requests: "write", metadata: "read" },
+      }))
+      .mockResolvedValueOnce(Response.json({ repositories: [] }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    const memberAttempt = await service.start(secondOwner, app);
+    time += 5_000;
+    await expect(service.pollDevice(secondOwner, app, memberAttempt.id)).resolves.toMatchObject({ status: "awaiting_installation" });
+    await expect(service.inspectAttemptInstallations(secondOwner, app, memberAttempt.id)).resolves.toMatchObject({
+      eligible: [], awaitingOrgApproval: [{ installationId: 42, accountLogin: "example-org" }],
+    });
+    const reused = await service.completeUsingExistingApproval(secondOwner, app, memberAttempt.id, "42", async () => {});
+    expect(reused).toMatchObject({ reused: true, attempt: { status: "completed" } });
+    const [retainedApproval] = await db.select().from(githubDeviceInstallations)
+      .where(eq(githubDeviceInstallations.companyId, owner.companyId));
+    expect(retainedApproval).toMatchObject({ authorizedByUserId: owner.userId, installationId: "42" });
+    const reuseAudit = await db.select().from(activityLog).where(and(
+      eq(activityLog.companyId, owner.companyId), eq(activityLog.action, "github_device.authorization_reused_approved_installation"),
+    ));
+    expect(reuseAudit).toMatchObject([{ actorId: secondOwner.userId, details: { installationId: "42" } }]);
+
     provider.mockResolvedValueOnce(Response.json({ id: 75, slug: "proprio-test", client_id: "configured-app" }))
       .mockResolvedValueOnce(Response.json({
       device_code: "reconnect-code", user_code: "EFGH-5678",
@@ -125,13 +164,18 @@ describe.skipIf(!support.supported)("GitHub device attempt persistence", () => {
     expect(await service.listInstallations(owner.companyId, "75")).toMatchObject([{ installationId: "42" }]);
     time += 901_000;
     await expect(service.get(owner, next.id)).resolves.toMatchObject({ status: "expired" });
-    provider.mockResolvedValueOnce(Response.json({ token: "ghs_catalog", expires_at: new Date(Date.now() + 3_600_000).toISOString() }))
+    provider.mockResolvedValueOnce(Response.json({
+      token: "ghs_catalog", expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      permissions: { contents: "write", pull_requests: "write", metadata: "read" },
+    }))
       .mockResolvedValueOnce(Response.json({ repositories: [{
         id: 30, full_name: "Example-Org/Project", private: true, owner: { type: "Organization" },
-      }] }));
+      }] }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
     await expect(service.listRepositories(owner.companyId, app)).resolves.toMatchObject([{
       appId: "75", installationId: "42", repository: "example-org/project", repositoryId: "30",
       fullName: "Example-Org/Project", private: true, ownerType: "organization",
+      capabilities: { contents: "write", pullRequests: "write" },
     }]);
     provider.mockResolvedValueOnce(Response.json({ id: 75, slug: "proprio-test", client_id: "configured-app" }))
       .mockResolvedValueOnce(Response.json({

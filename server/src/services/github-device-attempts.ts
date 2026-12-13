@@ -4,8 +4,8 @@ import { and, eq, gt, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-o
 import { notFound, unprocessable } from "../errors.js";
 import { createLocalEncryptedCipher } from "../secrets/local-encrypted-provider.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
-import { findGitHubDeviceInstallation, listGitHubDeviceInstallations, pollGitHubDeviceAuthorization, startGitHubDeviceAuthorization, verifyGitHubDeviceAppConfiguration } from "./github-device-authorization.js";
-import { listApprovedGitHubAppInstallations, listApprovedGitHubAppRepositories } from "./github-device-installations.js";
+import { findGitHubDeviceInstallation, inspectGitHubDeviceInstallations, listGitHubAppInstallationRepositories, listGitHubDeviceInstallations, pollGitHubDeviceAuthorization, startGitHubDeviceAuthorization, verifyGitHubDeviceAppConfiguration } from "./github-device-authorization.js";
+import { getApprovedGitHubAppInstallation, listApprovedGitHubAppInstallations, listApprovedGitHubAppRepositories } from "./github-device-installations.js";
 
 type Attempt = typeof attempts.$inferSelect;
 type AttemptOwner = { companyId: string; userId: string };
@@ -216,6 +216,89 @@ export function githubDeviceAttempts(db: Db, fetchImpl: typeof fetch = fetch, no
         eq(attempts.appId, String(app.appId)), gt(attempts.expiresAt, now())));
       if (!row) return [];
       return listGitHubDeviceInstallations(fetchImpl, { userAccessToken: readCredential(row, "user"), appId: app.appId });
+    },
+
+    async inspectAttemptInstallations(owner: AttemptOwner, app: AppIdentity, id: string) {
+      const [row] = await db.select().from(attempts).where(and(ownedAttempt(owner, id),
+        inArray(attempts.status, ["awaiting_installation", "awaiting_installation_selection"]), eq(attempts.appClientId, app.clientId),
+        eq(attempts.appId, String(app.appId)), gt(attempts.expiresAt, now())));
+      if (!row) return { eligible: [], awaitingOrgApproval: [] };
+      return inspectGitHubDeviceInstallations(fetchImpl, { userAccessToken: readCredential(row, "user"), appId: app.appId });
+    },
+
+    /** Reuse a prior company approval only when this attempt independently sees the exact live installation. */
+    async completeUsingExistingApproval(owner: AttemptOwner, app: AppIdentity, id: string, installationId: string,
+      reauthorize: () => Promise<void>) {
+      const time = now();
+      const leaseId = randomUUID();
+      const awaiting = and(ownedAttempt(owner, id),
+        inArray(attempts.status, ["awaiting_installation", "awaiting_installation_selection"]),
+        eq(attempts.appClientId, app.clientId), eq(attempts.appId, String(app.appId)));
+      const [row] = await db.update(attempts).set({
+        pollLeaseId: leaseId,
+        pollLeaseExpiresAt: new Date(time.getTime() + pollLeaseMs),
+      }).where(and(awaiting, gt(attempts.expiresAt, time),
+        or(isNull(attempts.pollLeaseId), lte(attempts.pollLeaseExpiresAt, time)),
+      )).returning();
+      if (!row) return { reused: false as const, attempt: await get(owner, id) };
+
+      const lease = and(awaiting, eq(attempts.pollLeaseId, leaseId));
+      try {
+        const inspection = await inspectGitHubDeviceInstallations(fetchImpl, {
+          userAccessToken: readCredential(row, "user"), appId: app.appId,
+        });
+        const visible = [...inspection.eligible, ...inspection.awaitingOrgApproval]
+          .find(candidate => String(candidate.installationId) === installationId);
+        if (!visible) return { reused: false as const, attempt: await get(owner, id) };
+        const approved = await getApprovedGitHubAppInstallation(db, {
+          companyId: owner.companyId, appId: String(app.appId), installationId,
+        });
+        if (!approved || String(visible.ownerId) !== approved.ownerId) {
+          return { reused: false as const, attempt: await get(owner, id) };
+        }
+
+        // Confirm the App can still mint against this installation, then retire
+        // the short-lived verification token inside the catalog helper.
+        await listGitHubAppInstallationRepositories(fetchImpl, {
+          appId: String(app.appId), privateKey: app.privateKey, installationId,
+        });
+        await reauthorize();
+        const finishedAt = now();
+        const publications: ActivityPublication[] = [];
+        const completed = await db.transaction(async tx => {
+          await lockCompanyApp(tx, owner.companyId, row.appId);
+          const [stillApproved] = await tx.select({
+            installationId: installations.installationId,
+            ownerId: installations.ownerId,
+            authorizedByUserId: installations.authorizedByUserId,
+            authorizedAt: installations.authorizedAt,
+          })
+            .from(installations).where(and(
+              eq(installations.companyId, owner.companyId), eq(installations.appId, row.appId),
+              eq(installations.installationId, installationId), isNull(installations.revokedAt),
+              eq(installations.ownerId, approved.ownerId),
+              eq(installations.authorizedByUserId, approved.authorizedByUserId),
+              eq(installations.authorizedAt, approved.authorizedAt),
+            ));
+          if (!stillApproved) return false;
+          const [finished] = await tx.update(attempts).set(finish("completed", finishedAt))
+            .where(and(lease, gt(attempts.expiresAt, finishedAt), gt(attempts.pollLeaseExpiresAt, finishedAt)))
+            .returning({ id: attempts.id });
+          if (!finished) return false;
+          await logActivity(tx as unknown as Db, {
+            companyId: owner.companyId, actorType: "user", actorId: owner.userId,
+            action: "github_device.authorization_reused_approved_installation",
+            entityType: "github_device_authorization", entityId: row.id,
+            details: { appId: row.appId, installationId },
+          }, publications);
+          return true;
+        });
+        publications.forEach(publishActivity);
+        return { reused: completed, attempt: await get(owner, id) };
+      } finally {
+        await db.update(attempts).set({ pollLeaseId: null, pollLeaseExpiresAt: null })
+          .where(lease);
+      }
     },
 
     async requireInstallationSelection(owner: AttemptOwner, id: string) {

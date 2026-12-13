@@ -37,9 +37,11 @@ export async function listApprovedGitHubAppRepositories(db: Db, companyId: strin
   const repositories = new Map<string, {
     id: string; appId: string; installationId: string; repository: string; repositoryId: string;
     fullName: string; ownerType?: "personal" | "organization"; url: string; private: boolean; connections: string[];
+    capabilities: { contents: "read" | "write" | "admin" | "none"; pullRequests: "read" | "write" | "admin" | "none" } | null;
   }>();
   for (let index = 0; index < rows.length; index++) {
-    for (const repository of catalogs[index]!) {
+    const catalog = catalogs[index]!;
+    for (const repository of catalog.repositories) {
       const previous = repositories.get(repository.repositoryId);
       repositories.set(repository.repositoryId, {
         id: repository.repositoryId, appId, installationId: previous?.installationId ?? rows[index]!.installationId,
@@ -47,6 +49,7 @@ export async function listApprovedGitHubAppRepositories(db: Db, companyId: strin
         ...(repository.ownerType ? { ownerType: repository.ownerType } : {}),
         url: `https://github.com/${repository.fullName}`, private: repository.private,
         connections: ["GitHub App"],
+        capabilities: previous?.capabilities ?? catalog.capabilities,
       });
     }
   }
