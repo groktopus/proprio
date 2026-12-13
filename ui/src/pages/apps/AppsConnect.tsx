@@ -129,6 +129,10 @@ export function AppsConnect({ byoOnly = false, credentialSource = "proprio_vault
   if (showGitHubNativeGit && searchParams.get("nativeGit") === "1") {
     return <GitHubNativeGitSetup key={selectedCompanyId} companyId={selectedCompanyId} />;
   }
+  if (showGitHubNativeGit && searchParams.get("manual") === "1") {
+    return <ConnectionSetupFlow host="page" serviceSlug="github" requiredMethodKey="mcp-key"
+      credentialSource={credentialSource} forceNewConnection />;
+  }
   const useGuidedSetup = showGitHubNativeGit && !searchParams.has("method") && !searchParams.has("manual");
   if (useGuidedSetup && device.isPending) return <p role="status">Checking GitHub sign-in…</p>;
   if (useGuidedSetup && device.isError) return <QueryErrorState error={device.error}
