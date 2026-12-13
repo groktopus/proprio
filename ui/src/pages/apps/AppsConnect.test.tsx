@@ -464,7 +464,12 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
     let finish!: (result: { available: boolean }) => void;
     vi.spyOn(githubDeviceApi, "availability").mockReturnValue(new Promise(resolve => { finish = resolve; }));
     mockSearch.value = "source=github";
-    await render();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const repositoryKey = ["github-device-repositories", "company-1"];
+    const grantKey = ["github-native-git", "company-1", "managed"];
+    client.setQueryData(repositoryKey, []);
+    client.setQueryData(grantKey, []);
+    await render(client);
     expect(container.textContent).toContain("Checking GitHub sign-in");
     expect(container.querySelector('input[type="password"]')).toBeNull();
     await act(async () => finish({ available: true }));
@@ -477,6 +482,8 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
     await act(async () => button("Confirm disconnect").click());
     await vi.waitFor(() => expect(container.textContent).not.toContain("octo-fixture"));
     expect(revoke).toHaveBeenCalledWith("company-1", "24");
+    expect(client.getQueryState(repositoryKey)?.isInvalidated).toBe(true);
+    expect(client.getQueryState(grantKey)?.isInvalidated).toBe(true);
   });
 
   it("connects 1Password using only its service-account token and links official creation instructions", async () => {
