@@ -1,4 +1,5 @@
 import { Router, type Request } from "express";
+import { ipKeyGenerator, rateLimit } from "express-rate-limit";
 import type { Db } from "@groktopus/db";
 import { isUuidLike } from "@groktopus/shared";
 import { z } from "zod";
@@ -15,6 +16,20 @@ export function githubDeviceRoutes(db: Db, env = process.env) {
   const service = githubDeviceAttempts(db);
   const access = accessService(db);
   const path = "/companies/:companyId/github-device";
+  // Bound device authorization and catalog reads before permission checks or
+  // GitHub calls. Share budgets by board user across company paths; anonymous
+  // or malformed actors fall back to the socket address.
+  const rateLimitOptions = {
+    windowMs: 60_000,
+    keyGenerator: (req: Request) => req.actor?.type === "board" && req.actor.userId
+      ? `user:${req.actor.userId}`
+      : `ip:${ipKeyGenerator(req.socket.remoteAddress ?? "0.0.0.0")}`,
+    standardHeaders: "draft-7" as const,
+    legacyHeaders: false,
+    message: { error: "Too many GitHub connection requests. Try again shortly." },
+  };
+  const readRateLimit = rateLimit({ ...rateLimitOptions, limit: 60 });
+  const mutationRateLimit = rateLimit({ ...rateLimitOptions, limit: 12 });
 
   const configuredApp = () => githubDeviceAppConfig(env);
 
@@ -39,12 +54,12 @@ export function githubDeviceRoutes(db: Db, env = process.env) {
     return id;
   }
 
-  router.get(path, async (req, res) => {
+  router.get(path, readRateLimit, async (req, res) => {
     await authorize(req);
     res.json({ available: configuredApp() !== null });
   });
 
-  router.get(`${path}/repositories`, async (req, res) => {
+  router.get(`${path}/repositories`, readRateLimit, async (req, res) => {
     // Project editors need to see the company-approved repository catalog, but
     // only connection managers can authorize, select installations, or revoke.
     const owner = await authorize(req, false);
@@ -54,7 +69,7 @@ export function githubDeviceRoutes(db: Db, env = process.env) {
     res.json(await service.listRepositories(owner.companyId, app));
   });
 
-  router.get(`${path}/installations`, async (req, res) => {
+  router.get(`${path}/installations`, readRateLimit, async (req, res) => {
     const owner = await authorize(req);
     const app = configuredApp();
     if (!app) throw notFound("GitHub device authorization is unavailable.");
@@ -68,7 +83,7 @@ export function githubDeviceRoutes(db: Db, env = process.env) {
     })));
   });
 
-  router.post(`${path}/attempts`, async (req, res) => {
+  router.post(`${path}/attempts`, mutationRateLimit, async (req, res) => {
     const owner = await authorize(req);
     const app = configuredApp();
     if (!app) throw notFound("GitHub device authorization is unavailable.");
@@ -77,7 +92,7 @@ export function githubDeviceRoutes(db: Db, env = process.env) {
     res.status(201).json(await service.start(owner, app, async () => { await authorize(req); }));
   });
 
-  router.post(`${path}/attempts/:attemptId/poll`, async (req, res) => {
+  router.post(`${path}/attempts/:attemptId/poll`, readRateLimit, async (req, res) => {
     const owner = await authorize(req);
     const app = configuredApp();
     if (!app) throw notFound("GitHub device authorization is unavailable.");
@@ -118,7 +133,7 @@ export function githubDeviceRoutes(db: Db, env = process.env) {
     res.json(attempt);
   });
 
-  router.get(`${path}/attempts/:attemptId/installations`, async (req, res) => {
+  router.get(`${path}/attempts/:attemptId/installations`, readRateLimit, async (req, res) => {
     const owner = await authorize(req);
     const app = configuredApp();
     if (!app) throw notFound("GitHub device authorization is unavailable.");
@@ -127,7 +142,7 @@ export function githubDeviceRoutes(db: Db, env = process.env) {
     res.json(choices.map(choice => ({ installationId: String(choice.installationId), accountLogin: choice.ownerLogin })));
   });
 
-  router.post(`${path}/attempts/:attemptId/installations`, async (req, res) => {
+  router.post(`${path}/attempts/:attemptId/installations`, mutationRateLimit, async (req, res) => {
     const owner = await authorize(req);
     const app = configuredApp();
     if (!app) throw notFound("GitHub device authorization is unavailable.");
@@ -136,13 +151,13 @@ export function githubDeviceRoutes(db: Db, env = process.env) {
     res.json(await service.authorizeInstallation(owner, app, attemptId(req), installationId, async () => { await authorize(req); }));
   });
 
-  router.delete(`${path}/attempts/:attemptId`, async (req, res) => {
+  router.delete(`${path}/attempts/:attemptId`, mutationRateLimit, async (req, res) => {
     const owner = await authorize(req);
     res.set("Cache-Control", "no-store");
     res.json(await service.cancel(owner, attemptId(req)));
   });
 
-  router.delete(`${path}/installations/:installationId`, async (req, res) => {
+  router.delete(`${path}/installations/:installationId`, mutationRateLimit, async (req, res) => {
     const owner = await authorize(req);
     const app = configuredApp();
     const installationId = z.string().regex(/^[1-9][0-9]*$/).max(16).parse(req.params.installationId);
