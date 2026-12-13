@@ -1,10 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
+import { generateKeyPairSync } from "node:crypto";
 import {
   findGitHubDeviceInstallation,
+  listGitHubDeviceInstallations,
   pollGitHubDeviceAuthorization,
   startGitHubDeviceAuthorization,
   verifyGitHubDeviceRepository,
+  verifyGitHubDeviceAppConfiguration,
 } from "./github-device-authorization.js";
+
+const testPrivateKey = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
 
 const pollInput = { clientId: "test-client", deviceCode: "private-device-code", intervalSeconds: 5 };
 
@@ -45,7 +50,21 @@ describe("GitHub App device authorization", () => {
     await expect(pollGitHubDeviceAuthorization(provider, pollInput)).rejects.toThrow("GitHub did not return a GitHub App user credential.");
   });
 
-  it("selects only a visible, active installation of the configured App for the exact owner", async () => {
+  it("checks App ID, slug, and client ID against the server signing key before setup", async () => {
+    const provider = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ id: 42, slug: "proprio-test", client_id: "client-test" }));
+    await expect(verifyGitHubDeviceAppConfiguration(provider, {
+      appId: 42, appSlug: "proprio-test", clientId: "client-test", privateKey: testPrivateKey,
+    })).resolves.toBeUndefined();
+    expect(String(provider.mock.calls[0]?.[0])).toBe("https://api.github.com/app");
+    expect(provider.mock.calls[0]?.[1]?.headers).toMatchObject({ authorization: expect.stringMatching(/^Bearer .*\./) });
+
+    const mismatch = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ id: 43, slug: "other-app", client_id: "other-client" }));
+    await expect(verifyGitHubDeviceAppConfiguration(mismatch, {
+      appId: 42, appSlug: "proprio-test", clientId: "client-test", privateKey: testPrivateKey,
+    })).rejects.toThrow("GitHub App configuration does not match");
+  });
+
+  it("requires installation administration authority, not repository visibility", async () => {
     const installation = {
       id: 321, app_id: 42, repository_selection: "selected", suspended_at: null,
       account: { id: 5, login: "example-org", type: "Organization" },
@@ -54,18 +73,40 @@ describe("GitHub App device authorization", () => {
       .mockResolvedValueOnce(Response.json({ installations: [
         { ...installation, app_id: 99 },
         { ...installation, suspended_at: "2026-12-01T00:00:00Z" },
-        { ...installation, account: { ...installation.account, id: 9, login: "another-org" } },
+        { ...installation, id: 322, account: { ...installation.account, id: 9, login: "another-org" } },
         installation,
       ] }))
+      .mockResolvedValueOnce(Response.json({ state: "active", role: "member" }))
+      .mockResolvedValueOnce(Response.json({ state: "active", role: "admin" }))
       .mockResolvedValueOnce(Response.json({ installations: [
         { ...installation, suspended_at: "2026-12-01T00:00:00Z" },
       ] }));
-    const input = { userAccessToken: "ghu_test", appId: 42, ownerLogin: "example-org" };
+    const input = { userAccessToken: "ghu_test", appId: 42, installationId: 321 };
     await expect(findGitHubDeviceInstallation(provider, input)).resolves.toEqual({
       installationId: 321, ownerId: 5, ownerLogin: "example-org",
       ownerType: "Organization", repositorySelection: "selected",
     });
     await expect(findGitHubDeviceInstallation(provider, input)).resolves.toBeNull();
+  });
+
+  it("does not expose a multi-repository organization installation to a read-only member", async () => {
+    const installation = {
+      id: 321, app_id: 42, repository_selection: "selected", suspended_at: null,
+      account: { id: 5, login: "example-org", type: "Organization" },
+    };
+    const provider = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ installations: [installation] }))
+      .mockResolvedValueOnce(Response.json({ state: "active", role: "member" }));
+    await expect(listGitHubDeviceInstallations(provider, { userAccessToken: "ghu_test", appId: 42 })).resolves.toEqual([]);
+    expect(provider.mock.calls.map(([url]) => String(url))).toEqual([
+      "https://api.github.com/user/installations?per_page=100&page=1",
+      "https://api.github.com/user/memberships/orgs/example-org",
+    ]);
+  });
+
+  it("returns no eligible installations while the user is waiting for the App to be installed", async () => {
+    const provider = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ installations: [] }));
+    await expect(listGitHubDeviceInstallations(provider, { userAccessToken: "ghu_test", appId: 42 })).resolves.toEqual([]);
   });
 
   it("checks the exact repository through the authorizing user's installation", async () => {
