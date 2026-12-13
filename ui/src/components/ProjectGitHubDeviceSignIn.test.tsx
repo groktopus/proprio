@@ -60,6 +60,7 @@ it.each(["denied", "expired"] as const)("starts a new attempt after GitHub repor
     ...previous, id: "new", status: "pending", userCode: "NEW-CODE", nextPollAt: new Date(Date.now() + 60_000).toISOString(),
   });
   const host = document.createElement("div");
+  document.body.append(host);
   const root = createRoot(host);
   const complete = vi.fn();
   try {
@@ -68,6 +69,7 @@ it.each(["denied", "expired"] as const)("starts a new attempt after GitHub repor
     </QueryClientProvider>));
     expect(host.textContent).toContain(status);
     const retry = [...host.querySelectorAll("button")].find(button => button.textContent === "Try again")!;
+    expect(document.activeElement).toBe(retry);
     await act(async () => retry.click());
     expect(host.textContent).toContain("NEW-CODE");
     expect(isBlockedFromReplay("NEW-CODE", host)).toBe(true);
@@ -75,5 +77,69 @@ it.each(["denied", "expired"] as const)("starts a new attempt after GitHub repor
     expect(complete).not.toHaveBeenCalled();
   } finally {
     await act(async () => root.unmount());
+    host.remove();
   }
+});
+
+it("shows the named organization and approval owner while waiting for approval", async () => {
+  vi.mocked(githubDeviceApi.start).mockReset().mockResolvedValue({ id: "approval", status: "awaiting_org_approval",
+    nextPollAt: new Date(Date.now() + 60_000).toISOString(), expiresAt: new Date(Date.now() + 300_000).toISOString(),
+    pendingOrganizations: [{ accountLogin: "octo-org", ownerType: "Organization" }] });
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<QueryClientProvider client={new QueryClient()}>
+      <ProjectGitHubDeviceSignIn companyId="company" onComplete={() => {}} onCancel={() => {}} />
+    </QueryClientProvider>));
+    expect(host.textContent).toContain("Organization approval is pending for octo-org");
+    expect(host.textContent).toContain("owner or admin must approve");
+    expect(host.querySelector('a[href="https://github.com/organizations/octo-org/settings/installations"]')).not.toBeNull();
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+it("does not idle-poll installation approval and rechecks on return to the tab", async () => {
+  vi.useFakeTimers();
+  const waiting = { id: "approval", status: "awaiting_org_approval" as const,
+    nextPollAt: new Date(Date.now() - 5000).toISOString(), expiresAt: new Date(Date.now() + 300_000).toISOString(),
+    pendingOrganizations: [{ accountLogin: "octo-org", ownerType: "Organization" as const }] };
+  vi.mocked(githubDeviceApi.start).mockReset().mockResolvedValue(waiting);
+  vi.mocked(githubDeviceApi.poll).mockReset().mockResolvedValue({ ...waiting, status: "completed" });
+  Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const complete = vi.fn();
+  try {
+    await act(async () => root.render(<QueryClientProvider client={new QueryClient()}>
+      <ProjectGitHubDeviceSignIn companyId="company" onComplete={complete} onCancel={() => {}} />
+    </QueryClientProvider>));
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    expect(githubDeviceApi.poll).not.toHaveBeenCalled();
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(githubDeviceApi.poll).toHaveBeenCalledExactlyOnceWith("company", "approval");
+    expect(complete).toHaveBeenCalledOnce();
+  } finally {
+    await act(async () => root.unmount());
+    vi.useRealTimers();
+  }
+});
+
+it("lets a person manually recheck an installation approval", async () => {
+  const waiting = { id: "install", status: "awaiting_installation" as const,
+    nextPollAt: new Date(Date.now() - 5000).toISOString(), expiresAt: new Date(Date.now() + 300_000).toISOString() };
+  vi.mocked(githubDeviceApi.start).mockReset().mockResolvedValue(waiting);
+  vi.mocked(githubDeviceApi.poll).mockReset().mockResolvedValue({ ...waiting, status: "completed" });
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const complete = vi.fn();
+  try {
+    await act(async () => root.render(<QueryClientProvider client={new QueryClient()}>
+      <ProjectGitHubDeviceSignIn companyId="company" onComplete={complete} onCancel={() => {}} />
+    </QueryClientProvider>));
+    const check = [...host.querySelectorAll("button")].find(button => button.textContent === "Check again")!;
+    await act(async () => check.click());
+    expect(githubDeviceApi.poll).toHaveBeenCalledExactlyOnceWith("company", "install");
+    expect(complete).toHaveBeenCalledOnce();
+  } finally { await act(async () => root.unmount()); }
 });

@@ -11,6 +11,7 @@ import { queryKeys } from "@/lib/queryKeys";
 import { ConnectionSetupFlow } from "@/features/connections/ConnectionSetupFlow";
 import { rememberSkillSourceReturn, skillSourceReturnPath } from "@/lib/skill-source-connect-return";
 import { githubDeviceApi } from "@/api/github-device";
+import { githubNativeGitApi } from "@/api/github-native-git";
 import { AppsConnect } from "./AppsConnect";
 import { TooltipProvider } from "@/components/ui/tooltip";
 
@@ -459,7 +460,12 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
   });
 
   it("waits for GitHub sign-in availability without showing a key form", async () => {
-    vi.spyOn(githubDeviceApi, "connectedAccounts").mockResolvedValueOnce([{ installationId: "24", ownerLogin: "octo-fixture" }]).mockResolvedValue([]);
+    vi.spyOn(githubDeviceApi, "connectedAccounts").mockResolvedValueOnce([{ appId: "7", installationId: "24", ownerLogin: "octo-fixture" }]).mockResolvedValue([]);
+    vi.spyOn(githubDeviceApi, "repositories").mockResolvedValue([{ appId: "7", installationId: "24", repository: "octo/private", repositoryId: "201",
+      fullName: "octo/private", private: true, url: "https://github.com/octo/private",
+      capabilities: { contents: "write", pullRequests: "write" } }]);
+    vi.spyOn(githubNativeGitApi, "listManaged").mockResolvedValue([]);
+    vi.spyOn(githubNativeGitApi, "managedEligibleAgents").mockResolvedValue([]);
     const revoke = vi.spyOn(githubDeviceApi, "disconnect").mockResolvedValue({});
     let finish!: (result: { available: boolean }) => void;
     vi.spyOn(githubDeviceApi, "availability").mockReturnValue(new Promise(resolve => { finish = resolve; }));
@@ -467,23 +473,28 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const repositoryKey = ["github-device-repositories", "company-1"];
     const grantKey = ["github-native-git", "company-1", "managed"];
+    const invalidate = vi.spyOn(client, "invalidateQueries");
     client.setQueryData(repositoryKey, []);
     client.setQueryData(grantKey, []);
     await render(client);
     expect(container.textContent).toContain("Checking GitHub sign-in");
     expect(container.querySelector('input[type="password"]')).toBeNull();
     await act(async () => finish({ available: true }));
-    await vi.waitFor(() => expect(container.querySelector('a[href*="signin=1"]')?.textContent).toBe("Sign in with GitHub"));
+    await vi.waitFor(() => expect(container.querySelector('a[href*="signin=1"]')?.textContent).toBe("Connect GitHub"));
     expect(container.querySelector('input[type="password"]')).toBeNull();
     await vi.waitFor(() => expect(container.textContent).toContain("octo-fixture"));
+    await vi.waitFor(() => expect(container.textContent).toContain("octo/private"));
+    expect(container.textContent).toContain("Push branches");
+    expect(container.textContent).toContain("Open pull requests");
+    expect(container.textContent).toContain("No supported shell agents are available");
     const button = (label: string) => [...container.querySelectorAll("button")].find(element => element.textContent === label)!;
     await act(async () => button("Disconnect").click());
     expect(revoke).not.toHaveBeenCalled();
     await act(async () => button("Confirm disconnect").click());
     await vi.waitFor(() => expect(container.textContent).not.toContain("octo-fixture"));
     expect(revoke).toHaveBeenCalledWith("company-1", "24");
-    expect(client.getQueryState(repositoryKey)?.isInvalidated).toBe(true);
-    expect(client.getQueryState(grantKey)?.isInvalidated).toBe(true);
+    expect(invalidate).toHaveBeenCalledWith(expect.objectContaining({ queryKey: repositoryKey }));
+    expect(invalidate).toHaveBeenCalledWith(expect.objectContaining({ queryKey: grantKey }));
   });
 
   it("connects 1Password using only its service-account token and links official creation instructions", async () => {

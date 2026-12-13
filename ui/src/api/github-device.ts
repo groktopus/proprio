@@ -8,16 +8,21 @@ export interface GitHubDeviceRepository {
   fullName: string;
   private: boolean;
   url: string;
+  capabilities?: {
+    contents: "read" | "write" | "admin" | "none" | null;
+    pullRequests: "read" | "write" | "admin" | "none" | null;
+  };
 }
 
 export type GitHubDeviceAttempt = {
   id: string;
-  status: "pending" | "awaiting_installation" | "awaiting_installation_selection"
+  status: "pending" | "awaiting_installation" | "awaiting_org_approval" | "awaiting_installation_selection"
     | "completed" | "denied" | "expired" | "cancelled";
   expiresAt: string;
   nextPollAt: string;
   userCode?: string;
   installationUrl?: string | null;
+  pendingOrganizations?: { accountLogin: string; ownerType: "Organization" }[];
 };
 
 const attemptsPath = (companyId: string) => `/companies/${companyId}/github-device/attempts`;
@@ -25,7 +30,7 @@ const attemptPath = (companyId: string, attemptId: string) => `${attemptsPath(co
 
 export const githubDeviceApi = {
   connectedAccounts: (companyId: string) =>
-    api.get<{ installationId: string; ownerLogin: string }[]>(`/companies/${companyId}/github-device/installations`),
+    api.get<{ appId: string; installationId: string; ownerLogin: string; ownerType?: "User" | "Organization"; authorizedAt?: string }[]>(`/companies/${companyId}/github-device/installations`),
   disconnect: (companyId: string, installationId: string) =>
     api.delete(`/companies/${companyId}/github-device/installations/${encodeURIComponent(installationId)}`),
   repositories: (companyId: string) =>

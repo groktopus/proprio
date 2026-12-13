@@ -6,6 +6,6 @@ const DeviceForm = lazy(() => import("./ProjectGitHubDeviceSignInForm").then(mod
 
 export function ProjectGitHubDeviceSignIn(props: ComponentProps<typeof DeviceForm>) {
   return <Suspense fallback={<p role="status">Loading GitHub sign-in…</p>}>
-    <DeviceForm {...props} />
+    <DeviceForm key={props.companyId} {...props} />
   </Suspense>;
 }

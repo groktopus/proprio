@@ -1,7 +1,6 @@
+import { lazy, Suspense } from "react";
 import { githubDeviceApi } from "@/api/github-device";
 import { ProjectGitHubDeviceSignIn } from "@/components/ProjectGitHubDeviceSignIn";
-import { GitHubConnectedAccounts } from "./GitHubConnectedAccounts";
-import { GitHubNativeGitSetup } from "./GitHubNativeGitSetup";
 import { describeError } from "@/api/errors";
 import { useQuery } from "@tanstack/react-query";
 import { aiConnectionsApi } from "@/api/ai-connections";
@@ -22,6 +21,9 @@ import { Link, useNavigate, useParams, useSearchParams } from "@/lib/router";
 import { consumeSkillSourceReturn, skillSourceReturnPath } from "@/lib/skill-source-connect-return";
 
 export { AccessStep, OAuthConnectStateScreen, type OAuthConnectPhase } from "@/features/connections/ConnectionSetupFlow";
+
+const GitHubConnectedAccounts = lazy(() => import("./GitHubConnectedAccounts").then(module => ({ default: module.GitHubConnectedAccounts })));
+const GitHubNativeGitSetup = lazy(() => import("./GitHubNativeGitSetup").then(module => ({ default: module.GitHubNativeGitSetup })));
 
 /** Full-page host for the same setup used by inline connection requests. */
 export function AppsConnect({ byoOnly = false, credentialSource = "proprio_vault" }: {
@@ -127,7 +129,9 @@ export function AppsConnect({ byoOnly = false, credentialSource = "proprio_vault
   const showGitHubNativeGit = source === "github" && !byoOnly && selectedCompanyId && !returningToSkills
     && !reconnectId && !searchParams.has("resume");
   if (showGitHubNativeGit && searchParams.get("nativeGit") === "1") {
-    return <GitHubNativeGitSetup key={selectedCompanyId} companyId={selectedCompanyId} />;
+    return <Suspense fallback={<p role="status">Loading GitHub access management…</p>}>
+      <GitHubNativeGitSetup key={selectedCompanyId} companyId={selectedCompanyId} />
+    </Suspense>;
   }
   if (showGitHubNativeGit && searchParams.get("manual") === "1") {
     return <ConnectionSetupFlow host="page" serviceSlug="github" requiredMethodKey="mcp-key"
@@ -152,8 +156,10 @@ export function AppsConnect({ byoOnly = false, credentialSource = "proprio_vault
       <h1 className="text-lg font-semibold">Connect GitHub</h1>
       <p>Let authorized coding agents clone repositories, push branches, and open pull requests in the repositories you allow.</p>
       {device.data?.available ? <>
-        <Button asChild><Link to="/apps/connect?source=github&signin=1">Sign in with GitHub</Link></Button>
-        <GitHubConnectedAccounts companyId={selectedCompanyId} />
+        <Button asChild><Link to="/apps/connect?source=github&signin=1">Connect GitHub</Link></Button>
+        <Suspense fallback={<p role="status">Loading connected GitHub accounts…</p>}>
+          <GitHubConnectedAccounts companyId={selectedCompanyId} />
+        </Suspense>
       </> : <p role="status">GitHub sign-in is unavailable. Ask your Proprio administrator to enable it for this deployment.</p>}
       <details className="w-full text-sm">
         <summary className="cursor-pointer font-medium">Other GitHub setup options</summary>
