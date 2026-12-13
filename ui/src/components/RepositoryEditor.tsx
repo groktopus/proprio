@@ -1,10 +1,8 @@
-import { useEffect, useRef, useState } from "react";
 import type { ProjectRepository } from "@groktopus/shared";
 import { GitBranch, LockKeyhole, Plus, X } from "lucide-react";
 import { GithubIcon } from "./icons/github-icon";
 import { SearchableSelect } from "./SearchableSelect";
 import { Button } from "./ui/button";
-import { Popover, PopoverContent, PopoverTrigger } from "./ui/popover";
 
 function RepoRow({ repo, onRemove }: { repo: ProjectRepository; onRemove: () => void }) {
   return (
@@ -23,7 +21,7 @@ function RepoRow({ repo, onRemove }: { repo: ProjectRepository; onRemove: () => 
 }
 
 /** Shared by both review surfaces, ready to extract after design approval. */
-export function RepositoryEditor({ selected, onChange, state = "ready", available = [], onRetry, onConnect, disabled = false }: {
+export function RepositoryEditor({ selected, onChange, state = "ready", available = [], onRetry, onConnect, disabled = false, openRequest = 0, refreshing = false }: {
   selected: ProjectRepository[];
   onChange: (repos: ProjectRepository[]) => void;
   state?: "ready" | "loading" | "disconnected" | "empty" | "error";
@@ -31,12 +29,9 @@ export function RepositoryEditor({ selected, onChange, state = "ready", availabl
   onRetry: () => void;
   disabled?: boolean;
   onConnect: () => void;
+  openRequest?: number;
+  refreshing?: boolean;
 }) {
-  const [showPicker, setShowPicker] = useState(false);
-  const picker = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (showPicker) picker.current?.querySelector<HTMLButtonElement>('[role="combobox"]')?.focus();
-  }, [showPicker]);
   const options = available.filter((repo) => !selected.some((item) => item.id === repo.id)).map((repo) => ({
     key: repo.id, value: repo.id, label: repo.fullName,
     searchText: repo.connections.join(" "), repo,
@@ -47,20 +42,13 @@ export function RepositoryEditor({ selected, onChange, state = "ready", availabl
     <fieldset disabled={disabled} className="flex min-w-0 flex-col gap-3">
       <div className="flex items-baseline gap-2"><span className="text-sm font-medium">Source repos</span><span className="text-xs text-muted-foreground">optional</span></div>
       {selected.map((repo) => <RepoRow key={repo.id} repo={repo} onRemove={() => onChange(selected.filter((item) => item.id !== repo.id))} />)}
-      {state === "disconnected" ? (
-        <Popover>
-          <PopoverTrigger asChild><Button type="button" variant="outline" className={addClassName}><GithubIcon className="size-4" />{addLabel}</Button></PopoverTrigger>
-          <PopoverContent align="start" className="w-72">
-            <div className="flex flex-col gap-3">
-              <GithubIcon className="size-5" />
-              <div className="flex flex-col gap-1"><p className="text-sm font-medium">Connect GitHub to pick a repo</p><p className="text-xs text-muted-foreground">Choose from repos you can access through your GitHub connections.</p></div>
-              <Button type="button" onClick={onConnect}><GithubIcon className="size-4" />Connect GitHub</Button>
-            </div>
-          </PopoverContent>
-        </Popover>
-      ) : showPicker ? (
-        <div ref={picker} className="flex flex-col gap-2">
+      {state === "disconnected" && openRequest === 0 ? (
+        <Button type="button" variant="outline" className={addClassName} onClick={onConnect}>
+          <GithubIcon className="size-4" />{addLabel}
+        </Button>
+      ) : (
           <SearchableSelect<string, (typeof options)[number]>
+            openRequest={openRequest} focusSearchOnOpen disabled={disabled} triggerClassName={addClassName}
             value="" groups={[{ id: "available", label: "Available GitHub repos", options }]}
             placeholder={addLabel} searchPlaceholder="Search GitHub repos…"
             contentClassName="max-h-(--radix-popover-content-available-height) overflow-hidden [&_[data-slot=command]]:max-h-(--radix-popover-content-available-height) [&_[data-slot=command-list]]:min-h-0 [&_[data-slot=command-list]]:flex-1 [&_[data-slot=command-input-wrapper]]:shrink-0"
@@ -68,17 +56,18 @@ export function RepositoryEditor({ selected, onChange, state = "ready", availabl
             emptyMessage={state === "error" ? "Couldn’t load GitHub repos. Try again." : state === "empty" ? "No repos available. Connect an account with repo access." : "No matching repos. Try another search or connection."}
             renderValue={() => <span className="flex items-center gap-2 text-foreground"><GithubIcon className="size-4" />{addLabel}</span>}
             renderOption={({ repo }) => <><GitBranch className="size-4 shrink-0 text-muted-foreground" /><span className="flex min-w-0 flex-1 flex-col gap-1"><span className="truncate">{repo.fullName}</span><span className="truncate text-xs text-muted-foreground">{repo.connections.join(" · ")}</span></span>{repo.private && <LockKeyhole className="size-3 shrink-0 text-muted-foreground" />}</>}
-            onValueChange={(_, option) => { onChange([...selected, option.repo]); setShowPicker(false); }}
-            createItem={state === "error"
-              ? { render: () => <>Try again</>, onSelect: () => { onRetry(); } }
-              : { render: () => <><Plus className="size-4" />Connect another GitHub account</>, onSelect: onConnect }}
+            onValueChange={(_, option) => { onChange([...selected, option.repo]); return false; }}
+            createItem={{ render: () => <><Plus className="size-4" />Connect GitHub</>, onSelect: onConnect }}
+            listFooter={<div className="flex flex-wrap items-center justify-between gap-1 border-t border-border px-2 py-1">
+              <Button asChild variant="ghost" size="sm">
+                <a href="https://github.com/settings/installations" target="_blank" rel="noreferrer">Manage GitHub access</a>
+              </Button>
+              <Button type="button" variant="ghost" size="sm" disabled={refreshing} onClick={onRetry}>
+                {refreshing ? "Refreshing…" : "Refresh repos"}
+              </Button>
+            </div>}
           />
-          <div className="flex items-center justify-between gap-2">
-            <p className="text-xs text-muted-foreground">{"All GitHub connections you can use."}</p>
-            <Button type="button" variant="ghost" size="sm" onClick={() => setShowPicker(false)}>Cancel</Button>
-          </div>
-        </div>
-      ) : <Button type="button" variant="outline" className={addClassName} onClick={() => setShowPicker(true)}><GithubIcon className="size-4" />{addLabel}</Button>}
+      )}
     </fieldset>
   );
 }

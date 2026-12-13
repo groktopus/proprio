@@ -12,10 +12,16 @@ import { NewProjectForm } from "./NewProjectDialog";
 
 vi.mock("../api/projects", () => ({ projectsApi: { create: vi.fn(), environmentOptions: vi.fn() } }));
 vi.mock("./ProjectRepositoryInput", () => ({
-  ProjectRepositoryInput: () => null,
+  ProjectRepositoryInput: ({ onConnect, openRequest }: { onConnect: () => void; openRequest: number }) =>
+    <button type="button" onClick={onConnect} data-picker-request={openRequest}>Add GitHub repo</button>,
   repositoryOptionsKey: (companyId: string) => ["repositories", companyId],
 }));
-vi.mock("@/features/connections/ConnectionSetupFlow", () => ({ ConnectionSetupFlow: () => null }));
+vi.mock("@/features/connections/ConnectionSetupFlow", () => ({
+  ConnectionSetupFlow: ({ onComplete, onCancel }: { onComplete: () => void; onCancel: () => void }) => <>
+    <button type="button" onClick={onComplete}>Authorize GitHub</button>
+    <button type="button" onClick={onCancel}>Back to project</button>
+  </>,
+}));
 vi.mock("./ui/dialog", () => ({
   Dialog: ({ children }: { children: ReactNode }) => <>{children}</>,
   DialogContent: ({ children }: { children: ReactNode }) => <div>{children}</div>,
@@ -92,6 +98,19 @@ async function renderForm() {
   });
   return client;
 }
+
+it("preserves the project draft on cancel and opens the picker after connecting", async () => {
+  await renderForm();
+  const button = (label: string) => [...container.querySelectorAll("button")].find(element => element.textContent === label)!;
+  act(() => button("Add GitHub repo").click());
+  act(() => button("Back to project").click());
+  expect(button("Add GitHub repo").dataset.pickerRequest).toBe("0");
+  expect(container.querySelector<HTMLInputElement>('input[aria-label="Project name"]')?.value).toBe("Environment project");
+  act(() => button("Add GitHub repo").click());
+  act(() => button("Authorize GitHub").click());
+  expect(button("Add GitHub repo").dataset.pickerRequest).toBe("1");
+  expect(container.querySelector<HTMLInputElement>('input[aria-label="Project name"]')?.value).toBe("Environment project");
+});
 
 describe("project environment selection", () => {
   it("groups compatible environments and follows the user's default within a group", async () => {

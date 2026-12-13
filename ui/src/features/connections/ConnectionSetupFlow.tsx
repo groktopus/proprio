@@ -631,6 +631,7 @@ export interface ConnectionSetupFlowProps {
   credentialSource?: ToolConnectionCredentialSource;
   host?: "page" | "dialog";
   serviceSlug?: string;
+  requiredMethodKey?: string;
   requestedAgentId?: string;
   /** Task requester must be included without restricting the audience to it. */
   requiredAgentId?: string;
@@ -711,6 +712,7 @@ function StandardConnectionSetupFlow({
   credentialSource = "proprio_vault",
   host = "page",
   serviceSlug,
+  requiredMethodKey,
   requestedAgentId,
   requiredAgentId,
   interactionId,
@@ -752,7 +754,7 @@ function StandardConnectionSetupFlow({
   const sourceSlug = searchParams.get("source")?.trim() || null;
   const createNewConnection = forceNewConnection || searchParams.get("new") === "1";
   const routeStage = searchParams.get("stage")?.trim() || null;
-  const requestedMethodKey = searchParams.get("method")?.trim() || null;
+  const requestedMethodKey = requiredMethodKey ?? (searchParams.get("method")?.trim() || null);
   const resumeConnectionId = searchParams.get("resume")?.trim() || null;
   const oauthCallbackOutcome = searchParams.get("oauth");
   const oauthCallbackCode = searchParams.get("code");
@@ -1166,10 +1168,15 @@ function StandardConnectionSetupFlow({
   const galleryQuery = useQuery({
     queryKey: queryKeys.apps.gallery(selectedCompanyId ?? "__none__"),
     queryFn: () => toolsApi.listGallery(selectedCompanyId!),
-    select: useCallback((data: Awaited<ReturnType<typeof toolsApi.listGallery>>) => connectionIntentId || aiConnection ? {
+    select: useCallback((data: Awaited<ReturnType<typeof toolsApi.listGallery>>) => connectionIntentId || aiConnection || requiredMethodKey ? {
       ...data,
-      apps: data.apps.map(app => ({ ...app, methods: app.methods.filter(method => aiConnection ? method.ai?.provider === aiConnection.provider && (aiConnection.mode === "responsible_user" || method.ai.method === aiConnection.method) : method.transport !== "runtime_auth") })).filter(app => app.methods.length > 0),
-    } : data, [connectionIntentId, aiConnection?.provider, aiConnection?.method, aiConnection?.mode]),
+      apps: data.apps.map(app => ({ ...app, methods: app.methods.filter(method => {
+        if (requiredMethodKey && (app.slug !== serviceSlug || method.key !== requiredMethodKey)) return false;
+        return aiConnection
+          ? method.ai?.provider === aiConnection.provider && (aiConnection.mode === "responsible_user" || method.ai.method === aiConnection.method)
+          : method.transport !== "runtime_auth";
+      }) })).filter(app => app.methods.length > 0),
+    } : data, [connectionIntentId, aiConnection?.provider, aiConnection?.method, aiConnection?.mode, requiredMethodKey, serviceSlug]),
     enabled: !!selectedCompanyId,
   });
   const galleryView = useQueryView(galleryQuery);

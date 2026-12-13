@@ -87,6 +87,22 @@ describe.skipIf(!support.supported)("self-hosted GitHub App for terminal Git", (
     return connection;
   }
 
+  it("grants direct Codex terminal access only to its admitted workspace repository", async () => {
+    const f = await seed();
+    await db.update(agents).set({ adapterType: "codex_local" }).where(eq(agents.id, f.agentId));
+    await db.update(heartbeatRuns).set({ runtimeMode: "legacy", runnerProfileJson: {
+      directGitHubWorkspace: { workspaceId: f.execution.id, repository },
+    } }).where(eq(heartbeatRuns.id, f.runId));
+    const service = githubNativeGitService(db);
+    expect(await service.eligibleAgentIds(f.companyId)).toContain(f.agentId);
+    const grant = await service.configure(f.companyId, "A", f.input);
+    await expect(resolveGitHubOperationCredentials(db, f)).resolves.toMatchObject({
+      status: "available", nativeGitGrantId: grant.id, repository, env: { GH_TOKEN: "ghs_fixture" },
+    });
+    await db.update(projectWorkspaces).set({ repoUrl: "https://github.com/acme/other" }).where(eq(projectWorkspaces.id, f.workspace.id));
+    await expect(resolveGitHubOperationCredentials(db, f)).resolves.toMatchObject({ status: "unavailable", env: {} });
+  });
+
   it("admits the scoped token alongside the MCP PAT and rejects a different repository, agent or revoked grant", async () => {
     const f = await seed();
     await installOrganizationPat(f.companyId);

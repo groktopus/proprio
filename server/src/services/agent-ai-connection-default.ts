@@ -1,5 +1,6 @@
 import {
   AI_PROVIDERS,
+  agentHarnessType,
   aiRuntimeConnectionBindingSchema,
   isAiConnectionCompatible,
   type AiConnectionBinding,
@@ -27,13 +28,18 @@ export function defaultAiConnectionForHire(
   const compatible = (binding: AiConnectionBinding) =>
     isAiConnectionCompatible(binding, adapterType, config.model, config.provider, config.acpxAgent);
   const inherited = aiRuntimeConnectionBindingSchema.safeParse(managerBinding);
-  // Unmanaged parents keep their existing login and credential-reference paths.
-  if (!inherited.success) return undefined;
   const env = config.env && typeof config.env === "object" ? config.env as Record<string, unknown> : {};
   const hasChildAuth = (provider: AiProvider) =>
     PROVIDER_AUTH_ENV_KEYS[provider].some((key) => env[key] !== undefined);
   const withChildAuthPrecedence = (binding: AiConnectionBinding) =>
     hasChildAuth(binding.provider) ? undefined : binding;
+  if (!inherited.success) {
+    // Host-login Codex managers have no reusable binding. Use the existing
+    // responsible-user selection path for their Codex hires, never the host login.
+    if (agentHarnessType(adapterType, config) !== "codex_local") return undefined;
+    const fallback = { provider: "openai", method: "api_key", mode: "responsible_user" } as const;
+    return compatible(fallback) ? withChildAuthPrecedence(fallback) : undefined;
+  }
   if (inherited.data.mode === "router") {
     // The host validates pool membership, access and harness compatibility for
     // the new agent. Never silently replace an incompatible pool with local auth.

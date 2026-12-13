@@ -128,7 +128,7 @@ export function AppsConnect({ byoOnly = false, credentialSource = "proprio_vault
       onCancel={returningToSkills ? returnToSkills : undefined} />
     {showGitHubNativeGit && <details className="mx-auto w-full max-w-xl text-sm">
       <summary className="cursor-pointer font-medium">Other GitHub setup options</summary>
-      <p className="text-muted-foreground">Set up a repository-specific GitHub App grant for an eligible Proprio Runner.</p>
+      <p className="text-muted-foreground">Set up a repository-specific GitHub App grant for an eligible Codex or Proprio Runner agent.</p>
       <Button asChild variant="outline">
         <Link to="/apps/connect?source=github&nativeGit=1">Use your own GitHub App</Link>
       </Button>

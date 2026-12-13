@@ -458,13 +458,37 @@ describe("agent-created hires use managed AI connections", () => {
     expect(agent.adapterConfig.env?.OPENAI_API_KEY).toBeUndefined();
   });
 
-  it("keeps unmanaged parent hires on their existing authentication path", async () => {
-    const f = await fixture("openai");
+  it.each([
+    ["agent-hires", "legacy"], ["agents", "legacy"],
+    ["agent-hires", "auto"], ["agents", "auto"],
+  ])("%s (%s) uses the responsible user's saved default for a Codex hire from a host-login manager", async (endpoint, runner) => {
+    const f = await fixture("openai", "subscription");
+    await db.update(agents).set({ runtimeConfig: {} }).where(eq(agents.id, f.agentId));
+    const agent = hired(await request(f.app).post(`/api/companies/${f.companyId}/${endpoint}`).send({
+      name: "Codex teammate", role: "engineer", adapterType: f.adapterType, runner,
+    }));
+    expect(agent.runtimeConfig.aiConnection).toEqual({ provider: "openai", method: "api_key", mode: "responsible_user" });
+    const runtime = await prepareManagedAiRuntime(db, {
+      companyId: f.companyId, agentId: agent.id, responsibleUserId: f.userId,
+      adapterType: agent.adapterType, binding: agent.runtimeConfig.aiConnection, config: agent.adapterConfig,
+    });
+    try {
+      expect(runtime.attribution).toMatchObject({ ...f.account, method: "subscription", responsibleUserId: f.userId });
+    } finally { await runtime.cleanup(); }
+  });
+
+  it("records the Codex connection choice even when the responsible user has not configured a default", async () => {
+    const f = await fixture("anthropic");
     await db.update(agents).set({ runtimeConfig: {} }).where(eq(agents.id, f.agentId));
     const agent = hired(await request(f.app).post(`/api/companies/${f.companyId}/agent-hires`).send({
-      name: "Legacy authentication", role: "engineer", adapterType: f.adapterType,
+      name: "Codex teammate", role: "engineer", adapterType: "codex_local",
     }));
-    expect(agent.runtimeConfig.aiConnection).toBeUndefined();
+    expect(agent.runtimeConfig.aiConnection).toMatchObject({ provider: "openai", mode: "responsible_user" });
+    expect(agent).toMatchObject({ lifecycleState: "preparing", status: "paused" });
+    await expect(prepareManagedAiRuntime(db, {
+      companyId: f.companyId, agentId: agent.id, responsibleUserId: f.userId,
+      adapterType: agent.adapterType, binding: agent.runtimeConfig.aiConnection, config: agent.adapterConfig,
+    })).rejects.toMatchObject({ details: { code: "ai_connection_default_missing" } });
   });
 
   it.each(["anthropic", "openai"] as const)("%s can hire the other provider before that user connects it", async (provider) => {

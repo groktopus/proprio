@@ -2548,7 +2548,10 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
       // A revocation may have happened while the socket was closed.
       void queryClient.resetQueries({ queryKey: queryKeys.issues.executionReviewEvidenceFamily });
       resetCompanyTaskAudienceQueries(queryClient, liveCompanyId);
-      refreshBoardAccessAfterMembershipChange(queryClient);
+      // Recheck the session, board access and organizations through the live
+      // reconcile below. A hard reset here drops the active board and the
+      // socket scope. Its next open then repeats that reset and remounts the
+      // page. Explicit membership changes and resync still retire stale access.
       // Reconcile events missed while hidden, including completed runs/issues.
       void queryClient.invalidateQueries({ type: "active", predicate: isLiveReconciledQuery }, { cancelRefetch: false });
     }
@@ -2629,9 +2632,6 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
         const initialHealthyOpen = !hasOpenedSocket.current && !hasNeededSocketRecovery.current;
         hasOpenedSocket.current = true;
         resetCompanyTaskAudienceQueries(queryClient, liveCompanyId);
-        if (!initialHealthyOpen) {
-          refreshBoardAccessAfterMembershipChange(queryClient);
-        }
         // Browser lists stop polling on an empty result. A reconcile that joins
         // an older read needs one more read after it. Scan before reconciling,
         // so the reconcile's own reads are not followed up again.

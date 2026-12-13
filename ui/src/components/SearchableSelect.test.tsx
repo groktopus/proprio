@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SearchableSelect, type SearchableSelectGroup, type SearchableSelectOption } from "./SearchableSelect";
+import { RepositoryEditor } from "./RepositoryEditor";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
 import {
   buildReusableExecutionWorkspaceOptionGroups,
@@ -77,6 +78,38 @@ describe("SearchableSelect", () => {
   let container: HTMLDivElement;
   let root: Root | null;
   let originalResizeObserver: typeof ResizeObserver | undefined;
+
+  it("opens a resumed picker and focuses its search field", async () => {
+    root = render(<SearchableSelect value="" groups={[]} placeholder="Add repo"
+      searchPlaceholder="Search GitHub repos…" onValueChange={() => {}} openRequest={1} focusSearchOnOpen />, container);
+    await flush();
+    const search = document.querySelector<HTMLInputElement>('input[placeholder="Search GitHub repos…"]');
+    expect(search).not.toBeNull();
+    expect(document.activeElement).toBe(search);
+  });
+
+  it("keeps the repository picker open for selection and access refresh", async () => {
+    const repo = { id: "1", fullName: "octo/private", url: "https://github.com/octo/private", connections: [] };
+    const onChange = vi.fn();
+    const refresh = vi.fn();
+    root = render(<RepositoryEditor selected={[]} available={[repo]} openRequest={1}
+      onChange={onChange} onRetry={refresh} onConnect={() => {}} />, container);
+    await flush();
+    const option = [...document.querySelectorAll('[role="option"]')].find(item => item.textContent?.includes(repo.fullName));
+    expect(option).toBeDefined();
+    act(() => (option as HTMLElement).click());
+    expect(onChange).toHaveBeenCalledWith([repo]);
+    const search = document.querySelector<HTMLInputElement>('input[placeholder="Search GitHub repos…"]')!;
+    setInputValue(search, "missing");
+    await flush();
+    const manage = document.querySelector<HTMLAnchorElement>('a[href="https://github.com/settings/installations"]');
+    expect(manage?.target).toBe("_blank");
+    const refreshButton = [...document.querySelectorAll("button")].find(item => item.textContent === "Refresh repos")!;
+    act(() => refreshButton.click());
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(search.value).toBe("missing");
+    expect(document.body.contains(search)).toBe(true);
+  });
 
   beforeEach(() => {
     originalResizeObserver = globalThis.ResizeObserver;

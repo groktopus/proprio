@@ -75,13 +75,13 @@ export function GitHubNativeGitSetup({ companyId }: { companyId: string }) {
       ? <p role="alert">{describeError(grants.error ?? agents.error ?? eligible.error).body}</p> : null}
     {grants.isPending || agents.isPending || eligible.isPending ? <output>Loading grants and agents…</output> : null}
     {agents.data && eligible.data && runners.length === 0 && <p role="status" className="text-sm text-muted-foreground">
-      This setup requires an eligible Proprio Runner. It cannot grant terminal access to a direct Codex agent.
+      Choose an active Codex or Proprio Runner agent to grant terminal access to a repository.
     </p>}
     {grants.data && agents.data && eligible.data && runners.length > 0 && <form className="flex flex-col gap-4" onSubmit={submit}>
       <label className="flex flex-col gap-2 text-sm font-medium">
         Agent
         <select name="agent" required className={`rounded-md border border-input bg-background p-2 ${ANALYTICS_MASK_CLASS}`}>
-          <option value="">Select a Proprio Runner agent</option>
+          <option value="">Select an agent</option>
           {runners.map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
         </select>
       </label>

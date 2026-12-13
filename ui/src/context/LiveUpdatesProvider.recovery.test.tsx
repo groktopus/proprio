@@ -134,6 +134,58 @@ describe("LiveUpdatesProvider connection recovery", () => {
     expect(client.getQueryData(["company-1", "idle-run-fixture"])).toEqual(next);
   });
 
+  it("keeps the active board and its draft mounted across tab return and socket reopen", async () => {
+    vi.stubGlobal("WebSocket", Socket);
+    const accessKey = [...queryKeys.access.currentBoardAccess, "viewer"];
+    const companiesKey = queryKeys.companies.list("viewer");
+    const access = { userId: "viewer", isInstanceAdmin: false, companyIds: ["company-1"] };
+    const organizations = { companies: [{ id: "company-1" }], unauthorized: false };
+    client.setQueryData(accessKey, access);
+    client.setQueryData(companiesKey, organizations);
+    const readAccess = vi.fn(async () => access);
+    const readCompanies = vi.fn(async () => organizations);
+    function Board() {
+      const board = useQuery({ queryKey: accessKey, queryFn: readAccess });
+      useQuery({ queryKey: companiesKey, queryFn: readCompanies });
+      return board.isLoading || !board.data?.companyIds.length
+        ? <span>Checking access</span>
+        : <textarea aria-label="Draft" />;
+    }
+
+    await act(async () => root.render(
+      <QueryClientProvider client={client}><LiveUpdatesProvider><Board /></LiveUpdatesProvider></QueryClientProvider>,
+    ));
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    await act(async () => Socket.instances[0]!.onopen?.());
+    readAccess.mockClear();
+    readCompanies.mockClear();
+    const draft = container.querySelector("textarea")!;
+    expect(draft).not.toBeNull();
+    draft.value = "Unsaved text";
+
+    await act(async () => {
+      vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    const suspendedAccessReads: Array<() => void> = [];
+    readAccess.mockImplementation(() => new Promise(resolve => suspendedAccessReads.push(() => resolve(access))));
+    await act(async () => {
+      vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    await act(async () => Socket.instances[1]!.onopen?.());
+    expect(readAccess).toHaveBeenCalled();
+    expect(readCompanies).toHaveBeenCalled();
+    expect(client.getQueryData(accessKey)).toEqual(access);
+    expect(client.getQueryData(companiesKey)).toEqual(organizations);
+    expect(container.querySelector("textarea")).toBe(draft);
+    expect(draft.value).toBe("Unsaved text");
+    await act(async () => suspendedAccessReads.splice(0).forEach(resolve => resolve()));
+    expect(Socket.instances).toHaveLength(2);
+    expect(container.querySelector("textarea")).toBe(draft);
+  });
+
   it("retires stale budget, task, project and board access data after a subscription gap", async () => {
     vi.stubGlobal("WebSocket", Socket);
     await renderPolling();

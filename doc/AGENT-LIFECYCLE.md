@@ -295,6 +295,12 @@ It uses the saved responsible user for managed credentials.
 The host does not grant new credential access for this test.
 A connection pool selects an account for a separate lifecycle test operation.
 An external controller must complete its existing readiness test.
+When an agent with no saved connection hires a Codex agent for a local environment, Proprio
+uses the responsible user's OpenAI default unless the hire specifies its own
+authentication. The normal connection access checks still apply. A local Codex
+hire that cannot prove a saved connection shows an actionable verification
+failure. Set a saved connection in Configuration and retry. A host login alone
+does not complete verification.
 
 Task requests can enter the durable run queue during preparation, verification,
 and resume. Execution waits for readiness. Queue recovery does not require
