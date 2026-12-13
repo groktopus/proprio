@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { droidRequest, resolveDroidRequest, reviewPullRequest } from "./review-pr-diff.mjs";
 
@@ -153,4 +154,16 @@ test("a maintainer PR edit only triggers a command they introduced", async () =>
   assert.equal(await resolve(event), null);
   assert.deepEqual(await resolve({ ...event, pull_request: { ...event.pull_request, title: "Changed title @droid security" } }),
     { number: 123, head, mode: "security" });
+});
+
+test("workflow uses supported events without checking out the PR head", () => {
+  const automatic = readFileSync(new URL("../../.github/workflows/droid-review.yml", import.meta.url), "utf8");
+  const commands = readFileSync(new URL("../../.github/workflows/droid.yml", import.meta.url), "utf8");
+  assert.match(automatic, /^  pull_request:$/m);
+  assert.doesNotMatch(automatic + commands, /^  pull_request_target:$/m);
+  assert.match(automatic, /head\.repo\.full_name == github\.repository/);
+  assert.match(automatic, /ref: \$\{\{ github\.event\.pull_request\.base\.sha \}\}/);
+  assert.match(automatic, /persist-credentials: false/);
+  assert.match(commands, /github\.event_name == 'issue_comment'/);
+  assert.match(commands, /github\.event_name == 'workflow_run'/);
 });

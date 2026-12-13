@@ -1,7 +1,7 @@
 name: Automatic PR Review
 
 on:
-  pull_request_target:
+  pull_request:
     branches: [main]
     types: [opened, synchronize, ready_for_review, reopened, edited]
 
@@ -27,7 +27,7 @@ jobs:
       - name: Check out the trusted target commit only
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
       - name: Review the diff from the GitHub API
         env:
