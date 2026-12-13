@@ -14,7 +14,7 @@ import { QueryErrorState, useQueryView } from "./QueryView";
 import { NativeSelect } from "./ui/select";
 import { Button } from "./ui/button";
 import { ProjectRepositoryInput, repositoryOptionsKey } from "./ProjectRepositoryInput";
-import { ProjectGitHubDeviceSignIn } from "./ProjectGitHubDeviceSignIn";
+import { ProjectGitHubSignIn } from "./ProjectGitHubSignIn";
 
 export function NewProjectDialog() {
   const { newProjectOpen, closeNewProject } = useDialog();
@@ -57,7 +57,7 @@ export function NewProjectForm({ companyId, onClose, onCreated }: { companyId: s
       onOpenAutoFocus={(event) => { event.preventDefault(); input.current?.focus(); }}>
       {connecting ? <div className="min-h-0 overflow-y-auto p-5">
         <DialogTitle className="sr-only">Connect GitHub</DialogTitle>
-        <ProjectGitHubDeviceSignIn companyId={companyId} onCancel={() => setConnecting(false)} onComplete={() => {
+        <ProjectGitHubSignIn companyId={companyId} onCancel={() => setConnecting(false)} onComplete={() => {
           void client.invalidateQueries({ queryKey: repositoryOptionsKey(companyId) });
           setPickerRequest((request) => request + 1);
           setConnecting(false);

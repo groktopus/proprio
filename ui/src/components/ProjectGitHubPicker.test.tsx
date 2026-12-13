@@ -14,7 +14,7 @@ vi.mock("@/api/projects", () => ({
   projectsApi: { repositoryOptions: vi.fn(), environmentOptions: vi.fn(), create: vi.fn(), setRepositories: vi.fn() },
 }));
 vi.mock("@/api/github-device", () => ({
-  githubDeviceApi: { start: vi.fn(), poll: vi.fn(), cancel: vi.fn() },
+  githubDeviceApi: { availability: vi.fn().mockResolvedValue({ available: true }), start: vi.fn(), poll: vi.fn(), cancel: vi.fn() },
 }));
 
 it.each(["create", "edit"])("resumes the real picker and persists the selection in %s", async mode => {
@@ -60,11 +60,12 @@ it.each(["create", "edit"])("resumes the real picker and persists the selection 
     }
     await vi.waitFor(() => expect(button("Add GitHub repo")?.getAttribute("role")).toBeNull());
     await click("Add GitHub repo");
+    await vi.waitFor(() => expect(githubDeviceApi.start).toHaveBeenCalledWith("company"));
     await click("Back to project");
     await vi.waitFor(() => expect(githubDeviceApi.cancel).toHaveBeenCalledWith("company", "attempt"));
     await click("Add GitHub repo");
     vi.mocked(projectsApi.repositoryOptions).mockResolvedValue({ repositories, connectionCount: 1, failedConnectionCount: 0 });
-    expect(document.querySelector('a[href="https://github.com/login/device"]')?.textContent).toBe("Open GitHub");
+    await vi.waitFor(() => expect(document.querySelector('a[href="https://github.com/login/device"]')?.textContent).toBe("Open GitHub"));
 
     await vi.waitFor(() => expect(document.activeElement?.getAttribute("placeholder")).toBe("Search GitHub repos…"), { timeout: 4000 });
     for (const repo of repositories) {
