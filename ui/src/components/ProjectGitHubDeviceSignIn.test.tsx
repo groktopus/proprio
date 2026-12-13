@@ -48,3 +48,26 @@ it("asks which account to connect when both personal and organization installati
     await act(async () => root.unmount());
   }
 });
+
+it.each(["denied", "expired"] as const)("starts a new attempt after GitHub reports %s", async status => {
+  const previous = { id: "old", status, nextPollAt: "", expiresAt: "" };
+  vi.mocked(githubDeviceApi.start).mockReset().mockResolvedValueOnce(previous).mockResolvedValueOnce({
+    ...previous, id: "new", status: "pending", userCode: "NEW-CODE", nextPollAt: new Date(Date.now() + 60_000).toISOString(),
+  });
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const complete = vi.fn();
+  try {
+    await act(async () => root.render(<QueryClientProvider client={new QueryClient()}>
+      <ProjectGitHubDeviceSignIn companyId="company" onComplete={complete} onCancel={() => {}} />
+    </QueryClientProvider>));
+    expect(host.textContent).toContain(status);
+    const retry = [...host.querySelectorAll("button")].find(button => button.textContent === "Try again")!;
+    await act(async () => retry.click());
+    expect(host.textContent).toContain("NEW-CODE");
+    expect(githubDeviceApi.start).toHaveBeenCalledTimes(2);
+    expect(complete).not.toHaveBeenCalled();
+  } finally {
+    await act(async () => root.unmount());
+  }
+});

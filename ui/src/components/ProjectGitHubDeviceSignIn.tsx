@@ -38,6 +38,9 @@ export function ProjectGitHubDeviceSignIn({ companyId, onComplete, onCancel, bac
   }, [companyId, generation]);
 
   useEffect(() => {
+    if (attempt && ["denied", "expired", "cancelled"].includes(attempt.status) && initial.current) {
+      initial.current.finished = true;
+    }
     if (attempt?.status === "completed") {
       if (initial.current) initial.current.finished = true;
       complete.current();
@@ -97,7 +100,9 @@ export function ProjectGitHubDeviceSignIn({ companyId, onComplete, onCancel, bac
       </Button>)}
       {selectInstallation.isError && <p role="alert">{describeError(selectInstallation.error).body}</p>}
     </>}
-    {ended && <p role="status">{attempt.status === "expired" ? "Your GitHub code expired." : "GitHub authorization ended."}</p>}
+    {attempt?.status === "denied" && <p role="status">GitHub authorization was denied. Try again to start a new sign-in.</p>}
+    {attempt?.status === "expired" && <p role="status">Your GitHub code expired. Try again to get a new code.</p>}
+    {attempt?.status === "cancelled" && <p role="status">GitHub authorization was cancelled.</p>}
     {error && <p role="alert">{error}</p>}
     {(ended || error) && <Button type="button" onClick={retry}>Try again</Button>}
     <Button type="button" variant="ghost" onClick={onCancel}>{backLabel}</Button>
