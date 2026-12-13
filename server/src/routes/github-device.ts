@@ -18,15 +18,17 @@ export function githubDeviceRoutes(db: Db, env = process.env) {
 
   const configuredApp = () => githubDeviceAppConfig(env);
 
-  async function authorize(req: Request) {
+  async function authorize(req: Request, requireManagement = true) {
     const companyId = String(req.params.companyId);
     if (!isUuidLike(companyId)) throw notFound("Company not found.");
     assertBoard(req);
     assertCompanyAccess(req, companyId);
     const userId = req.actor.userId ?? (req.actor.source === "local_implicit" ? "local-board" : null);
-    if (!userId || (req.actor.source !== "local_implicit" && !req.actor.isInstanceAdmin
+    if (!userId || (requireManagement && req.actor.source !== "local_implicit" && !req.actor.isInstanceAdmin
       && !await access.hasPermission(companyId, "user", userId, "tools:manage_connections"))) {
-      throw forbidden("Managing GitHub connections requires connection management access.");
+      throw forbidden(requireManagement
+        ? "Managing GitHub connections requires connection management access."
+        : "Company membership is required to view GitHub repositories.");
     }
     return { companyId, userId };
   }
@@ -43,7 +45,9 @@ export function githubDeviceRoutes(db: Db, env = process.env) {
   });
 
   router.get(`${path}/repositories`, async (req, res) => {
-    const owner = await authorize(req);
+    // Project editors need to see the company-approved repository catalog, but
+    // only connection managers can authorize, select installations, or revoke.
+    const owner = await authorize(req, false);
     const app = configuredApp();
     if (!app) throw notFound("GitHub device authorization is unavailable.");
     res.set("Cache-Control", "no-store");
@@ -54,7 +58,14 @@ export function githubDeviceRoutes(db: Db, env = process.env) {
     const owner = await authorize(req);
     const app = configuredApp();
     if (!app) throw notFound("GitHub device authorization is unavailable.");
-    res.json(await service.listInstallations(owner.companyId, String(app.appId)));
+    res.set("Cache-Control", "no-store");
+    res.json((await service.listInstallations(owner.companyId, String(app.appId))).map(installation => ({
+      appId: installation.appId,
+      installationId: installation.installationId,
+      ownerLogin: installation.ownerLogin,
+      ownerType: installation.ownerType,
+      authorizedAt: installation.authorizedAt,
+    })));
   });
 
   router.post(`${path}/attempts`, async (req, res) => {
@@ -74,11 +85,28 @@ export function githubDeviceRoutes(db: Db, env = process.env) {
     res.set("Cache-Control", "no-store");
     let attempt = await service.pollDevice(owner, app, id, async () => { await authorize(req); });
     if (attempt.status === "awaiting_installation" || attempt.status === "awaiting_installation_selection") {
-      const choices = await service.listAttemptInstallations(owner, app, id);
-      const resolution = installationChoiceResolution(choices);
+      const { eligible, awaitingOrgApproval } = await service.inspectAttemptInstallations(owner, app, id);
+      const resolution = installationChoiceResolution(eligible);
       if (resolution.kind === "wait") {
+        const approvedIds = new Set((await service.listInstallations(owner.companyId, String(app.appId)))
+          .map(installation => installation.installationId));
+        const previouslyApproved = awaitingOrgApproval.filter(candidate => approvedIds.has(String(candidate.installationId)));
+        if (previouslyApproved.length === 1) {
+          const reused = await service.completeUsingExistingApproval(
+            owner, app, id, String(previouslyApproved[0]!.installationId), async () => { await authorize(req); },
+          );
+          if (reused.reused) {
+            res.json(reused.attempt);
+            return;
+          }
+        }
         if (attempt.status === "awaiting_installation_selection") attempt = await service.awaitInstallation(owner, id);
-        res.json({ ...attempt, installationUrl: app.installationUrl });
+        res.json({
+          ...attempt,
+          status: awaitingOrgApproval.length ? "awaiting_org_approval" : attempt.status,
+          ...(awaitingOrgApproval.length ? { pendingOrganizations: awaitingOrgApproval.map(({ accountLogin, ownerType }) => ({ accountLogin, ownerType })) } : {}),
+          installationUrl: app.installationUrl,
+        });
         return;
       }
       if (resolution.kind === "approve") {

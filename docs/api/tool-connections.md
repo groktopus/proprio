@@ -119,7 +119,11 @@ against GitHub before starting authorization.
   personal account). With no eligible App installation, status is
   `awaiting_installation` and the response includes a validated
   `installationUrl`; polling rechecks after the user installs the App. One
-  eligible installation is approved automatically. Multiple eligible
+  visible organization installation where the signed-in GitHub user is a
+  non-admin returns `awaiting_org_approval` and a `pendingOrganizations` list
+  with account names. Keep polling for recheck; an organization admin must run
+  their own verified device flow before Proprio can approve that installation.
+  This does not transfer or infer the initiating user's authority. One eligible installation is approved automatically. Multiple eligible
   installations require explicit choice, listed by
   `GET .../attempts/:attemptId/installations` and submitted to
   `POST .../attempts/:attemptId/installations` as `{ "installationId": "..." }`.
@@ -132,12 +136,21 @@ an attempt. Proprio stores company approval for the GitHub App installation,
 not an authorization token. The short-lived user token is cleared after the
 installation is approved or the attempt ends.
 
-`GET /api/companies/:companyId/github-device/repositories` lists active
-repositories from active approved installations, refreshing GitHub's catalog
-with a short-lived installation token. The same entries are merged into
+`GET /api/companies/:companyId/github-device/repositories` is visible to active
+company members who can read project configuration. It lists repositories from
+active approved installations, refreshing GitHub's catalog with a short-lived
+installation token. Each repository includes `capabilities`, with the exact
+GitHub App installation-token permission levels for `contents` and
+`pullRequests` (`read`, `write`, `admin`, or `none`). A missing `capabilities`
+object means GitHub omitted permission data; that is unknown, not an empty
+repository list. Managers can authorize and revoke
+installations; read-only members can use the catalog when editing projects. The
+same entries are merged into
 `GET /api/companies/:companyId/project-repositories` and project validation, so
-selected repository IDs remain stable. `GET .../installations` lists approved
-company installations. `DELETE .../installations/:installationId` revokes an
+selected repository IDs remain stable. `GET .../installations` returns `appId`,
+`installationId`, `ownerLogin`, `ownerType`, and `authorizedAt` for active
+company-approved installations, including those with no visible repositories.
+`DELETE .../installations/:installationId` revokes an
 approval and cancels outstanding attempts for that App. If device setup has
 been disabled, pass `?appId=<id>` so Proprio can identify which App's
 installation to disconnect.

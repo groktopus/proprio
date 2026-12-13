@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { unprocessable } from "../errors.js";
-import { githubAppJwt, requestGitHubApp } from "./github-app-client.js";
+import { githubAppJwt, requestGitHubApp, retireGitHubInstallationToken } from "./github-app-client.js";
 
 const positiveSeconds = z.number().int().positive().max(86_400);
 const opaqueCredential = z.string().min(1).max(4096).regex(/^[^\s\0]+$/);
@@ -40,7 +40,12 @@ const installationRepositorySchema = z.object({
     permissions: z.object({ admin: z.boolean() }).optional(),
   })),
 });
-const mintedInstallationTokenSchema = z.object({ token: opaqueCredential, expires_at: z.string().datetime({ offset: true }) });
+const permissionLevelSchema = z.enum(["read", "write", "admin", "none"]);
+const mintedInstallationTokenSchema = z.object({
+  token: opaqueCredential,
+  expires_at: z.string().datetime({ offset: true }),
+  permissions: z.record(z.string(), permissionLevelSchema).optional(),
+});
 const appRepositoryPageSchema = z.object({ repositories: z.array(z.object({
   id: githubId, full_name: z.string().min(3), private: z.boolean(), owner: z.object({ type: z.enum(["User", "Organization"]) }).optional(),
 })) });
@@ -66,9 +71,9 @@ async function exchange(fetchImpl: typeof fetch, path: "/login/device/code" | "/
 }
 
 /** A visible installation alone does not prove the user can delegate it to Proprio. */
-async function canDelegateInstallation(fetchImpl: typeof fetch, userAccessToken: string, installation: {
+async function installationDelegationStatus(fetchImpl: typeof fetch, userAccessToken: string, installation: {
   ownerId: number; ownerLogin: string; ownerType: "User" | "Organization";
-}) {
+}): Promise<"eligible" | "awaiting_org_admin" | "unavailable"> {
   const path = installation.ownerType === "User"
     ? "/user"
     : `/user/memberships/orgs/${encodeURIComponent(installation.ownerLogin)}`;
@@ -86,7 +91,7 @@ async function canDelegateInstallation(fetchImpl: typeof fetch, userAccessToken:
   }
   if (response.status === 403 || response.status === 404) {
     await response.body?.cancel();
-    return false;
+    return "unavailable";
   }
   if (!response.ok) {
     await response.body?.cancel();
@@ -97,10 +102,14 @@ async function canDelegateInstallation(fetchImpl: typeof fetch, userAccessToken:
   if (installation.ownerType === "User") {
     const user = userIdentitySchema.safeParse(payload);
     return user.success && user.data.id === installation.ownerId
-      && user.data.login.toLowerCase() === installation.ownerLogin.toLowerCase();
+      && user.data.login.toLowerCase() === installation.ownerLogin.toLowerCase()
+      ? "eligible" : "unavailable";
   }
   const membership = organizationMembershipSchema.safeParse(payload);
-  return membership.success && membership.data.state === "active" && membership.data.role === "admin";
+  if (!membership.success) return "unavailable";
+  if (membership.data.state === "active" && membership.data.role === "admin") return "eligible";
+  if (membership.data.state === "active" && membership.data.role === "member") return "awaiting_org_admin";
+  return "unavailable";
 }
 
 /** Keep deviceCode server-side. Only the user code and verification URL go to the board. */
@@ -169,7 +178,7 @@ export async function pollGitHubDeviceAuthorization(fetchImpl: typeof fetch, inp
 }
 
 /** Discover active installations of this App through the authorizing user's GitHub session. */
-export async function listGitHubDeviceInstallations(fetchImpl: typeof fetch, input: {
+export async function inspectGitHubDeviceInstallations(fetchImpl: typeof fetch, input: {
   userAccessToken: string;
   appId: number;
 }) {
@@ -177,7 +186,10 @@ export async function listGitHubDeviceInstallations(fetchImpl: typeof fetch, inp
     throw unprocessable("Invalid GitHub App or account.");
   }
   const found: Array<{ installationId: number; ownerId: number; ownerLogin: string; ownerType: "User" | "Organization"; repositorySelection: "all" | "selected" }> = [];
-  const authority = new Map<string, Promise<boolean>>();
+  const awaitingOrgApproval: Array<{
+    installationId: number; ownerId: number; accountLogin: string; ownerType: "Organization";
+  }> = [];
+  const authority = new Map<string, Promise<"eligible" | "awaiting_org_admin" | "unavailable">>();
   for (let page = 1; page <= 100; page++) {
     const list = installationListSchema.safeParse(await requestGitHubApp<unknown>(
       fetchImpl, input.userAccessToken, `/user/installations?per_page=100&page=${page}`,
@@ -196,17 +208,34 @@ export async function listGitHubDeviceInstallations(fetchImpl: typeof fetch, inp
           repositorySelection: data.repository_selection,
         };
         const key = `${candidate.ownerType}:${candidate.ownerLogin.toLowerCase()}`;
-        let eligible = authority.get(key);
-        if (!eligible) {
-          eligible = canDelegateInstallation(fetchImpl, input.userAccessToken, candidate);
-          authority.set(key, eligible);
+        let status = authority.get(key);
+        if (!status) {
+          status = installationDelegationStatus(fetchImpl, input.userAccessToken, candidate);
+          authority.set(key, status);
         }
-        if (await eligible) found.push(candidate);
+        const eligibility = await status;
+        if (eligibility === "eligible") found.push(candidate);
+        else if (eligibility === "awaiting_org_admin") {
+          awaitingOrgApproval.push({
+            installationId: candidate.installationId,
+            ownerId: candidate.ownerId,
+            accountLogin: candidate.ownerLogin,
+            ownerType: "Organization",
+          });
+        }
       }
     }
-    if (list.data.installations.length < 100) return found;
+    if (list.data.installations.length < 100) return { eligible: found, awaitingOrgApproval };
   }
   throw unprocessable("GitHub installation verification exceeded the page limit.");
+}
+
+/** Return only installations this user can authorize; keep org-admin requirements actionable. */
+export async function listGitHubDeviceInstallations(fetchImpl: typeof fetch, input: {
+  userAccessToken: string;
+  appId: number;
+}) {
+  return (await inspectGitHubDeviceInstallations(fetchImpl, input)).eligible;
 }
 
 /** Discover one active installation of this App by identity. */
@@ -229,6 +258,7 @@ export async function listGitHubAppInstallationRepositories(fetchImpl: typeof fe
   ));
   if (!tokenResult.success) throw unprocessable("GitHub could not refresh the approved installation catalog.");
   const token = tokenResult.data.token;
+  const permissions = tokenResult.data.permissions;
   const repositories: Array<{ repositoryId: string; fullName: string; private: boolean; ownerType?: "personal" | "organization" }> = [];
   try {
     for (let page = 1; page <= 100; page++) {
@@ -241,11 +271,20 @@ export async function listGitHubAppInstallationRepositories(fetchImpl: typeof fe
         private: repo.private,
         ...(repo.owner ? { ownerType: repo.owner.type === "Organization" ? "organization" as const : "personal" as const } : {}),
       })));
-      if (parsed.data.repositories.length < 100) return repositories;
+      if (parsed.data.repositories.length < 100) return {
+        repositories,
+        capabilities: permissions ? {
+          contents: permissions.contents ?? "none",
+          pullRequests: permissions.pull_requests ?? "none",
+        } : null,
+      };
     }
     throw unprocessable("GitHub repository catalog exceeded the page limit.");
   } finally {
-    // Installation tokens expire quickly, and are intentionally never persisted.
+    // Catalog tokens are never persisted or returned; revoke as soon as the
+    // bounded catalog read finishes to stop further use of a broad installation
+    // credential. A provider outage remains a failure for catalog refresh.
+    await retireGitHubInstallationToken(fetchImpl, token).catch(() => undefined);
   }
 }
 
