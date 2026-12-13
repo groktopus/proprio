@@ -16,6 +16,10 @@ const REMOTE_EXECUTION_ENV_IDENTITY_KEYS = new Set([
   "XDG_RUNTIME_DIR",
 ]);
 
+export function isGitHubDeviceControllerEnvKey(key: string): boolean {
+  return key.toUpperCase().startsWith("PROPRIO_GITHUB_DEVICE_");
+}
+
 function readEnvValueCaseInsensitive(env: NodeJS.ProcessEnv, key: string): string | undefined {
   const direct = env[key];
   if (typeof direct === "string") return direct;
@@ -34,6 +38,7 @@ export function sanitizeRemoteExecutionEnv(
 ): Record<string, string> {
   const sanitized: Record<string, string> = {};
   for (const [key, value] of Object.entries(env)) {
+    if (isGitHubDeviceControllerEnvKey(key)) continue;
     const normalizedKey = key.toUpperCase();
     if (!REMOTE_EXECUTION_ENV_IDENTITY_KEYS.has(normalizedKey)) {
       sanitized[key] = value;

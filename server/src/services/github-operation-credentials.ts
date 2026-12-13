@@ -19,7 +19,12 @@ import {
 import { secretService } from "./secrets.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 import { isLowTrustQuarantined } from "./source-trust.js";
-import { authorizedRunGitHubRepository, githubNativeGitService, supportsNativeGitBackend } from "./github-native-git.js";
+import { authorizedRunGitHubRepository, githubNativeGitService, githubPermissionScope, supportsNativeGitBackend } from "./github-native-git.js";
+import { githubDeviceAgentGrantService } from "./github-device-agent-grants.js";
+import { githubDeviceRuntimeCredentials } from "./github-device-runtime-credentials.js";
+import { githubDeviceAppConfig } from "./github-device-config.js";
+import { instanceSettingsService } from "./instance-settings.js";
+import { githubPermissionCovers, supportsGitHubShellAgent } from "./github-shell-adapters.js";
 
 export type GitHubCredentialSummary = {
   status: "available" | "absent" | "unavailable";
@@ -29,6 +34,7 @@ export type GitHubCredentialSummary = {
   repository?: string;
   connectionId?: string;
   grantId?: string;
+  deviceGrantId?: string;
   nativeGitGrantId?: string;
   authenticationMode?: "managed" | "host" | "anonymous";
 };
@@ -236,6 +242,69 @@ export async function resolveGitHubCompletionCredentials(
   return resolveCapturedGitHubCredentials(db, run, context, { verifyPullRequest: true });
 }
 
+async function resolveDeviceGitHubCredentials(db: Db, run: GitHubCredentialRun,
+  options: { expectedRepository?: string | null; projectCheckoutSourceId?: string; verifyPullRequest?: boolean },
+): Promise<{ summary: GitHubCredentialSummary; env: Record<string, string> } | null> {
+  // Keep the legacy path available while the instance-level issuer is off, and
+  // avoid workspace/database authorization reads for unrelated runtimes.
+  if (!githubDeviceAppConfig()) return null;
+  const grants = githubDeviceAgentGrantService(db);
+  const [agent] = await db.select().from(agents).where(and(eq(agents.id, run.agentId), eq(agents.companyId, run.companyId)));
+  const { enableNativeRunner } = await instanceSettingsService(db).getExperimental();
+  if (!supportsGitHubShellAgent(agent, enableNativeRunner) || !await grants.hasAgentGrant(run.companyId, run.agentId)) return null;
+  const currentRepository = () => authorizedRunGitHubRepository(db, run, {
+    projectCheckoutSourceId: options.projectCheckoutSourceId, allowFinishedRun: options.verifyPullRequest, allowDirectShell: true,
+  });
+  const repository = await currentRepository();
+  if (!repository) return {
+    summary: { status: "unavailable", source: "dedicated",
+      reason: "This run has no verified GitHub repository workspace for the company installation." }, env: {},
+  };
+  const grant = await grants.resolveRepositoryAccess(run.companyId, run.agentId, repository);
+  if (!grant) return null;
+  if (grant.status === "denied" || (options.expectedRepository !== undefined && options.expectedRepository !== repository)) {
+    return {
+      summary: { status: "unavailable", source: "dedicated", repository,
+        reason: grant.status === "denied" ? grant.reason : "This run cannot use the GitHub connection for its repository." },
+      env: {},
+    };
+  }
+
+  const mode = options.projectCheckoutSourceId ? "checkout" : options.verifyPullRequest ? "verify_pull_request" : "terminal";
+  if (mode === "verify_pull_request" && !githubPermissionCovers(grant.capabilities?.pullRequests ?? null, "read")) {
+    return { summary: { status: "unavailable", source: "dedicated", repository,
+      reason: "The approved GitHub installation does not have pull request read access for this repository." }, env: {} };
+  }
+  const permissions = githubPermissionScope(mode, grant, grant.capabilities);
+
+  const issued = await githubDeviceRuntimeCredentials(db, grant.app).issue({
+    companyId: run.companyId,
+    repository,
+    repositoryId: grant.repositoryId,
+    installationId: grant.installationId,
+    mode,
+    permissions,
+    capabilities: grant.capabilities,
+    reauthorize: async () => {
+      const currentGrant = await grants.resolveRepositoryAccess(run.companyId, run.agentId, repository);
+      if (await currentRepository() !== repository || !await allowsGitHubCredentialExport(db, run)
+        || !currentGrant || currentGrant.status !== "available" || currentGrant.grantId !== grant.grantId
+        || currentGrant.installationId !== grant.installationId || currentGrant.repositoryId !== grant.repositoryId
+        || currentGrant.push !== grant.push || currentGrant.pullRequests !== grant.pullRequests
+        || JSON.stringify(currentGrant.capabilities) !== JSON.stringify(grant.capabilities)
+        || currentGrant.installationAuthorizedAt.getTime() !== grant.installationAuthorizedAt.getTime()
+        || JSON.stringify(currentGrant.repositoryGrantSnapshot ?? null) !== JSON.stringify(grant.repositoryGrantSnapshot ?? null)) {
+        throw forbidden("Access to the task repository changed during credential issuance.");
+      }
+    },
+  });
+  return {
+    summary: { status: "available", source: "dedicated", login: `${grant.app.appSlug}[bot]`, repository,
+      deviceGrantId: grant.grantId, authenticationMode: "managed" },
+    env: buildGitAuthInvocation({ token: issued.token, source: "managed_connection", secretName: null }).env,
+  };
+}
+
 async function resolveCapturedGitHubCredentials(db: Db, run: GitHubCredentialRun, context: RunIdentityContext,
   options: { expectedRepository?: string | null; projectCheckoutSourceId?: string; verifyPullRequest?: boolean }) {
   let summary: GitHubCredentialSummary;
@@ -277,6 +346,15 @@ async function resolveCapturedGitHubCredentials(db: Db, run: GitHubCredentialRun
             : null,
       },
     );
+    // The device installation cannot widen or replace a selected managed
+    // identity's repository boundary, even if a device grant also exists.
+    if (!resolved.configured || resolved.mcpOnly) {
+      const device = await resolveDeviceGitHubCredentials(db, run, options);
+      if (device) {
+        await saveGitHubSummary(db, context, device.summary);
+        return { identityContextId: context.id, revision: context.revision, ...device.summary, env: device.env };
+      }
+    }
     if (resolved.credential) {
       summary = {
         status: "available",

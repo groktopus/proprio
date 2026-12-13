@@ -5,7 +5,8 @@ import { constants as fsConstants, promises as fs, type Dirent } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { CONNECTION_INTENT_AGENT_GUIDANCE, ISSUE_BLOCKER_STALLED_WAKE_REASON } from "@groktopus/shared";
-import { sanitizeRemoteExecutionEnv } from "./remote-execution-env.js";
+import { isGitHubDeviceControllerEnvKey, sanitizeRemoteExecutionEnv } from "./remote-execution-env.js";
+export { isGitHubDeviceControllerEnvKey } from "./remote-execution-env.js";
 import {
   buildLocalProcessSandboxSpawnTarget,
   type LocalProcessSandboxOptions,
@@ -171,7 +172,8 @@ export function isProprioRuntimeEnvKey(key: string): boolean {
 // Other PROPRIO_*-named config keys are allowed as long as Proprio has
 // not assigned the same key for the run (runtime vars always win).
 export function isForbiddenConfigEnvKey(key: string): boolean {
-  return key === "PROPRIO_API_KEY" || key === "PROPRIO_WAKE_PAYLOAD_JSON" ||
+  return ["PROPRIO_API_KEY", "PROPRIO_WAKE_PAYLOAD_JSON"].includes(key.toUpperCase()) ||
+    isGitHubDeviceControllerEnvKey(key) ||
     AGENT_IDENTITY_ENV_KEYS.includes(key.toUpperCase());
 }
 const PROPRIO_SKILL_ROOT_RELATIVE_CANDIDATES = [
@@ -3642,7 +3644,7 @@ export function sanitizeInheritedProprioEnv(
   const env: NodeJS.ProcessEnv = { ...baseEnv };
   delete env.PROPRIO_CMD;
   for (const key of Object.keys(env)) {
-    if (AGENT_IDENTITY_ENV_KEYS.includes(key.toUpperCase())) {
+    if (isForbiddenConfigEnvKey(key)) {
       delete env[key];
       continue;
     }
@@ -4921,6 +4923,9 @@ export async function runChildProcess(
     for (const key of SERVICE_MANAGER_VARS) {
       delete rawMerged[key];
     }
+    for (const key of Object.keys(rawMerged)) {
+      if (isGitHubDeviceControllerEnvKey(key)) delete rawMerged[key];
+    }
 
     const mergedEnv = ensurePathInEnv(rawMerged);
     if (opts.localProcessSandbox?.homeDir) {
@@ -4928,7 +4933,9 @@ export async function runChildProcess(
     }
     void resolveSpawnTarget(command, args, opts.cwd, mergedEnv, {
       remoteExecution: opts.remoteExecution ?? null,
-      remoteEnv: opts.remoteExecution ? opts.env : null,
+      remoteEnv: opts.remoteExecution ? Object.fromEntries(
+        Object.entries(opts.env).filter(([key]) => !isGitHubDeviceControllerEnvKey(key)),
+      ) : null,
       localProcessSandbox: opts.localProcessSandbox ?? null,
     })
       .then((target) => {
