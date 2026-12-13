@@ -10,6 +10,7 @@ import { aiConnectionsApi } from "@/api/ai-connections";
 import { queryKeys } from "@/lib/queryKeys";
 import { ConnectionSetupFlow } from "@/features/connections/ConnectionSetupFlow";
 import { rememberSkillSourceReturn, skillSourceReturnPath } from "@/lib/skill-source-connect-return";
+import { githubDeviceApi } from "@/api/github-device";
 import { AppsConnect } from "./AppsConnect";
 import { TooltipProvider } from "@/components/ui/tooltip";
 
@@ -365,6 +366,7 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
   let mountedRoot: Root | null;
 
   beforeEach(() => {
+    vi.spyOn(githubDeviceApi, "availability").mockResolvedValue({ available: false });
     vi.resetAllMocks();
     popupAssignMock.mockReset();
     vi.spyOn(window, "open").mockReturnValue({ closed: false, location: { assign: popupAssignMock, href: "about:blank" }, focus: vi.fn(), close: vi.fn(), sessionStorage: window.sessionStorage } as unknown as Window);
@@ -446,6 +448,18 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
     await flushReact();
     return root;
   }
+
+  it("waits for GitHub sign-in availability without showing a key form", async () => {
+    let finish!: (result: { available: boolean }) => void;
+    vi.spyOn(githubDeviceApi, "availability").mockReturnValue(new Promise(resolve => { finish = resolve; }));
+    mockSearch.value = "source=github";
+    await render();
+    expect(container.textContent).toContain("Checking GitHub sign-in");
+    expect(container.querySelector('input[type="password"]')).toBeNull();
+    await act(async () => finish({ available: true }));
+    await vi.waitFor(() => expect(container.querySelector('a[href*="signin=1"]')?.textContent).toBe("Sign in with GitHub"));
+    expect(container.querySelector('input[type="password"]')).toBeNull();
+  });
 
   it("connects 1Password using only its service-account token and links official creation instructions", async () => {
     const app = CONNECTABLE_APP_DEFINITIONS.find(entry => entry.slug === "1password")!;
@@ -4686,6 +4700,7 @@ describe("AppsConnect — guided generic MCP flow (PAP-17087)", () => {
   let mountedRoot: Root | null;
 
   beforeEach(() => {
+    vi.spyOn(githubDeviceApi, "availability").mockResolvedValue({ available: false });
     popupAssignMock.mockReset();
     vi.spyOn(window, "open").mockReturnValue({ closed: false, location: { assign: popupAssignMock, href: "about:blank" }, focus: vi.fn(), close: vi.fn(), sessionStorage: window.sessionStorage } as unknown as Window);
     mockSearch.value = "";

@@ -4,8 +4,9 @@ import { describeError } from "@/api/errors";
 import { githubDeviceApi, type GitHubDeviceAttempt } from "@/api/github-device";
 import { Button } from "./ui/button";
 
-export function ProjectGitHubDeviceSignIn({ companyId, onComplete, onCancel }: {
+export function ProjectGitHubDeviceSignIn({ companyId, onComplete, onCancel, backLabel = "Back to project" }: {
   companyId: string;
+  backLabel?: string;
   onComplete: () => void;
   onCancel: () => void;
 }) {
@@ -75,7 +76,7 @@ export function ProjectGitHubDeviceSignIn({ companyId, onComplete, onCancel }: {
     <h2 className="text-lg font-semibold">Connect GitHub</h2>
     {!attempt && !error && <p role="status">Getting your GitHub code…</p>}
     {attempt?.status === "pending" && <>
-      <p>Enter this code on GitHub. Your project will stay open here.</p>
+      <p>Enter this code on GitHub. Keep this window open while you authorize access.</p>
       <code className="font-mono">{attempt.userCode}</code>
       <Button asChild><a href="https://github.com/login/device" target="_blank" rel="noreferrer">Open GitHub</a></Button>
     </>}
@@ -99,6 +100,6 @@ export function ProjectGitHubDeviceSignIn({ companyId, onComplete, onCancel }: {
     {ended && <p role="status">{attempt.status === "expired" ? "Your GitHub code expired." : "GitHub authorization ended."}</p>}
     {error && <p role="alert">{error}</p>}
     {(ended || error) && <Button type="button" onClick={retry}>Try again</Button>}
-    <Button type="button" variant="ghost" onClick={onCancel}>Back to project</Button>
+    <Button type="button" variant="ghost" onClick={onCancel}>{backLabel}</Button>
   </section>;
 }

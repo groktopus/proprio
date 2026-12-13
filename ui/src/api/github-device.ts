@@ -14,6 +14,7 @@ const attemptsPath = (companyId: string) => `/companies/${companyId}/github-devi
 const attemptPath = (companyId: string, attemptId: string) => `${attemptsPath(companyId)}/${attemptId}`;
 
 export const githubDeviceApi = {
+  availability: (companyId: string) => api.get<{ available: boolean }>(`/companies/${companyId}/github-device`),
   start: (companyId: string) => api.post<GitHubDeviceAttempt>(attemptsPath(companyId), {}),
   poll: (companyId: string, attemptId: string) =>
     api.post<GitHubDeviceAttempt>(`${attemptPath(companyId, attemptId)}/poll`, {}),
