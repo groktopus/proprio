@@ -1,0 +1,103 @@
+# Qualifying GitHub access for coding agents
+
+Use a fresh [Compose deployment](DOCKER.md#optional-github-repository-access)
+of the candidate revision. Use an isolated GitHub App, two disposable private
+repositories with an initial commit and a seed PR, and an unshared third
+repository. Never use production credentials. Keep the observer's GitHub
+session outside the agent environment. Record the revision, image digest,
+worker image, agent ID, run ID, target repository and result for each trial.
+Redact names, identifiers and URLs before sharing outside the fixture team.
+Never collect tokens, device codes, environment dumps or raw request headers.
+
+## Establish the workspace
+
+1. Start with an existing Codex agent. Record its runtime. As the workspace
+   admin choose **Connect GitHub**, cancel, and verify no connection appeared.
+   Repeat after expiry. Resume an approved flow twice and check there is only
+   one installation. For an organization, exercise owner approval and recheck
+   while approval is still pending.
+2. Allow the two repositories on GitHub. Verify account, repository coverage,
+   read, push and pull request permissions in Proprio. Check keyboard focus
+   on return and on errors at desktop and 375 CSS pixels. Repeat after reload.
+3. Apply workspace policy once. Add one repository to each of two projects.
+   Confirm that neither requires another credential, runtime change or login.
+   Preserve existing explicit grants and test an MCP-only connection separately.
+
+## Exercise the actual task shell
+
+Assign work through the board. Use a unique branch on each run. Replace the
+sample names and seed PR number with the authorized fixture values. Stop on
+the first failure and keep the checkout. Do not set tokens or use a host login.
+
+```sh
+set -eu
+repo=example/disposable
+branch=qualification/run-451
+seed=1
+git --version
+gh --version
+gh repo view "$repo" --json nameWithOwner,isPrivate
+gh pr view "$seed" --repo "$repo" --json number,url
+git clone "https://github.com/$repo.git" fixture
+cd fixture
+git fetch origin
+git switch -c "$branch"
+git commit --allow-empty -m "Verify workspace GitHub access"
+git rev-parse HEAD
+git push origin "$branch"
+gh pr create --repo "$repo" --head "$branch" --title "Verify workspace access" --body "Disposable test"
+gh pr view "$branch" --repo "$repo" --json number,url,headRefOid,author
+```
+
+Use the repository's default base branch. If creation fails after push,
+look up the branch with `gh pr view` first. Retry only creation after GitHub
+confirms no PR exists. If lookup itself is unavailable, wait and check again.
+Record the original SHA and verify only one PR resulted.
+
+From a separate observer checkout with read access, use the expected App bot
+login from the registration, the run's full SHA and the returned PR number.
+
+```sh
+node scripts/verify-github-agent-run.mjs example/disposable qualification/run-451 FULL_SHA 'fixture[bot]' 42
+```
+
+The observer reads the PR and remote ref independently. A pass corroborates
+the remote change and App actor. Also compare the Proprio audit entry and
+local commit author separately. Repeat for the second project.
+
+## Candidate matrix
+
+Expand each row into one result per available adapter, backend and execution
+target on the candidate. Record unavailable combinations and why. An
+unqualified shell path remains a release gap. Include custom providers that
+own a workspace. The starting inventory comes from `server/src/adapters/registry.ts`.
+
+| Adapter | Targets to check | Result |
+| --- | --- | --- |
+| Existing `codex_local` | Compose, local and supported remote workers | Pending |
+| `claude_local`, `cursor`, `gemini_local`, `grok_local` | Each supported workspace target | Pending |
+| `hermes_local`, `kimi_local`, `opencode_local`, `pi_local` | Each supported workspace target | Pending |
+| `acpx_local`, `proprio_runner` | Each enabled backend, local, sandbox and SSH where supported | Pending |
+| Cursor Cloud, Hermes gateway, OpenClaw gateway and plugins | Determine who owns shell execution and qualify each supported path | Pending |
+
+For every row check read-only, contents write and PR write separately.
+With read-only access require private read and denied push. With contents
+write alone require push and denied PR creation. With both writes require
+the full journey. Test issue reads and writes only where advertised and
+record the exact permission set. GitHub rulesets still apply. A successful
+feature branch push proves nothing about restrictions on other branches.
+
+## Denial, recovery and cleanup
+
+- Deny the third repository, a policy-excluded shared repository, an unapproved
+  agent and another company. Repeat with a competing host login. Check there
+  is no remote mutation, fallback identity or credential in persisted output.
+- Revoke the installation during work, check new requests stop, and measure
+  outstanding token expiry. Exercise a long run past expiry with active access.
+  Confirm reapproval does not restore a revoked grant implicitly.
+- Compare outage, revoked access, missing permission and ruleset rejection.
+  Verify the exact next action, preserved local SHA and push-success recovery.
+- Verify disconnect, MCP-only access and advanced native grants independently.
+  Record failures as failures even if an unrelated connection still works.
+- Have the fixture owner close the test PRs, remove disposable branches,
+  revoke test access and retire the fixtures after retaining redacted evidence.
