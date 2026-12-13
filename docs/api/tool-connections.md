@@ -97,3 +97,37 @@ Otherwise the `200` response is `{ "available": false, "reason": "<reason>" }`:
 | `address_changed` | The instance address changed after this draft was saved. Saving the draft again uses the current address. A finished connection is set up for the current address instead, since reconnecting records it. |
 
 Errors: `404` when the connection does not exist or is not accessible, and `422` with code `aws_role_setup_unavailable` when the connection does not use an AWS role.
+
+## GitHub project repositories
+
+In **Create project** or **Project → Repositories**, choose **Add GitHub repo**.
+An existing connection opens the repository picker. For a new device connection,
+open GitHub, enter the displayed code, and approve access. Keep the project
+draft open. When GitHub confirms access, Proprio opens repository search.
+Select repositories and save the project.
+
+If a repository is missing, use **Manage GitHub access** in the picker, update
+the installation on GitHub, and choose **Refresh repos** in Proprio. GitHub
+organization policy may require an owner to approve the installation.
+
+**Connectors → GitHub** shows the connected accounts and lets a connection
+manager disconnect an account for the company. GitHub installation access sets
+the limit on which repositories Proprio can use. Project selection identifies
+the repository for a run. Agent access controls which agents can use it.
+
+### Self-hosted device sign-in
+
+The deployment operator owns the GitHub App. Configure it once for the
+deployment and enable **Device Flow** on GitHub. The Proprio server communicates
+directly with GitHub for device authorization, installation verification,
+repository discovery, and installation tokens. This path needs no hosted
+Proprio authorization service or public callback URL.
+
+Set `PROPRIO_GITHUB_DEVICE_ENABLED=true` in the server environment. Supply
+`PROPRIO_GITHUB_DEVICE_APP_ID`, `PROPRIO_GITHUB_DEVICE_CLIENT_ID`,
+`PROPRIO_GITHUB_DEVICE_APP_SLUG`, and `PROPRIO_GITHUB_DEVICE_PRIVATE_KEY`
+for the same App. Keep signing material in the controller's secret store and
+outside agent process and filesystem access. Users enter the short-lived code
+on GitHub. They do not need to supply the App key when adding a project.
+
+Existing manual credentials remain available in **Other GitHub setup options**.
