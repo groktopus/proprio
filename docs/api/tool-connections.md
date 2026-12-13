@@ -103,25 +103,41 @@ Errors: `404` when the connection does not exist or is not accessible, and `422`
 The board connection manager can check availability at
 `GET /api/companies/:companyId/github-device`. Deployment operators enable
 the flow with `PROPRIO_GITHUB_DEVICE_ENABLED=true` and configure
-`PROPRIO_GITHUB_DEVICE_CLIENT_ID`, `PROPRIO_GITHUB_DEVICE_APP_ID`, and
-`PROPRIO_GITHUB_DEVICE_PRIVATE_KEY` for the same GitHub App. The App must
-allow device authorization. The signing key is server configuration.
+`PROPRIO_GITHUB_DEVICE_CLIENT_ID`, `PROPRIO_GITHUB_DEVICE_APP_ID`,
+`PROPRIO_GITHUB_DEVICE_APP_SLUG`, and `PROPRIO_GITHUB_DEVICE_PRIVATE_KEY` for
+the same GitHub App. The App must allow device authorization. The signing key
+is server configuration. Proprio verifies the key, slug, App ID, and client ID
+against GitHub before starting authorization.
 
 - `POST /api/companies/:companyId/github-device/attempts` accepts
-  `{"repository":"owner/repository"}` and returns an attempt ID, the GitHub
-  verification URL, a user code, and polling and expiry timestamps.
+  an empty object and returns an attempt ID, the GitHub verification URL, a
+  user code, and polling and expiry timestamps. Repository selection happens
+  later in the regular project picker.
 - `POST /api/companies/:companyId/github-device/attempts/:attemptId/poll`
-  advances the attempt when polling is due. Status progresses through
-  `pending`, `awaiting_installation`, and `completed`. The terminal failure
-  states are `denied`, `expired`, and `cancelled`.
+  advances the attempt when polling is due. After GitHub device authorization,
+  Proprio verifies the user administers the selected organization (or owns the
+  personal account). With no eligible App installation, status is
+  `awaiting_installation` and the response includes a validated
+  `installationUrl`; polling rechecks after the user installs the App. One
+  eligible installation is approved automatically. Multiple eligible
+  installations require explicit choice, listed by
+  `GET .../attempts/:attemptId/installations` and submitted to
+  `POST .../attempts/:attemptId/installations` as `{ "installationId": "..." }`.
+  The terminal failure states are `denied`, `expired`, and `cancelled`.
 - `DELETE /api/companies/:companyId/github-device/attempts/:attemptId`
   cancels a pending attempt and clears its temporary credential.
 
-Only the initiating board user can advance or cancel an attempt. Proprio
-verifies the installation and repository with GitHub and stores stable IDs
-when authorization completes.
+Only the initiating board user can advance, select an installation, or cancel
+an attempt. Proprio stores company approval for the GitHub App installation,
+not an authorization token. The short-lived user token is cleared after the
+installation is approved or the attempt ends.
 
 `GET /api/companies/:companyId/github-device/repositories` lists active
-repository bindings. `DELETE /api/companies/:companyId/github-device/repositories/:owner/:repository?appId=<id>`
-disconnects a repository and cancels its outstanding authorization attempts.
-Connection managers can disconnect even when device setup is disabled.
+repositories from active approved installations, refreshing GitHub's catalog
+with a short-lived installation token. The same entries are merged into
+`GET /api/companies/:companyId/project-repositories` and project validation, so
+selected repository IDs remain stable. `GET .../installations` lists approved
+company installations. `DELETE .../installations/:installationId` revokes an
+approval and cancels outstanding attempts for that App. If device setup has
+been disabled, pass `?appId=<id>` so Proprio can identify which App's
+installation to disconnect.

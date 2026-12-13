@@ -8,11 +8,12 @@ export const githubDeviceAuthorizations = pgTable("github_device_authorizations"
   initiatedByUserId: text("initiated_by_user_id").notNull(),
   appClientId: text("app_client_id").notNull(),
   appId: text("app_id").notNull(),
-  repository: text("repository").notNull(),
+  /** Retained for legacy rows; new attempts authorize an installation before selecting any project repository. */
+  repository: text("repository"),
   userCode: text("user_code"),
   credentialMaterial: jsonb("credential_material").$type<Record<string, unknown>>(),
   status: text("status", {
-    enum: ["pending", "awaiting_installation", "completed", "denied", "expired", "cancelled"],
+    enum: ["pending", "awaiting_installation", "awaiting_installation_selection", "completed", "denied", "expired", "cancelled"],
   }).notNull().default("pending"),
   pollIntervalSeconds: integer("poll_interval_seconds").notNull(),
   nextPollAt: timestamp("next_poll_at", { withTimezone: true }).notNull(),
@@ -30,6 +31,8 @@ export const githubDeviceAuthorizations = pgTable("github_device_authorizations"
     (${table.status} = 'pending'
       and ${table.userCode} is not null and ${table.credentialMaterial} is not null and ${table.finishedAt} is null)
     or (${table.status} = 'awaiting_installation'
+      and ${table.userCode} is null and ${table.credentialMaterial} is not null and ${table.finishedAt} is null)
+    or (${table.status} = 'awaiting_installation_selection'
       and ${table.userCode} is null and ${table.credentialMaterial} is not null and ${table.finishedAt} is null)
     or (${table.status} in ('completed', 'denied', 'expired', 'cancelled')
       and ${table.userCode} is null and ${table.credentialMaterial} is null

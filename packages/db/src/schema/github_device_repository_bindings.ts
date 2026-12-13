@@ -1,6 +1,7 @@
 import { pgTable, primaryKey, text, timestamp, uuid } from "drizzle-orm/pg-core";
 import { companies } from "./companies.js";
 
+/** Legacy per-repository records retained for existing draft deployments; new approvals live at installation scope. */
 export const githubDeviceRepositoryBindings = pgTable("github_device_repository_bindings", {
   companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
   appId: text("app_id").notNull(),
