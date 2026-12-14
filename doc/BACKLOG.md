@@ -194,8 +194,8 @@ the project without inventing milestone membership or parent links.
 2. Check verified maintainer holds, live dependencies, current assignments
    and open PRs. Skip held work until an authorized decision lifts the hold,
    even with no native blocker. Resolve uncertainty before recommending an
-   item as ready. Skip blocked
-   work in favor of the next ready contribution. A later independent study can
+   item as ready. Skip blocked work in favor of the next ready contribution.
+   A later independent study can
    run concurrently. Never convert a planning preference into a hard blocker.
 3. Honor explicit user direction and urgent stability needs. Explain any
    departure and distinguish the selected contribution from a portfolio
@@ -224,8 +224,7 @@ permission to edit the board.
 - **Fields.** Use Focus to surface stabilization and bugs across all milestones.
   A bug in an expansion milestone still takes priority. Use Discovery for
   studies and Expansion for new capabilities. Set Kind to Initiative, Plan,
-  Research or Delivery according to
-  purpose. A coordinating research decision can serve as Plan. Match Wave
+  Research or Delivery according to purpose. A coordinating research decision can serve as Plan. Match Wave
   and Sequence to the owning plan for its milestone items. For an initiative
   spanning multiple plans, consult the earliest active plan. Leave unknown
   order unset and flag it. Change plan order only when authorized to sequence
@@ -238,8 +237,12 @@ permission to edit the board.
   Blockers for affected items and downstream dependents after links, closure
   or reopening. Include an open prerequisite only if both its identity and the
   blocking relationship are authorized for the full project audience. Omit
-  restricted entries and flag incomplete coverage without identifying them. Clear stale entries only after a complete read. Report incomplete
-  coverage without exposing restricted references or implying readiness.
+  restricted entries. Remove confirmed restricted information immediately
+  when authorized, even on a partial read. Preserve unrelated entries. If
+  safe removal is unavailable or unauthorized, escalate privately to the
+  responsible owner. A missing page alone does not prove an existing entry
+  is stale. Require a complete read before clearing such entries. Flag gaps
+  without exposing restricted relationships or implying readiness.
 - **Verification.** Read back affected issue identities, parents, milestone,
   dependencies and project values. Check the relevant view filters and
   sequence against the intended outcome. On partial failure, reread before
