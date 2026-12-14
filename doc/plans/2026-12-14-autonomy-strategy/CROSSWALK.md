@@ -1,0 +1,25 @@
+# Readiness and organizational discovery · 14 December 2026
+
+Review of four open milestones, four release plans and thirteen research spikes. The links are discovery dependencies. They describe questions and scenarios, with no commitment to implementation. Use [strategy PR #627](https://github.com/groktopus/proprio/pull/627) and the [reviewed proposal snapshot](https://github.com/groktopus/proprio/tree/03a0b60bf90ad25f46faecff6ffba31725fa4674/doc/product) to resolve vocabulary. Recheck current decisions before filing or implementing.
+
+## Who decides what
+
+| Milestone and owning plan | Reuse for readiness | Remaining readiness work |
+|---|---|---|
+| [16 · OKR Foundations](https://github.com/groktopus/proprio/milestone/16) · [#629](https://github.com/groktopus/proprio/issues/629) | [#630](https://github.com/groktopus/proprio/issues/630) goal migration and [#631](https://github.com/groktopus/proprio/issues/631) ownership govern G1. [#632](https://github.com/groktopus/proprio/issues/632) evidence and [#633](https://github.com/groktopus/proprio/issues/633) cycle review inform G2–G3. | Supply one evidence packet to the owning team, preserve project contribution history, and show contrary outcomes even if every repair shipped. Test manual entry before automated contributions. |
+| [17 · Incident Management and Learning](https://github.com/groktopus/proprio/milestone/17) · [#635](https://github.com/groktopus/proprio/issues/635) | [#636](https://github.com/groktopus/proprio/issues/636) recovery evidence informs B3 and C3. [#637](https://github.com/groktopus/proprio/issues/637) review and [#638](https://github.com/groktopus/proprio/issues/638) indicator choice inform F1 and G3. | Preserve uncertain effects, verify the repair against the affected journey and compare recurrence. An incident can precede any SLO. A full operational goals API and enforcement policy remain undecided. |
+| [18 · Authority and Decision Rights](https://github.com/groktopus/proprio/milestone/18) · [#640](https://github.com/groktopus/proprio/issues/640) | Consume [#641](https://github.com/groktopus/proprio/issues/641) for control mapping, [#642](https://github.com/groktopus/proprio/issues/642) for stopping work and [#643](https://github.com/groktopus/proprio/issues/643) for scoped evidence. | A5 presents the four states. E1–E3 apply the common model to a particular repair effect. Contribute a fixture to #641 before considering any additional control inventory. |
+| [19 · Missions and Workstreams Discovery](https://github.com/groktopus/proprio/milestone/19) · [#645](https://github.com/groktopus/proprio/issues/645) | [#646](https://github.com/groktopus/proprio/issues/646) tests bounded work in existing projects and Cases. [#647](https://github.com/groktopus/proprio/issues/647) compares routines with ongoing review. [#648](https://github.com/groktopus/proprio/issues/648) decides whether to pilot. | Supply a readiness case from D1–D2 and B4. Scheduled checks can use a routine. C1 offers a choice among linking existing work, proposing a bounded repair and deliberately waiting. A new workstream is conditional. |
+
+## One shared exercise for the four reviews
+
+Use a labeled fixture. Two projects support a team-owned result about reliable onboarding. A service change breaks a shared installation step. A repair worker restarts after requesting an external change. A second alert appears. Both projects later close while successful customer installations stay flat.
+
+1. **D1, B4, C1.** Compare manual triage, a fixed routine and advisory review on held-out cases, including duplicates, quiet periods and missing signals. Score missed harm, unnecessary work, review minutes and cost per verified outcome. If the routine performs equally well, retain it. Record a decision to wait with a review date.
+2. **B3, C3.** Show the uncertain external effect and prohibit blind retry. Confirm target state, customer journey and backlog recovery separately from scheduler health. A passed retest can resolve a finding. Incident closure needs independent human confirmation, and subsequent review remains visible.
+3. **A5, E3.** With an active grant and temporary rollout freeze, allow separately authorized staging checks. On expiry, recheck current evidence. With revoked authority, freeze expiry cannot restore the grant. Show cancellation pending until the effect is known. No grant is distinct from L1.
+4. **G1–G3, F1.** Retain the team owner and one KR after project closure. Compare repair completion with flat installation results. Ask whether to change the work, improve the indicator or keep it. Preserve the old period and record any prospective revision and accountable decision.
+
+## What can advance
+
+Proceed with the advisory comparison and shared examples. Reuse upstream conclusions where they settle a question. Require an accepted mapping before automated goal writes, verified controller coverage before enforcement, and comparative evidence before new persistent workstream machinery. Do not block read-only discovery on all four milestones. No live operation or external issue change is required for this exercise.
