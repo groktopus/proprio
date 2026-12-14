@@ -26,7 +26,7 @@ The manager draws on installation, runtime and documentation projects. Customer 
 | Only organization and teams own OKRs, projects show contributions | Stable accountability across changing tactics | Long-lived product teams may struggle to find their results |
 | Both own separate copies | Local editing convenience | Diverging targets, double counting and unclear authority |
 
-Start with the middle option. Allow creating a KR from a project's Outcomes panel by choosing its owning objective and manager. Assign a project lead as the KR owner if appropriate. Archive the project and retain the KR, its evidence and historical contribution. If several customers actually plan, fund and renew objectives through long-lived programs independently of teams, test a program scope with the same ownership rules. A request for a project dashboard alone is weak evidence.
+Start with the middle option. The project Outcomes panel can propose a KR. Project access alone cannot commit a team. At save time require the owning team’s planning authority and accountable leader’s acceptance to activate the KR or assign its owner. A project lead may serve as owner with that approval. Archive the project and retain the KR, its evidence and historical contribution. If several customers actually plan, fund and renew objectives through long-lived programs independently of teams, test a program scope with the same ownership rules. A request for a project dashboard alone is weak evidence.
 
 ## A cycle in the interface
 
