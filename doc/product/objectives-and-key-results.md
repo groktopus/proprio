@@ -40,7 +40,7 @@ Start with the middle option. The project Outcomes panel can propose a KR. Proje
 | Reviewing | Separate aspirational from committed expectations. Show actuals and narrative by KR, with an owner assessment for the objective. Preserve target revisions and previous forecasts. Avoid compulsory composite scores or turning stretch misses into agent ratings. |
 | Renewing | Close the cycle with an assessment. Choose a successor ambition, revise the hypothesis, retire it or propose a sustainable service commitment. Never silently carry a missed KR forward. |
 
-Check company scope and source permissions for the viewer or acting agent before retrieving or presenting evidence. A KR reader without source access sees only permitted KR fields. Omit restricted links, titles, previews, summaries and agent context, including after access changes.
+Keep every request within the company. Require source access for the requester and any acting agent before retrieval. Independently check each recipient’s current access to the source before disclosure. Repeat the checks for saved summaries, link previews, exports and shared agent context whenever they are reused. If access is missing, revoked or uncertain, omit the protected material and any clues to its contents. Show only independently authorized KR fields.
 
 Use the CEO welcome and shared agent context to present purpose plus the relevant current commitments. Preserve the historical cycle when an agent changes managers. For an owner departure, flag unowned commitments to the next accountable leader and require explicit reassignment.
 
