@@ -173,7 +173,8 @@ before recommending the next contribution. Verify the owner, project number
 and repository link. Project contents can be private even for public issues.
 Do not copy private planning details into public issues or PRs. Before
 creating a parent, dependency or plain link, verify that the relationship
-itself is approved for everyone who can see it. Public endpoints alone do
+itself is approved for everyone who can see it. Apply the same check to every project field, view and report, including
+plain text, IDs and derived summaries. Public endpoints alone do
 not establish that. If uncertain, omit the link and report the gap without
 identifying restricted items.
 
@@ -190,7 +191,10 @@ the project without inventing milestone membership or parent links.
    history and acceptance sequence. Use **Wave** to identify work that can
    proceed together and **Sequence** to order plans when capacity is limited.
    Lower numbers come first within a priority class. Milestone numbers identify records, not priority.
-2. Check live dependencies, current assignments and open PRs. Skip blocked
+2. Check verified maintainer holds, live dependencies, current assignments
+   and open PRs. Skip held work until an authorized decision lifts the hold,
+   even with no native blocker. Resolve uncertainty before recommending an
+   item as ready. Skip blocked
    work in favor of the next ready contribution. A later independent study can
    run concurrently. Never convert a planning preference into a hard blocker.
 3. Honor explicit user direction and urgent stability needs. Explain any
@@ -232,8 +236,9 @@ permission to edit the board.
   Set Resolved after recording the outcome with the appropriate audience.
 - **Dependencies.** Native issue dependencies are authoritative. Refresh
   Blockers for affected items and downstream dependents after links, closure
-  or reopening. Include only open prerequisites visible to the project
-  audience. Clear stale entries only after a complete read. Report incomplete
+  or reopening. Include an open prerequisite only if both its identity and the
+  blocking relationship are authorized for the full project audience. Omit
+  restricted entries and flag incomplete coverage without identifying them. Clear stale entries only after a complete read. Report incomplete
   coverage without exposing restricted references or implying readiness.
 - **Verification.** Read back affected issue identities, parents, milestone,
   dependencies and project values. Check the relevant view filters and
