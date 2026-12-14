@@ -249,6 +249,11 @@ permission to edit the board.
   responsible owner. A missing page alone does not prove an existing entry
   is stale. Require a complete read before clearing such entries. Flag gaps
   without exposing restricted relationships or implying readiness.
+  Separately verify the required outcome, including after closure, removal,
+  replacement or waiver of a link. A closed or empty blocker list cannot
+  establish readiness. Require current evidence of fulfillment by the original
+  or approved replacement, or a verified authorized waiver. If uncertain,
+  withhold the recommendation without exposing restricted relationships.
 - **Concurrent changes.** Use conditional writes against the reviewed state
   where supported. Otherwise reread affected values and preconditions
   immediately before each change. Stop and replan on drift. Write only the
