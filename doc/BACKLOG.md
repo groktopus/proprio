@@ -165,3 +165,99 @@ view needs it. These views are optional.
 - **Retrospective.** Record what changed for users, what surprised the team,
   what remains uncertain and who will check later effects. Update the
   initiative and decide whether to continue, change course or stop.
+
+## Maintain the Proprio Product Roadmap
+
+Consult the [organization project](https://github.com/orgs/groktopus/projects/1)
+before recommending the next contribution. Verify the owner, project number
+and repository link. Project contents can be private even for public issues.
+Do not copy private planning details into public issues or PRs.
+
+### Choose work
+
+Prioritize stabilization and bug fixes before new features across all waves.
+Check open bugs outside milestones, release regressions and interrupted or
+lost work first. Triage by customer harm and reproducibility using
+[STABILITY.md](../STABILITY.md). If no higher priority work is actionable,
+record why before moving to later work. Keep standalone bugs visible on
+the project without inventing milestone membership or parent links.
+
+1. Find the relevant release plan in the roadmap. Read its milestone, decision
+   history and acceptance sequence. Use **Wave** to identify work that can
+   proceed together and **Sequence** to order plans when capacity is limited.
+   Lower numbers come first within a priority class. Milestone numbers identify records, not priority.
+2. Check live dependencies, current assignments and open PRs. Skip blocked
+   work in favor of the next ready contribution. A later independent study can
+   run concurrently. Never convert a planning preference into a hard blocker.
+3. Honor explicit user direction and urgent stability needs. Explain any
+   departure and distinguish the selected contribution from a portfolio
+   reprioritization. Never move the roadmap to justify a local choice.
+
+If access or a field is missing, consult public milestone descriptions, release
+plans and native relationships. State which ordering or updates remain
+unverified. Continue scoped work that does not depend on that information.
+
+### Reconcile the board with GitHub
+
+For authorized backlog maintenance, compare live issues and project items by
+repository and issue identity. Preview differences for review-only work.
+Apply only the authorized changes. A code contribution alone does not grant
+permission to edit the board.
+
+- **Membership.** Include active milestone issues, coordinating plans and their
+  initiative parents. Reuse existing items. Check closed plans before creating
+  replacements. Keep historical items unless removal was requested.
+- **Structure.** Group by milestone. Place delivery issues and research spikes
+  under the release plan using native sub-issues. Preserve meaningful deeper
+  branches. Keep plans under their initiative where one exists. Verify the
+  whole ancestor chain and repository identity.
+  Do not replace a conflicting parent, link unrelated work or infer scope
+  from the title alone. Report unresolved conflicts.
+- **Fields.** Set Kind to Initiative, Plan, Research or Delivery according to
+  purpose. A coordinating research decision can serve as Plan. Match Wave
+  and Sequence to the owning plan for its milestone items. For an initiative
+  spanning multiple plans, consult the earliest active plan. Leave unknown
+  order unset and flag it. Change plan order only when authorized to sequence
+  work. Preserve agreed dates, assignments and unrelated values.
+- **Progress.** Reconcile Status with actual work. Review status
+  at pickup, handoff, PR opening, pause, resumption, merge and closure.
+  Use Decision = Needed only for a specific outstanding executive question.
+  Set Resolved after recording the outcome with the appropriate audience.
+- **Dependencies.** Native issue dependencies are authoritative. Refresh
+  Blockers for affected items and downstream dependents after links, closure
+  or reopening. Include only open prerequisites visible to the project
+  audience. Clear stale entries only after a complete read. Report incomplete
+  coverage without exposing restricted references or implying readiness.
+- **Verification.** Read back affected issue identities, parents, milestone,
+  dependencies and project values. Check the relevant view filters and
+  sequence against the intended outcome. On partial failure, reread before
+  retrying and report remaining drift. Do not duplicate items or overwrite
+  concurrent changes. Include links appropriate for the recipient.
+
+### Maintain Status through delivery
+
+Apply these rules to affected cards and then walk up their parent chain.
+Read recent maintainer directions, linked changes, acceptance evidence and
+child state. Check all pages, including closed children. A reference alone
+does not establish progress. Leave ambiguous states unchanged and flag them.
+
+| Status | Evidence |
+| --- | --- |
+| Todo | No substantive work has started. Assignment or planning alone is insufficient. |
+| In Progress | Work has started, including a relevant draft PR, partial delivery or outstanding verification. |
+| Paused | An explicit stop or hold interrupts started work. Resume only with evidence the hold has lifted. A blocker alone does not prove a pause. |
+| Done | The issue is completed with its acceptance evidence. A merged partial fix is insufficient. |
+
+For a plan or initiative, use In Progress when work has started in scope,
+including a mix of completed and remaining work. A paused child does not
+pause the whole effort. Keep a new plan with only unstarted children in Todo.
+Require the plan's own acceptance decision and disposition of every remaining
+item before Done. A closed plan with open, undischarged work is a conflict.
+Check for explicit deferral, cancellation or replacement. Report the conflict
+and correct it within authority. Reopening an issue requires authorization.
+Never present cancellation as successful delivery.
+
+When work reopens, revisit its ancestors and affected dependents. Check
+Status after GitHub automation runs. Do not let a default card value or stale
+automation override a newer maintainer decision. If a transition cannot be
+verified, report it instead of claiming the board is current.
