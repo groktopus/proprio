@@ -173,14 +173,13 @@ before recommending the next contribution. Verify the owner, project number
 and repository link. Project contents can be private even for public issues.
 Do not copy private planning details into public issues or PRs. Before
 creating a parent, dependency or plain link, verify that the relationship
-itself is approved for everyone who can see it. Apply this rule before every write or disclosure, including
+itself is approved for everyone who can see it. Public issues alone do not
+establish that. Apply this rule before every write or disclosure, including
 project membership, ordering, status, fields, views, reports and any
 automatic side effects. Check both the content and what its presence or
 change reveals to each audience. If scope, visibility or consequences are
 uncertain, skip the affected action and report the gap privately without
-identifying restricted work. Public endpoints alone do
-not establish that. If uncertain, omit the link and report the gap without
-identifying restricted items.
+identifying restricted work.
 
 ### Choose work
 
@@ -254,7 +253,10 @@ permission to edit the board.
   where supported. Otherwise reread affected values and preconditions
   immediately before each change. Stop and replan on drift. Write only the
   intended fields. Skip and report updates when concurrent changes cannot be
-  safely preserved. After an ambiguous result, reconcile before retrying.
+  safely preserved. A reread detects drift but cannot prevent a race. For
+  conflicting edits that could affect a decision, require an enforced
+  precondition or coordinated exclusive access. Otherwise skip the write.
+  After an ambiguous result, reconcile before retrying.
 - **Verification.** Read back affected issue identities, parents, milestone,
   dependencies and project values. Check the relevant view filters and
   sequence against the intended outcome. On partial failure, reread before
@@ -263,7 +265,7 @@ permission to edit the board.
 
 ### Maintain Status through delivery
 
-Check project workflows before changing Status. Setting Done can close the
+Check workflows before changing Status or issue state. Setting Done can close the
 issue, and closing an issue can set Done. Never use a board update to bypass
 issue authorization. Confirm authorized issue closure and acceptance before
 marking the card Done. For an authorized reopening, clear a stale Done state
@@ -297,7 +299,11 @@ Require the plan's own acceptance decision and disposition of every remaining
 item before Done. A closed plan with open, undischarged work is a conflict.
 Check for explicit deferral, cancellation or replacement. Report the conflict
 and correct it within authority. Reopening an issue requires authorization.
-For cancelled, duplicate or superseded work at any level, verify the
+
+Before closing cancelled, duplicate or superseded work, check whether the
+workflow would mark it Done. If there is no authorized way to prevent a
+false delivery, defer closure to the project owner and report the conflict.
+For existing cancellations, duplicates or superseded work, verify the
 disposition and retain the reason and any replacement link. Use an available
 non-delivery status such as Cancelled and exclude it from active views.
 If no such status exists, archive the card only when explicitly authorized
