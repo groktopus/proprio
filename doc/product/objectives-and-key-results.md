@@ -40,6 +40,8 @@ Start with the middle option. Allow creating a KR from a project's Outcomes pane
 | Reviewing | Separate aspirational from committed expectations. Show actuals and narrative by KR, with an owner assessment for the objective. Preserve target revisions and previous forecasts. Avoid compulsory composite scores or turning stretch misses into agent ratings. |
 | Renewing | Close the cycle with an assessment. Choose a successor ambition, revise the hypothesis, retire it or propose a sustainable service commitment. Never silently carry a missed KR forward. |
 
+Check company scope and source permissions for the viewer or acting agent before retrieving or presenting evidence. A KR reader without source access sees only permitted KR fields. Omit restricted links, titles, previews, summaries and agent context, including after access changes.
+
 Use the CEO welcome and shared agent context to present purpose plus the relevant current commitments. Preserve the historical cycle when an agent changes managers. For an owner departure, flag unowned commitments to the next accountable leader and require explicit reassignment.
 
 ## Converting existing Goals
