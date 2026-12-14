@@ -18,6 +18,8 @@ propose a change while the service owner decides when rollout can resume.
 | Who can act? | [Earned autonomy](earned-autonomy.md) | Explain current authority and demonstrate how to stop it |
 | What should we try next? | [Missions and workstreams](workstreams-and-missions.md) | Compare ongoing review with existing ways of organizing work |
 
+Apply the [evidence access rules](objectives-and-key-results.md) to every proposal, including incidents, postmortems, authority reviews and workstreams. Keep source permissions in force for derived material, notifications, shared context and exports. Use authorized or synthetic evidence for discovery. A reader’s access to a decision never grants access to its inputs.
+
 ## Sequence and boundaries
 
 Lead with a complete OKR cycle using manual evidence. Investigate existing

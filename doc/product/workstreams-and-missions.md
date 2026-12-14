@@ -6,6 +6,8 @@ Factory demonstrates ongoing coordination as plans evolve. Proprio can test a mo
 
 A routine performs a known process. A workstream owns the recurring question of what to do next. A mission is one bounded answer. A project organizes delivery. These distinctions are useful only if they help the operator make a decision.
 
+Apply the [evidence access rules](objectives-and-key-results.md) to every observation and recommendation. Check company scope and current source access for the acting agent and any requester at retrieval and for each recipient before disclosure. Repeat checks on reopening or sharing a saved proposal. Withhold restricted links, incident existence and derived details. Test a reviewer losing access after a proposal is prepared.
+
 ## Pilot one workstream
 
 On the activation KR, offer “Assign ongoing review”. The manager proposes information sources, review triggers, spending and investigation limits, duplication checks, stop conditions and who handles uncertainty. A scheduled check catches missed events. Cheap checks should avoid invoking an agent on unchanged data. Record the last observation and next review, even when the right answer is to wait.

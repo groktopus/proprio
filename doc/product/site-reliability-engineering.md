@@ -4,6 +4,8 @@
 
 The service owner needs to know whether a customer can complete an important journey, what risks a change creates, and whether recovery really occurred. Start with interrupted assignments in Proprio. Keep this experience optional for companies without a software operations remit. Reserve the label SLO for a service promise with a defined indicator, population and window.
 
+Before enforcement, agree how to handle stale, missing or uncertain evidence. Keep affected ordinary rollouts on hold when required proof is unavailable. Never clear a restriction or declare recovery from missing data. Test a telemetry outage during a freeze and after its scheduled expiry. A time limit may end the freeze, but the separate evidence requirement remains. Provide a separately authorized, time-limited emergency recovery path with a named approver, bounded scope and follow-up verification. Reassess normal rollout only with fresh evidence and current authority.
+
 ## Three candidate releases
 
 **R1 — Incident review and follow-through.** An operator declares an incident against a service or a journey even if it has no SLO yet. Capture customer impact, incident commander, timeline, evidence, mitigation, unresolved effects and next update. Distinguish mitigated, recovery verified, human-confirmed closure and review complete. Every managed incident gets a proportionate blameless review. Use a short form for low-impact incidents and a facilitated review for serious, repeated or poorly understood ones. Accept near misses. Track follow-up tasks with owners and dates past incident closure, then verify whether recurrence or impact fell.
