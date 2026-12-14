@@ -213,7 +213,10 @@ permission to edit the board.
   whole ancestor chain and repository identity.
   Do not replace a conflicting parent, link unrelated work or infer scope
   from the title alone. Report unresolved conflicts.
-- **Fields.** Set Kind to Initiative, Plan, Research or Delivery according to
+- **Fields.** Use Focus to surface stabilization and bugs across all milestones.
+  A bug in an expansion milestone still takes priority. Use Discovery for
+  studies and Expansion for new capabilities. Set Kind to Initiative, Plan,
+  Research or Delivery according to
   purpose. A coordinating research decision can serve as Plan. Match Wave
   and Sequence to the owning plan for its milestone items. For an initiative
   spanning multiple plans, consult the earliest active plan. Leave unknown
@@ -255,7 +258,14 @@ Require the plan's own acceptance decision and disposition of every remaining
 item before Done. A closed plan with open, undischarged work is a conflict.
 Check for explicit deferral, cancellation or replacement. Report the conflict
 and correct it within authority. Reopening an issue requires authorization.
-Never present cancellation as successful delivery.
+For cancelled, duplicate or superseded work at any level, verify the
+disposition and retain the reason and any replacement link. Use an available
+non-delivery status such as Cancelled and exclude it from active views.
+If no such status exists, archive the card only when explicitly authorized
+and retain its issue history. If neither path is available, report the stale
+status and exclude it from progress claims. Never treat cancellation as Done
+or propagate it automatically to other issues. On reopening, check archive
+state and restore authorized visibility before reassessing progress.
 
 When work reopens, revisit its ancestors and affected dependents. Check
 Status after GitHub automation runs. Do not let a default card value or stale

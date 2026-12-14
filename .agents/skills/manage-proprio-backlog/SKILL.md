@@ -40,7 +40,7 @@ and bug fixes ahead of new features. Include standalone bugs in board reviews.
 Explain exceptions and access gaps. Keep private project details private.
 
 For a draft or audit, report the proposed board changes without applying them.
-For authorized maintenance, reconcile membership, plan nesting, Kind, Wave,
+For authorized maintenance, reconcile membership, plan nesting, Kind, Focus, Wave,
 Sequence, Status, Decision and Blockers for affected items. Include dependents
 when prerequisites change. Reuse the existing project and inspect its current
 fields and options. Never recreate missing configuration without authorization.
@@ -49,7 +49,8 @@ Distinguish an inaccessible project from an empty one.
 Reconcile Status at pickup, PR and acceptance transitions, pause, resumption
 and closure. Use the guide’s evidence rules for each affected card and its
 ancestors. Check native issue state and live child progress before reporting
-Done. Flag contradictions and preserve explicit holds even with open PRs.
+Done. Follow the guide for cancellations and superseded work.
+Flag contradictions and preserve explicit holds even with open PRs.
 
 ## Shape the smallest useful change
 
