@@ -9,3 +9,5 @@ Proprio begins with a stability cleanup, not a compatibility promise or a catalo
 5. Validate dependable harness support before adding more integrations.
 
 See [STABILITY.md](STABILITY.md) for bug and patch intake. Later architecture work should document who can delegate, when peer agents can coordinate directly, and when authority must be escalated.
+
+For proposed future directions and discovery questions, see [organizational product strategy](doc/product/autonomous-organization.md).
