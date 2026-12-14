@@ -190,7 +190,9 @@ lost work first. Triage by customer harm and reproducibility using
 record why before moving to later work. Keep standalone bugs visible on
 the project without inventing milestone membership or parent links.
 
-1. Find the relevant release plan in the roadmap. Read its milestone, decision
+1. Rank standalone bugs by stability triage without requiring a plan,
+   milestone, Wave or Sequence. Apply the same readiness checks below.
+   For planned work, find the release plan and read its milestone, decision
    history and acceptance sequence. Use **Wave** to identify work that can
    proceed together and **Sequence** to order plans when capacity is limited.
    Lower numbers come first within a priority class. Milestone numbers identify records, not priority.
@@ -249,6 +251,11 @@ permission to edit the board.
   responsible owner. A missing page alone does not prove an existing entry
   is stale. Require a complete read before clearing such entries. Flag gaps
   without exposing restricted relationships or implying readiness.
+  Before removing or replacing a link, preserve the required outcome,
+  disposition and supporting evidence in an authorized durable record
+  accessible to future reviewers. Keep the link if that is unsafe. Consult
+  the record and decision history at every readiness review. If the record
+  cannot be verified, leave readiness unverified.
   Separately verify the required outcome, including after closure, removal,
   replacement or waiver of a link. A closed or empty blocker list cannot
   establish readiness. Require current evidence of fulfillment by the original
