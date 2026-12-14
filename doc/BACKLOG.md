@@ -251,9 +251,14 @@ permission to edit the board.
   responsible owner. A missing page alone does not prove an existing entry
   is stale. Require a complete read before clearing such entries. Flag gaps
   without exposing restricted relationships or implying readiness.
-  Before removing or replacing a link, preserve the required outcome,
+  Privacy remediation takes precedence over routine preservation. Remove
+  a confirmed unauthorized disclosure promptly when authorized even if no
+  evidence can safely be retained. Leave readiness unverified and report
+  privately. Escalate privately if removal is unauthorized.
+  For ordinary link changes, preserve the required outcome before removal
+  or replacement, along with the
   disposition and supporting evidence in an authorized durable record
-  accessible to future reviewers. Keep the link if that is unsafe. Consult
+  accessible to future reviewers. Defer unsafe routine changes. Consult
   the record and decision history at every readiness review. If the record
   cannot be verified, leave readiness unverified.
   Separately verify the required outcome, including after closure, removal,
