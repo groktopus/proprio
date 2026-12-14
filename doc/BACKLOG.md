@@ -171,7 +171,11 @@ view needs it. These views are optional.
 Consult the [organization project](https://github.com/orgs/groktopus/projects/1)
 before recommending the next contribution. Verify the owner, project number
 and repository link. Project contents can be private even for public issues.
-Do not copy private planning details into public issues or PRs.
+Do not copy private planning details into public issues or PRs. Before
+creating a parent, dependency or plain link, verify that the relationship
+itself is approved for everyone who can see it. Public endpoints alone do
+not establish that. If uncertain, omit the link and report the gap without
+identifying restricted items.
 
 ### Choose work
 
@@ -238,6 +242,14 @@ permission to edit the board.
   concurrent changes. Include links appropriate for the recipient.
 
 ### Maintain Status through delivery
+
+Check project workflows before changing Status. Setting Done can close the
+issue, and closing an issue can set Done. Never use a board update to bypass
+issue authorization. Confirm authorized issue closure and acceptance before
+marking the card Done. For an authorized reopening, clear a stale Done state
+first, reopen the issue if needed, then verify both states after automation.
+If a conflict recurs, stop retrying, inspect events and report the conflict.
+Do not change project-wide automation without specific authorization.
 
 Apply these rules to affected cards and then walk up their parent chain.
 Read recent maintainer directions, linked changes, acceptance evidence and

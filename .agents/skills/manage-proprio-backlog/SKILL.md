@@ -72,8 +72,11 @@ linking plans and work items. Use returned identifiers. After an ambiguous
 response, read back before retrying. If interrupted, resume from verified state.
 
 Read back titles, bodies, milestone membership, parent links, dependencies
-and affected Project fields and views. If a relationship cannot be set, record a
-plain link where authorized and report the missing native relationship.
+and affected Project fields and views. Check authorization for
+the relationship itself before creating native or plain links. If a native
+relationship cannot be set, record a
+plain link only when authorized for the entire audience. Otherwise omit it.
+Report gaps without disclosing restricted items or relationships.
 Return links to created or updated items, what was reused, outstanding
 decisions and any unverified changes. For draft-only work, return the proposed
 structure and issue text at the requested depth.
