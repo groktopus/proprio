@@ -1,0 +1,4 @@
+interface:
+  display_name: "Manage Proprio Backlog"
+  short_description: "Plan and refine the Proprio GitHub backlog"
+  default_prompt: "Use $manage-proprio-backlog to review this proposal against existing GitHub work and draft the next milestone."
