@@ -29,6 +29,12 @@ No grant is a distinct state. An installed capability, manager title, ambitious 
 3. **Bounded delegation.** Require accountable independent approval and enforcement outside the acting agent. Check applicable policies when the action occurs, including company boundaries, financial holds and operational constraints. Test denied paths through alternate tools, child agents, stale approvals, conflicting policy, revoked access and controller failure. A child cannot acquire wider rights through delegation. Prevent new effects when proof is absent. Reconcile in-flight actions and unknown results before retrying.
 4. **Ongoing review.** Material model, tool, credential, environment or scope changes reopen affected evidence. Preauthorized protective restrictions can apply immediately. Restoration of suspended authority requires a fresh authorized decision. A freeze expires on its own terms. Expiry never restores a grant. At execution, require valid authority and recheck all applicable policies.
 
+## Test a stop during delegated work
+
+Revoke access after a delegated write enters a queue and before it commits. Stop new work immediately. Where the system committing the change can enforce revocation, require it to reject stale authority at commit. Test the same race through a child agent and after restart.
+
+For an external action that cannot be recalled or checked at commit, distinguish a revoked grant from a confirmed stop. Show the stop as pending until every outstanding action has a confirmed cancellation or a known outcome. Preserve unknowns across restarts, escalate to the owner and prohibit blind retries. If an effect occurred, show it and require separate authority for remediation. A timeout alone cannot confirm cancellation.
+
 ## Example decision record for discovery
 
 Proposed scope — one company’s release assistant may classify failed installation checks in a test environment. It may read the approved evidence and propose a diagnosis. It may not change production, issue new credentials or close an incident. Current authority is unverified. Requested L3 for classification only. Proposed owner is the engineering service owner, with an independent company approver. Neither has been assigned.
