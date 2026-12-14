@@ -245,3 +245,12 @@ when creating or restructuring GitHub backlog items.
   decomposing implementation. Keep speculative later work in the initiative.
 - Follow repository issue forms and naming and label conventions. Record
   acceptance criteria, dependencies and how to verify the outcome.
+
+Use the [Proprio Product Roadmap](https://github.com/orgs/groktopus/projects/1)
+to sequence contributions. Prioritize stabilization and bug fixes before new
+features. Include bugs outside milestones. Check the current wave, milestone
+sequence, release plan and open blockers before choosing work. Respect explicit assignments and
+urgent stability work. Explain departures from the order. If the private
+project is inaccessible, use public plans and dependencies, report the gap
+and avoid claiming a verified priority. Maintain project Status and parent
+progress with authorized backlog changes as described in [the guide](doc/BACKLOG.md).

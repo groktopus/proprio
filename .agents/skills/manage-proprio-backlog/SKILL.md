@@ -1,6 +1,6 @@
 ---
 name: manage-proprio-backlog
-description: Plan, audit, refine or publish the Proprio repository's GitHub backlog. Use for initiative briefs, discovery spikes, roadmap overlap, milestones, release plans, issue decomposition, dependencies and milestone reviews.
+description: Plan, audit, refine or publish the Proprio repository's GitHub backlog. Use for initiative briefs, discovery spikes, roadmap overlap, milestones, release plans, issue decomposition, dependencies, milestone reviews, roadmap sequencing and GitHub Project maintenance.
 ---
 
 # Manage the Proprio GitHub backlog
@@ -30,6 +30,28 @@ behavior in code and tests. Record links and distinguish reuse, gaps and conflic
 If access is incomplete, say which comparisons are missing and continue drafting.
 Do not claim uniqueness or publish potentially duplicate items without checking.
 
+## Sequence work and maintain the project
+
+Use the [roadmap procedure](../../../doc/BACKLOG.md#maintain-the-proprio-product-roadmap)
+for every sequencing decision and authorized backlog update. Inspect the
+Proprio Product Roadmap, current milestone plans, issue ancestry and native
+blockers. Check open bugs outside milestones and prioritize stabilization
+and bug fixes ahead of new features. Include standalone bugs in board reviews.
+Explain exceptions and access gaps. Keep private project details private.
+
+For a draft or audit, report the proposed board changes without applying them.
+For authorized maintenance, reconcile membership, plan nesting, Kind, Focus, Wave,
+Sequence, Status, Decision and Blockers for affected items. Include dependents
+when prerequisites change. Reuse the existing project and inspect its current
+fields and options. Never recreate missing configuration without authorization.
+Distinguish an inaccessible project from an empty one.
+
+Reconcile Status at pickup, PR and acceptance transitions, pause, resumption
+and closure. Use the guide’s evidence rules for each affected card and its
+ancestors. Check native issue state and live child progress before reporting
+Done. Follow the guide for cancellations and superseded work.
+Flag contradictions and preserve explicit holds even with open PRs.
+
 ## Shape the smallest useful change
 
 Use the guide to choose a standalone issue, discovery spike or larger initiative.
@@ -50,8 +72,11 @@ linking plans and work items. Use returned identifiers. After an ambiguous
 response, read back before retrying. If interrupted, resume from verified state.
 
 Read back titles, bodies, milestone membership, parent links, dependencies
-and any requested Project fields. If a relationship cannot be set, record a
-plain link where authorized and report the missing native relationship.
+and affected Project fields and views. Check authorization for
+the relationship itself before creating native or plain links. If a native
+relationship cannot be set, record a
+plain link only when authorized for the entire audience. Otherwise omit it.
+Report gaps without disclosing restricted items or relationships.
 Return links to created or updated items, what was reused, outstanding
 decisions and any unverified changes. For draft-only work, return the proposed
 structure and issue text at the requested depth.
