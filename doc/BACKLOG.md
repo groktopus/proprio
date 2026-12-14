@@ -173,8 +173,12 @@ before recommending the next contribution. Verify the owner, project number
 and repository link. Project contents can be private even for public issues.
 Do not copy private planning details into public issues or PRs. Before
 creating a parent, dependency or plain link, verify that the relationship
-itself is approved for everyone who can see it. Apply the same check to every project field, view and report, including
-plain text, IDs and derived summaries. Public endpoints alone do
+itself is approved for everyone who can see it. Apply this rule before every write or disclosure, including
+project membership, ordering, status, fields, views, reports and any
+automatic side effects. Check both the content and what its presence or
+change reveals to each audience. If scope, visibility or consequences are
+uncertain, skip the affected action and report the gap privately without
+identifying restricted work. Public endpoints alone do
 not establish that. If uncertain, omit the link and report the gap without
 identifying restricted items.
 
@@ -212,7 +216,10 @@ repository and issue identity. Preview differences for review-only work.
 Apply only the authorized changes. A code contribution alone does not grant
 permission to edit the board.
 
-- **Membership.** Include active milestone issues, coordinating plans and their
+- **Membership.** Verify that placing the issue on this roadmap is approved
+  for the full project audience before adding even an empty card. If uncertain,
+  omit it and report the gap without identifying the issue. Within that scope,
+  include active milestone issues, coordinating plans and their
   initiative parents. Reuse existing items. Check closed plans before creating
   replacements. Keep historical items unless removal was requested.
 - **Structure.** Group by milestone. Place delivery issues and research spikes
