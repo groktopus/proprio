@@ -250,6 +250,11 @@ permission to edit the board.
   responsible owner. A missing page alone does not prove an existing entry
   is stale. Require a complete read before clearing such entries. Flag gaps
   without exposing restricted relationships or implying readiness.
+- **Concurrent changes.** Use conditional writes against the reviewed state
+  where supported. Otherwise reread affected values and preconditions
+  immediately before each change. Stop and replan on drift. Write only the
+  intended fields. Skip and report updates when concurrent changes cannot be
+  safely preserved. After an ambiguous result, reconcile before retrying.
 - **Verification.** Read back affected issue identities, parents, milestone,
   dependencies and project values. Check the relevant view filters and
   sequence against the intended outcome. On partial failure, reread before
