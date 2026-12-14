@@ -18,6 +18,7 @@ Read the doc that matches your change before you start:
 | Your change touches | Read |
 | --- | --- |
 | Product behavior or scope | `doc/GOAL.md`, `doc/PRODUCT.md` |
+| Planning or refining the GitHub backlog | [doc/BACKLOG.md](doc/BACKLOG.md) |
 | Setup, commands, testing, worktrees | `doc/DEVELOPING.md` |
 | Schema, migrations, DB clients | `doc/DATABASE.md` |
 | An Apps catalog connection | `doc/connections/CONNECTOR-PLAYBOOK.md` (the canonical connection authoring runbook) |
@@ -228,3 +229,19 @@ A change is done when all are true:
 3. Contracts are synced across db/shared/server/ui
 4. Docs updated when behavior or commands change. `doc/DEVELOPING.md` holds setup, commands, and everyday workflow only, and `doc/DATABASE.md` holds database setup and the rules for every schema change. Put a note about how a subsystem behaves in that subsystem's doc (see "More documentation" in `doc/DEVELOPING.md`), or leave it in the PR description when the code and tests already say it.
 5. PR description follows the [PR template](.github/PULL_REQUEST_TEMPLATE.md) with all sections filled in (including Model Used)
+
+## 13. Product Discovery and Backlog Management
+
+Use [the backlog guide](doc/BACKLOG.md) and the repository-local
+[manage-proprio-backlog skill](.agents/skills/manage-proprio-backlog/SKILL.md)
+when creating or restructuring GitHub backlog items.
+
+- Check open and closed work for overlap. Reuse existing issues and milestones
+  where they fit, preserving decisions and links.
+- Keep standalone fixes small. For strategic work, capture intent in an
+  initiative parent issue and define each milestone by a verifiable outcome.
+  Include a coordinating release plan issue in each milestone.
+- Resolve consequential product uncertainties through discovery before
+  decomposing implementation. Keep speculative later work in the initiative.
+- Follow repository issue forms and naming and label conventions. Record
+  acceptance criteria, dependencies and how to verify the outcome.
