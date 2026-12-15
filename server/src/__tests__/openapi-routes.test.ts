@@ -53,6 +53,8 @@ const apiPrefixes: Record<string, string> = {
   "company-skills.ts": "/api",
   "company-skill-policy.ts": "/api",
   "connection-intents.ts": "/api",
+  "github-device.ts": "/api",
+  "github-native-git.ts": "/api",
   "connection-event-wake.ts": "/",
   "ephemeral-enrollment.ts": "/api",
   "costs.ts": "/api",
@@ -255,7 +257,12 @@ function loadActualRoutes() {
     .filter((entry) => entry.endsWith(".ts"))) {
     if (explicitOpenApiCoverageExclusions.has(file)) continue;
     const prefix = apiPrefixes[file];
-    const source = fs.readFileSync(path.join(ROUTES_DIR, file), "utf8");
+    let source = fs.readFileSync(path.join(ROUTES_DIR, file), "utf8");
+    if (file === "github-device.ts" || file === "github-native-git.ts") {
+      const base = /const path = "([^"]+)"/.exec(source)?.[1];
+      if (!base) throw new Error(`${file} route prefix is missing`);
+      source = source.replaceAll("${path}", base);
+    }
     if (!prefix) {
       if (ROUTER_METHOD_PATTERN.test(source)) {
         unknownRouteFiles.push(file);
@@ -301,7 +308,7 @@ function loadActualRoutes() {
       }
     }
     const variablePaths = file === "dot-runner.ts" ? ["path", "invitePath"]
-      : file === "grok-bot.ts" ? ["path"]
+      : ["grok-bot.ts", "github-device.ts", "github-native-git.ts"].includes(file) ? ["path"]
       : file === "muse.ts" ? ["path", "invite"]
       : file === "muse-qualification.ts" ? ["path"] : [];
     for (const name of variablePaths) {
@@ -439,6 +446,22 @@ describe("openapi routes", () => {
     expect(files["x-proprio-authorization"]).toEqual({ actor: "agent", heartbeatBound: true });
     expect(files.security).not.toContainEqual({ BoardSessionAuth: [] });
     expect(spec.paths["/api/companies/{companyId}/mcp-skills/{skillId}/approve"].post["x-proprio-authorization"]).toEqual({ actor: "board" });
+  });
+
+  it("documents GitHub device routes as board-only and excludes server credentials", () => {
+    const paths = buildOpenApiSpec().paths;
+    const base = "/api/companies/{companyId}/github-device";
+    for (const [method, suffix] of [
+      ["get", ""], ["get", "/repositories"], ["get", "/installations"],
+      ["post", "/attempts"], ["post", "/attempts/{attemptId}/poll"],
+      ["get", "/attempts/{attemptId}/installations"], ["post", "/attempts/{attemptId}/installations"],
+      ["delete", "/attempts/{attemptId}"], ["delete", "/installations/{installationId}"],
+    ] as const) {
+      const operation = paths[base + suffix]?.[method];
+      expect(operation?.["x-proprio-authorization"]).toEqual({ actor: "board" });
+      expect(JSON.stringify(operation.responses)).not.toMatch(/deviceCode|userAccessToken|privateKey|credentialMaterial/);
+    }
+    expect(paths[base + "/attempts"].post.responses[201]).toBeDefined();
   });
 
   it.each(["summary", "tasks"])("documents the board-only compact attention %s contract", projection => {

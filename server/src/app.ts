@@ -1,3 +1,4 @@
+import { githubDeviceRoutes } from "./routes/github-device.js";
 import { githubNativeGitRoutes } from "./routes/github-native-git.js";
 import { authorizationReadScope } from "./services/authorization-read-scope.js";
 import type { IdleDeadlineOwners } from "./services/idle-deadline-types.js";
@@ -1012,6 +1013,7 @@ export async function createApp(
   );
   api.use(connectionIntentBoardRoutes(db, connectionIntentHeartbeat));
   api.use(githubNativeGitRoutes(db));
+  api.use(githubDeviceRoutes(db));
   api.use(
     smokeLabRoutes(db, {
       deploymentMode: opts.deploymentMode,

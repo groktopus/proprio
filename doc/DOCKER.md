@@ -86,6 +86,36 @@ the tool-action secret unset, keep that setting to retain signatures derived
 from the persisted secrets master key. Resolve outstanding approvals before
 rotating signing values. Keep the signing values and master key with backups.
 
+### Optional GitHub repository access
+
+Both layouts accept a deployment-owned GitHub App. Enable device flow on
+the App and set `PROPRIO_GITHUB_DEVICE_ENABLED=true`, `PROPRIO_GITHUB_DEVICE_APP_ID`,
+`PROPRIO_GITHUB_DEVICE_CLIENT_ID` and `PROPRIO_GITHUB_DEVICE_APP_SLUG` for
+the same App. Inject the multiline PEM as `PROPRIO_GITHUB_DEVICE_PRIVATE_KEY`
+from the operator's secret environment when creating the service. Treat rendered
+Compose configuration and container inspection output as sensitive.
+Only use this option where task processes are isolated from the controller
+environment and filesystem. Keep the signing key outside project directories.
+
+For an organization installation, set **Organization permissions → Members**
+to **Read-only**. Proprio checks that the person connecting the installation
+is an active organization administrator. This permission allows the App to
+read organization membership even when repository access is limited to selected
+repositories. If you change permissions after installation, an organization
+owner must approve the update on the installed App. Keep the repository
+selection unchanged. Personal account installations do not need this permission.
+
+The controller talks directly to GitHub. GitHub receives the device exchange,
+installation and repository requests and the actions issued by authorized runs.
+The deployment needs no public callback or hosted Proprio credential issuer.
+Workspace administrators use **Connect GitHub** and select repositories on
+GitHub. Existing MCP connections and explicit terminal grants remain separate.
+
+To stop new device-based issuance, disable the setting and recreate the app
+service. Revoke the installation on GitHub if outstanding access must end
+immediately. Preserve the database and signing keys during rollback.
+See [GitHub terminal qualification](GITHUB-TERMINAL-QUALIFICATION.md) before rollout.
+
 ### Quickstart with embedded PostgreSQL
 
 ```sh

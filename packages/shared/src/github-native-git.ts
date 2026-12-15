@@ -22,7 +22,15 @@ export const githubNativeSetupSchema = z.object({
   push: z.boolean(),
   pullRequests: z.boolean(),
 }).strict();
+export const githubNativeManagedSetupSchema = z.object({
+  agentId: z.string().guid(),
+  appId: z.string().trim().regex(/^[1-9][0-9]{0,15}$/),
+  installationId: z.string().trim().regex(/^[1-9][0-9]*$/),
+  push: z.boolean(),
+  pullRequests: z.boolean(),
+}).strict();
 export type GitHubNativeSetupInput = z.infer<typeof githubNativeSetupSchema>;
+export type GitHubNativeManagedSetupInput = z.infer<typeof githubNativeManagedSetupSchema>;
 
 export interface GitHubNativeGrantSummary {
   id: string;
@@ -32,6 +40,20 @@ export interface GitHubNativeGrantSummary {
   push: boolean;
   pullRequests: boolean;
   verifiedAt: string;
+  revokedAt: string | null;
+}
+
+export interface GitHubNativeManagedGrantSummary {
+  id: string;
+  agentId: string;
+  appId: string;
+  installationId: string;
+  ownerLogin: string;
+  ownerType: "User" | "Organization";
+  push: boolean;
+  pullRequests: boolean;
+  status: "active" | "revoked" | "installation_revoked" | "installation_changed";
+  authorizedAt: string;
   revokedAt: string | null;
 }
 

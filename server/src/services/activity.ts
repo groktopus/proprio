@@ -159,10 +159,30 @@ export function activityService(db: Db) {
   // A denied user needs the selected connection's name to repair their task.
   // Other readers need the connection's existing human sharing permission.
   // A malformed present Stop receipt must stay unconfirmed, not disappear.
+  // Never include provider diagnostics or arbitrary remote URLs in the board
+  // summary. Multiple failed checkouts do not identify one repository to fix.
+  const failures = sql`${heartbeatRuns.resultJson} #> '{workspaceValidation,materializationFailures}'`;
+  const failedRepo = sql`${heartbeatRuns.resultJson} #>> '{workspaceValidation,materializationFailures,0,repoUrl}'`;
+  const cloneRecovery = sql`
+    case when ${heartbeatRuns.status} = 'failed'
+      and ${heartbeatRuns.resultJson} @> '{"connectionFailure":{"schemaVersion":1,"provider":"git","operation":"clone"},"executionRecovery":{"kind":"bootstrap","providerWorkStarted":false}}'::jsonb
+      and ${heartbeatRuns.resultJson} #>> '{connectionFailure,reason}' in ('authentication_failed','repository_unavailable')
+      and (case when ${failures} is null or ${failures} = '[]'::jsonb then true
+        when jsonb_typeof(${failures}) = 'array' then jsonb_array_length(${failures}) = 1
+          and ${failedRepo} ~* '^(https://github[.]com/|git@github[.]com:|ssh://git@github[.]com/)[a-z0-9-]{1,39}/[a-z0-9_.-]{1,104}/?$'
+        else false end)
+    then jsonb_build_object(
+      'connectionFailure', jsonb_build_object('schemaVersion', 1, 'provider', 'git', 'operation', 'clone',
+        'reason', ${heartbeatRuns.resultJson} #>> '{connectionFailure,reason}'),
+      'executionRecovery', jsonb_build_object('kind', 'bootstrap', 'providerWorkStarted', false),
+      'workspaceValidation', case when ${failedRepo} is not null then jsonb_build_object(
+        'materializationFailures', jsonb_build_array(jsonb_build_object('repoUrl', ${failedRepo}))) end
+    ) else '{}'::jsonb end`;
+
   const summarizedResultJson = (viewerUserId: string | null) => sql<Record<string, unknown> | null>`
     case
       when ${heartbeatRuns.resultJson} is null then null
-      else jsonb_strip_nulls(jsonb_build_object(
+      else jsonb_strip_nulls(${cloneRecovery} || jsonb_build_object(
         'conversationReset', ${heartbeatRuns.resultJson} -> 'conversationReset',
         'executionCancellation', case when ${heartbeatRuns.resultJson} ? 'executionCancellation'
           then jsonb_build_object('state', case
