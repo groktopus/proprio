@@ -39,6 +39,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { generateKeyPairSync, sign, verify } from "node:crypto";
 import { fstatSync, readFileSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 
 const keyPath = "/run/proprio-github-device-key";
 const publicKeyPath = "/run/key-canary-public.pem";
@@ -54,7 +55,12 @@ if (mode === "prepare") {
   assert.equal(fd.uid, 0);
   assert.equal(fd.mode & 0o777, 0o400);
   assert.throws(() => readFileSync(keyPath), { code: "EACCES" });
+  const nativePath = "/usr/local/lib/proprio/github-device-nondumpable.node";
+  // Check the cache so this probe cannot load the addon and change the state.
+  const loadedModules = createRequire(import.meta.url).cache;
+  assert.equal(loadedModules[nativePath], undefined);
   captureGitHubDeviceSigningKey();
+  assert.equal(loadedModules[nativePath]?.exports.isNondumpable(), true);
   const app = githubDeviceAppConfig();
   assert.equal(app?.appId, 123);
   assert.throws(() => fstatSync(3), { code: "EBADF" });
