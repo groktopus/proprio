@@ -371,6 +371,12 @@ export function ConnectionIntentInteractionBody({
   if (nativeGitRequest) {
     const eligibility = setupQuery.data?.githubGit;
     const availableGrant = eligibility?.status === "available" ? eligibility.grant : undefined;
+    const recoveryCode = eligibility?.status === "unavailable" ? eligibility.code : undefined;
+    const needsAppSetup = recoveryCode === "no_identity" || recoveryCode === "repository_denied"
+      || recoveryCode === "action_denied" || recoveryCode === "revoked";
+    const needsIdentityReview = recoveryCode === "ambiguous" || recoveryCode === "managed_identity"
+      || recoveryCode === "managed_repository_denied";
+    const canManageConnections = setupQuery.data?.canGrantAccess;
     const operation = { read: "Read or check out", push: "Push a branch", create_pull_request: "Open a pull request" }[nativeGitRequest.operation];
     const busy = completeMutation.isPending || declineMutation.isPending;
     return <div id={focusTargetId} ref={focusTargetRef} tabIndex={-1} data-testid="connection-intent-focus-target">
@@ -381,6 +387,9 @@ export function ConnectionIntentInteractionBody({
           <NeedsYouPanelNote>{operation} for {interaction.payload.requestingAgentName}.</NeedsYouPanelNote>
           {availableGrant && <NeedsYouPanelNote>Use {availableGrant.appSlug}[bot].</NeedsYouPanelNote>}
           {eligibility?.status === "unavailable" && <NeedsYouPanelNote>{eligibility.reason}</NeedsYouPanelNote>}
+          {canManageConnections === false && (needsAppSetup || needsIdentityReview) && (
+            <NeedsYouPanelNote>Ask a connection manager to {needsAppSetup ? "set up GitHub App access" : "review GitHub identities"}.</NeedsYouPanelNote>
+          )}
         </NeedsYouPanel>
         {setupView.kind === "error" && <QueryErrorState error={setupQuery.error} onRetry={setupView.retry} />}
         {setupQuery.isLoading && <output className="text-sm">Checking GitHub App access…</output>}
@@ -391,11 +400,9 @@ export function ConnectionIntentInteractionBody({
           {availableGrant ? <Button disabled={busy || setupQuery.isFetching} onClick={() => completeMutation.mutate(availableGrant.id, {
             onError: () => { void setupQuery.refetch(); },
           })}>Use GitHub App</Button> : <>
-            {eligibility?.status === "unavailable" && setupQuery.data?.canGrantAccess
-              && ["no_identity", "repository_denied", "action_denied", "revoked"].includes(eligibility.code)
+            {needsAppSetup && canManageConnections
               && <Button asChild variant="outline"><Link to="/apps/connect?source=github&nativeGit=1" target="_blank" rel="noopener noreferrer">Open GitHub setup</Link></Button>}
-            {eligibility?.status === "unavailable" && setupQuery.data?.canGrantAccess
-              && ["ambiguous", "managed_identity", "managed_repository_denied"].includes(eligibility.code)
+            {needsIdentityReview && canManageConnections
               && <Button asChild variant="outline"><Link to="/apps" target="_blank" rel="noopener noreferrer">Review GitHub identities</Link></Button>}
             <Button variant="outline" disabled={busy || setupQuery.isFetching} onClick={() => void setupQuery.refetch()}>Recheck access</Button>
           </>}

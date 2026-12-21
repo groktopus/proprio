@@ -1,7 +1,7 @@
 import express from "express";
 import request from "supertest";
 import { generateKeyPairSync } from "node:crypto";
-import { agents, agentWakeupRequests, authUsers, connectionGrants, connectionIntentDeliveries, createDb, executionWorkspaces, githubDeviceAgentGrants, githubDeviceInstallations, githubNativeGrants, heartbeatRuns, issues, projectAccessMembers, projects, projectWorkspaces, runIdentityContexts, toolApplications, toolConnectionInstalls, toolConnections } from "@groktopus/db";
+import { agents, agentWakeupRequests, authUsers, connectionGrants, connectionIntentDeliveries, createDb, executionWorkspaces, githubDeviceAgentGrants, githubDeviceInstallations, githubNativeGrants, heartbeatRuns, issues, projectAccessMembers, projects, projectWorkspaces, runIdentityContexts, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections } from "@groktopus/db";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { githubNativeGitService } from "../services/github-native-git.js";
@@ -12,6 +12,7 @@ import { errorHandler } from "../middleware/error-handler.js";
 import { connectionIntentService } from "../services/connection-intents.js";
 import { createGitRemoteAuthProvider } from "../services/git-credentials.js";
 import { projectGitAuthorizationService } from "../services/project-git-authorization.js";
+import { toolAccessService } from "../services/tool-access.js";
 import { secretService } from "../services/secrets.js";
 import { githubCredentialsFixture } from "./helpers/github-credentials-fixture.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -80,12 +81,24 @@ describe.skipIf(!support.supported)("self-hosted GitHub App for terminal Git", (
       name: "GitHub MCP", type: "mcp_http" }).returning();
     const [connection] = await db.insert(toolConnections).values({ companyId: companyId, applicationId: application.id,
       name: "GitHub MCP", uid: "mcp-pat", transport: "mcp_remote", authKind: "api_key", credentialPolicy: "shared",
-      config: { sourceTemplateKey: "github", connectionMethodKey: "mcp-key" }, status: "active", enabled: true }).returning();
+      config: { sourceTemplateKey: "github", connectionMethodKey: "mcp-key" }, status: "active", enabled: true, healthStatus: "ok" }).returning();
     await db.insert(connectionGrants).values({ companyId: companyId,
-      connectionId: connection.id, kind: "organization", status: "active" });
+      connectionId: connection.id, kind: "organization", status: "active", isDefault: true });
     await db.insert(toolConnectionInstalls).values({ companyId: companyId, connectionId: connection.id,
       targetType: "company", targetId: companyId });
     return connection;
+  }
+
+  function boardApp() {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = { type: "board", source: "local_implicit", userId: "A" };
+      next();
+    });
+    app.use(connectionIntentBoardRoutes(db, { wakeup: vi.fn() } as never));
+    app.use(errorHandler);
+    return app;
   }
 
   function enableDeviceIssuer() {
@@ -294,17 +307,31 @@ describe.skipIf(!support.supported)("self-hosted GitHub App for terminal Git", (
   it("uses the same repository and operation checks in native setup options and completion", async () => {
     const f = await seed();
     const mcp = await installOrganizationPat(f.companyId);
-    const before = await db.select().from(connectionGrants).where(eq(connectionGrants.companyId, f.companyId));
+    const [viewer] = await db.insert(toolCatalogEntries).values({
+      companyId: f.companyId, connectionId: mcp.id, name: "Get GitHub user", toolName: "get_me",
+      riskLevel: "read", versionHash: "v1", entryKind: "tool", status: "active",
+    }).returning();
     const intents = connectionIntentService(db);
     const claims = { sub: f.agentId, company_id: f.companyId, run_id: f.runId, responsible_user_id: "A" };
-    const app = express();
-    app.use(express.json());
-    app.use((req, _res, next) => {
-      req.actor = { type: "board", source: "local_implicit", userId: "A" };
-      next();
+    const app = boardApp();
+    const mcpRequest = await intents.request(claims, "github", {
+      connectionId: mcp.id, toolNames: [viewer.toolName],
     });
-    app.use(connectionIntentBoardRoutes(db, { wakeup: vi.fn() } as never));
-    app.use(errorHandler);
+    const mcpCard = `/connection-intents/${mcpRequest.interactionId}`;
+    expect((await request(app).get(`${mcpCard}/setup-options`).expect(200)).body).toMatchObject({
+      existingConnections: [{ id: mcp.id }],
+    });
+    expect((await request(app).post(`${mcpCard}/complete`).send({ connectionId: mcp.id }).expect(200)).body)
+      .toMatchObject({ status: "accepted", result: { connectionId: mcp.id } });
+    const effectiveTools = async () =>
+      (await toolAccessService(db).getEffectiveToolAssignmentsForAgent(f.companyId, f.agentId)).allowedTools;
+    expect(await effectiveTools()).toEqual([expect.objectContaining({ id: viewer.id, connectionId: mcp.id })]);
+    const before = {
+      grants: await db.select().from(connectionGrants).where(eq(connectionGrants.companyId, f.companyId)),
+      installs: await db.select().from(toolConnectionInstalls).where(eq(toolConnectionInstalls.companyId, f.companyId)),
+      tools: await effectiveTools(),
+    };
+
     const runRequest = await intents.request(claims, "github", { githubGit: { repository, operation: "push" } });
     const card = `/connection-intents/${runRequest.interactionId}`;
     await expect(intents.request(claims, "github", { githubGit: { repository: "acme/different", operation: "push" } }))
@@ -315,9 +342,16 @@ describe.skipIf(!support.supported)("self-hosted GitHub App for terminal Git", (
       connectionId: mcp.id, access: "all_agents",
     } }).expect(422);
     expect((await intents.loadIntent(runRequest.interactionId!)).interaction.payload).not.toHaveProperty("setupAccess");
-    await request(app).post(`${card}/complete`).send({ connectionId: mcp.id }).expect(409);
-    expect((await intents.loadIntent(runRequest.interactionId!)).interaction.status).toBe("pending");
-    expect(await db.select().from(connectionGrants).where(eq(connectionGrants.companyId, f.companyId))).toEqual(before);
+    const denied = await request(app).post(`${card}/complete`).send({ connectionId: mcp.id }).expect(409);
+    expect(denied.body).toMatchObject({
+      error: options.body.githubGit.reason, details: { code: "no_identity" },
+    });
+    expect((await intents.loadIntent(runRequest.interactionId!)).interaction).toMatchObject({ status: "pending", result: null });
+    expect(await db.select().from(connectionGrants).where(eq(connectionGrants.companyId, f.companyId))).toEqual(before.grants);
+    expect(await db.select().from(toolConnectionInstalls).where(eq(toolConnectionInstalls.companyId, f.companyId))).toEqual(before.installs);
+    expect(await effectiveTools()).toEqual(before.tools);
+    expect(await db.select().from(githubNativeGrants).where(eq(githubNativeGrants.companyId, f.companyId))).toEqual([]);
+    expect(f.fetchImpl).not.toHaveBeenCalled();
 
     const native = githubNativeGitService(db);
     f.fetchImpl.mockImplementationOnce(async () => Response.json({ id: 123, slug: "fixture-app" }))
@@ -327,10 +361,20 @@ describe.skipIf(!support.supported)("self-hosted GitHub App for terminal Git", (
         permissions: { contents: "read" }, repositories: [{ id: 789, full_name: repository }],
       }));
     const readGrant = await native.configure(f.companyId, "A", { ...f.input, push: false, pullRequests: false });
-    expect((await request(app).get(`${card}/setup-options`).expect(200)).body.githubGit)
-      .toMatchObject({ status: "unavailable", code: "action_denied" });
-    await request(app).post(`${card}/complete`).send({ connectionId: readGrant.id, nativeGitVerifiedAt: readGrant.verifiedAt }).expect(409);
-    expect((await intents.loadIntent(runRequest.interactionId!)).interaction.status).toBe("pending");
+    await db.update(githubNativeGrants).set({ repository: "acme/other" }).where(eq(githubNativeGrants.id, readGrant.id));
+    const gitSelection = { connectionId: readGrant.id, nativeGitVerifiedAt: readGrant.verifiedAt };
+    const missingRepository = (await request(app).get(`${card}/setup-options`).expect(200)).body.githubGit;
+    expect(missingRepository).toMatchObject({ status: "unavailable", code: "repository_denied" });
+    expect((await request(app).post(`${card}/complete`).send(gitSelection).expect(409)).body)
+      .toMatchObject({ error: missingRepository.reason, details: { code: "repository_denied" } });
+    expect((await intents.loadIntent(runRequest.interactionId!)).interaction).toMatchObject({ status: "pending", result: null });
+
+    await db.update(githubNativeGrants).set({ repository }).where(eq(githubNativeGrants.id, readGrant.id));
+    const missingAction = (await request(app).get(`${card}/setup-options`).expect(200)).body.githubGit;
+    expect(missingAction).toMatchObject({ status: "unavailable", code: "action_denied" });
+    expect((await request(app).post(`${card}/complete`).send(gitSelection).expect(409)).body)
+      .toMatchObject({ error: missingAction.reason, details: { code: "action_denied" } });
+    expect((await intents.loadIntent(runRequest.interactionId!)).interaction).toMatchObject({ status: "pending", result: null });
 
     const grant = await native.configure(f.companyId, "A", f.input);
     expect((await request(app).get(`${card}/setup-options`).expect(200)).body.githubGit)
@@ -387,12 +431,15 @@ describe.skipIf(!support.supported)("self-hosted GitHub App for terminal Git", (
     const result = await intents.request({ sub: f.agentId, company_id: f.companyId, run_id: f.runId, responsible_user_id: "A" }, "github", {
       githubGit: { repository, operation: "create_pull_request" },
     });
-    expect(await intents.setupOptions(result.interactionId!)).toMatchObject({
-      existingConnections: [], githubGit: { status: "unavailable", code: "ambiguous" },
+    const app = boardApp();
+    const card = `/connection-intents/${result.interactionId}`;
+    const options = await request(app).get(`${card}/setup-options`).expect(200);
+    expect(options.body).toMatchObject({
+      existingConnections: [], githubGit: { status: "unavailable", code: "ambiguous", reason: expect.stringContaining("More than one") },
     });
-    await expect(intents.complete(result.interactionId!, first.connectionId, "A"))
-      .rejects.toMatchObject({ status: 409, message: expect.stringContaining("More than one") });
-    expect((await intents.loadIntent(result.interactionId!)).interaction.status).toBe("pending");
+    const denied = await request(app).post(`${card}/complete`).send({ connectionId: first.connectionId }).expect(409);
+    expect(denied.body).toMatchObject({ error: options.body.githubGit.reason, details: { code: "ambiguous" } });
+    expect((await intents.loadIntent(result.interactionId!)).interaction).toMatchObject({ status: "pending", result: null });
   });
 
   it("denies issuance when the current workspace points to a different granted repository", async () => {
