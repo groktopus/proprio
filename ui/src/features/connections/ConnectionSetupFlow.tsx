@@ -15,7 +15,7 @@ import { useConnectorAvailability } from "@/hooks/useConnectorAvailability";
 import { AiConnectionCredentialStep } from "@/components/ai-connections/AiConnectionCredentialStep";
 import { ConnectionChoiceList } from "./ConnectionChoiceList";
 import { GenericMcpConnectStep } from "./GenericMcpConnectStep";
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
+import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowUpRight,
@@ -122,7 +122,12 @@ type EnrollmentAccessState = {
   grantKind: ConnectionGrantKind;
   installChoice: "specific" | "all";
   agentIds: string[];
+  expiresAt?: string;
 };
+
+// Older enrollment responses without a timestamp still need bounded retry state.
+const githubEnrollmentAccessFallbackMs = 15 * 60 * 1_000;
+const githubEnrollmentTabVerificationMs = 5_000;
 
 function enrollmentAccessStorageKey(appKey: string): string {
   return `proprio.connector-enrollment-access:${appKey}`;
@@ -132,6 +137,8 @@ function validEnrollmentAccessState(value: unknown): value is EnrollmentAccessSt
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const candidate = value as Record<string, unknown>;
   if (typeof candidate.companyId !== "string" || !candidate.companyId.trim()) return false;
+  if (candidate.expiresAt !== undefined
+    && (typeof candidate.expiresAt !== "string" || !Number.isFinite(Date.parse(candidate.expiresAt)))) return false;
   if (!(candidate.grantKind === "user" || candidate.grantKind === "agent" || candidate.grantKind === "organization")) {
     return false;
   }
@@ -151,26 +158,68 @@ function saveEnrollmentAccessState(
   companyId: string,
   appKey: string,
   state: Omit<EnrollmentAccessState, "companyId">,
-): void {
+): boolean {
   try {
     window.sessionStorage.setItem(enrollmentAccessStorageKey(appKey), JSON.stringify({ ...state, companyId }));
+    return true;
   } catch {
-    // Browser storage can be unavailable under restrictive privacy settings.
-    // The callback will safely use the provider's defaults in that case.
+    return false;
   }
 }
 
-function consumeEnrollmentAccessState(appKey: string): EnrollmentAccessState | null {
+function readEnrollmentAccessState(appKey: string, consume: boolean): EnrollmentAccessState | null {
   const key = enrollmentAccessStorageKey(appKey);
   try {
     const raw = window.sessionStorage.getItem(key);
-    window.sessionStorage.removeItem(key);
+    if (consume) window.sessionStorage.removeItem(key);
     if (!raw) return null;
     const parsed: unknown = JSON.parse(raw);
     return validEnrollmentAccessState(parsed) ? parsed : null;
   } catch {
     return null;
   }
+}
+
+type EnrollmentAccessResult =
+  | { kind: "valid" | "expired"; access: EnrollmentAccessState }
+  | { kind: "missing" | "wrong_company" | "storage_error" };
+
+function readGitHubEnrollmentAccess(companyId: string): EnrollmentAccessResult {
+  const access = readEnrollmentAccessState("github", false);
+  if (!access) return { kind: "missing" };
+  if (access.companyId !== companyId) return { kind: "wrong_company" };
+  if (access.expiresAt && Date.parse(access.expiresAt) <= Date.now()) return { kind: "expired", access };
+  return { kind: "valid", access };
+}
+
+function matchesGitHubEnrollmentAccess(access: EnrollmentAccessState, expected: EnrollmentAccessState) {
+  return access.companyId === expected.companyId && access.expiresAt === expected.expiresAt
+    && access.grantKind === expected.grantKind && access.installChoice === expected.installChoice
+    && access.agentIds.length === expected.agentIds.length
+    && access.agentIds.every((agentId, index) => agentId === expected.agentIds[index]);
+}
+
+function clearGitHubEnrollmentAccess(companyId: string, expected: EnrollmentAccessState) {
+  const result = readGitHubEnrollmentAccess(companyId);
+  if (!("access" in result) || !matchesGitHubEnrollmentAccess(result.access, expected)) return;
+  try { window.sessionStorage.removeItem(enrollmentAccessStorageKey("github")); } catch { /* Storage may be disabled. */ }
+}
+
+export function githubBrowserSetupNeedsEnrollment(companyId: string) {
+  return "access" in readGitHubEnrollmentAccess(companyId)
+    || Boolean(recommendedManagedConnectorMethod(getConnectableAppDefinition("github")));
+}
+
+function restoreGitHubEnrollmentAccess(companyId: string): EnrollmentAccessResult {
+  const result = readGitHubEnrollmentAccess(companyId);
+  if (result.kind !== "valid" || result.access.expiresAt) return result;
+  const access = {
+    ...result.access,
+    expiresAt: new Date(Date.now() + githubEnrollmentAccessFallbackMs).toISOString(),
+  };
+  return saveEnrollmentAccessState(companyId, "github", access)
+    ? { kind: "valid", access }
+    : { kind: "storage_error" };
 }
 
 function githubRecoveryUrl(value: string | null): string | null {
@@ -632,6 +681,12 @@ export interface ConnectionSetupFlowProps {
   host?: "page" | "dialog";
   serviceSlug?: string;
   requiredMethodKey?: string;
+  /** Catalog definition chosen for this setup attempt. The server verifies it on submission. */
+  setupApp?: AppDefinition;
+  /** An open setup attempt can retain its state while the selected catalog method is unavailable. */
+  setupUnavailable?: boolean;
+  /** Lets the GitHub chooser abandon only the enrollment observed by its mounted wizard. */
+  abandonEnrollmentRef?: Ref<() => void>;
   requestedAgentId?: string;
   /** Task requester must be included without restricting the audience to it. */
   requiredAgentId?: string;
@@ -713,6 +768,9 @@ function StandardConnectionSetupFlow({
   host = "page",
   serviceSlug,
   requiredMethodKey,
+  setupApp,
+  setupUnavailable = false,
+  abandonEnrollmentRef,
   requestedAgentId,
   requiredAgentId,
   interactionId,
@@ -779,13 +837,48 @@ function StandardConnectionSetupFlow({
   const zapierSource = (serviceSlug ?? sourceSlug ?? appKey) === "zapier";
   const requestedAppKey = zapierSource ? undefined : routeAppKey;
   const byo = Boolean(configuredConnection) || (host === "page" && (byoOnly || searchParams.get("byo") === "1"));
-  const [restoredEnrollmentAccess] = useState<EnrollmentAccessState | null>(() =>
-    host === "page"
-      && searchParams.get("cloud_connector") === "enrolled"
-      && requestedAppKey
-      ? consumeEnrollmentAccessState(requestedAppKey)
-      : null,
+  const returningFromEnrollment = searchParams.get("cloud_connector") === "enrolled";
+  const githubEnrollmentCallback = requestedAppKey === "github" && returningFromEnrollment;
+  const githubBrowserEnrollmentRoute = requestedAppKey === "github"
+    && (routeStage === "setup" || searchParams.get("tools") === "1")
+    && !searchParams.get("method") && searchParams.get("manual") !== "1"
+    && !resumeConnectionId && !reconnectConnectionId;
+  const [enrollmentAccess] = useState<EnrollmentAccessResult>(() => {
+    if (host !== "page" || !requestedAppKey) return { kind: "missing" };
+    if (selectedCompanyId && (githubEnrollmentCallback || githubBrowserEnrollmentRoute)) {
+      return restoreGitHubEnrollmentAccess(selectedCompanyId);
+    }
+    if (!returningFromEnrollment || requestedAppKey === "github") return { kind: "missing" };
+    const access = readEnrollmentAccessState(requestedAppKey, true);
+    return access ? { kind: "valid", access } : { kind: "missing" };
+  });
+  const restoredEnrollmentAccess = enrollmentAccess.kind === "valid" ? enrollmentAccess.access : null;
+  const expectedGitHubEnrollment = useRef(requestedAppKey === "github" && "access" in enrollmentAccess
+    ? enrollmentAccess.access : null);
+  const setupUnavailableRef = useRef(setupUnavailable);
+  useLayoutEffect(() => { setupUnavailableRef.current = setupUnavailable; }, [setupUnavailable]);
+
+  const [invalidGitHubEnrollment, setInvalidGitHubEnrollment] = useState<Exclude<EnrollmentAccessResult["kind"], "valid">>();
+  const githubEnrollmentFailure = invalidGitHubEnrollment ?? (
+    enrollmentAccess.kind === "expired" || enrollmentAccess.kind === "storage_error"
+      || (githubEnrollmentCallback && enrollmentAccess.kind !== "valid")
+      ? enrollmentAccess.kind : undefined
   );
+  const canStartAuthorization = useCallback(() => {
+    if (setupUnavailableRef.current) return false;
+    const expected = expectedGitHubEnrollment.current;
+    if (requestedAppKey !== "github" || (!githubEnrollmentCallback && !expected)) return true;
+    const current = selectedCompanyId ? readGitHubEnrollmentAccess(selectedCompanyId) : { kind: "missing" } as const;
+    if (current.kind === "valid" && expected && matchesGitHubEnrollmentAccess(current.access, expected)) return true;
+    setInvalidGitHubEnrollment(current.kind === "valid" ? "missing" : current.kind);
+    return false;
+  }, [githubEnrollmentCallback, requestedAppKey, selectedCompanyId]);
+  const clearConfirmedGitHubEnrollment = useCallback(() => {
+    const expected = expectedGitHubEnrollment.current;
+    if (requestedAppKey === "github" && selectedCompanyId && expected) {
+      clearGitHubEnrollmentAccess(selectedCompanyId, expected);
+    }
+  }, [requestedAppKey, selectedCompanyId]);
 
   // Prefill arrives from the app page for reconnects; read once so later
   // wizard navigation doesn't fight the URL.
@@ -875,6 +968,9 @@ function StandardConnectionSetupFlow({
   const [completedResumeConnectionId, setCompletedResumeConnectionId] = useState<string | null>(null);
   const oauthPopupRef = useRef<Window | null>(null);
   const [dialogOAuthConnectionId, setDialogOAuthConnectionId] = useState<string | null>(null);
+  const [githubTabVerification, setGitHubTabVerification] = useState<"idle" | "checking" | "timed-out">("idle");
+  const openedGitHubEnrollmentTab = useRef(false);
+  const checkGitHubEnrollmentTab = useRef<(() => void) | null>(null);
   const [authorizationFallbackUrl, setAuthorizationFallbackUrl] = useState<string | null>(null);
   const oauthHandoffAbortRef = useRef<AbortController | null>(null);
   const oauthLookupScope = JSON.stringify([selectedCompanyId, requestedAppKey, resumeConnectionId, connectionIntentId, credentialSource, host, createNewConnection]);
@@ -907,6 +1003,8 @@ function StandardConnectionSetupFlow({
 
   const reserveOAuthPopup = useCallback(() => {
     if (oauthPopupRef.current?.closed === false) return;
+    openedGitHubEnrollmentTab.current = false;
+    setGitHubTabVerification("idle");
     try {
       oauthPopupRef.current = window.open("about:blank", "_blank", "popup,width=720,height=760,resizable=yes,scrollbars=yes");
       // Task-bound setup can resume in either host and needs its existing
@@ -928,15 +1026,35 @@ function StandardConnectionSetupFlow({
     popup.focus();
   }, [host, onPhaseChange]);
 
+  const guardedGitHubEnrollment = requestedAppKey === "github"
+    && (githubEnrollmentCallback || expectedGitHubEnrollment.current !== null);
   const openAuthorizationTab = useCallback(() => {
-    // Let a real link own navigation. Some embedded browsers return a window
-    // proxy from window.open without opening a usable authorization tab.
+    if (!canStartAuthorization()) return false;
+    if (guardedGitHubEnrollment) {
+      if (!authorizationFallbackUrl) return false;
+      let tab: Window | null = null;
+      try {
+        // Open a blank tab synchronously, then disconnect its opener before
+        // navigating to the prepared URL. The URL is never exposed as an href.
+        tab = window.open("about:blank", "_blank");
+        if (!tab || tab.closed) throw new Error("Sign-in tab unavailable");
+        tab.opener = null;
+        tab.location.assign(authorizationFallbackUrl);
+      } catch {
+        tab?.close();
+        setOAuthPhase("error");
+        setOAuthError("Proprio couldn’t open the GitHub sign-in tab. Allow pop-ups for this site, then try opening sign-in again.");
+        return false;
+      }
+    }
+    // Other providers retain native link navigation for embedded browsers.
     oauthPopupRef.current = null;
+    openedGitHubEnrollmentTab.current = guardedGitHubEnrollment;
     setOAuthError(null);
     setIntentGitHubRecovery(null);
     setOAuthPhase("redirecting");
     onPhaseChange?.("authorizing");
-  }, [onPhaseChange]);
+  }, [authorizationFallbackUrl, canStartAuthorization, guardedGitHubEnrollment, onPhaseChange]);
 
   useEffect(() => {
     if (oauthPhase !== "redirecting") return;
@@ -959,6 +1077,22 @@ function StandardConnectionSetupFlow({
     oauthHandoffAbortRef.current = controller;
     try {
       const target = await prepareOAuthNavigation(start, { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      if (setupUnavailableRef.current) {
+        // Keep the prepared sign-in available for an explicit handoff after the
+        // operator rechecks the catalog. Never send the reserved tab there now.
+        setAuthorizationFallbackUrl(target.kind === "reauthentication" ? null : target.url);
+        oauthPopupRef.current?.close();
+        oauthPopupRef.current = null;
+        setOAuthPhase("error");
+        setOAuthError("GitHub sign-in is unavailable. Check the authentication method and try again.");
+        return;
+      }
+      if (!canStartAuthorization()) {
+        oauthPopupRef.current?.close();
+        oauthPopupRef.current = null;
+        return;
+      }
       if (target.kind === "reauthentication") {
         const destination = oauthPopupRef.current;
         if (!destination || destination.closed || !start.handoff) {
@@ -982,7 +1116,7 @@ function StandardConnectionSetupFlow({
     } finally {
       if (oauthHandoffAbortRef.current === controller) oauthHandoffAbortRef.current = null;
     }
-  }, [host, onPhaseChange, openAuthorization]);
+  }, [host, onPhaseChange, openAuthorization, canStartAuthorization]);
 
   useEffect(() => () => oauthHandoffAbortRef.current?.abort(), []);
 
@@ -1006,6 +1140,7 @@ function StandardConnectionSetupFlow({
             const verified = await connectionIntentsApi.setupOptions(connectionIntentId);
             if (disposed || !account.isCurrentScope()) return;
             if (verified.interaction.status !== "accepted") throw new Error("Authorization has not been confirmed yet. Try again.");
+            clearConfirmedGitHubEnrollment();
             navigate(`/issues/${verified.interaction.issueId}`);
           } catch (error) {
             if (disposed || !account.isCurrentScope()) return;
@@ -1028,7 +1163,7 @@ function StandardConnectionSetupFlow({
     };
     window.addEventListener("message", receiveOAuthOutcome);
     return () => { disposed = true; window.removeEventListener("message", receiveOAuthOutcome); };
-  }, [connectionIntentId, host, onComplete, onOAuthDeclined, navigate, queryClient, selectedCompanyId]);
+  }, [clearConfirmedGitHubEnrollment, connectionIntentId, host, onComplete, onOAuthDeclined, navigate, queryClient, selectedCompanyId]);
 
   // Standalone dialog hosts have no task interaction to receive a callback.
   // Wait for this popup to return to our origin, then verify durable state via
@@ -1037,11 +1172,61 @@ function StandardConnectionSetupFlow({
     if (connectionIntentId || !dialogOAuthConnectionId) return;
     let cancelled = false;
     let checking = false;
-    const timer = window.setInterval(async () => {
+    let tabVerification: AbortController | undefined;
+    let tabDeadline: number | undefined;
+    async function confirmConnection(popup: Window | null) {
+      if (checking || cancelled) return;
+      checking = true;
+      const verification = tabVerification;
+      try {
+        const connection = popup
+          ? await toolsApi.getConnection(dialogOAuthConnectionId!)
+          : await toolsApi.getConnection(dialogOAuthConnectionId!, { signal: verification?.signal });
+        if (!cancelled && !verification?.signal.aborted && connection.status === "active") {
+          cancelled = true;
+          window.clearTimeout(tabDeadline);
+          setDialogOAuthConnectionId(null);
+          clearConfirmedGitHubEnrollment();
+          popup?.close();
+          if (onComplete) onComplete({ connectionId: connection.id });
+          else navigate(`/apps/${connection.id}/permissions`);
+        }
+      } catch {
+        if (!cancelled && popup) {
+          setDialogOAuthConnectionId(null);
+          setOAuthPhase("error");
+          setOAuthError("Could not confirm the connection. Try again.");
+        }
+      } finally {
+        if (popup || tabVerification === verification) checking = false;
+      }
+    }
+
+    function recheckGitHubEnrollmentOnReturn() {
+      if (cancelled || tabVerification || oauthPopupRef.current || !openedGitHubEnrollmentTab.current
+        || document.visibilityState !== "visible") return;
+      const verification = new AbortController();
+      tabVerification = verification;
+      setGitHubTabVerification("checking");
+      tabDeadline = window.setTimeout(() => {
+        verification.abort();
+        tabVerification = undefined;
+        checking = false;
+        setGitHubTabVerification("timed-out");
+        setOAuthPhase("error");
+        setOAuthError("Proprio couldn’t confirm GitHub sign-in yet. Check the same connection again after finishing in GitHub.");
+      }, githubEnrollmentTabVerificationMs);
+      void confirmConnection(null);
+    }
+    checkGitHubEnrollmentTab.current = recheckGitHubEnrollmentOnReturn;
+
+    const timer = window.setInterval(() => {
       if (checking || cancelled) return;
       const popup = oauthPopupRef.current;
-      // Native fallback links have no Window handle; leave their saved flow available.
-      if (!popup) return;
+      if (!popup) {
+        if (tabVerification && document.visibilityState === "visible") void confirmConnection(null);
+        return;
+      }
       if (popup.closed) {
         setDialogOAuthConnectionId(null);
         setOAuthPhase("error");
@@ -1056,25 +1241,20 @@ function StandardConnectionSetupFlow({
         setOAuthError("Authorization did not complete. Finish setup in the sign-in window or try again.");
         return;
       }
-      checking = true;
-      try {
-        const connection = await toolsApi.getConnection(dialogOAuthConnectionId);
-        if (!cancelled && connection.status === "active") {
-          setDialogOAuthConnectionId(null);
-          popup.close();
-          if (onComplete) onComplete({ connectionId: connection.id });
-          else navigate(`/apps/${connection.id}/permissions`);
-        }
-      } catch {
-        if (!cancelled) {
-          setDialogOAuthConnectionId(null);
-          setOAuthPhase("error");
-          setOAuthError("Could not confirm the connection. Try again.");
-        }
-      } finally { checking = false; }
+      void confirmConnection(popup);
     }, 1000);
-    return () => { cancelled = true; window.clearInterval(timer); };
-  }, [connectionIntentId, dialogOAuthConnectionId, host, onComplete]);
+    window.addEventListener("focus", recheckGitHubEnrollmentOnReturn);
+    document.addEventListener("visibilitychange", recheckGitHubEnrollmentOnReturn);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      window.clearTimeout(tabDeadline);
+      tabVerification?.abort();
+      if (checkGitHubEnrollmentTab.current === recheckGitHubEnrollmentOnReturn) checkGitHubEnrollmentTab.current = null;
+      window.removeEventListener("focus", recheckGitHubEnrollmentOnReturn);
+      document.removeEventListener("visibilitychange", recheckGitHubEnrollmentOnReturn);
+    };
+  }, [clearConfirmedGitHubEnrollment, connectionIntentId, dialogOAuthConnectionId, host, navigate, onComplete]);
 
   const resetGenericAuthState = () => {
     setLinkAuthMode("auto");
@@ -1143,7 +1323,21 @@ function StandardConnectionSetupFlow({
     );
   };
 
+  const abandonGitHubEnrollment = useCallback(() => {
+    const expected = expectedGitHubEnrollment.current;
+    if ((githubBrowserEnrollmentRoute || githubEnrollmentCallback) && selectedCompanyId && expected) {
+      clearGitHubEnrollmentAccess(selectedCompanyId, expected);
+    }
+  }, [githubBrowserEnrollmentRoute, githubEnrollmentCallback, selectedCompanyId]);
+  useImperativeHandle(abandonEnrollmentRef, () => abandonGitHubEnrollment, [abandonGitHubEnrollment]);
+
+  function cancelSetup() {
+    abandonGitHubEnrollment();
+    (onCancel ?? (() => navigate("/apps")))();
+  }
+
   const backToGallery = () => {
+    abandonGitHubEnrollment();
     cancelOAuthLookup();
     // Back is a wizard transition, so keep the selected app and entered draft
     // intact. Picking another connector will replace that state explicitly.
@@ -1170,14 +1364,15 @@ function StandardConnectionSetupFlow({
     queryFn: () => toolsApi.listGallery(selectedCompanyId!),
     select: useCallback((data: Awaited<ReturnType<typeof toolsApi.listGallery>>) => connectionIntentId || aiConnection || requiredMethodKey ? {
       ...data,
-      apps: data.apps.map(app => ({ ...app, methods: app.methods.filter(method => {
+      apps: (setupApp ? [setupApp] : data.apps).map(app => ({ ...app, methods: app.methods.filter(method => {
         if (requiredMethodKey && (app.slug !== serviceSlug || method.key !== requiredMethodKey)) return false;
         return aiConnection
           ? method.ai?.provider === aiConnection.provider && (aiConnection.mode === "responsible_user" || method.ai.method === aiConnection.method)
           : method.transport !== "runtime_auth";
       }) })).filter(app => app.methods.length > 0),
-    } : data, [connectionIntentId, aiConnection?.provider, aiConnection?.method, aiConnection?.mode, requiredMethodKey, serviceSlug]),
+    } : data, [connectionIntentId, aiConnection?.provider, aiConnection?.method, aiConnection?.mode, requiredMethodKey, serviceSlug, setupApp]),
     enabled: !!selectedCompanyId,
+    refetchOnMount: !setupApp,
   });
   const galleryView = useQueryView(galleryQuery);
   const callbackUrlForSetup = oauthCallbackUrlForBrowser(
@@ -1207,11 +1402,18 @@ function StandardConnectionSetupFlow({
     candidate.transport === "runtime_auth" && candidate.ai
     && candidate.key === (connectionMethodKey || requestedMethodKey),
   ));
-  const requestedDefinitionUsesManagedConnector = !selectedCustomOAuth && !selectedRuntimeAuth && Boolean(
-    fullRequestedDefinition?.methods.some((candidate) =>
+  // Pending enrollment access records the browser sign-in choice before the
+  // return URL receives its callback marker. Use it only in its own company.
+  const hasGitHubEnrollmentIntent = requestedAppKey === "github" && !requestedMethodKey && (
+    returningFromEnrollment || (githubBrowserEnrollmentRoute && Boolean(
+      restoredEnrollmentAccess && restoredEnrollmentAccess.companyId === selectedCompanyId,
+    ))
+  );
+  const requestedDefinitionUsesManagedConnector = !selectedCustomOAuth && !selectedRuntimeAuth && (
+    hasGitHubEnrollmentIntent || Boolean(fullRequestedDefinition?.methods.some((candidate) =>
       candidate.oauthStrategy === "proprio_cloud_connector"
       || candidate.oauthStrategy === "proprio_id_connector"
-    ),
+    ))
   );
   const entryAdvertisesManagedConnector = Boolean(
     entry?.methods.some((candidate) =>
@@ -1236,6 +1438,7 @@ function StandardConnectionSetupFlow({
     refetchInterval: enrollmentAuthorizationUrl ? 2_000 : false,
     enabled: Boolean(
       selectedCompanyId
+      && !githubEnrollmentFailure
       && requestedDefinitionUsesManagedConnector
       && !entryAdvertisesManagedConnector
     ),
@@ -1247,13 +1450,18 @@ function StandardConnectionSetupFlow({
     oauthPopupRef.current = null;
     setEnrollmentAuthorizationUrl(null);
   }, []);
-  const preserveEnrollmentAccess = useCallback(() => {
-    if (!selectedCompanyId || !requestedAppKey) return;
-    saveEnrollmentAccessState(selectedCompanyId, requestedAppKey, {
+  const preserveEnrollmentAccess = useCallback((expiresAt?: string) => {
+    if (!selectedCompanyId || !requestedAppKey) return false;
+    const access = {
+      companyId: selectedCompanyId,
       grantKind,
       installChoice,
       agentIds: installChoice === "specific" ? [...installAgentIds] : [],
-    });
+      expiresAt,
+    };
+    const saved = saveEnrollmentAccessState(selectedCompanyId, requestedAppKey, access);
+    if (saved && requestedAppKey === "github") expectedGitHubEnrollment.current = access;
+    return saved;
   }, [grantKind, installAgentIds, installChoice, requestedAppKey, selectedCompanyId]);
   const openConnectorEnrollment = useCallback((verificationUrl: string) => {
     const target = resolveAuthorizationTarget(verificationUrl);
@@ -1280,7 +1488,7 @@ function StandardConnectionSetupFlow({
     void galleryQuery.refetch();
   }, [enrollmentAuthorizationUrl, connectorEnrollmentQuery.data?.status, galleryQuery.refetch, closeEnrollmentPopup]);
   const startConnectorEnrollment = useMutation({
-    mutationFn: () => toolsApi.startCloudConnectorEnrollment(
+    mutationFn: (_pendingExpiresAt: string | undefined) => toolsApi.startCloudConnectorEnrollment(
       selectedCompanyId!,
       selectedCompany?.name,
       requestedAppKey
@@ -1291,7 +1499,17 @@ function StandardConnectionSetupFlow({
           }) + (host === "dialog" ? "&enrollment_host=dialog" : "")
         : undefined,
     ),
-    onSuccess: (status) => {
+    onSuccess: (status, pendingExpiresAt) => {
+      if (requestedAppKey === "github" && selectedCompanyId && pendingExpiresAt && status.expiresAt
+        && Number.isFinite(Date.parse(status.expiresAt))) {
+        const pending = readGitHubEnrollmentAccess(selectedCompanyId);
+        if (pending.kind === "valid" && pending.access.expiresAt === pendingExpiresAt) {
+          const access = { ...pending.access, expiresAt: status.expiresAt };
+          if (saveEnrollmentAccessState(selectedCompanyId, "github", access)) {
+            expectedGitHubEnrollment.current = access;
+          }
+        }
+      }
       if (!status.verificationUrl) {
         closeEnrollmentPopup();
         setConnectorEnrollmentError("Proprio Cloud did not return an enrollment link. Try again.");
@@ -1515,6 +1733,7 @@ function StandardConnectionSetupFlow({
   });
   const mutateOAuthStart = oauthStartMutation.mutate;
   const startOAuth = useCallback((connection: ToolConnection) => {
+    if (!canStartAuthorization()) return;
     if (connection.config?.sourceTemplateKey === "google-workspace" && !workspaceSelectionRef.current) {
       setWorkspaceConnection(connection);
       setWorkspaceConsent(() => () => {
@@ -1529,7 +1748,7 @@ function StandardConnectionSetupFlow({
     reserveOAuthPopup();
     if (!connectionIntentId) setDialogOAuthConnectionId(connection.id);
     mutateOAuthStart(connection);
-  }, [mutateOAuthStart, onPhaseChange, reserveOAuthPopup, host, connectionIntentId]);
+  }, [mutateOAuthStart, onPhaseChange, reserveOAuthPopup, host, connectionIntentId, canStartAuthorization]);
 
   /**
    * Commit the Access step's agent reach for a connection. Shared by the
@@ -1742,6 +1961,7 @@ function StandardConnectionSetupFlow({
   });
   const mutateConnect = connectMutation.mutate;
   const connectApp = useCallback((entryOverride?: AppDefinition) => {
+    if (!canStartAuthorization()) return;
     const connectEntry = entryOverride ?? entry;
     const method = connectEntry
       ? availableToolConnectionMethod(connectEntry, connectionMethodKey || null)
@@ -1759,10 +1979,10 @@ function StandardConnectionSetupFlow({
       reserveOAuthPopup();
     }
     mutateConnect(entryOverride);
-  }, [awsRoleSetup, connectionMethodKey, entry, identityConnection, linkAuthMode, zapierSource, mutateConnect, reserveOAuthPopup]);
+  }, [awsRoleSetup, connectionMethodKey, entry, identityConnection, linkAuthMode, zapierSource, mutateConnect, reserveOAuthPopup, canStartAuthorization]);
 
   useEffect(() => {
-    if (!requestedAppKey || galleryQuery.isLoading || !galleryQuery.data) return;
+    if (githubEnrollmentFailure || !requestedAppKey || galleryQuery.isLoading || !galleryQuery.data) return;
 
     if ((resumeConnectionId || reconnectConnectionId) && (
       !connectionsQuery.isFetchedAfterMount
@@ -1930,6 +2150,7 @@ function StandardConnectionSetupFlow({
     entryAdvertisesManagedConnector,
     galleryQuery.data,
     galleryQuery.isLoading,
+    githubEnrollmentFailure,
     navigate,
     reconnectGrantKind,
     reconnectConnection,
@@ -2089,6 +2310,25 @@ function StandardConnectionSetupFlow({
 
   if (!selectedCompanyId) {
     return <div className="p-6 text-sm text-muted-foreground">Select an organization to connect apps.</div>;
+  }
+
+  if (githubEnrollmentFailure) {
+    return <div role="alert" className="mx-auto max-w-xl space-y-3 rounded-xl border border-border bg-card p-6">
+      <h2 className="text-lg font-semibold">GitHub setup can’t resume</h2>
+      <p className="text-sm text-muted-foreground">
+        {githubEnrollmentFailure === "wrong_company"
+          ? "Switch to the company where you started GitHub setup, then reopen this page."
+          : githubEnrollmentFailure === "storage_error"
+            ? "Proprio couldn’t update your saved GitHub access choices. Allow this site to use browser storage, then reload this page."
+            : githubEnrollmentFailure === "expired"
+              ? "Your saved access choices expired. Start GitHub setup again to choose who can use the connection."
+              : "Your saved access choices are unavailable. Start GitHub setup again to choose who can use the connection."}
+      </p>
+      {githubEnrollmentFailure !== "wrong_company" && githubEnrollmentFailure !== "storage_error" && <Button type="button" variant="outline" onClick={() => {
+        abandonGitHubEnrollment();
+        navigate("/apps/connect?source=github");
+      }}>Restart GitHub setup</Button>}
+    </div>;
   }
 
   if (
@@ -2397,8 +2637,16 @@ function StandardConnectionSetupFlow({
       ) ?? null
     : connectionDefaults;
 
+  const resumedGitHubOAuth = entry?.slug === "github" && resumeConnection?.authKind === "oauth"
+    ? resumeConnection : null;
+  const resumedGitHubMethodKey = resumedGitHubOAuth
+    ? connectionInstructionsConfig(resumedGitHubOAuth).connectionMethodKey : null;
+  const resumedGitHubSignInUnavailable = Boolean(resumedGitHubOAuth && !credentialSourceMethods.some(method =>
+    method.auth === "oauth" && (!resumedGitHubMethodKey || method.key === resumedGitHubMethodKey),
+  ));
   const showCuratedOAuthState = Boolean(
     automaticOAuthEntry
+    && !resumedGitHubSignInUnavailable
     && step === "key"
     && (directOAuthEntry || oauthPhase !== "entry"),
   );
@@ -2458,10 +2706,17 @@ function StandardConnectionSetupFlow({
           </div>
         ) : null}
         defaults={curatedOAuthDefaults}
-        settingsValid={additionalSettingsValid && instructionsValid}
+        settingsValid={additionalSettingsValid && instructionsValid && githubTabVerification !== "checking"}
+        retryLabel={githubTabVerification === "checking" ? "Checking connection…"
+          : githubTabVerification === "timed-out" ? "Check connection" : undefined}
         onOpenAuthorization={openAuthorizationTab}
+        guardAuthorizationNavigation={guardedGitHubEnrollment}
         onRetry={async () => {
-          if (pendingOAuthLookupRef.current) return;
+          if (githubTabVerification !== "idle") {
+            checkGitHubEnrollmentTab.current?.();
+            return;
+          }
+          if (pendingOAuthLookupRef.current || !canStartAuthorization()) return;
           directOAuthAccessConfirmedRef.current = true;
           setOAuthError(null);
           setOAuthPhase("starting");
@@ -2550,7 +2805,7 @@ function StandardConnectionSetupFlow({
         onCancel={() => {
           cancelOAuthLookup();
           oauthHandoffAbortRef.current?.abort();
-          (onCancel ?? (() => navigate("/apps")))();
+          cancelSetup();
         }}
       />
     );
@@ -2596,7 +2851,7 @@ function StandardConnectionSetupFlow({
         onCancel={() => {
           cancelOAuthLookup();
           oauthHandoffAbortRef.current?.abort();
-          (onCancel ?? (() => navigate("/apps")))();
+          cancelSetup();
         }}
       />
     );
@@ -2679,7 +2934,7 @@ function StandardConnectionSetupFlow({
                 : undefined
             }
             unverifiedHost={!entry && !zapierSource && step !== "gallery" ? endpointHost(linkUrl) : null}
-            onCancel={onCancel ?? (() => navigate("/apps"))}
+            onCancel={cancelSetup}
           />
         )
       )}
@@ -2716,13 +2971,15 @@ function StandardConnectionSetupFlow({
         />
       )}
 
-      {managedConnectorUnavailable && entry ? (
+      {(managedConnectorUnavailable || resumedGitHubSignInUnavailable) && entry ? (
         <div className="mx-auto max-w-xl rounded-xl border border-border bg-card p-6">
           <h2 className="text-lg font-semibold text-foreground">{entry.name} sign-in is unavailable</h2>
           <p className="mt-2 text-sm text-muted-foreground">
-            This instance is connected to Proprio, but {entry.name} sign-in is not currently available. Try again shortly or contact your instance administrator.
+            {resumedGitHubSignInUnavailable
+              ? "The saved connection uses GitHub browser sign-in. Try again shortly or contact your instance administrator."
+              : `This instance is connected to Proprio, but ${entry.name} sign-in is not currently available. Try again shortly or contact your instance administrator.`}
           </p>
-          {customOAuthMethod ? (
+          {customOAuthMethod && !resumedGitHubSignInUnavailable ? (
             <Button type="button" variant="link" className="mt-4 h-auto p-0 text-xs" onClick={() => setConnectionMethodKey(customOAuthMethod.key)}>
               Use your own {entry.name} OAuth app
             </Button>
@@ -2781,12 +3038,18 @@ function StandardConnectionSetupFlow({
                 type="button"
                 disabled={connectorEnrollmentQuery.isLoading || startConnectorEnrollment.isPending}
                 onClick={() => {
+                  if (!canStartAuthorization()) return;
                   setConnectorEnrollmentError(null);
+                  const expiresAt = requestedAppKey === "github"
+                    ? new Date(Date.now() + githubEnrollmentAccessFallbackMs).toISOString() : undefined;
+                  if (!preserveEnrollmentAccess(expiresAt) && requestedAppKey === "github") {
+                    setConnectorEnrollmentError("Proprio couldn’t save your GitHub access choices. Allow this site to use browser storage, then try again.");
+                    return;
+                  }
                   reserveOAuthPopup();
-                  preserveEnrollmentAccess();
                   // Let the server reuse a live enrollment or replace an expired
                   // one. A cached verification URL may expire while this page is open.
-                  startConnectorEnrollment.mutate();
+                  startConnectorEnrollment.mutate(expiresAt);
                 }}
               >
                 {startConnectorEnrollment.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
@@ -3005,6 +3268,8 @@ export function OAuthConnectStateScreen({
   defaults,
   onRetry,
   settingsValid = true,
+  retryLabel,
+  guardAuthorizationNavigation = false,
   onOpenAuthorization,
   onBack,
   onCancel,
@@ -3037,7 +3302,9 @@ export function OAuthConnectStateScreen({
   /** The stated default and its Advanced disclosure (PAP-659 C0). */
   defaults?: ReactNode;
   settingsValid?: boolean;
-  onOpenAuthorization?: () => void;
+  retryLabel?: string;
+  guardAuthorizationNavigation?: boolean;
+  onOpenAuthorization?: () => void | false;
   onRetry: () => void;
   onBack: () => void;
   onCancel: () => void;
@@ -3127,7 +3394,7 @@ export function OAuthConnectStateScreen({
             <Button type="button" onClick={onRetry} disabled={!settingsValid}>
               {phase === "entry"
                 ? resuming ? `Finish with ${serverName}` : `Continue to ${serverName}`
-                : "Try again"}
+                : retryLabel ?? "Try again"}
               {phase === "entry" ? <ArrowUpRight className="h-4 w-4" aria-hidden="true" /> : null}
             </Button>
           ) : (
@@ -3135,7 +3402,11 @@ export function OAuthConnectStateScreen({
               {phase === "redirecting" ? `Opening ${serverName}…` : "Preparing…"}
             </Button>
           )}
-          {authorizationUrl ? <Button variant="outline" asChild><a href={authorizationUrl} target="_blank" rel="noopener noreferrer" onClick={onOpenAuthorization}>Open sign-in in a new tab</a></Button> : null}
+          {authorizationUrl && (guardAuthorizationNavigation
+            ? <Button type="button" variant="outline" onClick={onOpenAuthorization}>Open sign-in in a new tab</Button>
+            : <Button variant="outline" asChild><a href={authorizationUrl} target="_blank" rel="noopener noreferrer" onClick={event => {
+              if (onOpenAuthorization?.() === false) event.preventDefault();
+            }}>Open sign-in in a new tab</a></Button>)}
           <Button type="button" variant="ghost" onClick={onBack}>Back</Button>
         </div>
       </div>

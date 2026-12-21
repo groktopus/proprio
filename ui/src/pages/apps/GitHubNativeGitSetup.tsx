@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Eye, EyeOff } from "lucide-react";
 import { githubNativeSetupSchema } from "@groktopus/shared";
 import { agentsApi } from "@/api/agents";
@@ -8,6 +8,7 @@ import { describeError } from "@/api/errors";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { QueryErrorState } from "@/components/QueryView";
 import { Textarea } from "@/components/ui/textarea";
 import { ANALYTICS_MASK_CLASS, ANALYTICS_NO_CAPTURE_CLASS } from "@/lib/analytics/privacy";
 import { queryKeys } from "@/lib/queryKeys";
@@ -19,17 +20,24 @@ export function GitHubNativeGitSetup({ companyId }: { companyId: string }) {
   const agentKey = queryKeys.agents.list(companyId);
   const grants = useQuery({ queryKey, queryFn: () => githubNativeGitApi.list(companyId) });
   const agents = useQuery({ queryKey: agentKey, queryFn: () => agentsApi.list(companyId) });
-  const eligible = useQuery({ queryKey: [...agentKey, "github-native-git"], queryFn: () => githubNativeGitApi.eligibleAgents(companyId) });
+  const eligible = useQuery({
+    queryKey: [...agentKey, "github-native-git"], queryFn: () => githubNativeGitApi.eligibleAgents(companyId), retry: false,
+  });
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => heading.current?.focus(), []);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string>();
   const [message, setMessage] = useState<string>();
   const [privateKey, setPrivateKey] = useState("");
   const [privateKeyVisible, setPrivateKeyVisible] = useState(false);
   const agentNames = useMemo(() => new Map(agents.data?.map(agent => [agent.id, agent.name])), [agents.data]);
-  const runners = useMemo(() => {
+  const eligibleAgents = useMemo(() => {
     const ids = new Set(eligible.data);
     return agents.data?.filter(agent => ids.has(agent.id)) ?? [];
   }, [agents.data, eligible.data]);
+  const checkingAgents = agents.isPending || eligible.isPending
+    || (eligible.isFetching && !eligible.isFetchedAfterMount);
+  const agentLookupFailed = agents.isError || eligible.isError;
 
   async function change(write: () => Promise<unknown>, success: string) {
     setPending(true);
@@ -65,24 +73,29 @@ export function GitHubNativeGitSetup({ companyId }: { companyId: string }) {
 
   return <section className="mx-auto flex max-w-xl flex-col gap-4">
     <header className="flex flex-col gap-2">
-      <h1 className="text-xl font-semibold">GitHub App for terminal Git</h1>
-      <p className="text-sm text-muted-foreground">
-        Install your GitHub App on the repository. Give it Contents access for checkout and branch pushes,
-        and Pull requests write access if the agent needs to open PRs. Set the repository as the task workspace source.
-      </p>
+      <h1 ref={heading} tabIndex={-1} className="text-xl font-semibold">Terminal Git and GitHub CLI</h1>
+      <p className="text-sm text-muted-foreground">Use your own GitHub App to grant an eligible agent access to one repository.</p>
     </header>
-    {grants.isError || agents.isError || eligible.isError
-      ? <p role="alert">{describeError(grants.error ?? agents.error ?? eligible.error).body}</p> : null}
-    {grants.isPending || agents.isPending || eligible.isPending ? <output>Loading grants and agents…</output> : null}
-    {agents.data && eligible.data && runners.length === 0 && <p role="status" className="text-sm text-muted-foreground">
-      Choose an active Codex or Proprio Runner agent to grant terminal access to a repository.
-    </p>}
-    {grants.data && agents.data && eligible.data && runners.length > 0 && <form className="flex flex-col gap-4" onSubmit={submit}>
+    {agentLookupFailed ? <QueryErrorState size="inline" error={agents.error ?? eligible.error}
+      action="check which agents support terminal access" retrying={agents.isFetching || eligible.isFetching}
+      onRetry={() => { void agents.refetch(); void eligible.refetch(); }} />
+      : checkingAgents ? <p role="status">Checking terminal access for coding agents…</p>
+      : eligibleAgents.length === 0 && <div className="flex flex-wrap items-start gap-2">
+        <p role="alert" className="text-sm text-muted-foreground">No eligible coding agents are available for terminal Git or GitHub CLI in this company. Terminal access requires an active agent with a supported shell, such as Codex or a supported Proprio Runner backend.</p>
+        <Button asChild variant="outline"><Link to="/agents">View agents</Link></Button>
+        <Button asChild variant="outline"><Link to="/apps/connect?source=github&tools=1">GitHub tools (MCP)</Link></Button>
+      </div>}
+    {!checkingAgents && !agentLookupFailed && eligibleAgents.length > 0 && <form className="flex flex-col gap-4" onSubmit={submit}>
+      <p className="text-sm text-muted-foreground">
+        Only agents eligible for terminal access appear below. Install your GitHub App on the repository.
+        Give it Contents access for checkout and branch pushes, and Pull requests write access if the agent needs to open PRs.
+        Set the repository as the task workspace source.
+      </p>
       <label className="flex flex-col gap-2 text-sm font-medium">
         Agent
         <select name="agent" required className={`rounded-md border border-input bg-background p-2 ${ANALYTICS_MASK_CLASS}`}>
           <option value="">Select an agent</option>
-          {runners.map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
+          {eligibleAgents.map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
         </select>
       </label>
       <div className="flex flex-col gap-2">
@@ -129,6 +142,9 @@ export function GitHubNativeGitSetup({ companyId }: { companyId: string }) {
     <Button asChild variant="ghost"><Link to="/apps/connect?source=github">Back to GitHub setup</Link></Button>
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
     {message && <output className="text-sm">{message}</output>}
+    {grants.isPending && <p role="status">Loading saved grants…</p>}
+    {grants.isError && <QueryErrorState size="inline" error={grants.error} action="load saved GitHub grants"
+      onRetry={() => void grants.refetch()} retrying={grants.isFetching} />}
     {!!grants.data?.length && <section className="flex flex-col gap-2">
       <h2 className="font-medium">Saved grants</h2>
       <ul className="flex flex-col gap-2">
