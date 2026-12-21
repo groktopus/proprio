@@ -6,14 +6,29 @@ on:
     paths:
       - .github/workflows/compose-github-key.yml
       - .dockerignore
+      - .npmrc
+      - .nvmrc
       - Dockerfile
+      - package.json
+      - pnpm-lock.yaml
+      - pnpm-workspace.yaml
+      - patches/**
+      - packages/**/package.json
+      - cli/package.json
+      - server/package.json
+      - ui/package.json
+      - packages/proprio-runner/runner/Cargo.toml
+      - packages/proprio-runner/runner/Cargo.lock
+      - docker/.env.compose.example
       - docker/docker-compose.app.yml
       - docker/docker-compose.quickstart.yml
+      - docker/docker-compose.local-postgres.yml
       - docker/docker-compose.yml
       - docker/docker-compose.github*.yml
       - docker/github-device-nondumpable.c
       - scripts/check-compose-github-key.sh
       - scripts/check-compose-github-key-server.sh
+      - scripts/docker-compose-secrets.test.mjs
       - scripts/docker-entrypoint.sh
       - server/src/index.ts
       - server/src/routes/github-device.ts
@@ -37,6 +52,13 @@ jobs:
           persist-credentials: false
       - name: Verify the checked out source SHA
         run: test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+      - name: Set up Node 24
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Verify both shipped Compose layouts
+        run: node --test scripts/docker-compose-secrets.test.mjs
       - name: Build the production image at the PR head
         run: |
           docker build --target production \

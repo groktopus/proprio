@@ -544,13 +544,13 @@ it("preserves failed gh pr create output and exit status while giving safe, cond
     child.once("error", reject);
     child.once("close", code => resolve({ code, stdout, stderr }));
   });
-  const validHead = await run("pr", "create", "--head", "feature/task-7", "--repo", "acme/project", "--body", "private body text");
+  const validHead = await run("pr", "create", "--head", "feature/task-7", "--base", "release", "--repo", "acme/project", "--body", "private body text");
   expect(validHead.stderr).toContain("gh original error\n");
   expect(validHead).toMatchObject({ code: 7, stdout: "gh stdout\n" });
   expect(validHead.stderr.split("\n")).toContain("gh pr view 'feature/task-7' --repo 'acme/project'");
   expect(validHead.stderr).toContain("This does not establish whether the branch was pushed");
   expect(validHead.stderr).toContain("retry PR creation only with gh pr create");
-  expect(validHead.stderr).toContain("Confirm that no PR exists for the intended branch and base repository");
+  expect(validHead.stderr).toContain("Confirm that no PR exists for the intended head branch, base branch, and base repository before retrying.");
   expect(validHead.stderr).toContain("If lookup leaves the PR status uncertain, check again before retrying.");
   expect(validHead.stderr).not.toContain("private body text");
 

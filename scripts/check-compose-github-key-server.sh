@@ -6,13 +6,25 @@ if [[ $# != 1 ]]; then
   exit 2
 fi
 
+repo_dir=$(cd "$(dirname "$0")/.." && pwd)
 fixture_dir=$(mktemp -d)
-container_id=
+fixture_nonce=${fixture_dir##*.}
+
+# Compose gets only the disposable env file, even if the caller has provider
+# keys, legacy GitHub variables or a default Compose env file on the host.
+compose() {
+  env -i PATH="$PATH" HOME="$HOME" docker compose \
+    --env-file "$fixture_dir/compose.env" \
+    --project-name "github-key-${fixture_nonce,,}" \
+    -f "$repo_dir/docker/docker-compose.quickstart.yml" \
+    -f "$repo_dir/docker/docker-compose.github.quickstart.yml" \
+    -f "$fixture_dir/compose.override.yml" "$@"
+}
 cleanup() {
-  if [[ -n "$container_id" ]]; then
-    docker rm --force --volumes "$container_id" >/dev/null
+  if [[ -f "$fixture_dir/compose.override.yml" ]]; then
+    compose down --volumes >/dev/null || true
   fi
-  rm -rf "$fixture_dir"
+  sudo -n rm -rf -- "$fixture_dir"
 }
 trap cleanup EXIT
 
@@ -20,23 +32,38 @@ umask 077
 openssl genpkey -quiet -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$fixture_dir/generated.pem"
 sudo -n install -o root -g root -m 0400 "$fixture_dir/generated.pem" "$fixture_dir/signing.pem"
 rm "$fixture_dir/generated.pem"
+mkdir "$fixture_dir/proprio"
+cat >"$fixture_dir/compose.env" <<EOF_ENV
+CANARY_IMAGE=$1
+BETTER_AUTH_SECRET=$(openssl rand -hex 32)
+PROPRIO_DATA_DIR=$fixture_dir/proprio
+PROPRIO_PUBLIC_URL=http://127.0.0.1:3100
+PROPRIO_GITHUB_DEVICE_ENABLED=true
+PROPRIO_GITHUB_DEVICE_APP_ID=123
+PROPRIO_GITHUB_DEVICE_CLIENT_ID=IvFixture
+PROPRIO_GITHUB_DEVICE_APP_SLUG=canary
+PROPRIO_GITHUB_DEVICE_PRIVATE_KEY_FILE=$fixture_dir/signing.pem
+EOF_ENV
+cat >"$fixture_dir/compose.override.yml" <<'YAML'
+services:
+  proprio:
+    image: "${CANARY_IMAGE:?Set the local production image}"
+    ports: !reset []
+    network_mode: none
+    environment:
+      HOST: 127.0.0.1
+      PROPRIO_BIND: loopback
+      PROPRIO_DEPLOYMENT_MODE: local_trusted
+      PROPRIO_MIGRATION_AUTO_APPLY: "true"
+      PROPRIO_TELEMETRY_ENABLED: "false"
+YAML
 
-container_id=$(docker run -d --pull never --network none \
-  --tmpfs /proprio --security-opt no-new-privileges:true --cap-drop SYS_PTRACE \
-  --env HOST=127.0.0.1 \
-  --env PROPRIO_BIND=loopback \
-  --env PROPRIO_PUBLIC_URL=http://127.0.0.1:3100 \
-  --env PROPRIO_DEPLOYMENT_MODE=local_trusted \
-  --env PROPRIO_MIGRATION_AUTO_APPLY=true \
-  --env PROPRIO_TELEMETRY_ENABLED=false \
-  --env PROPRIO_GITHUB_DEVICE_CONTAINER=true \
-  --env PROPRIO_GITHUB_DEVICE_KEY_OVERLAY=true \
-  --env PROPRIO_GITHUB_DEVICE_ENABLED=true \
-  --env PROPRIO_GITHUB_DEVICE_APP_ID=123 \
-  --env PROPRIO_GITHUB_DEVICE_CLIENT_ID=IvFixture \
-  --env PROPRIO_GITHUB_DEVICE_APP_SLUG=canary \
-  --mount "type=bind,source=$fixture_dir/signing.pem,target=/run/proprio-github-device-key,readonly" \
-  "$1")
+compose up --no-build --pull never -d
+container_id=$(compose ps -q proprio)
+if [[ $(docker inspect --format '{{.HostConfig.NetworkMode}} {{len .HostConfig.PortBindings}}' "$container_id") != 'none 0' ]]; then
+  printf '%s\n' 'The signing qualification container must have no network or published ports.' >&2
+  exit 1
+fi
 
 # Use the image's normal entrypoint and server command. All HTTP stays inside
 # the container's loopback namespace, even for creation of the test company.
@@ -44,6 +71,10 @@ if ! docker exec -i --user node "$container_id" /usr/local/bin/node --input-type
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 
+for (const name of ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GH_TOKEN", "GITHUB_TOKEN",
+  "PROPRIO_GITHUB_DEVICE_PRIVATE_KEY", "PROPRIO_GITHUB_DEVICE_LEGACY_KEY_CONFIGURED"]) {
+  assert.ok(!process.env[name], `The offline container unexpectedly received ${name}`);
+}
 const origin = "http://127.0.0.1:3100";
 const deadline = Date.now() + 180_000;
 let healthy = false;

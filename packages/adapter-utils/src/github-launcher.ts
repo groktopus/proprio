@@ -262,7 +262,7 @@ ${options.brokerFile ? String.raw`
     process.exitCode = code === null ? 128 : code;
     if (prCreateCheck && process.exitCode !== 0) {
       process.stderr.write('\nProprio: gh pr create failed. This does not establish whether the branch was pushed. ' + prCreateCheck +
-        '\nConfirm that no PR exists for the intended branch and base repository before retrying. ' +
+        '\nConfirm that no PR exists for the intended head branch, base branch, and base repository before retrying. ' +
         'If lookup leaves the PR status uncertain, check again before retrying. ' +
         'Once confirmed, if the branch is already pushed, retry PR creation only with gh pr create and the intended options.\n');
     }
