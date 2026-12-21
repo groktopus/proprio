@@ -21,20 +21,9 @@ if [[ "${2:-}" == --source ]]; then
   )
 fi
 
-docker run --rm -i --pull never --network none --read-only \
-  --tmpfs /run --tmpfs /tmp --tmpfs /proprio \
-  --security-opt no-new-privileges:true --cap-drop SYS_PTRACE \
-  --env PROPRIO_GITHUB_DEVICE_CONTAINER=true \
-  --env PROPRIO_GITHUB_DEVICE_KEY_OVERLAY=true \
-  --env PROPRIO_GITHUB_DEVICE_ENABLED=true \
-  --env PROPRIO_GITHUB_DEVICE_APP_ID=123 \
-  --env PROPRIO_GITHUB_DEVICE_CLIENT_ID=IvFixture \
-  --env PROPRIO_GITHUB_DEVICE_APP_SLUG=canary \
-  "${mounts[@]}" --entrypoint /bin/sh "$1" -ec '
-    cat >/tmp/key-canary.mjs
-    node /tmp/key-canary.mjs prepare
-    exec /usr/bin/tini -s -- /bin/sh "$1" node /tmp/key-canary.mjs "$2"
-  ' canary "$entrypoint" "$config" <<'JS'
+canary_dir=$(mktemp -d)
+trap 'rm -rf "$canary_dir"' EXIT
+cat >"$canary_dir/index.mjs" <<'JS'
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { generateKeyPairSync, sign, verify } from "node:crypto";
@@ -49,7 +38,7 @@ if (mode === "prepare") {
   writeFileSync(keyPath, privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o400 });
   writeFileSync(publicKeyPath, publicKey.export({ type: "spki", format: "pem" }), { mode: 0o444 });
 } else {
-  const { captureGitHubDeviceSigningKey, githubDeviceAppConfig } = await import(mode);
+  const { captureGitHubDeviceSigningKey, githubDeviceAppConfig } = await import(process.env.GITHUB_KEY_CANARY_CONFIG);
   assert.ok(process.getuid() > 0 && process.getgid() > 0);
   const fd = fstatSync(3);
   assert.equal(fd.uid, 0);
@@ -76,3 +65,20 @@ if (mode === "prepare") {
   console.log("Compose GitHub signing key canary passed");
 }
 JS
+
+chmod 0444 "$canary_dir/index.mjs"
+docker run --rm --pull never --network none --read-only \
+  --tmpfs /run --tmpfs /tmp --tmpfs /proprio \
+  --security-opt no-new-privileges:true --cap-drop SYS_PTRACE \
+  --env PROPRIO_GITHUB_DEVICE_CONTAINER=true \
+  --env PROPRIO_GITHUB_DEVICE_KEY_OVERLAY=true \
+  --env PROPRIO_GITHUB_DEVICE_ENABLED=true \
+  --env PROPRIO_GITHUB_DEVICE_APP_ID=123 \
+  --env PROPRIO_GITHUB_DEVICE_CLIENT_ID=IvFixture \
+  --env PROPRIO_GITHUB_DEVICE_APP_SLUG=canary \
+  --env "GITHUB_KEY_CANARY_CONFIG=$config" \
+  --mount "type=bind,source=$canary_dir/index.mjs,target=/app/server/dist-runtime/index.mjs,readonly" \
+  "${mounts[@]}" --entrypoint /bin/sh "$1" -ec '
+    /usr/local/bin/node /app/server/dist-runtime/index.mjs prepare
+    exec /usr/bin/tini -s -- /bin/sh "$1" node server/dist-runtime/index.mjs
+  ' canary "$entrypoint"

@@ -118,7 +118,8 @@ the override. Any
 containers or saved Compose output from the previous setup may still retain
 the old PEM. Rotate the App key if it was exposed.
 
-GitHub App setup requires the default root-start entrypoint, an unprivileged
+GitHub App setup requires the default root-start entrypoint and packaged
+`node server/dist-runtime/index.mjs` command without overrides, an unprivileged
 controller UID and GID, and Linux Yama `kernel.yama.ptrace_scope` of at least
 `1`. The entrypoint opens the read-only mount before dropping privileges. The
 controller disables inspector activation, marks itself nondumpable so Linux
@@ -137,8 +138,11 @@ mount out of task containers. For standalone deployments, protect the
 controller's environment key with the same separation.
 
 To verify the key handoff on a locally available candidate image, run this
-from the repository root. The check uses a disposable key in container memory,
+from the repository root. The check mounts a small test script at the server's
+packaged script path inside a disposable container. It exercises the actual
+entrypoint and signing configuration using a synthetic key in container memory,
 verifies signing and descriptor closure, and runs with networking disabled.
+The canary exercises the key handoff without booting the packaged server.
 
 ```sh
 bash scripts/check-compose-github-key.sh <candidate-image>

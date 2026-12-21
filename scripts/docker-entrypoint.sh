@@ -23,8 +23,9 @@ if [ "${PROPRIO_GITHUB_DEVICE_CONTAINER:-}" = true ] && [ "${PROPRIO_GITHUB_DEVI
         log "GitHub App setup requires the GitHub App Compose override for this layout. See doc/DOCKER.md."
         exit 1
     fi
-    if [ "$(id -u)" -ne 0 ] || [ "${1:-}" != node ] || [ -n "${NODE_OPTIONS:-}" ]; then
-        log "GitHub App setup requires the default root-start Compose command with NODE_OPTIONS unset."
+    if [ "$(id -u)" -ne 0 ] || [ "$#" -ne 2 ] || [ "${1:-}" != node ] \
+        || [ "${2:-}" != server/dist-runtime/index.mjs ] || [ -n "${NODE_OPTIONS:-}" ]; then
+        log "GitHub App setup requires the default root-start Compose command (node server/dist-runtime/index.mjs) with NODE_OPTIONS unset."
         exit 1
     fi
     if ! [ "$PUID" -gt 0 ] || ! [ "$PGID" -gt 0 ]; then
@@ -182,8 +183,7 @@ if [ "${PROPRIO_GITHUB_DEVICE_CONTAINER:-}" = true ] && [ "${PROPRIO_GITHUB_DEVI
     # Open after initialization and privilege-remapping probes, so only the
     # final exec chain receives the descriptor. The server consumes and closes it.
     exec 3< "$key_file"
-    shift
-    exec gosu node node --disable-sigusr1 "$@"
+    exec gosu node /usr/local/bin/node --disable-sigusr1 /app/server/dist-runtime/index.mjs
 fi
 
 exec gosu node "$@"

@@ -407,7 +407,7 @@ it("starts normally with a dormant legacy marker when the GitHub App is disabled
 
 it.each([{ USER_UID: "0" }, { USER_GID: "0" }])("refuses root controller IDs with a Compose App key (%j)", async (ids) => {
   installStubs({ uid: 0, gid: 0 });
-  await expect(execFileAsync("sh", [ENTRYPOINT, "node", "-e", ""], {
+  await expect(execFileAsync("sh", [ENTRYPOINT, "node", "server/dist-runtime/index.mjs"], {
     env: {
       PATH: `${stubDir}:${process.env.PATH}`,
       PROPRIO_GITHUB_DEVICE_CONTAINER: "true",
@@ -425,5 +425,24 @@ it("refuses an enabled Compose App without the key override", async () => {
     PROPRIO_GITHUB_DEVICE_CONTAINER: "true",
     PROPRIO_GITHUB_DEVICE_ENABLED: "true",
   })).rejects.toMatchObject({ code: 1, stdout: expect.stringContaining("GitHub App Compose override") });
+  expect(existsSync(logFile)).toBe(false);
+});
+
+it.each([
+  { args: ["node", "other.mjs"], nodeOptions: "" },
+  { args: ["node", "--inspect", "server/dist-runtime/index.mjs"], nodeOptions: "" },
+  { args: ["node", "server/dist-runtime/index.mjs", "extra"], nodeOptions: "" },
+  { args: ["node", "server/dist-runtime/index.mjs"], nodeOptions: "--inspect" },
+])("refuses overridden commands and Node options with a Compose App key (%j)", async ({ args, nodeOptions }) => {
+  installStubs({ uid: 0, gid: 0 });
+  await expect(execFileAsync("sh", [ENTRYPOINT, ...args], {
+    env: {
+      PATH: `${stubDir}:${process.env.PATH}`,
+      PROPRIO_GITHUB_DEVICE_CONTAINER: "true",
+      PROPRIO_GITHUB_DEVICE_ENABLED: "true",
+      PROPRIO_GITHUB_DEVICE_KEY_OVERLAY: "true",
+      NODE_OPTIONS: nodeOptions,
+    },
+  })).rejects.toMatchObject({ code: 1, stdout: expect.stringContaining("default root-start Compose command") });
   expect(existsSync(logFile)).toBe(false);
 });
