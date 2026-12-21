@@ -91,7 +91,11 @@ for (const [file, service, githubOverlay] of [
     assert.deepEqual(Object.keys(configured).sort(), Object.keys(model).sort());
     const app = configured[service];
     assert.equal(app.environment.PROPRIO_GITHUB_DEVICE_KEY_OVERLAY, "true");
-    assert.deepEqual(app.volumes.find(({ target }) => target === "/run/proprio-github-device-key"), {
+    const mount = app.volumes.find(({ target }) => target === "/run/proprio-github-device-key");
+    // Some Compose versions omit false fields from the rendered bind options.
+    // Verify the source opts out explicitly and reject any rendered override.
+    assert.match(readFileSync(path.join(repoRoot, githubOverlay), "utf8"), /^ +create_host_path: false$/m);
+    assert.deepEqual({ ...mount, bind: { create_host_path: false, ...mount.bind } }, {
       type: "bind",
       source: fixture.PROPRIO_GITHUB_DEVICE_PRIVATE_KEY_FILE,
       target: "/run/proprio-github-device-key",
