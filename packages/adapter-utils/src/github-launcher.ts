@@ -54,6 +54,63 @@ function connectorRepositoryTool(args) {
   if (program !== 'gh' || args[0] !== 'repo' || args.includes('--help') || args.includes('-h')) return null;
   return connectorRepositoryTools.get(args[1]) || null;
 }
+const prCreateValueOptions = new Set([
+  '--repo', '-R', '--head', '-H', '--assignee', '-a', '--base', '-B', '--body', '-b', '--body-file', '-F',
+  '--label', '-l', '--milestone', '-m', '--project', '-p', '--recover', '--reviewer', '-r',
+  '--template', '-T', '--title', '-t',
+]);
+const prCreateBooleanOptions = new Set([
+  '--draft', '-d', '--dry-run', '--editor', '-e', '--fill', '-f', '--fill-first', '--fill-verbose',
+  '--no-maintainer-edit', '--web', '-w',
+]);
+function prCreateRetryCheck(args, defaultRepo) {
+  const generic = 'Check for an existing PR in the intended base repository before retrying.';
+  let commandDepth = 0;
+  let ambiguous = false;
+  let head;
+  let repo;
+  for (let index = 0; index < args.length; index++) {
+    let arg = args[index];
+    if (!arg.startsWith('-') && commandDepth < 2) {
+      if (commandDepth === 0 ? arg !== 'pr' : arg !== 'create' && arg !== 'new') return null;
+      commandDepth++;
+      continue;
+    }
+    // Consume complete options so a title or body containing flag-like text is never echoed.
+    // Cobra accepts short options with attached values and clusters of boolean flags.
+    while (arg.startsWith('-') && !arg.startsWith('--') && arg.length > 2 &&
+      prCreateBooleanOptions.has(arg.slice(0, 2)) && arg[2] !== '=') {
+      arg = '-' + arg.slice(2);
+    }
+    const isShort = arg.startsWith('-') && !arg.startsWith('--');
+    const equals = arg.indexOf('=');
+    const name = isShort ? arg.slice(0, 2) : equals < 0 ? arg : arg.slice(0, equals);
+    if (name === '--help' || name === '-h') return null;
+    if (prCreateBooleanOptions.has(name) && (arg === name || (equals === name.length && /^(true|false)$/.test(arg.slice(equals + 1))))) continue;
+    if (!prCreateValueOptions.has(name)) return commandDepth === 2 ? generic : null;
+    const value = arg === name ? args[++index] : arg.slice(name.length + (arg[name.length] === '=' ? 1 : 0));
+    if (value === undefined) return commandDepth === 2 ? generic : null;
+    if (name === '--repo' || name === '-R') {
+      if (repo !== undefined) ambiguous = true;
+      repo = value;
+    }
+    if (name === '--head' || name === '-H') {
+      if (head !== undefined) ambiguous = true;
+      head = value;
+    }
+  }
+  if (commandDepth !== 2) return null;
+  if (ambiguous) return generic;
+  repo = repo ?? (defaultRepo || undefined);
+  if (repo !== undefined && !/^(?:[A-Za-z0-9][A-Za-z0-9.-]*\/)?[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) return generic;
+  const repoOption = repo === undefined ? '' : " --repo '" + repo + "'";
+  if (!head || head.length > 255 || head.startsWith('-') || head.endsWith('.') ||
+    head.includes('..') || /^\d+$/.test(head) || !/^[A-Za-z0-9._/-]+$/.test(head) ||
+    head.split('/').some(part => !part || part.startsWith('.') || part.endsWith('.lock'))) {
+    return 'Check gh pr list' + repoOption + ' for an existing PR before retrying.';
+  }
+  return "Check for an existing PR before retrying with: gh pr view '" + head + "'" + repoOption + '.';
+}
 async function main() {
   let env = { ...process.env };
 ${options.brokerFile ? String.raw`
@@ -195,41 +252,14 @@ ${options.brokerFile ? String.raw`
   env.BASH_ENV = '/dev/null';
   env.GIT_SSH_COMMAND = 'ssh -F /dev/null -o IdentityAgent=none -o IdentitiesOnly=yes -o IdentityFile=none -o BatchMode=yes';
   const args = process.argv.slice(2);
-  const failedPrCreate = program === 'gh' && args[0] === 'pr' && args[1] === 'create' && !args.includes('--help') && !args.includes('-h');
-  const explicitHead = (() => {
-    const values = [];
-    for (let index = 2; index < args.length; index++) {
-      if (args[index] === '--head') values.push(args[++index]);
-      else if (args[index].startsWith('--head=')) values.push(args[index].slice('--head='.length));
-    }
-    if (values.length !== 1 || typeof values[0] !== 'string') return null;
-    const branch = values[0];
-    if (branch.length > 255 || branch.startsWith('-') || branch.startsWith('/') || branch.endsWith('/') || branch.endsWith('.') ||
-      branch.includes('..') || branch.includes('//') || branch.includes('@{') || !/^[A-Za-z0-9._/-]+$/.test(branch)) return null;
-    const parts = branch.split('/');
-    if (parts.some(part => !part || part.startsWith('.') || part.endsWith('.lock'))) return null;
-    return branch;
-  })();
-  const explicitRepo = (() => {
-    const values = [];
-    for (let index = 2; index < args.length; index++) {
-      if (args[index] === '--repo') values.push(args[++index]);
-      else if (args[index].startsWith('--repo=')) values.push(args[index].slice('--repo='.length));
-    }
-    if (values.length !== 1 || typeof values[0] !== 'string' || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(values[0])) return null;
-    return values[0];
-  })();
+  const prCreateCheck = program === 'gh' ? prCreateRetryCheck(args, env.GH_REPO) : null;
   const child = spawn(executable, args, { env, stdio: 'inherit' });
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => child.kill(signal));
   child.once('error', () => { process.stderr.write('Proprio: GitHub command could not start.\n'); process.exitCode = 1; });
-  child.once(failedPrCreate ? 'close' : 'exit', (code, signal) => {
+  child.once(prCreateCheck ? 'close' : 'exit', code => {
     process.exitCode = code === null ? 128 : code;
-    if (failedPrCreate && process.exitCode !== 0) {
-      const headCheck = explicitHead
-        ? "Check for an existing PR before retrying with: gh pr view '" + explicitHead + "'" +
-          (explicitRepo ? " --repo '" + explicitRepo + "'." : ".")
-        : 'Check gh pr list for an existing PR before retrying.';
-      process.stderr.write('\nProprio: gh pr create failed. This does not establish whether the branch was pushed. ' + headCheck +
+    if (prCreateCheck && process.exitCode !== 0) {
+      process.stderr.write('\nProprio: gh pr create failed. This does not establish whether the branch was pushed. ' + prCreateCheck +
         ' If no PR exists and the branch is already pushed, retry PR creation only with gh pr create and the intended options.\n');
     }
   });

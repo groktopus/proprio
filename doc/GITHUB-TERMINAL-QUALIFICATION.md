@@ -53,7 +53,7 @@ git switch -c "$branch"
 git commit --allow-empty -m "Verify workspace GitHub access"
 git rev-parse HEAD
 git push origin "$branch"
-gh pr create --repo "$repo" --head "$branch" --title "Verify workspace access" --body "Disposable test"
+gh pr create -R "$repo" --head "$branch" --title "Verify workspace access" --body "Disposable test"
 gh pr view "$branch" --repo "$repo" --json number,url,headRefOid,author
 ```
 
@@ -61,6 +61,18 @@ Use the repository's default base branch. If creation fails after push,
 look up the branch with `gh pr view` first. Retry only creation after GitHub
 confirms no PR exists. If lookup itself is unavailable, wait and check again.
 Record the original SHA and verify only one PR resulted.
+
+To qualify recovery for `-R`, push a fresh branch and first run the same
+creation command with `--base` set to a confirmed nonexistent branch in
+the fixture repository. Capture the original failure and exit status.
+Set `GH_REPO` to the other fixture repository for the failed command only,
+keeping the admitted workspace repository unchanged. Verify the launcher
+suggests `gh pr view` for the pushed branch with `--repo` naming the
+explicit target. After
+confirming there is no PR in the intended repository, retry creation once
+with the intended base. Check that the remote SHA is unchanged and exactly
+one PR exists for the branch. The focused `github-launcher.test.ts` regression
+covers the retry guidance independently of GitHub.
 
 From a separate observer checkout with read access, use the expected App bot
 login from the registration, the run's full SHA and the returned PR number.
@@ -78,7 +90,10 @@ local commit author separately. Repeat for the second project.
 Expand each row into one result per available adapter, backend and execution
 target on the candidate. Record unavailable combinations and why. An
 unqualified shell path remains a release gap. Include custom providers that
-own a workspace. The starting inventory comes from `server/src/adapters/registry.ts`.
+own a workspace. Check `gh --version` in the actual task shell. The
+heartbeat preflight covers managed shell runs with an active device grant
+and uses the selected target. The starting inventory comes from
+`server/src/adapters/registry.ts` and `server/src/services/github-shell-adapters.ts`.
 
 | Adapter | Targets to check | Result |
 | --- | --- | --- |
@@ -97,6 +112,30 @@ write alone require push and denied PR creation. With both writes require
 the full journey. Test issue reads and writes only where advertised and
 record the exact permission set. GitHub rulesets still apply. A successful
 feature branch push proves nothing about restrictions on other branches.
+
+## Prior baseline evidence
+
+- On isolated Compose source revision `a31cdc8e`, an existing `codex_local`
+  agent read, pushed, created a PR with `gh`, and viewed the PR in each of
+  two private project repositories. It used the same grant without a second
+  login. An independent observer corroborated the App bot actor and pushed
+  head SHA in each repository. See [terminal baseline #622](https://github.com/groktopus/proprio/pull/622)
+  and [qualification follow-up #677](https://github.com/groktopus/proprio/pull/677).
+- A separate provider probe exercised token-mint scope denial and revocation.
+  The runtime recorded `github.unavailable` after revocation. Shell-side
+  denial remains unverified. The native Codex runner session failed when
+  Bubblewrap could not create a nested namespace. Other shell adapters and
+  targets have no live result.
+- For the connection-boundary baseline, a healthy organization MCP
+  connection served `list_branches`. A native PAT selection for the same
+  agent returned HTTP 409 `no_identity`, stayed pending, and left grants
+  unchanged. A push with a read-only grant returned `action_denied`. An approved App
+  grant bound successfully, and archiving disabled the stale MCP approval.
+  See [connection-boundary issue #428](https://github.com/groktopus/proprio/issues/428).
+- The hosted checks are baseline evidence from their tested revisions. The
+  matrix above remains pending for the candidate revision. See
+  [run 50789590184](https://github.com/groktopus/proprio/actions/runs/50789590184)
+  and [run 50797364813](https://github.com/groktopus/proprio/actions/runs/50797364813).
 
 ## Denial, recovery and cleanup
 

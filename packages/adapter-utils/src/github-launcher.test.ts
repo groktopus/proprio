@@ -535,7 +535,7 @@ it("preserves failed gh pr create output and exit status while giving safe, cond
   await writeFile(path.join(bin, "gh"), githubLauncherSource(), { mode: 0o700 });
   await writeFile(path.join(real, "gh"), "#!/bin/sh\nprintf 'gh stdout\\n'\nprintf 'gh original error\\n' >&2\nexit \"$FIXTURE_EXIT_CODE\"\n", { mode: 0o700 });
   const env = { ...process.env, ...githubBrokerEnvironment({}, { url: "", token: "" }),
-    FIXTURE_EXIT_CODE: "7", PATH: `${bin}:${real}:${process.env.PATH}` };
+    FIXTURE_EXIT_CODE: "7", GH_REPO: "", PATH: `${bin}:${real}:${process.env.PATH}` };
   const run = (...args: string[]) => new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
     const child = spawn(process.execPath, [path.join(bin, "gh"), ...args], { env, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "", stderr = "";
@@ -551,6 +551,41 @@ it("preserves failed gh pr create output and exit status while giving safe, cond
   expect(validHead.stderr).toContain("This does not establish whether the branch was pushed");
   expect(validHead.stderr).toContain("retry PR creation only with gh pr create");
   expect(validHead.stderr).not.toContain("private body text");
+
+  for (const args of [
+    ["pr", "create", "-R", "acme/project", "--head", "feature/task-7"],
+    ["pr", "new", "-Racme/project", "-Hfeature/task-7"],
+    ["-R=acme/project", "pr", "create", "--head=feature/task-7"],
+    ["pr", "--repo=acme/project", "create", "-H=feature/task-7"],
+    ["pr", "create", "-dR", "acme/project", "--head", "feature/task-7"],
+    ["pr", "create", "--title", "--repo=private/body", "-R", "acme/project", "-H", "feature/task-7"],
+  ]) {
+    expect((await run(...args)).stderr, args.join(" ")).toContain("gh pr view 'feature/task-7' --repo 'acme/project'");
+  }
+  expect((await run("pr", "create", "--repo=git.example.com/acme/project", "--head=feature")).stderr)
+    .toContain("gh pr view 'feature' --repo 'git.example.com/acme/project'");
+  expect((await run("pr", "create", "-R", "acme/project")).stderr)
+    .toContain("gh pr list --repo 'acme/project'");
+  env.GH_REPO = "acme/default";
+  expect((await run("pr", "create", "--head", "feature")).stderr)
+    .toContain("gh pr view 'feature' --repo 'acme/default'");
+  expect((await run("pr", "create", "--head", "feature", "-R", "acme/project")).stderr)
+    .toContain("gh pr view 'feature' --repo 'acme/project'");
+  env.GH_REPO = "";
+  for (const args of [
+    ["pr", "create", "-R", "acme/project", "--repo", "acme/other", "--head", "feature"],
+    ["-R", "acme/project", "--repo", "acme/other", "pr", "create", "--head", "feature"],
+    ["pr", "create", "-R", "unsafe;anything", "--head", "feature"],
+    ["pr", "create", "--head", "feature", "--repo"],
+    ["pr", "create", "--future-flag", "private-body", "--head", "feature"],
+    ["pr", "create", "--", "--repo", "acme/project", "--head", "feature"],
+  ]) {
+    const { stderr } = await run(...args);
+    expect(stderr, args.join(" ")).toContain("Check for an existing PR in the intended base repository");
+    expect(stderr).not.toContain("gh pr view");
+    expect(stderr).not.toContain("gh pr list");
+    expect(stderr).not.toContain("private-body");
+  }
 
   const unsafeHead = await run("pr", "create", "--head", "bad'; echo token", "--body", "secret body");
   expect(unsafeHead.code).toBe(7);
