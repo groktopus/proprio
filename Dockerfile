@@ -398,6 +398,7 @@ COPY --from=tailscale-client /out/tailscale /out/tailscaled /usr/local/bin/
 COPY --from=tailscale-client /out/LICENSE /usr/local/share/licenses/tailscale/LICENSE
 RUN gosu node tailscale version && gosu node tailscaled --version
 
+RUN install -d -m 0755 /usr/local/lib/proprio
 COPY --chown=0:0 --chmod=0444 --from=github-device-native /github-device-nondumpable.node /usr/local/lib/proprio/github-device-nondumpable.node
 COPY scripts/docker-entrypoint.sh /usr/local/bin/
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
