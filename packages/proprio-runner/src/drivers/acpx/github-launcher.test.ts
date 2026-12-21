@@ -17,7 +17,7 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-it.skipIf(process.platform === "win32").each(["isolated", "prepared", "preconfigured"])("authenticates Claude shell commands through its session broker (%s home)", async homeMode => {
+it.skipIf(process.platform === "win32").each(["isolated", "prepared", "preconfigured"])("applies broker identity and PR write denials in the Claude shell (%s home)", async homeMode => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "proprio-acpx-github-")));
   cleanups.push(() => rm(root, { recursive: true, force: true }));
   const workspace = join(root, "workspace");
@@ -59,6 +59,14 @@ it.skipIf(process.platform === "win32").each(["isolated", "prepared", "preconfig
   const executable = `#!/usr/bin/env node
 const token = process.env.GH_TOKEN;
 const identity = token === 'fixture-operation-first' ? 'first' : token === 'fixture-operation-second' ? 'second' : 'anonymous';
+const [command, operation, ...args] = process.argv.slice(2);
+if (command === 'pr' && operation === 'create') {
+  if (args.join(' ') !== '-R example/target --head fixture-branch') process.exit(2);
+  if (identity !== 'first') {
+    process.stderr.write('fixture PR write denied\\n');
+    process.exit(9);
+  }
+}
 console.log(identity);
 `;
   for (const program of ["git", "gh"]) {
@@ -96,5 +104,23 @@ console.log(identity);
   identity = "first";
   expect((await execute("/bin/bash", ["-c", commands], { cwd: workspace, env: recovered.launchEnvironment, timeout: 10_000 })).stdout.trim().split("\n")).toEqual(["first", "first"]);
   expect(requests).toBe(8);
+  const createPr = () => execute(
+    "/bin/bash",
+    ["-c", "gh pr create -R example/target --head fixture-branch"],
+    { cwd: workspace, env: recovered.launchEnvironment, timeout: 10_000 },
+  );
+  expect((await createPr()).stdout.trim()).toBe("first");
+  for (const deniedIdentity of ["second", null] as const) {
+    identity = deniedIdentity;
+    const request = createPr();
+    await expect(request).rejects.toMatchObject({
+      code: 9,
+      stderr: expect.stringContaining("fixture PR write denied"),
+    });
+    await expect(request).rejects.toMatchObject({
+      stderr: expect.stringContaining("gh pr view 'fixture-branch' --repo 'example/target'"),
+    });
+  }
+  expect(requests).toBe(11);
   expect(await readFile(join(managed, "gh"), "utf8")).not.toContain("fixture-session");
 });

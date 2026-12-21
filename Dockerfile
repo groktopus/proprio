@@ -367,6 +367,14 @@ RUN --mount=type=bind,from=runner-artifacts,target=/runner-artifacts \
   && find . -type f -size +1048575c -exec sh -c 'mkdir -p "/provider-pack-large/$(dirname "$1")" && mv "$1" "/provider-pack-large/$1"' _ {} \; \
   && find /provider-pack-large -exec touch -h -d @0 {} +
 
+FROM base AS github-device-native
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends gcc libc6-dev \
+  && rm -rf /var/lib/apt/lists/*
+COPY docker/github-device-nondumpable.c /src/github-device-nondumpable.c
+RUN gcc -shared -fPIC -O2 -Wall -Wextra -Werror -I/usr/local/include/node \
+  /src/github-device-nondumpable.c -o /github-device-nondumpable.node
+
 FROM base AS production
 ARG USER_UID=1000
 ARG USER_GID=1000
@@ -390,6 +398,8 @@ COPY --from=tailscale-client /out/tailscale /out/tailscaled /usr/local/bin/
 COPY --from=tailscale-client /out/LICENSE /usr/local/share/licenses/tailscale/LICENSE
 RUN gosu node tailscale version && gosu node tailscaled --version
 
+RUN install -d -m 0755 /usr/local/lib/proprio
+COPY --chown=0:0 --chmod=0444 --from=github-device-native /github-device-nondumpable.node /usr/local/lib/proprio/github-device-nondumpable.node
 COPY scripts/docker-entrypoint.sh /usr/local/bin/
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 

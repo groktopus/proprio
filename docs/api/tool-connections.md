@@ -55,13 +55,16 @@ repository discovery, and installation tokens. This path needs no hosted
 Proprio authorization service or public callback URL.
 
 Set `PROPRIO_GITHUB_DEVICE_ENABLED=true` in the server environment. Supply
-`PROPRIO_GITHUB_DEVICE_APP_ID`, `PROPRIO_GITHUB_DEVICE_CLIENT_ID`,
-`PROPRIO_GITHUB_DEVICE_APP_SLUG`, and `PROPRIO_GITHUB_DEVICE_PRIVATE_KEY`
-for the same App. Keep signing material in the controller's secret store and
-outside agent process and filesystem access. Users enter the short-lived code
-on GitHub. They do not need to supply the App key when adding a project.
+`PROPRIO_GITHUB_DEVICE_APP_ID`, `PROPRIO_GITHUB_DEVICE_CLIENT_ID`, and
+`PROPRIO_GITHUB_DEVICE_APP_SLUG` for the same App. In Compose, set
+`PROPRIO_GITHUB_DEVICE_PRIVATE_KEY_FILE` to the [protected PEM file](../../doc/DOCKER.md#optional-github-repository-access).
+Standalone deployments using `PROPRIO_GITHUB_DEVICE_PRIVATE_KEY` must keep the
+controller environment, process and files outside task access. Users enter
+the short-lived code on GitHub and can add project repositories without
+supplying another key.
 
-Existing manual credentials remain available in **Other GitHub setup options**.
+Use **GitHub tools (MCP)** for separate tool authorization. Use **Terminal Git
+and GitHub CLI** for existing manual terminal Git credentials.
 
 ## Google Access (`providerAccess`)
 
@@ -143,10 +146,10 @@ The board connection manager can check availability at
 `GET /api/companies/:companyId/github-device`. Deployment operators enable
 the flow with `PROPRIO_GITHUB_DEVICE_ENABLED=true` and configure
 `PROPRIO_GITHUB_DEVICE_CLIENT_ID`, `PROPRIO_GITHUB_DEVICE_APP_ID`,
-`PROPRIO_GITHUB_DEVICE_APP_SLUG`, and `PROPRIO_GITHUB_DEVICE_PRIVATE_KEY` for
-the same GitHub App. The App must allow device authorization. The signing key
-is server configuration. Proprio verifies the key, slug, App ID, and client ID
-against GitHub before starting authorization.
+`PROPRIO_GITHUB_DEVICE_APP_SLUG`, and the [controller signing key](#self-hosted-device-sign-in)
+for the same GitHub App. The App must allow device authorization. Proprio
+verifies the key, slug, App ID, and client ID against GitHub before starting
+authorization.
 
 - `POST /api/companies/:companyId/github-device/attempts` accepts
   an empty object and returns an attempt ID, the GitHub verification URL, a

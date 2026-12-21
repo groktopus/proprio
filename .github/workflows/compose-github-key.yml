@@ -1,0 +1,72 @@
+name: Compose GitHub signing key
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/compose-github-key.yml
+      - .dockerignore
+      - .npmrc
+      - .nvmrc
+      - Dockerfile
+      - package.json
+      - pnpm-lock.yaml
+      - pnpm-workspace.yaml
+      - patches/**
+      - packages/**/package.json
+      - cli/package.json
+      - server/package.json
+      - ui/package.json
+      - packages/proprio-runner/runner/Cargo.toml
+      - packages/proprio-runner/runner/Cargo.lock
+      - docker/.env.compose.example
+      - docker/docker-compose.app.yml
+      - docker/docker-compose.quickstart.yml
+      - docker/docker-compose.local-postgres.yml
+      - docker/docker-compose.yml
+      - docker/docker-compose.github*.yml
+      - docker/github-device-nondumpable.c
+      - scripts/check-compose-github-key.sh
+      - scripts/check-compose-github-key-server.sh
+      - scripts/docker-compose-secrets.test.mjs
+      - scripts/docker-entrypoint.sh
+      - server/src/index.ts
+      - server/src/routes/github-device.ts
+      - server/src/services/github-device-config.ts
+
+permissions:
+  contents: read
+
+jobs:
+  packaged-controller:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Check out the exact PR head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.EXPECTED_HEAD }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify the checked out source SHA
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+      - name: Set up Node 24
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Verify both shipped Compose layouts
+        run: node --test scripts/docker-compose-secrets.test.mjs
+      - name: Build the production image at the PR head
+        run: |
+          docker build --target production \
+            --build-arg USER_UID="$(id -u)" \
+            --build-arg USER_GID="$(id -g)" \
+            --build-arg PROPRIO_BUILD_COMMIT="$EXPECTED_HEAD" \
+            -t proprio-github-signing-qualification .
+      - name: Verify signing and descriptor closure in the image
+        run: bash scripts/check-compose-github-key.sh proprio-github-signing-qualification
+      - name: Verify the packaged server uses the protected signing key
+        run: bash scripts/check-compose-github-key-server.sh proprio-github-signing-qualification

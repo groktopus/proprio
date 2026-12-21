@@ -3,7 +3,7 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildLocalProcessSandboxSpawnTarget,
   parseLocalProcessFilesystemScope,
@@ -104,6 +104,42 @@ describe("local process sandbox", () => {
     expect(target.args).toContain(managedHome);
     expect(target.args.slice(-3)).toEqual([process.execPath, "-e", "console.log('ok')"]);
   });
+
+  it.runIf(process.platform === "linux").each(["usr/bin", "/usr/bin", null])(
+    "preserves the system bin layout with /bin link target %j",
+    async (binLink) => {
+      const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "proprio-fs-system-bin-"));
+      cleanup.push(workspace);
+      const readlink = fs.readlink.bind(fs);
+      const mock = vi.spyOn(fs, "readlink").mockImplementation(async (candidate, options) => {
+        if (candidate !== "/bin") return readlink(candidate, options);
+        if (binLink === null) throw Object.assign(new Error("not a symbolic link"), { code: "EINVAL" });
+        return binLink;
+      });
+      try {
+        const target = await buildLocalProcessSandboxSpawnTarget({
+          executable: "/bin/sh",
+          args: ["-c", ":"],
+          cwd: workspace,
+          options: { workspaceDir: workspace, filesystemScope: "workspace" },
+        });
+        const pairs = (flag: string) => target.args.flatMap((arg, index) =>
+          arg === flag ? [target.args.slice(index + 1, index + 3)] : []);
+
+        expect(pairs("--ro-bind")).toContainEqual(["/usr", "/usr"]);
+        if (binLink === null) {
+          expect(pairs("--ro-bind")).toContainEqual(["/bin", "/bin"]);
+          expect(pairs("--symlink").some(([, destination]) => destination === "/bin")).toBe(false);
+        } else {
+          expect(pairs("--symlink")).toContainEqual(["usr/bin", "/bin"]);
+          expect(pairs("--ro-bind")).not.toContainEqual(["/bin", "/bin"]);
+          expect(target.args.indexOf("/usr")).toBeLessThan(target.args.indexOf("/bin"));
+        }
+      } finally {
+        mock.mockRestore();
+      }
+    },
+  );
 
   it.runIf(process.platform === "linux")("binds a confined absolute alias to the synchronized workspace", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "proprio-fs-alias-"));
@@ -320,6 +356,7 @@ describe("local process sandbox", () => {
         "  if (!['ENOENT', 'EACCES'].includes(error.code)) throw error;",
         "}",
         `if (fs.readFileSync(${JSON.stringify(allowed)}, 'utf8') !== 'allowed-value') process.exit(8);`,
+        "require('node:child_process').execFileSync('/bin/sh', ['-c', ':']);",
         "fs.writeFileSync('workspace-ok.txt', 'ok');",
       ].join("\n");
       const result = await runChildProcess("filesystem-sandbox-test", process.execPath, ["-e", script], {

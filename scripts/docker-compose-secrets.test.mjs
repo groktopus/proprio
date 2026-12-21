@@ -46,24 +46,64 @@ function services(result) {
   return JSON.parse(result.stdout).services;
 }
 
-for (const [file, service] of [[quickstart, "proprio"], [fullStack, "server"]]) {
-  test(`${file} keeps the optional GitHub App configuration on the server`, (t) => {
-    const defaults = services(renderCompose(t, [file], testValues))[service].environment;
-    assert.equal(defaults.PROPRIO_GITHUB_DEVICE_ENABLED, "false");
-    assert.equal(defaults.PROPRIO_GITHUB_DEVICE_PRIVATE_KEY, "");
-    const fixture = {
+for (const [file, service, githubOverlay] of [
+  [quickstart, "proprio", "docker/docker-compose.github.quickstart.yml"],
+  [fullStack, "server", "docker/docker-compose.github.yml"],
+]) {
+  test(`${file} does not pass a GitHub App signing key from the environment`, (t) => {
+    const defaults = services(renderCompose(t, [file], testValues))[service];
+    assert.equal(defaults.environment.PROPRIO_GITHUB_DEVICE_ENABLED, "false");
+    assert.equal(defaults.environment.PROPRIO_GITHUB_DEVICE_PRIVATE_KEY, undefined);
+    assert.equal(defaults.environment.PROPRIO_GITHUB_DEVICE_KEY_OVERLAY, undefined);
+    assert.equal(defaults.volumes.some(({ target }) => target === "/run/proprio-github-device-key"), false);
+    assert.equal(defaults.security_opt, undefined);
+    assert.equal(defaults.cap_drop, undefined);
+    const metadata = {
       PROPRIO_GITHUB_DEVICE_ENABLED: "true",
       PROPRIO_GITHUB_DEVICE_CLIENT_ID: "fixtureClient",
       PROPRIO_GITHUB_DEVICE_APP_ID: "123",
       PROPRIO_GITHUB_DEVICE_APP_SLUG: "fixture-app",
-      PROPRIO_GITHUB_DEVICE_PRIVATE_KEY: "fixture\nmultiline",
     };
-    const model = services(renderCompose(t, [file], { ...testValues, ...fixture }));
+    const fixture = {
+      ...metadata,
+      PROPRIO_GITHUB_DEVICE_PRIVATE_KEY: "fixture\nmultiline",
+      PROPRIO_GITHUB_DEVICE_PRIVATE_KEY_FILE: "/operator/fixture-key.pem",
+    };
+    const result = renderCompose(t, [file], { ...testValues, ...fixture });
+    const model = services(result);
+    assert.equal(model[service].environment.PROPRIO_GITHUB_DEVICE_LEGACY_KEY_CONFIGURED, "true");
+    assert.equal(result.stdout.includes("multiline"), false);
     for (const [name, config] of Object.entries(model)) {
-      for (const [key, value] of Object.entries(fixture)) {
+      for (const [key, value] of Object.entries(metadata)) {
         assert.equal(config.environment?.[key], name === service ? value : undefined);
       }
+      assert.equal(config.environment?.PROPRIO_GITHUB_DEVICE_PRIVATE_KEY_FILE, undefined);
     }
+    const missingPem = renderCompose(t, [file, githubOverlay], testValues);
+    assert.notEqual(missingPem.status, 0);
+    assert.match(missingPem.stderr, /Set PROPRIO_GITHUB_DEVICE_PRIVATE_KEY_FILE/);
+
+    const configured = services(renderCompose(t, [file, githubOverlay], {
+      ...testValues,
+      ...metadata,
+      PROPRIO_GITHUB_DEVICE_PRIVATE_KEY_FILE: fixture.PROPRIO_GITHUB_DEVICE_PRIVATE_KEY_FILE,
+    }));
+    assert.deepEqual(Object.keys(configured).sort(), Object.keys(model).sort());
+    const app = configured[service];
+    assert.equal(app.environment.PROPRIO_GITHUB_DEVICE_KEY_OVERLAY, "true");
+    const mount = app.volumes.find(({ target }) => target === "/run/proprio-github-device-key");
+    // Some Compose versions omit false fields from the rendered bind options.
+    // Verify the source opts out explicitly and reject any rendered override.
+    assert.match(readFileSync(path.join(repoRoot, githubOverlay), "utf8"), /^ +create_host_path: false$/m);
+    assert.deepEqual({ ...mount, bind: { create_host_path: false, ...mount.bind } }, {
+      type: "bind",
+      source: fixture.PROPRIO_GITHUB_DEVICE_PRIVATE_KEY_FILE,
+      target: "/run/proprio-github-device-key",
+      read_only: true,
+      bind: { create_host_path: false },
+    });
+    assert.ok(app.security_opt.includes("no-new-privileges:true"));
+    assert.ok(app.cap_drop.includes("SYS_PTRACE"));
   });
 
   test(`${file} uses the documented setup and production target`, (t) => {

@@ -384,3 +384,115 @@ describe("docker-entrypoint.sh", () => {
     expect(calls).toBe("");
   });
 });
+
+it("refuses the former Compose environment configuration", async () => {
+  installStubs({ uid: 0, gid: 0 });
+  await expect(runEntrypoint({
+    PROPRIO_GITHUB_DEVICE_ENABLED: "true",
+    PROPRIO_GITHUB_DEVICE_LEGACY_KEY_CONFIGURED: "true",
+  }))
+    .rejects.toMatchObject({ code: 1, stdout: expect.stringContaining("PROPRIO_GITHUB_DEVICE_PRIVATE_KEY_FILE") });
+  expect(existsSync(logFile)).toBe(false);
+});
+
+it("starts normally with a dormant legacy marker when the GitHub App is disabled", async () => {
+  installStubs({ uid: 0, gid: 0 });
+  const { stdout } = await runEntrypoint({
+    PROPRIO_GITHUB_DEVICE_ENABLED: "false",
+    PROPRIO_GITHUB_DEVICE_CONTAINER: "true",
+    PROPRIO_GITHUB_DEVICE_LEGACY_KEY_CONFIGURED: "true",
+  });
+  expect(stdout).toContain("ENTRYPOINT-CMD-RAN");
+});
+
+it.each([{ USER_UID: "0" }, { USER_GID: "0" }])("refuses root controller IDs with a Compose App key (%j)", async (ids) => {
+  installStubs({ uid: 0, gid: 0 });
+  await expect(execFileAsync("sh", [ENTRYPOINT, "node", "server/dist-runtime/index.mjs"], {
+    env: {
+      PATH: `${stubDir}:${process.env.PATH}`,
+      PROPRIO_GITHUB_DEVICE_CONTAINER: "true",
+      PROPRIO_GITHUB_DEVICE_ENABLED: "true",
+      PROPRIO_GITHUB_DEVICE_KEY_OVERLAY: "true",
+      ...ids,
+    },
+  })).rejects.toMatchObject({ code: 1, stdout: expect.stringContaining("positive USER_UID and USER_GID") });
+  expect(existsSync(logFile)).toBe(false);
+});
+
+it("refuses an enabled Compose App without the key override", async () => {
+  installStubs({ uid: 0, gid: 0 });
+  await expect(runEntrypoint({
+    PROPRIO_GITHUB_DEVICE_CONTAINER: "true",
+    PROPRIO_GITHUB_DEVICE_ENABLED: "true",
+  })).rejects.toMatchObject({ code: 1, stdout: expect.stringContaining("GitHub App Compose override") });
+  expect(existsSync(logFile)).toBe(false);
+});
+
+it.each([
+  { args: ["node", "other.mjs"], nodeOptions: "" },
+  { args: ["node", "--inspect", "server/dist-runtime/index.mjs"], nodeOptions: "" },
+  { args: ["node", "server/dist-runtime/index.mjs", "extra"], nodeOptions: "" },
+  { args: ["node", "server/dist-runtime/index.mjs"], nodeOptions: "--inspect" },
+])("refuses overridden commands and Node options with a Compose App key (%j)", async ({ args, nodeOptions }) => {
+  installStubs({ uid: 0, gid: 0 });
+  await expect(execFileAsync("sh", [ENTRYPOINT, ...args], {
+    env: {
+      PATH: `${stubDir}:${process.env.PATH}`,
+      PROPRIO_GITHUB_DEVICE_CONTAINER: "true",
+      PROPRIO_GITHUB_DEVICE_ENABLED: "true",
+      PROPRIO_GITHUB_DEVICE_KEY_OVERLAY: "true",
+      NODE_OPTIONS: nodeOptions,
+    },
+  })).rejects.toMatchObject({ code: 1, stdout: expect.stringContaining("default root-start Compose command") });
+  expect(existsSync(logFile)).toBe(false);
+});
+
+it("rejects a raw Compose key before starting helpers, even with the App disabled", async () => {
+  installStubs({ uid: 0, gid: 0 });
+  writeStub("date", `echo date >> "${logFile}"`);
+  await expect(runEntrypoint({
+    PROPRIO_GITHUB_DEVICE_CONTAINER: "true",
+    PROPRIO_GITHUB_DEVICE_ENABLED: "false",
+    PROPRIO_GITHUB_DEVICE_PRIVATE_KEY: "dummy-key-text",
+  })).rejects.toMatchObject({
+    code: 1,
+    stdout: "",
+    stderr: expect.stringContaining("requires a protected key file in Compose"),
+  });
+  expect(existsSync(logFile)).toBe(false);
+});
+
+it("continues standalone startup when the legacy environment key is present", async () => {
+  installStubs({ uid: 0, gid: 0 });
+  const { stdout } = await runEntrypoint({
+    PROPRIO_GITHUB_DEVICE_ENABLED: "true",
+    PROPRIO_GITHUB_DEVICE_PRIVATE_KEY: "dummy-key-text",
+  });
+  expect(stdout).toContain("ENTRYPOINT-CMD-RAN");
+});
+
+it.each([
+  { scope: "0", expectedMessage: "requires Linux Yama" },
+  { scope: "", expectedMessage: "requires Linux Yama" },
+  { scope: "1", expectedMessage: "repairing ownership of" },
+  { scope: "2", expectedMessage: "repairing ownership of" },
+  { scope: "3", expectedMessage: "repairing ownership of" },
+])("checks Yama scope before opening the Compose key (%j)", async ({ scope, expectedMessage }) => {
+  installStubs({ uid: 0, gid: 0, homeMismatch: true });
+  writeStub("chown", "exit 1");
+  writeStub("cat", `if [ "$1" = /proc/sys/kernel/yama/ptrace_scope ]; then
+    printf '%s\\n' '${scope}'
+  else
+    exec /bin/cat "$@"
+  fi`);
+  await expect(execFileAsync("sh", [ENTRYPOINT, "node", "server/dist-runtime/index.mjs"], {
+    env: {
+      PATH: `${stubDir}:${process.env.PATH}`,
+      PROPRIO_HOME: stubDir,
+      PROPRIO_GITHUB_DEVICE_CONTAINER: "true",
+      PROPRIO_GITHUB_DEVICE_ENABLED: "true",
+      PROPRIO_GITHUB_DEVICE_KEY_OVERLAY: "true",
+    },
+  })).rejects.toMatchObject({ code: 1, stdout: expect.stringContaining(expectedMessage) });
+  expect(existsSync(logFile)).toBe(scope !== "" && scope !== "0");
+});
