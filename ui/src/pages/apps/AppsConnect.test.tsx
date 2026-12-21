@@ -2538,7 +2538,7 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
     }
   });
 
-  it.each(["active", "unconfirmed"])("handles %s GitHub sign-in after returning from a new tab", async (outcome) => {
+  it.each(["active", "check button", "later focus"])("handles %s GitHub sign-in after returning from a new tab", async (outcome) => {
     mockSearch.value = "source=github&stage=setup&cloud_connector=enrolled";
     rememberGitHubEnrollmentAudience();
     const key = "proprio.connector-enrollment-access:github";
@@ -2578,11 +2578,21 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
           await vi.advanceTimersByTimeAsync(5_000);
         });
       } finally { vi.useRealTimers(); }
-      expect(buttonByText("Try again")).toBeDefined();
+      expect(buttonByText("Check connection")).toBeDefined();
       expect(container.textContent).toContain("Proprio couldn’t confirm GitHub sign-in yet");
       expect(window.sessionStorage.getItem(key)).toBe(saved);
       expect(getConnectionMock).toHaveBeenCalledTimes(1);
       expect(getConnectionMock.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+
+      getConnectionMock.mockResolvedValue({ id: "conn-github", status: "active" });
+      await act(async () => {
+        if (outcome === "check button") buttonByText("Check connection")!.click();
+        else window.dispatchEvent(new Event("focus"));
+      });
+      await vi.waitFor(() => expect(window.sessionStorage.getItem(key)).toBeNull());
+      expect(getConnectionMock.mock.calls.map(([id]) => id)).toEqual(["conn-github", "conn-github"]);
+      expect(connectAppMock).toHaveBeenCalledTimes(1);
+      expect(startOAuthMock).toHaveBeenCalledTimes(1);
     }
   }, 10_000);
 
@@ -2592,6 +2602,31 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
       expiresAt: "2099-01-01T00:00:00.000Z",
     }));
   }
+
+  it("asks the operator to enable browser storage before starting GitHub enrollment when saving access fails", async () => {
+    mockSearch.value = "source=github&tools=1";
+    mockGitHubManagedDefinition();
+    listGalleryMock.mockResolvedValue({ apps: [GITHUB] });
+    getCloudConnectorEnrollmentMock.mockResolvedValue(unconfiguredConnectorEnrollment());
+    const setItem = Storage.prototype.setItem;
+    const storage = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key, value) {
+      if (key === "proprio.connector-enrollment-access:github") throw new DOMException("Storage unavailable", "QuotaExceededError");
+      setItem.call(this, key, value);
+    });
+
+    await render();
+    await act(async () => buttonByText("Connect with Proprio")!.click());
+
+    expect(container.textContent).toContain("Allow this site to use browser storage");
+    expect(startCloudConnectorEnrollmentMock).not.toHaveBeenCalled();
+    expect(window.open).not.toHaveBeenCalled();
+
+    storage.mockRestore();
+    await act(async () => buttonByText("Connect with Proprio")!.click());
+
+    expect(startCloudConnectorEnrollmentMock).toHaveBeenCalledTimes(1);
+    expect(window.sessionStorage.getItem("proprio.connector-enrollment-access:github")).not.toBeNull();
+  });
 
   it("restores the setup step after the one-time enrollment callback", async () => {
     mockSearch.value = "source=github&stage=setup&cloud_connector=enrolled";
