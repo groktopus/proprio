@@ -1003,6 +1003,62 @@ describe("embedded agent access request", () => {
   };
   const interaction: ConnectionIntentInteraction = { ...pendingConnectionIntentInteraction, payload: { ...pendingConnectionIntentInteraction.payload, serviceName: "Composio", accessRequest } };
 
+  const githubAccess: ConnectionIntentInteraction = {
+    ...githubMcpIntent,
+    payload: {
+      ...githubMcpIntent.payload,
+      accessRequest: {
+        connectionId: organizationPat.id,
+        connectionName: organizationPat.name,
+        tools: [{ catalogEntryId: "github-list-branches", toolName: "list_branches", versionHash: "v1", permission: "allowed" }],
+      },
+    },
+  };
+
+  describe.each([{ compact: false }, { compact: true }])("GitHub inline access request (compact: $compact)", ({ compact }) => {
+    function renderGithubAccess() {
+      getAgentMock.mockResolvedValue({ id: githubAccess.payload.requestingAgentId, name: "Researcher" });
+      renderNode(<ConnectionIntentInteractionBody interaction={githubAccess} compact={compact}
+        currentUserId={issueThreadInteractionFixtureMeta.currentUserId} addresseeLabel="Carol" />);
+    }
+
+    it("grants the eligible connection for the displayed read tool", async () => {
+      setupOptionsMock.mockResolvedValue({ canGrantAccess: true, existingConnections: [organizationPat] });
+      renderGithubAccess();
+      await waitForAssertion(() => expect(button("Grant access")?.disabled).toBe(false));
+      expect(Array.from(document.body.querySelectorAll('ul[aria-label="Tool permissions"] li'), row => row.textContent))
+        .toEqual(["list_branchesAllowed"]);
+      await act(() => button("Grant access")?.click());
+      await waitForAssertion(() => expect(completeMock).toHaveBeenCalledExactlyOnceWith(githubAccess.id, organizationPat.id));
+    });
+
+    it("blocks a removed connection and lets the manager recheck eligibility", async () => {
+      setupOptionsMock.mockResolvedValue({ canGrantAccess: true, existingConnections: [organizationPat] });
+      renderGithubAccess();
+      await waitForAssertion(() => expect(button("Grant access")?.disabled).toBe(false));
+      await act(() => {
+        queryClient.setQueryData(["connection-intent", githubAccess.id, "setup-options"], {
+          canGrantAccess: true,
+          existingConnections: [{ ...organizationPat, id: "different-connection" }],
+        });
+      });
+      await waitForAssertion(() => expect(button("Grant access")?.disabled).toBe(true));
+      await act(() => button("Grant access")?.click());
+      expect(completeMock).not.toHaveBeenCalled();
+      expect(document.body.textContent).toContain("This GitHub connection is no longer eligible for this access request.");
+      await act(() => button("Recheck access")?.click());
+      await waitForAssertion(() => expect(button("Grant access")?.disabled).toBe(false));
+    });
+
+    it("keeps the connection manager message for a non-manager", async () => {
+      setupOptionsMock.mockResolvedValue({ canGrantAccess: false, existingConnections: [] });
+      renderGithubAccess();
+      await waitForAssertion(() => expect(document.body.textContent).toContain("Connection manager required."));
+      expect(button("Grant access")?.disabled).toBe(true);
+      expect(button("Recheck access")).toBeUndefined();
+    });
+  });
+
   it("shows the exact tool permissions before granting inline without a setup modal", async () => {
     setupOptionsMock.mockResolvedValue({ canGrantAccess: true });
     getAgentMock.mockResolvedValue({ id: interaction.payload.requestingAgentId, name: "Researcher" });
