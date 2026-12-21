@@ -384,3 +384,23 @@ describe("docker-entrypoint.sh", () => {
     expect(calls).toBe("");
   });
 });
+
+it("refuses the former Compose environment configuration", async () => {
+  installStubs({ uid: 0, gid: 0 });
+  await expect(runEntrypoint({ PROPRIO_GITHUB_DEVICE_LEGACY_KEY_CONFIGURED: "true" }))
+    .rejects.toMatchObject({ code: 1, stdout: expect.stringContaining("PROPRIO_GITHUB_DEVICE_PRIVATE_KEY_FILE") });
+  expect(existsSync(logFile)).toBe(false);
+});
+
+it.each([{ USER_UID: "0" }, { USER_GID: "0" }])("refuses root controller IDs with a Compose App key (%j)", async (ids) => {
+  installStubs({ uid: 0, gid: 0 });
+  await expect(execFileAsync("sh", [ENTRYPOINT, "node", "-e", ""], {
+    env: {
+      PATH: `${stubDir}:${process.env.PATH}`,
+      PROPRIO_GITHUB_DEVICE_CONTAINER: "true",
+      PROPRIO_GITHUB_DEVICE_ENABLED: "true",
+      ...ids,
+    },
+  })).rejects.toMatchObject({ code: 1, stdout: expect.stringContaining("positive USER_UID and USER_GID") });
+  expect(existsSync(logFile)).toBe(false);
+});

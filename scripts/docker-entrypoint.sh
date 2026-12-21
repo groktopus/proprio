@@ -9,9 +9,26 @@ log() {
 
 log "starting"
 
+if [ "${PROPRIO_GITHUB_DEVICE_LEGACY_KEY_CONFIGURED:-}" = true ]; then
+    log "GitHub App setup requires PROPRIO_GITHUB_DEVICE_PRIVATE_KEY_FILE. Remove PROPRIO_GITHUB_DEVICE_PRIVATE_KEY from the Compose environment and recreate the service."
+    exit 1
+fi
+
+
 # Capture runtime UID/GID from environment variables, defaulting to 1000
 PUID=${USER_UID:-1000}
 PGID=${USER_GID:-1000}
+
+if [ "${PROPRIO_GITHUB_DEVICE_CONTAINER:-}" = true ] && [ "${PROPRIO_GITHUB_DEVICE_ENABLED:-}" = true ]; then
+    if [ "$(id -u)" -ne 0 ] || [ "${1:-}" != node ] || [ -n "${NODE_OPTIONS:-}" ]; then
+        log "GitHub App setup requires the default root-start Compose command with NODE_OPTIONS unset."
+        exit 1
+    fi
+    if ! [ "$PUID" -gt 0 ] || ! [ "$PGID" -gt 0 ]; then
+        log "GitHub App setup requires positive USER_UID and USER_GID values."
+        exit 1
+    fi
+fi
 
 # Without root we can neither remap the node user (usermod/groupmod/chown)
 # nor switch users (gosu needs CAP_SETUID/CAP_SETGID), so exec directly.
@@ -149,4 +166,21 @@ if [ -d "$home_dir" ]; then
 fi
 
 log "starting app as node"
+if [ "${PROPRIO_GITHUB_DEVICE_CONTAINER:-}" = true ] && [ "${PROPRIO_GITHUB_DEVICE_ENABLED:-}" = true ]; then
+    key_file=/run/proprio-github-device-key
+    if [ ! -f "$key_file" ] || [ "$(stat -Lc '%u:%a' "$key_file")" != 0:400 ]; then
+        log "GitHub App setup requires a root-owned regular key file with mode 0400. Set PROPRIO_GITHUB_DEVICE_PRIVATE_KEY_FILE before recreating the service."
+        exit 1
+    fi
+    if ! ulimit -c 0; then
+        log "GitHub App setup could not disable controller core dumps."
+        exit 1
+    fi
+    # Open after initialization and privilege-remapping probes, so only the
+    # final exec chain receives the descriptor. The server consumes and closes it.
+    exec 3< "$key_file"
+    shift
+    exec gosu node node --disable-sigusr1 "$@"
+fi
+
 exec gosu node "$@"

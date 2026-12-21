@@ -88,14 +88,40 @@ rotating signing values. Keep the signing values and master key with backups.
 
 ### Optional GitHub repository access
 
-Both layouts accept a deployment-owned GitHub App. Enable device flow on
-the App and set `PROPRIO_GITHUB_DEVICE_ENABLED=true`, `PROPRIO_GITHUB_DEVICE_APP_ID`,
-`PROPRIO_GITHUB_DEVICE_CLIENT_ID` and `PROPRIO_GITHUB_DEVICE_APP_SLUG` for
-the same App. Inject the multiline PEM as `PROPRIO_GITHUB_DEVICE_PRIVATE_KEY`
-from the operator's secret environment when creating the service. Treat rendered
-Compose configuration and container inspection output as sensitive.
-Only use this option where task processes are isolated from the controller
-environment and filesystem. Keep the signing key outside project directories.
+Both layouts accept a deployment-owned GitHub App. Enable device flow on the
+App and set `PROPRIO_GITHUB_DEVICE_ENABLED=true`, `PROPRIO_GITHUB_DEVICE_APP_ID`,
+`PROPRIO_GITHUB_DEVICE_CLIENT_ID`, and `PROPRIO_GITHUB_DEVICE_APP_SLUG` for the
+same App. Store the PEM in a root-owned file with mode `0400` outside the
+repository, the Proprio data directory, and project directories. Set
+`PROPRIO_GITHUB_DEVICE_PRIVATE_KEY_FILE` in `docker/.env` to its absolute path
+on the Docker daemon host. With rootful Docker, an operator can install the
+key with `sudo install -o root -g root -m 0400 source.pem /etc/proprio-github.pem`.
+With a rootless engine or user namespace remapping, the mounted file must
+appear owned by UID 0 inside the container and be readable by the entrypoint
+before it drops privileges.
+
+If upgrading from `PROPRIO_GITHUB_DEVICE_PRIVATE_KEY`, remove it from the
+Compose environment, configure the key file, and recreate the service. Any
+containers or saved Compose output from the previous setup may still retain
+the old PEM. Rotate the App key if it was exposed.
+
+GitHub App setup requires the default root-start entrypoint, an unprivileged
+controller UID and GID, and Linux Yama `kernel.yama.ptrace_scope` of at least
+`1`. The entrypoint opens the read-only mount before dropping privileges. The
+controller disables inspector activation and core dumps, then reads and closes
+the descriptor at startup. Leave Compose's `no-new-privileges` and `SYS_PTRACE`
+settings in place. If your deployment starts the controller directly as a
+non-root container user, leave this Compose option disabled.
+
+Local tasks in the shipped Compose layouts share the controller's user and
+filesystem. A task that can modify controller code, dependencies, or startup
+configuration can change what the controller runs the next time it starts and
+reads the PEM. Use this configuration with trusted local tasks. To run
+untrusted tasks with the App enabled, place them in a supported remote worker
+or sandbox that cannot access the controller's processes, filesystem, or
+container engine. Keep `/app`, the controller's `/proprio` volume, and the PEM
+mount out of task containers. For standalone deployments, protect the
+controller's environment key with the same separation.
 
 For an organization installation, set **Organization permissions → Members**
 to **Read-only**. Proprio checks that the person connecting the installation

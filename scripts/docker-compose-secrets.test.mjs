@@ -47,23 +47,41 @@ function services(result) {
 }
 
 for (const [file, service] of [[quickstart, "proprio"], [fullStack, "server"]]) {
-  test(`${file} keeps the optional GitHub App configuration on the server`, (t) => {
+  test(`${file} does not pass a GitHub App signing key from the environment`, (t) => {
     const defaults = services(renderCompose(t, [file], testValues))[service].environment;
     assert.equal(defaults.PROPRIO_GITHUB_DEVICE_ENABLED, "false");
-    assert.equal(defaults.PROPRIO_GITHUB_DEVICE_PRIVATE_KEY, "");
-    const fixture = {
+    assert.equal(defaults.PROPRIO_GITHUB_DEVICE_PRIVATE_KEY, undefined);
+    const metadata = {
       PROPRIO_GITHUB_DEVICE_ENABLED: "true",
       PROPRIO_GITHUB_DEVICE_CLIENT_ID: "fixtureClient",
       PROPRIO_GITHUB_DEVICE_APP_ID: "123",
       PROPRIO_GITHUB_DEVICE_APP_SLUG: "fixture-app",
-      PROPRIO_GITHUB_DEVICE_PRIVATE_KEY: "fixture\nmultiline",
     };
-    const model = services(renderCompose(t, [file], { ...testValues, ...fixture }));
+    const fixture = {
+      ...metadata,
+      PROPRIO_GITHUB_DEVICE_PRIVATE_KEY: "fixture\nmultiline",
+      PROPRIO_GITHUB_DEVICE_PRIVATE_KEY_FILE: "/operator/fixture-key.pem",
+    };
+    const result = renderCompose(t, [file], { ...testValues, ...fixture });
+    const model = services(result);
+    assert.equal(model[service].environment.PROPRIO_GITHUB_DEVICE_LEGACY_KEY_CONFIGURED, "true");
+    assert.equal(result.stdout.includes("multiline"), false);
     for (const [name, config] of Object.entries(model)) {
-      for (const [key, value] of Object.entries(fixture)) {
+      for (const [key, value] of Object.entries(metadata)) {
         assert.equal(config.environment?.[key], name === service ? value : undefined);
       }
+      assert.equal(config.environment?.PROPRIO_GITHUB_DEVICE_PRIVATE_KEY_FILE, undefined);
     }
+    const app = model[service];
+    assert.deepEqual(app.volumes.find(({ target }) => target === "/run/proprio-github-device-key"), {
+      type: "bind",
+      source: fixture.PROPRIO_GITHUB_DEVICE_PRIVATE_KEY_FILE,
+      target: "/run/proprio-github-device-key",
+      read_only: true,
+      bind: { create_host_path: false },
+    });
+    assert.ok(app.security_opt.includes("no-new-privileges:true"));
+    assert.ok(app.cap_drop.includes("SYS_PTRACE"));
   });
 
   test(`${file} uses the documented setup and production target`, (t) => {

@@ -38,3 +38,56 @@ it("discards a disabled deployment's key instead of retaining it for later use",
   vi.stubEnv("PROPRIO_GITHUB_DEVICE_ENABLED", "true");
   expect(config.githubDeviceAppConfig()).toBeNull();
 });
+
+it("refuses a Compose process environment key", async () => {
+  const config = await import("./github-device-config.js");
+  for (const [name, value] of Object.entries(settings)) vi.stubEnv(name, value);
+  vi.stubEnv("PROPRIO_GITHUB_DEVICE_CONTAINER", "true");
+  vi.stubEnv("PROPRIO_GITHUB_DEVICE_PRIVATE_KEY", "fixture-key");
+  expect(() => config.captureGitHubDeviceSigningKey()).toThrow(/protected key file/);
+  expect(config.githubDeviceAppConfig()).toBeNull();
+});
+
+it.skipIf(process.platform !== "linux").each([
+  { ptraceScope: "1", permitted: true },
+  { ptraceScope: "0", permitted: false },
+])("reads the Compose key only with ptrace isolation ($ptraceScope)", async ({ ptraceScope, permitted }) => {
+  for (const [name, value] of Object.entries(settings)) vi.stubEnv(name, value);
+  vi.stubEnv("PROPRIO_GITHUB_DEVICE_CONTAINER", "true");
+  vi.stubEnv("PROPRIO_GITHUB_DEVICE_PRIVATE_KEY", undefined);
+  const close = vi.fn();
+  const read = vi.fn((source: number | string) => {
+    if (source === "/proc/sys/kernel/yama/ptrace_scope") return ptraceScope;
+    if (source === "/proc/self/status") return "CapBnd:\t0000000000000000\nNoNewPrivs:\t1\n";
+    if (source === 3) return "fixture-key";
+    throw new Error("Unexpected fixture file");
+  });
+  vi.doMock("node:fs", () => ({
+    closeSync: close,
+    fstatSync: () => ({ isFile: () => true, uid: 0, mode: 0o100400, size: 11 }),
+    readFileSync: read,
+  }));
+  const uid = vi.spyOn(process, "getuid").mockReturnValue(1000);
+  const gid = vi.spyOn(process, "getgid").mockReturnValue(1000);
+  const previousArgs = process.execArgv;
+  process.execArgv = ["--disable-sigusr1"];
+  try {
+    const config = await import("./github-device-config.js");
+    if (permitted) {
+      config.captureGitHubDeviceSigningKey();
+      expect(config.githubDeviceAppConfig()?.privateKey).toBe("fixture-key");
+      expect(process.env.PROPRIO_GITHUB_DEVICE_PRIVATE_KEY).toBeUndefined();
+      expect(read).toHaveBeenCalledWith(3, "utf8");
+    } else {
+      expect(() => config.captureGitHubDeviceSigningKey()).toThrow(/Yama ptrace restrictions/);
+      expect(config.githubDeviceAppConfig()).toBeNull();
+      expect(read).not.toHaveBeenCalledWith(3, "utf8");
+    }
+    expect(close).toHaveBeenCalledExactlyOnceWith(3);
+  } finally {
+    process.execArgv = previousArgs;
+    uid.mockRestore();
+    gid.mockRestore();
+    vi.doUnmock("node:fs");
+  }
+});
