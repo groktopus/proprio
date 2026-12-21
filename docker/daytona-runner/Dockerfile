@@ -20,7 +20,7 @@ RUN cargo build --locked --release -j 2 -p proprio-runner-core --bin proprio-run
     && install -m 0755 target/release/proprio-runnerd /usr/local/bin/proprio-runnerd \
     && rm -rf target /usr/local/cargo/registry /usr/local/cargo/git
 
-FROM node:24.21.0-bookworm@sha256:5a750d3be5e5c80275f8c9a5367c3aed99c2875656590c8d0701c7ee687f5f0a AS provider-pack-build
+FROM node:26.15.0-bookworm@sha256:b355f0cc26c413eda7a4e04be3d14a992b5aa37ee2a5d772f626f01f77c47255 AS provider-pack-build
 RUN corepack enable && corepack prepare pnpm@9.15.4 --activate
 # Bound build-time memory on hosts that expose many CPUs but little RAM.
 # These settings belong only to this build stage, never the runtime image.
