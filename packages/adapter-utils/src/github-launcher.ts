@@ -64,7 +64,8 @@ const prCreateBooleanOptions = new Set([
   '--no-maintainer-edit', '--web', '-w',
 ]);
 function prCreateRetryCheck(args, defaultRepo) {
-  const generic = 'Check for an existing PR in the intended base repository before retrying.';
+  const identifyBranch = 'Identify the pushed branch and verify its PR status in ';
+  const generic = identifyBranch + 'the intended base repository before retrying.';
   let commandDepth = 0;
   let ambiguous = false;
   let head;
@@ -103,12 +104,14 @@ function prCreateRetryCheck(args, defaultRepo) {
   if (ambiguous) return generic;
   repo = repo ?? (defaultRepo || undefined);
   if (repo !== undefined && !/^(?:[A-Za-z0-9][A-Za-z0-9.-]*\/)?[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) return generic;
-  const repoOption = repo === undefined ? '' : " --repo '" + repo + "'";
   const unsafeHead = !head || head.length > 255 || head.startsWith('-') || head.endsWith('.') ||
     head.includes('..') || /^\d+$/.test(head) || !/^[A-Za-z0-9._/-]+$/.test(head) ||
     head.split('/').some(part => !part || part.startsWith('.') || part.endsWith('.lock'));
-  const checkCommand = unsafeHead ? 'gh pr list' : "gh pr view '" + head + "'";
-  return 'Check for an existing PR before retrying.\n' + checkCommand + repoOption;
+  if (unsafeHead) {
+    return repo === undefined ? generic : identifyBranch + "the base repository '" + repo + "' before retrying.";
+  }
+  const repoOption = repo === undefined ? '' : " --repo '" + repo + "'";
+  return "Check for an existing PR before retrying.\ngh pr view '" + head + "'" + repoOption;
 }
 async function main() {
   let env = { ...process.env };
@@ -259,7 +262,9 @@ ${options.brokerFile ? String.raw`
     process.exitCode = code === null ? 128 : code;
     if (prCreateCheck && process.exitCode !== 0) {
       process.stderr.write('\nProprio: gh pr create failed. This does not establish whether the branch was pushed. ' + prCreateCheck +
-        '\nIf no PR exists and the branch is already pushed, retry PR creation only with gh pr create and the intended options.\n');
+        '\nConfirm that no PR exists for the intended branch and base repository before retrying. ' +
+        'If lookup leaves the PR status uncertain, check again before retrying. ' +
+        'Once confirmed, if the branch is already pushed, retry PR creation only with gh pr create and the intended options.\n');
     }
   });
 }

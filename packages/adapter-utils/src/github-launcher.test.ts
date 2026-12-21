@@ -550,6 +550,8 @@ it("preserves failed gh pr create output and exit status while giving safe, cond
   expect(validHead.stderr.split("\n")).toContain("gh pr view 'feature/task-7' --repo 'acme/project'");
   expect(validHead.stderr).toContain("This does not establish whether the branch was pushed");
   expect(validHead.stderr).toContain("retry PR creation only with gh pr create");
+  expect(validHead.stderr).toContain("Confirm that no PR exists for the intended branch and base repository");
+  expect(validHead.stderr).toContain("If lookup leaves the PR status uncertain, check again before retrying.");
   expect(validHead.stderr).not.toContain("private body text");
 
   for (const args of [
@@ -564,8 +566,9 @@ it("preserves failed gh pr create output and exit status while giving safe, cond
   }
   expect((await run("pr", "create", "--repo=git.example.com/acme/project", "--head=feature")).stderr.split("\n"))
     .toContain("gh pr view 'feature' --repo 'git.example.com/acme/project'");
-  expect((await run("pr", "create", "-R", "acme/project")).stderr.split("\n"))
-    .toContain("gh pr list --repo 'acme/project'");
+  const missingHead = await run("pr", "create", "-R", "acme/project");
+  expect(missingHead.stderr).toContain("Identify the pushed branch and verify its PR status in the base repository 'acme/project'");
+  expect(missingHead.stderr).not.toContain("gh pr list");
   expect((await run("pr", "create", "--head", "feature")).stderr.split("\n"))
     .toContain("gh pr view 'feature'");
   env.GH_REPO = "acme/default";
@@ -583,7 +586,8 @@ it("preserves failed gh pr create output and exit status while giving safe, cond
     ["pr", "create", "--", "--repo", "acme/project", "--head", "feature"],
   ]) {
     const { stderr } = await run(...args);
-    expect(stderr, args.join(" ")).toContain("Check for an existing PR in the intended base repository");
+    expect(stderr, args.join(" ")).toContain("Identify the pushed branch and verify its PR status in the intended base repository");
+    expect(stderr).toContain("If lookup leaves the PR status uncertain, check again before retrying.");
     expect(stderr).not.toContain("gh pr view");
     expect(stderr).not.toContain("gh pr list");
     expect(stderr).not.toContain("private-body");
@@ -591,7 +595,8 @@ it("preserves failed gh pr create output and exit status while giving safe, cond
 
   const unsafeHead = await run("pr", "create", "--head", "bad'; echo token", "--body", "secret body");
   expect(unsafeHead.code).toBe(7);
-  expect(unsafeHead.stderr.split("\n")).toContain("gh pr list");
+  expect(unsafeHead.stderr).toContain("Identify the pushed branch and verify its PR status in the intended base repository");
+  expect(unsafeHead.stderr).not.toContain("gh pr list");
   expect(unsafeHead.stderr).not.toContain("bad'; echo token");
   expect(unsafeHead.stderr).not.toContain("secret body");
 
