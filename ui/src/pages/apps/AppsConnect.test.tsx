@@ -2202,7 +2202,9 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
     expect(container.querySelector('input[type="password"]')).toBeNull();
     expect(startCloudConnectorEnrollmentMock).not.toHaveBeenCalled();
     expect(connectAppMock).not.toHaveBeenCalled();
-    expect(window.sessionStorage.getItem(enrollmentKey)).toBe(JSON.stringify(pendingAccess));
+    expect(JSON.parse(window.sessionStorage.getItem(enrollmentKey) ?? "null")).toEqual({
+      ...pendingAccess, expiresAt: expect.any(String),
+    });
 
     listGalleryMock.mockResolvedValue({ apps: [GITHUB_TOOLS_OAUTH] });
     await act(async () => buttonByText("Try again")!.click());
@@ -2279,6 +2281,49 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
 
     expect(container.textContent).toContain("Connect with Proprio");
     expect(container.textContent).not.toContain("GitHub token");
+  });
+
+  it.each([
+    { companyId: "company-1", expiresAt: "2020-01-01T00:00:00.000Z", reason: "expired" },
+    { companyId: "company-2", expiresAt: "2099-01-01T00:00:00.000Z", reason: "wrong company" },
+  ])("blocks a GitHub enrollment callback with $reason access preferences", async ({ companyId, expiresAt }) => {
+    mockSearch.value = "source=github&stage=setup&cloud_connector=enrolled";
+    const key = "proprio.connector-enrollment-access:github";
+    const savedAccess = JSON.stringify({ companyId, expiresAt, grantKind: "agent", installChoice: "specific", agentIds: ["agent-1"] });
+    window.sessionStorage.setItem(key, savedAccess);
+    listGalleryMock.mockResolvedValue({ apps: [GITHUB_TOOLS_OAUTH] });
+
+    await render();
+
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("GitHub setup can’t resume");
+    expect(buttonByText("Continue to GitHub")).toBeUndefined();
+    expect(container.querySelector('input[type="password"]')).toBeNull();
+    expect(window.sessionStorage.getItem(key)).toBe(savedAccess);
+    expect(connectAppMock).not.toHaveBeenCalled();
+    expect(startOAuthMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps the same migration deadline when GitHub enrollment reloads an older record", async () => {
+    mockSearch.value = "source=github&stage=setup";
+    const key = "proprio.connector-enrollment-access:github";
+    const matchingAccess = { companyId: "company-1", grantKind: "user", installChoice: "all", agentIds: [] };
+    window.sessionStorage.setItem(key, JSON.stringify(matchingAccess));
+    listGalleryMock.mockResolvedValue({ apps: [GITHUB] });
+    getCloudConnectorEnrollmentMock.mockResolvedValue(activeConnectorEnrollment());
+    const startedAt = Date.now();
+    const now = vi.spyOn(Date, "now").mockReturnValue(startedAt);
+
+    await render();
+    const migrated = JSON.parse(window.sessionStorage.getItem(key) ?? "null");
+    expect(migrated).toEqual({ ...matchingAccess, expiresAt: new Date(startedAt + 15 * 60 * 1_000).toISOString() });
+    await act(async () => mountedRoot?.unmount());
+
+    now.mockReturnValue(startedAt + 60_000);
+    await render();
+
+    expect(JSON.parse(window.sessionStorage.getItem(key) ?? "null")).toEqual(migrated);
+    expect(container.textContent).toContain("GitHub sign-in is unavailable");
+    expect(container.querySelector('input[type="password"]')).toBeNull();
   });
 
   it("restores the setup step after the one-time enrollment callback", async () => {

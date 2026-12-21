@@ -173,22 +173,48 @@ function readEnrollmentAccessState(appKey: string, consume: boolean): Enrollment
     if (consume) window.sessionStorage.removeItem(key);
     if (!raw) return null;
     const parsed: unknown = JSON.parse(raw);
-    if (!validEnrollmentAccessState(parsed)) return null;
-    if (!consume && parsed.expiresAt && Date.parse(parsed.expiresAt) <= Date.now()) return null;
-    return parsed;
+    return validEnrollmentAccessState(parsed) ? parsed : null;
   } catch {
     return null;
   }
 }
 
+type EnrollmentAccessResult =
+  | { kind: "valid"; access: EnrollmentAccessState }
+  | { kind: "missing" | "expired" | "wrong_company" };
+
+function readGitHubEnrollmentAccess(companyId: string): EnrollmentAccessResult {
+  const access = readEnrollmentAccessState("github", false);
+  if (!access) return { kind: "missing" };
+  if (access.companyId !== companyId) return { kind: "wrong_company" };
+  if (access.expiresAt && Date.parse(access.expiresAt) <= Date.now()) return { kind: "expired" };
+  return { kind: "valid", access };
+}
+
 export function clearGitHubEnrollmentAccess(companyId: string) {
-  if (readEnrollmentAccessState("github", false)?.companyId !== companyId) return;
+  if (readGitHubEnrollmentAccess(companyId).kind !== "valid") return;
   try { window.sessionStorage.removeItem(enrollmentAccessStorageKey("github")); } catch { /* Storage may be disabled. */ }
 }
 
 export function githubBrowserSetupNeedsEnrollment(companyId: string) {
-  return readEnrollmentAccessState("github", false)?.companyId === companyId
+  return readGitHubEnrollmentAccess(companyId).kind === "valid"
     || Boolean(recommendedManagedConnectorMethod(getConnectableAppDefinition("github")));
+}
+
+function restoreGitHubEnrollmentAccess(companyId: string, returningFromEnrollment: boolean): EnrollmentAccessResult {
+  const result = readGitHubEnrollmentAccess(companyId);
+  if (result.kind !== "valid") return result;
+  if (returningFromEnrollment) {
+    clearGitHubEnrollmentAccess(companyId);
+    return result;
+  }
+  if (result.access.expiresAt) return result;
+  const access = {
+    ...result.access,
+    expiresAt: new Date(Date.now() + githubEnrollmentAccessFallbackMs).toISOString(),
+  };
+  saveEnrollmentAccessState(companyId, "github", access);
+  return { kind: "valid", access };
 }
 
 function githubRecoveryUrl(value: string | null): string | null {
@@ -804,13 +830,18 @@ function StandardConnectionSetupFlow({
   const legacyGitHubEnrollmentRoute = requestedAppKey === "github" && routeStage === "setup"
     && !searchParams.get("method") && searchParams.get("manual") !== "1"
     && !resumeConnectionId && !reconnectConnectionId;
-  const [restoredEnrollmentAccess] = useState<EnrollmentAccessState | null>(() => {
-    if (host !== "page" || !requestedAppKey) return null;
-    if (returningFromEnrollment || legacyGitHubEnrollmentRoute) {
-      return readEnrollmentAccessState(requestedAppKey, returningFromEnrollment);
+  const [enrollmentAccess] = useState<EnrollmentAccessResult>(() => {
+    if (host !== "page" || !requestedAppKey) return { kind: "missing" };
+    if (requestedAppKey === "github" && selectedCompanyId && (returningFromEnrollment || legacyGitHubEnrollmentRoute)) {
+      return restoreGitHubEnrollmentAccess(selectedCompanyId, returningFromEnrollment);
     }
-    return null;
+    if (!returningFromEnrollment || requestedAppKey === "github") return { kind: "missing" };
+    const access = readEnrollmentAccessState(requestedAppKey, true);
+    return access ? { kind: "valid", access } : { kind: "missing" };
   });
+  const restoredEnrollmentAccess = enrollmentAccess.kind === "valid" ? enrollmentAccess.access : null;
+  const githubEnrollmentCannotResume = requestedAppKey === "github" && returningFromEnrollment
+    && (enrollmentAccess.kind === "expired" || enrollmentAccess.kind === "wrong_company");
 
   // Prefill arrives from the app page for reconnects; read once so later
   // wizard navigation doesn't fight the URL.
@@ -1336,11 +1367,11 @@ function StandardConnectionSetupFlow({
         : undefined,
     ),
     onSuccess: (status, pendingExpiresAt) => {
-      if (requestedAppKey === "github" && selectedCompanyId && status.expiresAt
+      if (requestedAppKey === "github" && selectedCompanyId && pendingExpiresAt && status.expiresAt
         && Number.isFinite(Date.parse(status.expiresAt))) {
-        const pending = readEnrollmentAccessState("github", false);
-        if (pending?.companyId === selectedCompanyId && pending.expiresAt === pendingExpiresAt) {
-          saveEnrollmentAccessState(selectedCompanyId, "github", { ...pending, expiresAt: status.expiresAt });
+        const pending = readGitHubEnrollmentAccess(selectedCompanyId);
+        if (pending.kind === "valid" && pending.access.expiresAt === pendingExpiresAt) {
+          saveEnrollmentAccessState(selectedCompanyId, "github", { ...pending.access, expiresAt: status.expiresAt });
         }
       }
       if (!status.verificationUrl) {
@@ -2140,6 +2171,17 @@ function StandardConnectionSetupFlow({
 
   if (!selectedCompanyId) {
     return <div className="p-6 text-sm text-muted-foreground">Select an organization to connect apps.</div>;
+  }
+
+  if (githubEnrollmentCannotResume) {
+    return <div role="alert" className="mx-auto max-w-xl space-y-3 rounded-xl border border-border bg-card p-6">
+      <h2 className="text-lg font-semibold">GitHub setup can’t resume</h2>
+      <p className="text-sm text-muted-foreground">
+        {enrollmentAccess.kind === "expired"
+          ? "Your saved access choices expired. Start GitHub setup again to choose who can use the connection."
+          : "Switch to the company where you started GitHub setup, then reopen this page."}
+      </p>
+    </div>;
   }
 
   if (
