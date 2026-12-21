@@ -115,7 +115,7 @@ vi.mock("@/api/tools", () => ({
     listApplications: (companyId: string, options?: RequestOptions) => options ? listApplicationsMock(companyId, options) : listApplicationsMock(companyId),
     listConnections: (companyId: string, options?: RequestOptions) => options ? listConnectionsMock(companyId, options) : listConnectionsMock(companyId),
     listConnectionGrants: (connectionId: string) => listConnectionGrantsMock(connectionId),
-    getConnection: (id: string) => getConnectionMock(id),
+    getConnection: (id: string, options?: RequestOptions) => options ? getConnectionMock(id, options) : getConnectionMock(id),
     getConnectionInstalls: (id: string) => getConnectionInstallsMock(id),
     connectApp: (companyId: string, input: unknown) => connectAppMock(companyId, input),
     getAwsSetup: (connectionId: string, accessLevel?: string) => getAwsSetupMock(connectionId, accessLevel),
@@ -2195,8 +2195,8 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
     },
   );
 
-  it("ignores an abandoned GitHub enrollment after its expiry", async () => {
-    mockSearch.value = "source=github&stage=setup";
+  it.each(["stage=setup", "tools=1"])("requires an explicit restart for expired GitHub enrollment on %s", async (route) => {
+    mockSearch.value = `source=github&${route}`;
     window.sessionStorage.setItem("proprio.connector-enrollment-access:github", JSON.stringify({
       companyId: "company-1", grantKind: "agent", installChoice: "specific", agentIds: ["agent-1"],
       expiresAt: "2020-01-01T00:00:00.000Z",
@@ -2205,9 +2205,14 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
 
     await render();
 
-    expect(getCloudConnectorEnrollmentMock).not.toHaveBeenCalled();
-    expect(container.querySelector('input[type="password"]')).not.toBeNull();
-    expect(container.textContent).not.toContain("Connects as a dedicated agent account");
+    expect(container.textContent).toContain("Your saved access choices expired");
+    expect(container.querySelector('input[type="password"]')).toBeNull();
+    expect(buttonByText("Continue to GitHub")).toBeUndefined();
+    expect(window.sessionStorage.getItem("proprio.connector-enrollment-access:github")).not.toBeNull();
+
+    await act(async () => buttonByText("Restart GitHub setup")!.click());
+    expect(window.sessionStorage.getItem("proprio.connector-enrollment-access:github")).toBeNull();
+    expect(mockNavigate).toHaveBeenCalledWith("/apps/connect?source=github");
   });
 
   it.each(["Back", "Cancel", "Back to GitHub setup"])("clears saved legacy GitHub enrollment when the operator uses %s", async (label) => {
@@ -2226,6 +2231,26 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
     await act(async () => control!.click());
 
     expect(window.sessionStorage.getItem(key)).toBeNull();
+  });
+
+  it.each(["Back", "Cancel", "Back to GitHub setup"])("leaves a newer GitHub enrollment intact when an older flow uses %s", async (label) => {
+    mockSearch.value = "source=github&stage=setup";
+    rememberGitHubEnrollmentAudience();
+    listGalleryMock.mockResolvedValue({ apps: [GITHUB] });
+    await render();
+
+    const key = "proprio.connector-enrollment-access:github";
+    const replacement = JSON.stringify({
+      companyId: "company-1", grantKind: "agent", installChoice: "specific", agentIds: ["agent-1"],
+      expiresAt: "2099-02-01T00:00:00.000Z",
+    });
+    window.sessionStorage.setItem(key, replacement);
+    const control = label === "Back to GitHub setup"
+      ? container.querySelector<HTMLAnchorElement>('a[href="/apps/connect?source=github"]')
+      : buttonByText(label);
+
+    await act(async () => control!.click());
+    expect(window.sessionStorage.getItem(key)).toBe(replacement);
   });
 
   it("offers a retry instead of token entry when pending GitHub enrollment lost its OAuth profile", async () => {
@@ -2513,7 +2538,7 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
     }
   });
 
-  it("retains GitHub enrollment access when a new sign-in tab opens and clears it only after verification", async () => {
+  it.each(["active", "unconfirmed"])("handles %s GitHub sign-in after returning from a new tab", async (outcome) => {
     mockSearch.value = "source=github&stage=setup&cloud_connector=enrolled";
     rememberGitHubEnrollmentAudience();
     const key = "proprio.connector-enrollment-access:github";
@@ -2537,13 +2562,29 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
     await act(async () => link.click());
     expect(window.sessionStorage.getItem(key)).toBe(saved);
 
-    getConnectionMock.mockResolvedValueOnce({ id: "conn-github", status: "draft" })
-      .mockResolvedValueOnce({ id: "conn-github", status: "active" });
-    await act(async () => window.dispatchEvent(new Event("focus")));
-    expect(window.sessionStorage.getItem(key)).toBe(saved);
-    await act(async () => window.dispatchEvent(new Event("focus")));
-    await vi.waitFor(() => expect(window.sessionStorage.getItem(key)).toBeNull());
-  });
+    if (outcome === "active") {
+      getConnectionMock.mockRejectedValueOnce(new Error("Verification temporarily unavailable"))
+        .mockResolvedValueOnce({ id: "conn-github", status: "draft" })
+        .mockResolvedValueOnce({ id: "conn-github", status: "active" });
+      await act(async () => window.dispatchEvent(new Event("focus")));
+      expect(window.sessionStorage.getItem(key)).toBe(saved);
+      await vi.waitFor(() => expect(window.sessionStorage.getItem(key)).toBeNull(), { timeout: 3500 });
+    } else {
+      getConnectionMock.mockImplementation(() => new Promise(() => {}));
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        await act(async () => {
+          window.dispatchEvent(new Event("focus"));
+          await vi.advanceTimersByTimeAsync(5_000);
+        });
+      } finally { vi.useRealTimers(); }
+      expect(buttonByText("Try again")).toBeDefined();
+      expect(container.textContent).toContain("Proprio couldn’t confirm GitHub sign-in yet");
+      expect(window.sessionStorage.getItem(key)).toBe(saved);
+      expect(getConnectionMock).toHaveBeenCalledTimes(1);
+      expect(getConnectionMock.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+    }
+  }, 10_000);
 
   function rememberGitHubEnrollmentAudience() {
     window.sessionStorage.setItem("proprio.connector-enrollment-access:github", JSON.stringify({

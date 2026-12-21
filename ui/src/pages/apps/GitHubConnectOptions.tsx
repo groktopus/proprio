@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { AppDefinition, ToolConnectionCredentialSource } from "@groktopus/shared";
 import { githubDeviceApi } from "@/api/github-device";
@@ -7,7 +7,7 @@ import { toolsApi } from "@/api/tools";
 import { ProjectGitHubDeviceSignIn } from "@/components/ProjectGitHubDeviceSignIn";
 import { QueryErrorState } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
-import { clearGitHubEnrollmentAccess, ConnectionSetupFlow, githubBrowserSetupNeedsEnrollment } from "@/features/connections/ConnectionSetupFlow";
+import { ConnectionSetupFlow, githubBrowserSetupNeedsEnrollment } from "@/features/connections/ConnectionSetupFlow";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useNavigate, useSearchParams } from "@/lib/router";
 
@@ -64,9 +64,9 @@ export function GitHubConnectOptions({ companyId, step, credentialSource }: {
       return { app: availableMethod ? githubApp : undefined, methodKey: availableMethod };
     });
   }, [availableMethod, chooseToolsMethod, freshCatalog, githubApp]);
-  const back = <Button asChild variant="ghost"><Link to={setupHref} onClick={() => {
-    if (step === "tools" || step === "legacy-tools") clearGitHubEnrollmentAccess(companyId);
-  }}>{backLabel}</Link></Button>;
+  const abandonEnrollmentRef = useRef<(() => void) | null>(null);
+  const back = <Button asChild variant="ghost"><Link to={setupHref}
+    onClick={() => abandonEnrollmentRef.current?.()}>{backLabel}</Link></Button>;
 
   if (step === "native") {
     return <Suspense fallback={<>{back}<p role="status">Loading GitHub access management…</p></>}>
@@ -96,7 +96,7 @@ export function GitHubConnectOptions({ companyId, step, credentialSource }: {
           <fieldset disabled={methodUnavailable} inert={methodUnavailable} className="min-w-0">
             <ConnectionSetupFlow host="page" serviceSlug="github" credentialSource={credentialSource}
               forceNewConnection={Boolean(method)} requiredMethodKey={method} setupApp={toolsAttempt?.app}
-              setupUnavailable={methodUnavailable}
+              setupUnavailable={methodUnavailable} abandonEnrollmentRef={abandonEnrollmentRef}
               onCancel={step === "tools" ? () => navigate(setupHref) : undefined} />
           </fieldset>
         </>}
