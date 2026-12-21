@@ -2538,7 +2538,7 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
     }
   });
 
-  it.each(["active", "check button", "later focus"])("handles %s GitHub sign-in after returning from a new tab", async (outcome) => {
+  it.each(["active", "check button", "later focus", "expired access"])("handles %s GitHub sign-in through a new-tab fallback", async (outcome) => {
     mockSearch.value = "source=github&stage=setup&cloud_connector=enrolled";
     rememberGitHubEnrollmentAudience();
     const key = "proprio.connector-enrollment-access:github";
@@ -2556,10 +2556,28 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
 
     await render();
     await act(async () => buttonByText("Continue to GitHub")!.click());
-    await vi.waitFor(() => expect(container.querySelector(`a[href="${url}"]`)).not.toBeNull());
-    const link = container.querySelector<HTMLAnchorElement>(`a[href="${url}"]`)!;
-    link.addEventListener("click", event => event.preventDefault(), { once: true });
-    await act(async () => link.click());
+    await vi.waitFor(() => expect(buttonByText("Open sign-in in a new tab")).toBeDefined());
+    expect(container.querySelector(`a[href="${url}"]`)).toBeNull();
+    await act(async () => buttonByText("Open sign-in in a new tab")!.click());
+    expect(container.textContent).toContain("Allow pop-ups for this site");
+    expect(popupAssignMock).not.toHaveBeenCalled();
+
+    if (outcome === "expired access") {
+      vi.spyOn(Date, "now").mockReturnValue(Date.parse("2099-01-02T00:00:00.000Z"));
+      const openCount = vi.mocked(window.open).mock.calls.length;
+      await act(async () => buttonByText("Open sign-in in a new tab")!.click());
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain("Your saved access choices expired");
+      expect(window.open).toHaveBeenCalledTimes(openCount);
+      expect(popupAssignMock).not.toHaveBeenCalled();
+      expect(window.sessionStorage.getItem(key)).toBe(saved);
+      return;
+    }
+
+    const tab = { opener: window as Window | null, closed: false, location: { assign: popupAssignMock }, close: vi.fn() };
+    vi.mocked(window.open).mockReturnValue(tab as unknown as Window);
+    await act(async () => buttonByText("Open sign-in in a new tab")!.click());
+    expect(tab.opener).toBeNull();
+    expect(popupAssignMock).toHaveBeenCalledWith(url);
     expect(window.sessionStorage.getItem(key)).toBe(saved);
 
     if (outcome === "active") {
@@ -2626,6 +2644,55 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
 
     expect(startCloudConnectorEnrollmentMock).toHaveBeenCalledTimes(1);
     expect(window.sessionStorage.getItem("proprio.connector-enrollment-access:github")).not.toBeNull();
+  });
+
+  it("keeps the recorded GitHub expiry when saving the server expiry fails", async () => {
+    mockSearch.value = "source=github&tools=1";
+    mockGitHubManagedDefinition();
+    listGalleryMock.mockResolvedValue({ apps: [GITHUB] });
+    getCloudConnectorEnrollmentMock.mockResolvedValue(unconfiguredConnectorEnrollment());
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const serverExpiry = "2099-01-02T00:00:00.000Z";
+    const key = "proprio.connector-enrollment-access:github";
+    const setItem = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, candidateKey, value) {
+      if (candidateKey === key && JSON.parse(value).expiresAt === serverExpiry) throw new DOMException("Storage unavailable", "QuotaExceededError");
+      setItem.call(this, candidateKey, value);
+    });
+
+    await render(client);
+    await act(async () => buttonByText("Connect with Proprio")!.click());
+    const retained = JSON.parse(window.sessionStorage.getItem(key) ?? "null");
+    expect(retained?.expiresAt).toEqual(expect.any(String));
+    expect(retained?.expiresAt).not.toBe(serverExpiry);
+
+    listGalleryMock.mockResolvedValue({ apps: [GITHUB_TOOLS_OAUTH] });
+    getCloudConnectorEnrollmentMock.mockResolvedValue(activeConnectorEnrollment());
+    await act(async () => { await client.invalidateQueries({ queryKey: ["cloud-connector", "enrollment"] }); });
+    await vi.waitFor(() => expect(buttonByText("Continue to GitHub")).toBeDefined());
+    await act(async () => buttonByText("Continue to GitHub")!.click());
+    await vi.waitFor(() => expect(connectAppMock).toHaveBeenCalledTimes(1));
+    expect(container.textContent).not.toContain("GitHub setup can’t resume");
+  });
+
+  it("reports when older GitHub access preferences cannot be saved with an expiry", async () => {
+    mockSearch.value = "source=github&stage=setup";
+    const key = "proprio.connector-enrollment-access:github";
+    const olderAccess = JSON.stringify({ companyId: "company-1", grantKind: "user", installChoice: "all", agentIds: [] });
+    window.sessionStorage.setItem(key, olderAccess);
+    listGalleryMock.mockResolvedValue({ apps: [GITHUB_TOOLS_OAUTH] });
+    const setItem = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, candidateKey, value) {
+      if (candidateKey === key) throw new DOMException("Storage unavailable", "QuotaExceededError");
+      setItem.call(this, candidateKey, value);
+    });
+
+    await render();
+
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("Allow this site to use browser storage");
+    expect(buttonByText("Continue to GitHub")).toBeUndefined();
+    expect(container.querySelector('input[type="password"]')).toBeNull();
+    expect(window.sessionStorage.getItem(key)).toBe(olderAccess);
   });
 
   it("restores the setup step after the one-time enrollment callback", async () => {

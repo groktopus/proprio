@@ -182,7 +182,7 @@ function readEnrollmentAccessState(appKey: string, consume: boolean): Enrollment
 
 type EnrollmentAccessResult =
   | { kind: "valid" | "expired"; access: EnrollmentAccessState }
-  | { kind: "missing" | "wrong_company" };
+  | { kind: "missing" | "wrong_company" | "storage_error" };
 
 function readGitHubEnrollmentAccess(companyId: string): EnrollmentAccessResult {
   const access = readEnrollmentAccessState("github", false);
@@ -217,8 +217,9 @@ function restoreGitHubEnrollmentAccess(companyId: string): EnrollmentAccessResul
     ...result.access,
     expiresAt: new Date(Date.now() + githubEnrollmentAccessFallbackMs).toISOString(),
   };
-  saveEnrollmentAccessState(companyId, "github", access);
-  return { kind: "valid", access };
+  return saveEnrollmentAccessState(companyId, "github", access)
+    ? { kind: "valid", access }
+    : { kind: "storage_error" };
 }
 
 function githubRecoveryUrl(value: string | null): string | null {
@@ -859,7 +860,8 @@ function StandardConnectionSetupFlow({
 
   const [invalidGitHubEnrollment, setInvalidGitHubEnrollment] = useState<Exclude<EnrollmentAccessResult["kind"], "valid">>();
   const githubEnrollmentFailure = invalidGitHubEnrollment ?? (
-    enrollmentAccess.kind === "expired" || (githubEnrollmentCallback && enrollmentAccess.kind !== "valid")
+    enrollmentAccess.kind === "expired" || enrollmentAccess.kind === "storage_error"
+      || (githubEnrollmentCallback && enrollmentAccess.kind !== "valid")
       ? enrollmentAccess.kind : undefined
   );
   const canStartAuthorization = useCallback(() => {
@@ -1024,17 +1026,35 @@ function StandardConnectionSetupFlow({
     popup.focus();
   }, [host, onPhaseChange]);
 
+  const guardedGitHubEnrollment = requestedAppKey === "github"
+    && (githubEnrollmentCallback || expectedGitHubEnrollment.current !== null);
   const openAuthorizationTab = useCallback(() => {
     if (!canStartAuthorization()) return false;
-    // Let a real link own navigation. Some embedded browsers return a window
-    // proxy from window.open without opening a usable authorization tab.
+    if (guardedGitHubEnrollment) {
+      if (!authorizationFallbackUrl) return false;
+      let tab: Window | null = null;
+      try {
+        // Open a blank tab synchronously, then disconnect its opener before
+        // navigating to the prepared URL. The URL is never exposed as an href.
+        tab = window.open("about:blank", "_blank");
+        if (!tab || tab.closed) throw new Error("Sign-in tab unavailable");
+        tab.opener = null;
+        tab.location.assign(authorizationFallbackUrl);
+      } catch {
+        tab?.close();
+        setOAuthPhase("error");
+        setOAuthError("Proprio couldn’t open the GitHub sign-in tab. Allow pop-ups for this site, then try opening sign-in again.");
+        return false;
+      }
+    }
+    // Other providers retain native link navigation for embedded browsers.
     oauthPopupRef.current = null;
-    openedGitHubEnrollmentTab.current = expectedGitHubEnrollment.current !== null;
+    openedGitHubEnrollmentTab.current = guardedGitHubEnrollment;
     setOAuthError(null);
     setIntentGitHubRecovery(null);
     setOAuthPhase("redirecting");
     onPhaseChange?.("authorizing");
-  }, [onPhaseChange, canStartAuthorization]);
+  }, [authorizationFallbackUrl, canStartAuthorization, guardedGitHubEnrollment, onPhaseChange]);
 
   useEffect(() => {
     if (oauthPhase !== "redirecting") return;
@@ -1485,8 +1505,9 @@ function StandardConnectionSetupFlow({
         const pending = readGitHubEnrollmentAccess(selectedCompanyId);
         if (pending.kind === "valid" && pending.access.expiresAt === pendingExpiresAt) {
           const access = { ...pending.access, expiresAt: status.expiresAt };
-          saveEnrollmentAccessState(selectedCompanyId, "github", access);
-          expectedGitHubEnrollment.current = access;
+          if (saveEnrollmentAccessState(selectedCompanyId, "github", access)) {
+            expectedGitHubEnrollment.current = access;
+          }
         }
       }
       if (!status.verificationUrl) {
@@ -2297,11 +2318,13 @@ function StandardConnectionSetupFlow({
       <p className="text-sm text-muted-foreground">
         {githubEnrollmentFailure === "wrong_company"
           ? "Switch to the company where you started GitHub setup, then reopen this page."
-          : githubEnrollmentFailure === "expired"
-            ? "Your saved access choices expired. Start GitHub setup again to choose who can use the connection."
-            : "Your saved access choices are unavailable. Start GitHub setup again to choose who can use the connection."}
+          : githubEnrollmentFailure === "storage_error"
+            ? "Proprio couldn’t update your saved GitHub access choices. Allow this site to use browser storage, then reload this page."
+            : githubEnrollmentFailure === "expired"
+              ? "Your saved access choices expired. Start GitHub setup again to choose who can use the connection."
+              : "Your saved access choices are unavailable. Start GitHub setup again to choose who can use the connection."}
       </p>
-      {githubEnrollmentFailure !== "wrong_company" && <Button type="button" variant="outline" onClick={() => {
+      {githubEnrollmentFailure !== "wrong_company" && githubEnrollmentFailure !== "storage_error" && <Button type="button" variant="outline" onClick={() => {
         abandonGitHubEnrollment();
         navigate("/apps/connect?source=github");
       }}>Restart GitHub setup</Button>}
@@ -2687,6 +2710,7 @@ function StandardConnectionSetupFlow({
         retryLabel={githubTabVerification === "checking" ? "Checking connection…"
           : githubTabVerification === "timed-out" ? "Check connection" : undefined}
         onOpenAuthorization={openAuthorizationTab}
+        guardAuthorizationNavigation={guardedGitHubEnrollment}
         onRetry={async () => {
           if (githubTabVerification !== "idle") {
             checkGitHubEnrollmentTab.current?.();
@@ -3245,6 +3269,7 @@ export function OAuthConnectStateScreen({
   onRetry,
   settingsValid = true,
   retryLabel,
+  guardAuthorizationNavigation = false,
   onOpenAuthorization,
   onBack,
   onCancel,
@@ -3278,6 +3303,7 @@ export function OAuthConnectStateScreen({
   defaults?: ReactNode;
   settingsValid?: boolean;
   retryLabel?: string;
+  guardAuthorizationNavigation?: boolean;
   onOpenAuthorization?: () => void | false;
   onRetry: () => void;
   onBack: () => void;
@@ -3376,9 +3402,11 @@ export function OAuthConnectStateScreen({
               {phase === "redirecting" ? `Opening ${serverName}…` : "Preparing…"}
             </Button>
           )}
-          {authorizationUrl ? <Button variant="outline" asChild><a href={authorizationUrl} target="_blank" rel="noopener noreferrer" onClick={event => {
-            if (onOpenAuthorization?.() === false) event.preventDefault();
-          }}>Open sign-in in a new tab</a></Button> : null}
+          {authorizationUrl && (guardAuthorizationNavigation
+            ? <Button type="button" variant="outline" onClick={onOpenAuthorization}>Open sign-in in a new tab</Button>
+            : <Button variant="outline" asChild><a href={authorizationUrl} target="_blank" rel="noopener noreferrer" onClick={event => {
+              if (onOpenAuthorization?.() === false) event.preventDefault();
+            }}>Open sign-in in a new tab</a></Button>)}
           <Button type="button" variant="ghost" onClick={onBack}>Back</Button>
         </div>
       </div>
