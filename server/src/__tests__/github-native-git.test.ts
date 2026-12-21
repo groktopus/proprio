@@ -6,7 +6,7 @@ import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { githubNativeGitService } from "../services/github-native-git.js";
 import { githubDeviceAgentGrantService } from "../services/github-device-agent-grants.js";
-import { resolveGitHubOperationCredentials } from "../services/github-operation-credentials.js";
+import { githubNativeIntentEligibility, resolveGitHubOperationCredentials } from "../services/github-operation-credentials.js";
 import { connectionIntentBoardRoutes } from "../routes/connection-intents.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { connectionIntentService } from "../services/connection-intents.js";
@@ -207,6 +207,30 @@ describe.skipIf(!support.supported)("self-hosted GitHub App for terminal Git", (
       status: "unavailable", env: {}, reason: expect.stringContaining("revoked"),
     });
     expect(github.scopedTokenRequests).toHaveLength(scopedCount);
+  });
+
+  it.each(["codex_local", "claude_local"])("checks device grant eligibility for %s only with an admitted repository", async (adapterType) => {
+    const f = await seed();
+    enableDeviceIssuer();
+    await enrollDeviceAgent(f, { push: true, pullRequests: true });
+    deviceGitHubFetch([
+      { id: 789, full_name: "Acme/Fixture", private: true, owner: { type: "Organization" } },
+    ], { contents: "write", pull_requests: "write" });
+    await db.update(agents).set({ adapterType, status: "active" }).where(eq(agents.id, f.agentId));
+    await db.update(heartbeatRuns).set({
+      runtimeMode: "legacy", nativeIssueId: null, issueId: f.issueId,
+      runnerProfileJson: { directGitHubWorkspace: { workspaceId: f.execution.id, repository } },
+    }).where(eq(heartbeatRuns.id, f.runId));
+
+    const check = () => githubNativeIntentEligibility(db, {
+      companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, sourceRunId: f.runId,
+      request: { repository, operation: "read" },
+    });
+    await expect(check()).resolves.toMatchObject({ status: "available" });
+    await db.update(heartbeatRuns).set({ runnerProfileJson: {} }).where(eq(heartbeatRuns.id, f.runId));
+    await expect(check()).resolves.toMatchObject({ status: "unavailable", code: "workspace_mismatch" });
+    await db.update(agents).set({ adapterType: "process" }).where(eq(agents.id, f.agentId));
+    await expect(check()).resolves.toMatchObject({ status: "unavailable", code: "runtime_denied" });
   });
 
   it("keeps an existing managed identity authoritative over an enrolled company grant", async () => {

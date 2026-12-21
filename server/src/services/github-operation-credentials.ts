@@ -24,7 +24,7 @@ import { githubDeviceAgentGrantService } from "./github-device-agent-grants.js";
 import { githubDeviceRuntimeCredentials } from "./github-device-runtime-credentials.js";
 import { githubDeviceAppConfig } from "./github-device-config.js";
 import { instanceSettingsService } from "./instance-settings.js";
-import { githubPermissionCovers, supportsGitHubShellAgent } from "./github-shell-adapters.js";
+import { githubPermissionCovers, supportsDirectGitHubShellAdapter, supportsGitHubShellAgent } from "./github-shell-adapters.js";
 
 export type GitHubCredentialSummary = {
   status: "available" | "absent" | "unavailable";
@@ -139,7 +139,7 @@ export async function githubNativeIntentEligibility(db: Db, input: {
   identityContextId?: string | null; responsibleUserId?: string | null;
 }): Promise<GitHubNativeEligibility> {
   if (!input.sourceRunId) return {
-    status: "unavailable", code: "runtime_denied", reason: "Start a task run in Proprio Runner to request terminal Git.",
+    status: "unavailable", code: "runtime_denied", reason: "Start a task run with a supported shell agent to request terminal Git.",
   };
   const [source] = await db.select({
     run: { id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
@@ -150,24 +150,28 @@ export async function githubNativeIntentEligibility(db: Db, input: {
         'projectId', ${heartbeatRuns.contextSnapshot}->'projectId', 'executionPolicy', ${heartbeatRuns.contextSnapshot}->'executionPolicy')` },
     gitMode: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'githubAuthenticationMode'`,
     driverKind: heartbeatRuns.driverKind,
+    adapterType: agents.adapterType,
     identity: { status: runIdentityContexts.status, cause: runIdentityContexts.cause, responsibleUserId: runIdentityContexts.responsibleUserId },
   }).from(heartbeatRuns)
+    .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, heartbeatRuns.companyId)))
     .leftJoin(runIdentityContexts, and(eq(runIdentityContexts.id, heartbeatRuns.activeIdentityContextId),
       eq(runIdentityContexts.companyId, heartbeatRuns.companyId), eq(runIdentityContexts.runId, heartbeatRuns.id)))
     .where(and(eq(heartbeatRuns.id, input.sourceRunId), eq(heartbeatRuns.companyId, input.companyId),
       eq(heartbeatRuns.agentId, input.agentId)));
   const sourceTask = source?.run.nativeIssueId ?? source?.run.issueId
     ?? source?.run.contextSnapshot?.issueId ?? source?.run.contextSnapshot?.taskId;
-  if (sourceTask !== input.issueId || source?.run.runtimeMode !== "native" || !supportsNativeGitBackend(source.driverKind)
+  const supportedRuntime = source?.run.runtimeMode === "native" && supportsNativeGitBackend(source.driverKind)
+    || source?.run.runtimeMode === "legacy" && supportsDirectGitHubShellAdapter(source.adapterType);
+  if (sourceTask !== input.issueId || !supportedRuntime
     || !source.identity || source.identity.status !== "accepted"
     || (input.identityContextId && source.run.activeIdentityContextId !== input.identityContextId)
     || (input.responsibleUserId && source.identity.responsibleUserId !== input.responsibleUserId)
     || !await allowsGitHubCredentialExport(db, source.run)) {
     return { status: "unavailable", code: "runtime_denied",
-      reason: "Terminal Git requires a standard-trust Proprio Runner execution." };
+      reason: "Terminal Git requires a standard-trust run with a supported shell agent." };
   }
   const repository = await authorizedRunGitHubRepository(db, source.run, {
-    allowFinishedRun: true, lockWorkspace: input.lockAuthority,
+    allowFinishedRun: true, lockWorkspace: input.lockAuthority, allowDirectShell: true,
   }).catch(error => {
     if (error instanceof HttpError && [403, 404].includes(error.status)) return null;
     throw error;
