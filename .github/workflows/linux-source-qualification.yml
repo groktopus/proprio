@@ -70,7 +70,7 @@ jobs:
       - name: Verify the checked out source SHA
         run: test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
       - name: Set up Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
@@ -209,7 +209,7 @@ jobs:
           fi
       - name: Retain onboarding Compose diagnostics
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: onboarding-compose-acceptance-${{ github.run_attempt }}
           path: |
@@ -247,7 +247,7 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
       - name: Set up Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
@@ -367,7 +367,7 @@ jobs:
       - name: Retain downloadable durable-work acceptance evidence
         id: retain-evidence
         if: success()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: durable-work-acceptance
           path: ${{ runner.temp }}/durable-work-acceptance/durable-work-acceptance.json
