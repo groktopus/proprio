@@ -137,6 +137,17 @@ feature branch push proves nothing about restrictions on other branches.
   [run 50789590184](https://github.com/groktopus/proprio/actions/runs/50789590184)
   and [run 50797364813](https://github.com/groktopus/proprio/actions/runs/50797364813).
 
+## Local Docker retest on e7064b64
+
+The source controller verified exactly two private repositories after a fresh
+organization sign-in. A previous Codex agent remained paused because the
+controller lacked stop evidence for a canceled legacy run. A temporary Sol
+Codex agent received a managed grant, but Docker denied the nested sandbox
+namespace before any GitHub command ran. Neither repository gained a test
+branch or PR. All four fixture grants showed revoked, no installation remained
+connected in Proprio, and the isolated controller was stopped. This leaves the
+release image, existing-agent and live operation checks outstanding.
+
 ## Denial, recovery and cleanup
 
 - Deny the third repository, a policy-excluded shared repository, an unapproved

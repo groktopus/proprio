@@ -9,11 +9,10 @@ log() {
 
 log "starting"
 
-if [ "${PROPRIO_GITHUB_DEVICE_LEGACY_KEY_CONFIGURED:-}" = true ]; then
+if [ "${PROPRIO_GITHUB_DEVICE_ENABLED:-}" = true ] && [ "${PROPRIO_GITHUB_DEVICE_LEGACY_KEY_CONFIGURED:-}" = true ]; then
     log "GitHub App setup requires PROPRIO_GITHUB_DEVICE_PRIVATE_KEY_FILE. Remove PROPRIO_GITHUB_DEVICE_PRIVATE_KEY from the Compose environment and recreate the service."
     exit 1
 fi
-
 
 # Capture runtime UID/GID from environment variables, defaulting to 1000
 PUID=${USER_UID:-1000}

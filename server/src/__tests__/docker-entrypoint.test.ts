@@ -387,9 +387,22 @@ describe("docker-entrypoint.sh", () => {
 
 it("refuses the former Compose environment configuration", async () => {
   installStubs({ uid: 0, gid: 0 });
-  await expect(runEntrypoint({ PROPRIO_GITHUB_DEVICE_LEGACY_KEY_CONFIGURED: "true" }))
+  await expect(runEntrypoint({
+    PROPRIO_GITHUB_DEVICE_ENABLED: "true",
+    PROPRIO_GITHUB_DEVICE_LEGACY_KEY_CONFIGURED: "true",
+  }))
     .rejects.toMatchObject({ code: 1, stdout: expect.stringContaining("PROPRIO_GITHUB_DEVICE_PRIVATE_KEY_FILE") });
   expect(existsSync(logFile)).toBe(false);
+});
+
+it("starts normally with a dormant legacy marker when the GitHub App is disabled", async () => {
+  installStubs({ uid: 0, gid: 0 });
+  const { stdout } = await runEntrypoint({
+    PROPRIO_GITHUB_DEVICE_ENABLED: "false",
+    PROPRIO_GITHUB_DEVICE_CONTAINER: "true",
+    PROPRIO_GITHUB_DEVICE_LEGACY_KEY_CONFIGURED: "true",
+  });
+  expect(stdout).toContain("ENTRYPOINT-CMD-RAN");
 });
 
 it.each([{ USER_UID: "0" }, { USER_GID: "0" }])("refuses root controller IDs with a Compose App key (%j)", async (ids) => {

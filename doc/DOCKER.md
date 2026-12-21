@@ -136,6 +136,14 @@ container engine. Keep `/app`, the controller's `/proprio` volume, and the PEM
 mount out of task containers. For standalone deployments, protect the
 controller's environment key with the same separation.
 
+To verify the key handoff on a locally available candidate image, run this
+from the repository root. The check uses a disposable key in container memory,
+verifies signing and descriptor closure, and runs with networking disabled.
+
+```sh
+bash scripts/check-compose-github-key.sh <candidate-image>
+```
+
 For an organization installation, set **Organization permissions → Members**
 to **Read-only**. Proprio checks that the person connecting the installation
 is an active organization administrator. This permission allows the App to
