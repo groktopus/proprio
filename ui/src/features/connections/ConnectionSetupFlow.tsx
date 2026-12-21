@@ -173,6 +173,11 @@ function readEnrollmentAccessState(appKey: string, consume: boolean): Enrollment
   }
 }
 
+export function githubBrowserSetupNeedsEnrollment(companyId: string) {
+  return readEnrollmentAccessState("github", false)?.companyId === companyId
+    || Boolean(recommendedManagedConnectorMethod(getConnectableAppDefinition("github")));
+}
+
 function githubRecoveryUrl(value: string | null): string | null {
   if (!value) return null;
   try {
@@ -632,6 +637,8 @@ export interface ConnectionSetupFlowProps {
   host?: "page" | "dialog";
   serviceSlug?: string;
   requiredMethodKey?: string;
+  /** Catalog definition chosen for this setup attempt. The server verifies it on submission. */
+  setupApp?: AppDefinition;
   requestedAgentId?: string;
   /** Task requester must be included without restricting the audience to it. */
   requiredAgentId?: string;
@@ -713,6 +720,7 @@ function StandardConnectionSetupFlow({
   host = "page",
   serviceSlug,
   requiredMethodKey,
+  setupApp,
   requestedAgentId,
   requiredAgentId,
   interactionId,
@@ -1174,14 +1182,15 @@ function StandardConnectionSetupFlow({
     queryFn: () => toolsApi.listGallery(selectedCompanyId!),
     select: useCallback((data: Awaited<ReturnType<typeof toolsApi.listGallery>>) => connectionIntentId || aiConnection || requiredMethodKey ? {
       ...data,
-      apps: data.apps.map(app => ({ ...app, methods: app.methods.filter(method => {
+      apps: (setupApp ? [setupApp] : data.apps).map(app => ({ ...app, methods: app.methods.filter(method => {
         if (requiredMethodKey && (app.slug !== serviceSlug || method.key !== requiredMethodKey)) return false;
         return aiConnection
           ? method.ai?.provider === aiConnection.provider && (aiConnection.mode === "responsible_user" || method.ai.method === aiConnection.method)
           : method.transport !== "runtime_auth";
       }) })).filter(app => app.methods.length > 0),
-    } : data, [connectionIntentId, aiConnection?.provider, aiConnection?.method, aiConnection?.mode, requiredMethodKey, serviceSlug]),
+    } : data, [connectionIntentId, aiConnection?.provider, aiConnection?.method, aiConnection?.mode, requiredMethodKey, serviceSlug, setupApp]),
     enabled: !!selectedCompanyId,
+    refetchOnMount: !setupApp,
   });
   const galleryView = useQueryView(galleryQuery);
   const callbackUrlForSetup = oauthCallbackUrlForBrowser(

@@ -1,15 +1,15 @@
-import { lazy, Suspense } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import type { ToolConnectionCredentialSource } from "@groktopus/shared";
+import type { AppDefinition, ToolConnectionCredentialSource } from "@groktopus/shared";
 import { githubDeviceApi } from "@/api/github-device";
 import { githubNativeGitApi } from "@/api/github-native-git";
 import { toolsApi } from "@/api/tools";
 import { ProjectGitHubDeviceSignIn } from "@/components/ProjectGitHubDeviceSignIn";
 import { QueryErrorState } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
-import { ConnectionSetupFlow } from "@/features/connections/ConnectionSetupFlow";
+import { ConnectionSetupFlow, githubBrowserSetupNeedsEnrollment } from "@/features/connections/ConnectionSetupFlow";
 import { queryKeys } from "@/lib/queryKeys";
-import { Link, useNavigate } from "@/lib/router";
+import { Link, useNavigate, useSearchParams } from "@/lib/router";
 
 const GitHubConnectedAccounts = lazy(() => import("./GitHubConnectedAccounts").then(module => ({ default: module.GitHubConnectedAccounts })));
 const GitHubNativeGitSetup = lazy(() => import("./GitHubNativeGitSetup").then(module => ({ default: module.GitHubNativeGitSetup })));
@@ -23,11 +23,12 @@ function focusPageLabel(element: HTMLElement | null) {
   element?.focus();
 }
 
-function useGitHubSignInAvailability(companyId: string, enabled: boolean) {
+function useGitHubSignInAvailability(companyId: string, enabled: boolean, verifyFresh: boolean) {
   return useQuery({
     queryKey: ["github-device-availability", companyId],
     queryFn: () => githubDeviceApi.availability(companyId),
     enabled,
+    refetchOnMount: verifyFresh ? "always" : true,
     retry: false,
   });
 }
@@ -38,12 +39,31 @@ export function GitHubConnectOptions({ companyId, step, credentialSource }: {
   credentialSource: ToolConnectionCredentialSource;
 }) {
   const navigate = useNavigate();
-  const device = useGitHubSignInAvailability(companyId, step === "choose" || step === "signin");
+  const [searchParams] = useSearchParams();
+  const device = useGitHubSignInAvailability(companyId, step === "choose" || step === "signin", step === "signin");
+  const chooseToolsMethod = step === "tools" || step === "legacy-tools" || step === "manual";
   const gallery = useQuery({
     queryKey: queryKeys.apps.gallery(companyId),
     queryFn: () => toolsApi.listGallery(companyId),
-    enabled: step === "tools" || step === "legacy-tools",
+    enabled: chooseToolsMethod,
+    refetchOnMount: "always",
   });
+  const [toolsAttempt, setToolsAttempt] = useState<{ app?: AppDefinition; methodKey?: string }>();
+  const githubApp = gallery.data?.apps.find(app => app?.slug === "github");
+  const browserMethod = githubApp?.methods.find(method => method.auth === "oauth" && method.connectorProfile === "github.code");
+  const waitingForEnrollment = step === "legacy-tools" && (
+    searchParams.get("cloud_connector") === "enrolled" || githubBrowserSetupNeedsEnrollment(companyId)
+  );
+  const availableMethod = step === "manual" ? "mcp-key"
+    : browserMethod?.key ?? (waitingForEnrollment ? undefined : "mcp-key");
+  const freshCatalog = gallery.isFetchedAfterMount && gallery.isSuccess && !gallery.isFetching;
+  useEffect(() => {
+    if (!chooseToolsMethod || !freshCatalog) return;
+    setToolsAttempt(current => {
+      if (current?.methodKey || (current && !availableMethod)) return current;
+      return { app: availableMethod ? githubApp : undefined, methodKey: availableMethod };
+    });
+  }, [availableMethod, chooseToolsMethod, freshCatalog, githubApp]);
   const back = <Button asChild variant="ghost"><Link to={setupHref}>{backLabel}</Link></Button>;
 
   if (step === "native") {
@@ -53,20 +73,30 @@ export function GitHubConnectOptions({ companyId, step, credentialSource }: {
   }
 
   if (step === "tools" || step === "manual" || step === "legacy-tools") {
-    const browserMethod = gallery.data?.apps.find(app => app?.slug === "github")?.methods
-      .find(method => method.auth === "oauth" && method.connectorProfile === "github.code");
-    const method = step === "manual" ? "mcp-key" : browserMethod?.key ?? (step === "tools" ? "mcp-key" : undefined);
+    const method = toolsAttempt?.methodKey;
+    const methodUnavailable = Boolean(method && gallery.data
+      && !githubApp?.methods.some(candidate => candidate.key === method));
     return <div className="space-y-3">
       <div className="mx-auto flex max-w-xl flex-wrap items-center justify-between gap-2">
         <p ref={focusPageLabel} tabIndex={-1} className="text-sm font-medium">GitHub tools (MCP)</p>
         {back}
       </div>
-      {step !== "manual" && gallery.isPending ? <p role="status">Loading GitHub tools setup…</p>
-        : step !== "manual" && gallery.isError ? <QueryErrorState error={gallery.error} size="inline"
-          action="load GitHub tools setup" onRetry={() => void gallery.refetch()} retrying={gallery.isFetching} />
-        : <ConnectionSetupFlow host="page" serviceSlug="github" credentialSource={credentialSource}
-          forceNewConnection={Boolean(method)} requiredMethodKey={method}
-          onCancel={step === "tools" ? () => navigate(setupHref) : undefined} />}
+      {!toolsAttempt
+        ? gallery.isError && !gallery.isFetching
+          ? <QueryErrorState error={gallery.error} size="inline" action="load GitHub tools setup"
+            onRetry={() => void gallery.refetch()} retrying={gallery.isFetching} />
+          : <p role="status">Loading GitHub tools setup…</p>
+        : <>
+          {methodUnavailable && <div className="mx-auto flex max-w-xl flex-wrap items-center gap-2">
+            <p role="status">This GitHub authentication method is unavailable. Check again or go back to restart setup.</p>
+            <Button variant="outline" disabled={gallery.isFetching} onClick={() => void gallery.refetch()}>Check again</Button>
+          </div>}
+          <fieldset disabled={methodUnavailable} className="min-w-0">
+            <ConnectionSetupFlow host="page" serviceSlug="github" credentialSource={credentialSource}
+              forceNewConnection={Boolean(method)} requiredMethodKey={method} setupApp={toolsAttempt?.app}
+              onCancel={step === "tools" ? () => navigate(setupHref) : undefined} />
+          </fieldset>
+        </>}
     </div>;
   }
 
@@ -105,31 +135,39 @@ function GitHubTerminalSetup({ companyId, device, signIn = false }: {
   signIn?: boolean;
 }) {
   const navigate = useNavigate();
+  const [attemptStarted, setAttemptStarted] = useState(false);
+  const checkingDevice = device.isPending || (signIn && !device.isFetchedAfterMount && device.isFetching);
+  const available = !checkingDevice && device.isSuccess && device.data.available;
   const eligible = useQuery({
     queryKey: ["github-native-git", companyId, "managed-eligible-agents"],
     queryFn: () => githubNativeGitApi.managedEligibleAgents(companyId),
-    enabled: signIn && device.data?.available === true,
+    enabled: signIn && available,
+    refetchOnMount: "always",
     refetchOnWindowFocus: false,
     retry: false,
   });
+  const canStart = signIn && available && !device.isFetching && eligible.isFetchedAfterMount
+    && !eligible.isFetching && eligible.isSuccess && eligible.data.length > 0;
+  useEffect(() => {
+    if (canStart) setAttemptStarted(true);
+  }, [canStart]);
 
-  if (signIn && device.data?.available && eligible.isSuccess && eligible.data.length > 0
-    && (!eligible.isFetching || eligible.isFetchedAfterMount)) {
+  if (attemptStarted) {
     return <ProjectGitHubDeviceSignIn companyId={companyId} backLabel={backLabel}
       onCancel={() => navigate(setupHref)} onComplete={() => navigate(setupHref, { replace: true })} />;
   }
 
   return <>
-    {device.isPending ? <p role="status">Checking GitHub sign-in…</p>
+    {checkingDevice ? <p role="status">Checking GitHub sign-in…</p>
       : device.isError ? <QueryErrorState error={device.error} size="inline"
         action="check GitHub sign-in" onRetry={() => void device.refetch()} retrying={device.isFetching} />
-      : !device.data.available ? <>
+      : !available ? <>
         <p role="status" className="text-sm text-muted-foreground">GitHub sign-in is unavailable on this deployment. You can use a GitHub App to grant terminal access to an eligible agent.</p>
         <Button asChild variant={signIn ? "outline" : "default"}><Link to={nativeHref}>
           {signIn ? "Use your own GitHub App" : "Terminal Git and GitHub CLI"}
         </Link></Button>
       </> : !signIn ? <Button asChild><Link to={`${setupHref}&signin=1`}>Connect GitHub</Link></Button>
-      : eligible.isPending || (eligible.isFetching && !eligible.isFetchedAfterMount)
+      : canStart || eligible.isPending || eligible.isFetching
         ? <p role="status">Checking terminal access for coding agents…</p>
         : eligible.isError ? <QueryErrorState error={eligible.error} size="inline"
           action="check which agents support terminal access" onRetry={() => void eligible.refetch()} retrying={eligible.isFetching} />

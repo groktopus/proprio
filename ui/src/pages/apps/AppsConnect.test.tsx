@@ -538,6 +538,113 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
     expect(eligible).not.toHaveBeenCalled();
   });
 
+  it("waits for a fresh GitHub tools catalog before choosing authentication", async () => {
+    mockSearch.value = "source=github&tools=1";
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(queryKeys.apps.gallery("company-1"), { apps: [GITHUB] });
+    let finish!: (result: { apps: (typeof GITHUB)[] }) => void;
+    listGalleryMock.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    listGalleryMock.mockResolvedValue({ apps: [GITHUB_TOOLS_OAUTH] });
+
+    await render(client);
+
+    expect(container.textContent).toContain("Loading GitHub tools setup");
+    expect(container.querySelector('input[type="password"]')).toBeNull();
+    await act(async () => finish({ apps: [GITHUB_TOOLS_OAUTH] }));
+    await flushReact();
+
+    expect(buttonByText("Continue to GitHub")).toBeDefined();
+    expect(container.querySelector('input[type="password"]')).toBeNull();
+  });
+
+  it("preserves the GitHub tools method and entered credentials during background catalog refreshes", async () => {
+    mockSearch.value = "source=github&tools=1";
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const galleryKey = queryKeys.apps.gallery("company-1");
+    listGalleryMock.mockResolvedValue({ apps: [GITHUB] });
+
+    await render(client);
+    const field = container.querySelector<HTMLInputElement>('input[type="password"]')!;
+    await act(async () => setInputValue(field, "unsaved-fixture"));
+
+    listGalleryMock.mockRejectedValue(new Error("Gallery temporarily unavailable"));
+    await act(async () => { await client.invalidateQueries({ queryKey: galleryKey }); });
+    await flushReact();
+    expect(container.querySelector('input[type="password"]')).toBe(field);
+    expect(field.value).toBe("unsaved-fixture");
+
+    listGalleryMock.mockResolvedValue({ apps: [GITHUB_TOOLS_OAUTH] });
+    await act(async () => { await client.invalidateQueries({ queryKey: galleryKey }); });
+    await flushReact();
+    expect(container.querySelector('input[type="password"]')).toBe(field);
+    expect(field.value).toBe("unsaved-fixture");
+  });
+
+  it("keeps the browser wizard when its GitHub method disappears and offers a catalog retry", async () => {
+    mockSearch.value = "source=github&tools=1";
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    listGalleryMock.mockResolvedValue({ apps: [GITHUB_TOOLS_OAUTH] });
+
+    await render(client);
+    const continueButton = buttonByText("Continue to GitHub");
+    expect(continueButton).toBeDefined();
+
+    listGalleryMock.mockResolvedValue({ apps: [GITHUB] });
+    await act(async () => { await client.invalidateQueries({ queryKey: queryKeys.apps.gallery("company-1") }); });
+    await flushReact();
+
+    expect(buttonByText("Continue to GitHub")).toBe(continueButton);
+    expect(continueButton?.closest("fieldset")?.disabled).toBe(true);
+    expect(container.querySelector('input[type="password"]')).toBeNull();
+    expect(container.textContent).toContain("This GitHub authentication method is unavailable");
+
+    listGalleryMock.mockResolvedValue({ apps: [GITHUB_TOOLS_OAUTH] });
+    await act(async () => buttonByText("Check again")!.click());
+    await flushReact();
+
+    expect(buttonByText("Continue to GitHub")).toBe(continueButton);
+    expect(continueButton?.closest("fieldset")?.disabled).toBe(false);
+    expect(container.textContent).not.toContain("This GitHub authentication method is unavailable");
+  });
+
+  it("keeps an active GitHub device code visible during availability and eligibility refreshes", async () => {
+    mockSearch.value = "source=github&signin=1";
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const availability = vi.spyOn(githubDeviceApi, "availability").mockResolvedValue({ available: true });
+    const eligible = vi.spyOn(githubNativeGitApi, "managedEligibleAgents").mockResolvedValue(["agent-1"]);
+    const start = vi.spyOn(githubDeviceApi, "start").mockResolvedValue({
+      id: "attempt", status: "pending", expiresAt: "2099-01-01T00:00:00.000Z",
+      nextPollAt: "2099-01-01T00:00:00.000Z", userCode: "TEST-CODE",
+    });
+    const cancel = vi.spyOn(githubDeviceApi, "cancel").mockResolvedValue({
+      id: "attempt", status: "cancelled", expiresAt: "2099-01-01T00:00:00.000Z",
+      nextPollAt: "2099-01-01T00:00:00.000Z",
+    });
+
+    await render(client);
+    const code = () => container.querySelector('code[aria-label="GitHub device code"]');
+    await vi.waitFor(async () => {
+      await flushReact();
+      expect(code()?.textContent).toBe("TEST-CODE");
+    });
+
+    eligible.mockResolvedValue([]);
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ["github-native-git", "company-1", "managed-eligible-agents"] });
+    });
+    await flushReact();
+    expect(code()?.textContent).toBe("TEST-CODE");
+
+    availability.mockRejectedValue(new Error("Temporarily unavailable"));
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ["github-device-availability", "company-1"] });
+    });
+    await flushReact();
+    expect(code()?.textContent).toBe("TEST-CODE");
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(cancel).not.toHaveBeenCalled();
+  });
+
   it("waits for GitHub sign-in availability without showing a key form", async () => {
     vi.spyOn(githubDeviceApi, "connectedAccounts").mockResolvedValueOnce([{ appId: "7", installationId: "24", ownerLogin: "octo-fixture" }]).mockResolvedValue([]);
     vi.spyOn(githubDeviceApi, "repositories").mockResolvedValue([{ appId: "7", installationId: "24", repository: "octo/private", repositoryId: "201",
