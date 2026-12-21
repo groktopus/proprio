@@ -48,6 +48,33 @@ it("refuses a Compose process environment key", async () => {
   expect(config.githubDeviceAppConfig()).toBeNull();
 });
 
+it.each([
+  { uid: 1000, mode: 0o100400, regular: true },
+  { uid: 0, mode: 0o100440, regular: true },
+  { uid: 0, mode: 0o020400, regular: false },
+])("refuses a signing descriptor without exclusive root ownership (%j)", async ({ uid, mode, regular }) => {
+  for (const [name, value] of Object.entries(settings)) vi.stubEnv(name, value);
+  vi.stubEnv("PROPRIO_GITHUB_DEVICE_CONTAINER", "true");
+  vi.stubEnv("PROPRIO_GITHUB_DEVICE_KEY_OVERLAY", "true");
+  vi.stubEnv("PROPRIO_GITHUB_DEVICE_PRIVATE_KEY", undefined);
+  const closeSync = vi.fn();
+  const readFileSync = vi.fn();
+  vi.doMock("node:fs", () => ({
+    closeSync,
+    fstatSync: () => ({ uid, mode, isFile: () => regular }),
+    readFileSync,
+  }));
+  try {
+    const config = await import("./github-device-config.js");
+    expect(() => config.captureGitHubDeviceSigningKey()).toThrow(/root-owned regular signing key file with mode 0400/);
+    expect(readFileSync).not.toHaveBeenCalled();
+    expect(closeSync).not.toHaveBeenCalled();
+    expect(config.githubDeviceAppConfig()).toBeNull();
+  } finally {
+    vi.doUnmock("node:fs");
+  }
+});
+
 it.skipIf(process.platform !== "linux").each([
   { ptraceScope: "1", dumpProtection: true, error: null },
   { ptraceScope: "0", dumpProtection: true, error: /Yama ptrace restrictions/ },
