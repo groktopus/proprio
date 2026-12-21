@@ -67,6 +67,20 @@ export function ConnectionIntentInteractionBody({
   const [open, setOpen] = useState(false);
   const [adoptionConnectionId, setAdoptionConnectionId] = useState<string | null>(null);
   const focusTargetRef = useRef<HTMLDivElement>(null);
+  const grantAccessRef = useRef<HTMLButtonElement>(null);
+  const githubRecheckRef = useCallback((button: HTMLButtonElement | null) => {
+    if (!button) return;
+    return () => {
+      const document = button.ownerDocument;
+      if (document.activeElement !== button) return;
+      // Recheck disappears when access returns. Move focus after React commits the updated card.
+      queueMicrotask(() => {
+        if (button.isConnected || document.activeElement !== document.body) return;
+        const grant = grantAccessRef.current;
+        (grant && !grant.disabled ? grant : focusTargetRef.current)?.focus();
+      });
+    };
+  }, []);
   const setupGeneration = useRef(0);
   const generation = setupGeneration.current;
   const closeSetup = () => {
@@ -371,6 +385,12 @@ export function ConnectionIntentInteractionBody({
   if (nativeGitRequest) {
     const eligibility = setupQuery.data?.githubGit;
     const availableGrant = eligibility?.status === "available" ? eligibility.grant : undefined;
+    const recoveryCode = eligibility?.status === "unavailable" ? eligibility.code : undefined;
+    const needsAppSetup = recoveryCode === "no_identity" || recoveryCode === "repository_denied"
+      || recoveryCode === "action_denied" || recoveryCode === "revoked";
+    const needsIdentityReview = recoveryCode === "ambiguous" || recoveryCode === "managed_identity"
+      || recoveryCode === "managed_repository_denied";
+    const canManageConnections = setupQuery.data?.canGrantAccess;
     const operation = { read: "Read or check out", push: "Push a branch", create_pull_request: "Open a pull request" }[nativeGitRequest.operation];
     const busy = completeMutation.isPending || declineMutation.isPending;
     return <div id={focusTargetId} ref={focusTargetRef} tabIndex={-1} data-testid="connection-intent-focus-target">
@@ -381,6 +401,9 @@ export function ConnectionIntentInteractionBody({
           <NeedsYouPanelNote>{operation} for {interaction.payload.requestingAgentName}.</NeedsYouPanelNote>
           {availableGrant && <NeedsYouPanelNote>Use {availableGrant.appSlug}[bot].</NeedsYouPanelNote>}
           {eligibility?.status === "unavailable" && <NeedsYouPanelNote>{eligibility.reason}</NeedsYouPanelNote>}
+          {canManageConnections === false && (needsAppSetup || needsIdentityReview) && (
+            <NeedsYouPanelNote>Ask a connection manager to {needsAppSetup ? "set up GitHub App access" : "review GitHub identities"}.</NeedsYouPanelNote>
+          )}
         </NeedsYouPanel>
         {setupView.kind === "error" && <QueryErrorState error={setupQuery.error} onRetry={setupView.retry} />}
         {setupQuery.isLoading && <output className="text-sm">Checking GitHub App access…</output>}
@@ -391,11 +414,9 @@ export function ConnectionIntentInteractionBody({
           {availableGrant ? <Button disabled={busy || setupQuery.isFetching} onClick={() => completeMutation.mutate(availableGrant.id, {
             onError: () => { void setupQuery.refetch(); },
           })}>Use GitHub App</Button> : <>
-            {eligibility?.status === "unavailable" && setupQuery.data?.canGrantAccess
-              && ["no_identity", "repository_denied", "action_denied", "revoked"].includes(eligibility.code)
+            {needsAppSetup && canManageConnections
               && <Button asChild variant="outline"><Link to="/apps/connect?source=github&nativeGit=1" target="_blank" rel="noopener noreferrer">Open GitHub setup</Link></Button>}
-            {eligibility?.status === "unavailable" && setupQuery.data?.canGrantAccess
-              && ["ambiguous", "managed_identity", "managed_repository_denied"].includes(eligibility.code)
+            {needsIdentityReview && canManageConnections
               && <Button asChild variant="outline"><Link to="/apps" target="_blank" rel="noopener noreferrer">Review GitHub identities</Link></Button>}
             <Button variant="outline" disabled={busy || setupQuery.isFetching} onClick={() => void setupQuery.refetch()}>Recheck access</Button>
           </>}
@@ -404,8 +425,33 @@ export function ConnectionIntentInteractionBody({
     </div>;
   }
 
+  const accessRequestBusy = completeMutation.isPending || declineMutation.isPending;
+  const githubAccessRequest = accessRequest && interaction.payload.serviceSlug === "github";
+  const githubConnectionIneligible = githubAccessRequest && setupQuery.data?.canGrantAccess === true
+    && !setupQuery.data.existingConnections.some(connection => connection.id === accessRequest.connectionId);
+  const grantAccessDisabled = accessRequestBusy || !setupQuery.data?.canGrantAccess
+    || (githubAccessRequest && (githubConnectionIneligible || setupQuery.isFetching));
+  const githubRecheckDisabled = accessRequestBusy || setupQuery.isFetching;
+  const githubAccessRecovery = githubConnectionIneligible && (
+    <div className="flex flex-col items-start gap-2">
+      <p role="status" className="text-sm text-muted-foreground">
+        This GitHub connection is no longer eligible for this access request.
+        Review the connection in Connectors, then recheck access.
+      </p>
+      <Button ref={githubRecheckRef} size="sm" variant="outline" aria-disabled={githubRecheckDisabled}
+        className="aria-disabled:opacity-50" onClick={() => {
+          if (!githubRecheckDisabled) void setupQuery.refetch({ cancelRefetch: false });
+        }}>Recheck access</Button>
+    </div>
+  );
+  const grantRequestedAccess = () => {
+    if (!accessRequest || grantAccessDisabled) return;
+    completeMutation.mutate(accessRequest.connectionId, {
+      onError: () => { if (githubAccessRequest) void setupQuery.refetch(); },
+    });
+  };
+
   if (accessRequest && compact) {
-    const busy = completeMutation.isPending || declineMutation.isPending;
     const askFirst = accessRequest.tools.filter(tool => tool.permission === "ask_first").length;
     return <div id={focusTargetId} ref={focusTargetRef} tabIndex={-1} data-testid="connection-intent-focus-target">
       <div data-testid="connection-intent-access-request" className={cn("space-y-4", ANALYTICS_MASK_CLASS)}>
@@ -426,9 +472,10 @@ export function ConnectionIntentInteractionBody({
         {setupView.kind === "error" ? <QueryErrorState error={setupView.error} onRetry={setupView.retry} /> : null}
         {completeMutation.error || declineMutation.error ? <p role="alert" className="text-sm text-destructive">{describeError(completeMutation.error ?? declineMutation.error).body}</p> : null}
         {setupQuery.data?.canGrantAccess === false ? <p role="status" className="text-sm text-muted-foreground">Connection manager required.</p> : null}
+        {githubAccessRecovery}
         <DecisionCardFooter leading={footerSlot}>
-          <Button size="sm" variant="ghost" disabled={busy} onClick={() => declineMutation.mutate()}>Deny</Button>
-          <Button size="sm" disabled={busy || !setupQuery.data?.canGrantAccess} onClick={() => completeMutation.mutate(accessRequest.connectionId)}>
+          <Button size="sm" variant="ghost" disabled={accessRequestBusy} onClick={() => declineMutation.mutate()}>Deny</Button>
+          <Button ref={grantAccessRef} size="sm" disabled={grantAccessDisabled} onClick={grantRequestedAccess}>
             {completeMutation.isPending ? "Granting access…" : "Grant access"}
           </Button>
         </DecisionCardFooter>
@@ -437,7 +484,6 @@ export function ConnectionIntentInteractionBody({
   }
 
   if (accessRequest) {
-    const busy = completeMutation.isPending || declineMutation.isPending;
     return <div id={focusTargetId} ref={focusTargetRef} tabIndex={-1} data-testid="connection-intent-focus-target">
       <div data-testid="connection-intent-access-request" className="space-y-3 rounded-lg border border-border bg-card p-4">
         <div className="flex items-center gap-3">
@@ -456,10 +502,11 @@ export function ConnectionIntentInteractionBody({
         {setupView.kind === "error" ? <QueryErrorState size="inline" error={setupQuery.error} action="load this access request" onRetry={setupView.retry} retrying={setupView.isFetching} /> : null}
         {completeMutation.error || declineMutation.error ? <p role="alert" className="text-sm text-destructive">{describeError(completeMutation.error ?? declineMutation.error).body}</p> : null}
         {setupQuery.data?.canGrantAccess === false ? <p role="status" className="text-sm text-muted-foreground">Connection manager required.</p> : null}
+        {githubAccessRecovery}
         <DecisionCardFooter leading={footerSlot}>
           <div className={footerSlot ? "flex flex-wrap items-center justify-end gap-2" : "flex items-center justify-between gap-2"}>
-          <Button size="sm" variant="ghost" disabled={busy} onClick={() => declineMutation.mutate()}>Not now</Button>
-          <Button size="sm" disabled={busy || !setupQuery.data?.canGrantAccess} onClick={() => completeMutation.mutate(accessRequest.connectionId)}>
+          <Button size="sm" variant="ghost" disabled={accessRequestBusy} onClick={() => declineMutation.mutate()}>Not now</Button>
+          <Button ref={grantAccessRef} size="sm" disabled={grantAccessDisabled} onClick={grantRequestedAccess}>
             {completeMutation.isPending ? "Granting access…" : "Grant access"}
           </Button>
           </div>

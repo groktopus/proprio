@@ -5,6 +5,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type {
   ConnectionIntentInteraction,
+  ConnectionIntentSetupConnection,
+  GitHubNativeEligibility,
   ToolConnection,
 } from "@groktopus/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -204,6 +206,91 @@ function button(label: string) {
     (candidate) => candidate.textContent?.trim() === label || (label === "Connect / Use existing" && candidate.textContent?.trim() === "Connect"),
   ) as HTMLButtonElement | undefined;
 }
+
+const githubMcpIntent: ConnectionIntentInteraction = {
+  ...pendingConnectionIntentInteraction,
+  id: "github-mcp-intent",
+  payload: { ...pendingConnectionIntentInteraction.payload, serviceSlug: "github", serviceName: "GitHub" },
+};
+
+const githubPushIntent: ConnectionIntentInteraction = {
+  ...githubMcpIntent,
+  id: "github-push-intent",
+  payload: {
+    ...githubMcpIntent.payload,
+    serviceName: "GitHub terminal access",
+    githubGit: { repository: "acme/fixture", operation: "push" },
+  },
+};
+
+const organizationPat = {
+  id: "github-organization-pat",
+  applicationId: "github",
+  name: "Organization PAT",
+  status: "active",
+  enabled: true,
+} satisfies ConnectionIntentSetupConnection;
+
+it("offers a healthy Organization PAT for MCP while the same agent's terminal push request needs an App", async () => {
+  setupOptionsMock.mockImplementation(async (id: string) => id === githubMcpIntent.id
+    ? { requestedAgentId: githubMcpIntent.payload.requestingAgentId, existingConnections: [organizationPat] }
+    : {
+        requestedAgentId: githubPushIntent.payload.requestingAgentId,
+        existingConnections: [],
+        canGrantAccess: true,
+        githubGit: {
+          status: "unavailable", code: "no_identity", reason: "No eligible GitHub App identity is configured for this agent.",
+        } satisfies GitHubNativeEligibility,
+      });
+  const currentUserId = issueThreadInteractionFixtureMeta.currentUserId;
+  renderNode(<>
+    <div data-testid="terminal-request"><ConnectionIntentInteractionBody interaction={githubPushIntent} currentUserId={currentUserId} addresseeLabel="Carol" /></div>
+    <ConnectionIntentInteractionBody interaction={githubMcpIntent} currentUserId={currentUserId} addresseeLabel="Carol" />
+  </>);
+  const terminalCard = document.querySelector('[data-testid="terminal-request"]');
+  await waitForAssertion(() => expect(terminalCard?.textContent).toContain("No eligible GitHub App identity"));
+  expect(terminalCard?.textContent).toContain("Push a branch");
+  expect(terminalCard?.textContent).not.toContain(organizationPat.name);
+  expect(terminalCard?.querySelector("a")?.getAttribute("href")).toBe("/apps/connect?source=github&nativeGit=1");
+  expect(button("Use GitHub App")).toBeUndefined();
+  expect(completeMock).not.toHaveBeenCalled();
+
+  await waitForAssertion(() => expect(button("Connect / Use existing")?.textContent?.trim()).toBe("Connect / Use existing"));
+  await act(() => button("Connect / Use existing")?.click());
+  await waitForAssertion(() => expect(button("Use Organization PAT")).toBeDefined());
+  expect(document.querySelector('[data-testid="required-agent"]')?.textContent).toBe(githubPushIntent.payload.requestingAgentId);
+  await act(() => button("Use Organization PAT")?.click());
+  expect(completeMock).toHaveBeenCalledExactlyOnceWith(githubMcpIntent.id, organizationPat.id);
+});
+
+it.each([
+  { code: "ambiguous", reason: "More than one managed GitHub identity matches this run.", href: "/apps" },
+  { code: "repository_denied", reason: "No GitHub App grant covers this repository for this agent.", href: "/apps/connect?source=github&nativeGit=1" },
+  { code: "action_denied", reason: "The GitHub App grant does not allow this action.", href: "/apps/connect?source=github&nativeGit=1" },
+] as const)("shows the recovery for terminal Git eligibility reason $code", async ({ code, reason, href }) => {
+  setupOptionsMock.mockResolvedValue({
+    existingConnections: [],
+    canGrantAccess: true,
+    githubGit: { status: "unavailable", code, reason } satisfies GitHubNativeEligibility,
+  });
+  renderBody(githubPushIntent);
+  await waitForAssertion(() => expect(document.body.textContent).toContain(reason));
+  expect(document.querySelector("a")?.getAttribute("href")).toBe(href);
+  expect(button("Use GitHub App")).toBeUndefined();
+  expect(completeMock).not.toHaveBeenCalled();
+});
+
+it("directs a requester without setup permission to a connection manager", async () => {
+  setupOptionsMock.mockResolvedValue({
+    existingConnections: [],
+    canGrantAccess: false,
+    githubGit: { status: "unavailable", code: "no_identity", reason: "No eligible GitHub App identity is configured for this agent." },
+  });
+  renderBody(githubPushIntent);
+  await waitForAssertion(() => expect(document.body.textContent).toContain("Ask a connection manager to set up GitHub App access."));
+  expect(document.querySelector("a")).toBeNull();
+  expect(button("Recheck access")).toBeDefined();
+});
 
 it("offers only the eligible App and sends the reviewed grant version for terminal Git", async () => {
   const interaction: ConnectionIntentInteraction = {
@@ -915,6 +1002,91 @@ describe("embedded agent access request", () => {
     ],
   };
   const interaction: ConnectionIntentInteraction = { ...pendingConnectionIntentInteraction, payload: { ...pendingConnectionIntentInteraction.payload, serviceName: "Composio", accessRequest } };
+
+  const githubAccess: ConnectionIntentInteraction = {
+    ...githubMcpIntent,
+    payload: {
+      ...githubMcpIntent.payload,
+      accessRequest: {
+        connectionId: organizationPat.id,
+        connectionName: organizationPat.name,
+        tools: [{ catalogEntryId: "github-list-branches", toolName: "list_branches", versionHash: "v1", permission: "allowed" }],
+      },
+    },
+  };
+
+  describe.each([{ compact: false }, { compact: true }])("GitHub inline access request (compact: $compact)", ({ compact }) => {
+    function renderGithubAccess(request = githubAccess) {
+      getAgentMock.mockResolvedValue({ id: request.payload.requestingAgentId, name: "Researcher" });
+      renderNode(<ConnectionIntentInteractionBody interaction={request} compact={compact}
+        currentUserId={issueThreadInteractionFixtureMeta.currentUserId} addresseeLabel="Carol" />);
+    }
+
+    it("grants the eligible connection for the displayed read tool", async () => {
+      const request = { ...githubAccess, id: `eligible-github-mcp-${compact}` };
+      setupOptionsMock.mockResolvedValue({ canGrantAccess: true, existingConnections: [organizationPat] });
+      renderGithubAccess(request);
+      await waitForAssertion(() => expect(button("Grant access")?.disabled).toBe(false));
+      expect(Array.from(document.body.querySelectorAll('ul[aria-label="Tool permissions"] li'), row => row.textContent))
+        .toEqual(["list_branchesAllowed"]);
+      await act(() => button("Grant access")?.click());
+      await waitForAssertion(() => expect(completeMock).toHaveBeenCalledExactlyOnceWith(request.id, organizationPat.id));
+    });
+
+    it("blocks a removed connection and lets the manager recheck eligibility", async () => {
+      setupOptionsMock.mockResolvedValue({ canGrantAccess: true, existingConnections: [organizationPat] });
+      renderGithubAccess();
+      await waitForAssertion(() => expect(button("Grant access")?.disabled).toBe(false));
+      await act(() => {
+        queryClient.setQueryData(["connection-intent", githubAccess.id, "setup-options"], {
+          canGrantAccess: true,
+          existingConnections: [{ ...organizationPat, id: "different-connection" }],
+        });
+      });
+      await waitForAssertion(() => expect(button("Grant access")?.disabled).toBe(true));
+      await act(() => button("Grant access")?.click());
+      expect(completeMock).not.toHaveBeenCalled();
+      expect(document.body.textContent).toContain("This GitHub connection is no longer eligible for this access request.");
+      const recheck = button("Recheck access")!;
+      await act(() => {
+        recheck.focus();
+        recheck.click();
+      });
+      await waitForAssertion(() => expect(button("Grant access")?.disabled).toBe(false));
+      expect(document.activeElement).toBe(button("Grant access"));
+    });
+
+    it("preserves Recheck access focus and gates repeated activation during a refresh", async () => {
+      const staleOptions = { canGrantAccess: true, existingConnections: [] };
+      setupOptionsMock.mockResolvedValueOnce(staleOptions);
+      let finishRefresh: (options: typeof staleOptions) => void = () => {};
+      setupOptionsMock.mockImplementationOnce(() => new Promise<typeof staleOptions>(resolve => { finishRefresh = resolve; }));
+      renderGithubAccess();
+      await waitForAssertion(() => expect(button("Recheck access")).toBeDefined());
+      const recheck = button("Recheck access")!;
+      await act(() => {
+        recheck.focus();
+        recheck.click();
+      });
+      await waitForAssertion(() => expect(recheck.getAttribute("aria-disabled")).toBe("true"));
+      expect(recheck.disabled).toBe(false);
+      expect(document.activeElement).toBe(recheck);
+      await act(() => recheck.click());
+      expect(setupOptionsMock).toHaveBeenCalledTimes(2);
+      await act(() => finishRefresh(staleOptions));
+      await waitForAssertion(() => expect(recheck.getAttribute("aria-disabled")).toBe("false"));
+      expect(document.activeElement).toBe(recheck);
+      expect(button("Grant access")?.disabled).toBe(true);
+    });
+
+    it("keeps the connection manager message for a non-manager", async () => {
+      setupOptionsMock.mockResolvedValue({ canGrantAccess: false, existingConnections: [] });
+      renderGithubAccess();
+      await waitForAssertion(() => expect(document.body.textContent).toContain("Connection manager required."));
+      expect(button("Grant access")?.disabled).toBe(true);
+      expect(button("Recheck access")).toBeUndefined();
+    });
+  });
 
   it("shows the exact tool permissions before granting inline without a setup modal", async () => {
     setupOptionsMock.mockResolvedValue({ canGrantAccess: true });
