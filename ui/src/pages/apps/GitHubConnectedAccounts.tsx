@@ -109,12 +109,5 @@ export function GitHubConnectedAccounts({ companyId }: { companyId: string }) {
       </article>;
     })}
     {disconnect.isError && <p role="alert">{describeError(disconnect.error).body}</p>}
-    <details className="w-full text-sm">
-      <summary className="cursor-pointer font-medium">Advanced self-hosted GitHub App setup</summary>
-      <div className="flex flex-col items-start gap-2 py-2">
-        <p>Existing self-hosted App grants stay separate from this company connection. Switching does not migrate or expand those grants.</p>
-        <Button asChild variant="outline"><Link to="/apps/connect?source=github&nativeGit=1">Open advanced App setup</Link></Button>
-      </div>
-    </details>
   </section>;
 }

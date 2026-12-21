@@ -51,8 +51,15 @@ it("verifies the named agent and selected permissions and clears the private key
   }
 });
 
-it("explains when no agent is eligible before asking for credentials", async () => {
-  mocks.get.mockResolvedValue([]);
+it("explains unavailable terminal setup without hiding saved grants", async () => {
+  mocks.get.mockImplementation(async (path: string) => path.endsWith("/eligible-agents") ? [] : [{
+    id: "existing-grant",
+    repository: "acme/existing",
+    agentId: "codex",
+    appSlug: "existing-app",
+    push: true,
+    pullRequests: false,
+  }]);
   mocks.list.mockResolvedValue([{ id: "codex", name: "Codex", adapterType: "codex_local", status: "active" }]);
   const container = document.createElement("div");
   document.body.append(container);
@@ -64,9 +71,12 @@ it("explains when no agent is eligible before asking for credentials", async () 
       <QueryClientProvider client={queryClient}><GitHubNativeGitSetup companyId="company" /></QueryClientProvider>,
     ));
     await act(async () => {
-      await vi.waitFor(() => expect(container.textContent).toContain("Choose an active Codex or Proprio Runner agent"));
+      await vi.waitFor(() => expect(container.querySelector('[role="alert"]')?.textContent).toContain("No eligible coding agents"));
     });
     expect(container.querySelector("form")).toBeNull();
+    expect(container.textContent).toContain("acme/existing · Codex");
+    expect(container.querySelector("button")?.textContent).toBe("Revoke");
+    expect(container.querySelector('a[href*="tools=1"]')?.textContent).toBe("GitHub tools (MCP)");
     expect(container.querySelector('a[href="/apps/connect?source=github"]')?.textContent).toBe("Back to GitHub setup");
   } finally {
     await act(async () => root.unmount());

@@ -1207,11 +1207,15 @@ function StandardConnectionSetupFlow({
     candidate.transport === "runtime_auth" && candidate.ai
     && candidate.key === (connectionMethodKey || requestedMethodKey),
   ));
-  const requestedDefinitionUsesManagedConnector = !selectedCustomOAuth && !selectedRuntimeAuth && Boolean(
-    fullRequestedDefinition?.methods.some((candidate) =>
+  // The returned URL records browser sign-in intent even when the catalog no
+  // longer advertises the managed GitHub MCP profile.
+  const returningFromGitHubEnrollment = requestedAppKey === "github"
+    && !requestedMethodKey && searchParams.get("cloud_connector") === "enrolled";
+  const requestedDefinitionUsesManagedConnector = !selectedCustomOAuth && !selectedRuntimeAuth && (
+    returningFromGitHubEnrollment || Boolean(fullRequestedDefinition?.methods.some((candidate) =>
       candidate.oauthStrategy === "proprio_cloud_connector"
       || candidate.oauthStrategy === "proprio_id_connector"
-    ),
+    ))
   );
   const entryAdvertisesManagedConnector = Boolean(
     entry?.methods.some((candidate) =>
@@ -2397,8 +2401,16 @@ function StandardConnectionSetupFlow({
       ) ?? null
     : connectionDefaults;
 
+  const resumedGitHubOAuth = entry?.slug === "github" && resumeConnection?.authKind === "oauth"
+    ? resumeConnection : null;
+  const resumedGitHubMethodKey = resumedGitHubOAuth
+    ? connectionInstructionsConfig(resumedGitHubOAuth).connectionMethodKey : null;
+  const resumedGitHubSignInUnavailable = Boolean(resumedGitHubOAuth && !credentialSourceMethods.some(method =>
+    method.auth === "oauth" && (!resumedGitHubMethodKey || method.key === resumedGitHubMethodKey),
+  ));
   const showCuratedOAuthState = Boolean(
     automaticOAuthEntry
+    && !resumedGitHubSignInUnavailable
     && step === "key"
     && (directOAuthEntry || oauthPhase !== "entry"),
   );
@@ -2716,13 +2728,15 @@ function StandardConnectionSetupFlow({
         />
       )}
 
-      {managedConnectorUnavailable && entry ? (
+      {(managedConnectorUnavailable || resumedGitHubSignInUnavailable) && entry ? (
         <div className="mx-auto max-w-xl rounded-xl border border-border bg-card p-6">
           <h2 className="text-lg font-semibold text-foreground">{entry.name} sign-in is unavailable</h2>
           <p className="mt-2 text-sm text-muted-foreground">
-            This instance is connected to Proprio, but {entry.name} sign-in is not currently available. Try again shortly or contact your instance administrator.
+            {resumedGitHubSignInUnavailable
+              ? "The saved connection uses GitHub browser sign-in. Try again shortly or contact your instance administrator."
+              : `This instance is connected to Proprio, but ${entry.name} sign-in is not currently available. Try again shortly or contact your instance administrator.`}
           </p>
-          {customOAuthMethod ? (
+          {customOAuthMethod && !resumedGitHubSignInUnavailable ? (
             <Button type="button" variant="link" className="mt-4 h-auto p-0 text-xs" onClick={() => setConnectionMethodKey(customOAuthMethod.key)}>
               Use your own {entry.name} OAuth app
             </Button>
