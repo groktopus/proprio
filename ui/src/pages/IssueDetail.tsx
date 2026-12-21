@@ -33,6 +33,7 @@ import { clearLegacyChatMessageRequests } from "@/lib/chat-message-request";
 import { agentChatDraft } from "@/lib/agent-chat-draft";
 import { trackRecentProject } from "@/lib/recent-projects";
 import { ExecutionBlockerNotice } from "../components/ExecutionBlockerNotice";
+import { TaskGitHubRepositoryRecovery, taskGitHubRecoveryRepository as readTaskGitHubRecoveryRepository } from "../components/TaskGitHubRepositoryRecovery";
 import type { TaskComposerPause } from "../components/task-chat/TaskChatPausedTakeover";
 import { TaskDetailTasksPanel } from "@/components/task-detail/TaskDetailTasksPanel";
 import { TaskExecutionCostSummary, useTaskExecutionCostSummary } from "@/components/task-detail/TaskExecutionCostSummary";
@@ -3323,6 +3324,21 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     value instanceof ApiError && [401, 403, 404].includes(value.status),
   );
   const issue = accessError ? undefined : queriedIssue ?? coreIssueQuery.data ?? conversation?.issue ?? draftIssue;
+  const githubRecoveryRunId = issue?.executionBlocker?.runStatus === "failed"
+    ? issue.executionBlocker.runId
+    : null;
+  const githubRecoveryRunQuery = useQuery({
+    queryKey: ["github-task-recovery", issue?.companyId ?? "pending", issue?.id ?? "pending", githubRecoveryRunId ?? "pending"],
+    queryFn: async () => (await activityApi.runsByIdsForIssue(issue!.id, [githubRecoveryRunId!]))
+      .find((run) => run.runId === githubRecoveryRunId && run.status === "failed") ?? null,
+    enabled: !!issue && resolvedDetailTab === "chat" && !!githubRecoveryRunId,
+    retry: false,
+  });
+  const taskGitHubRecoveryRun = githubRecoveryRunQuery.data;
+  const taskGitHubRecoveryRepository = readTaskGitHubRecoveryRepository(
+    taskGitHubRecoveryRun?.resultJson,
+    issue?.currentExecutionWorkspace?.repoUrl,
+  );
   const loadingTitleOwner = issue?.id;
   const handleLoadingTitleEditingChange = useCallback((editing: boolean) => {
     if (!loadingTitleOwner) return;
@@ -8221,6 +8237,15 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               canRetry={canResolveBoardRecoveryAction && !(issue.executionBlocker?.workspaceRepairRequired
                 && isRetainedWorkspaceExportCause(issue.executionBlocker.cause) && retainedRecoveryOwnsRetry)} onRetry={taskRetry.retry}
               optimistic={taskRetry.optimistic} takingLonger={taskRetry.takingLonger} error={taskRetry.error} />
+          )}
+          {resolvedDetailTab === "chat" && taskGitHubRecoveryRepository && taskGitHubRecoveryRun && (
+            <TaskGitHubRepositoryRecovery
+              companyId={issue.companyId}
+              repository={taskGitHubRecoveryRepository}
+              authenticationFailed={asRecord(taskGitHubRecoveryRun.resultJson?.connectionFailure)?.reason === "authentication_failed"}
+              projectName={issue.project?.name}
+              returnTo={`${location.pathname}${location.search}`}
+            />
           )}
 
           {issue.status === "in_review" && issue.externalConversationState === "waiting" && (

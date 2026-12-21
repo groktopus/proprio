@@ -1,4 +1,4 @@
-import { githubNativeSetupSchema } from "@groktopus/shared";
+import { githubNativeManagedSetupSchema, githubNativeSetupSchema } from "@groktopus/shared";
 import { BUDGET_POLICY_EXISTS_ERROR_CODE, nativeCompletionHistorySchema } from "@groktopus/shared";
 import { catalogTeamInstallSchema, catalogTeamPreviewSchema, updateWorkspacePreferenceSchema, issueDocumentBatchQuerySchema } from "@groktopus/shared";
 import { MUSE_ASSET_VERSION, museStopBoundarySchema, museDetectorCleanupAttestationSchema, createGrokInvitationSchema, configureGrokRoutineSchema, verifyGrokRoutineSchema, recoverGrokRoutineSchema, pairGrokBindingSchema, stopGrokWorkSchema, retryGrokDeliverySchema, updateFastResponseSchema } from "@groktopus/shared";
@@ -1440,6 +1440,7 @@ const PUBLIC_OPERATIONS = new Set([
 ]);
 
 const BOARD_ONLY_PREFIXES = [
+  "/api/companies/{companyId}/github-device",
   "/api/companies/{companyId}/accounting/",
   "/api/announcements/",
   "/api/auth/",
@@ -1483,6 +1484,10 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "GET /api/companies/{companyId}/github-native-git",
   "GET /api/companies/{companyId}/github-native-git/eligible-agents",
   "POST /api/companies/{companyId}/github-native-git",
+  "POST /api/companies/{companyId}/github-native-git/managed",
+  "GET /api/companies/{companyId}/github-native-git/managed",
+  "GET /api/companies/{companyId}/github-native-git/managed/eligible-agents",
+  "DELETE /api/companies/{companyId}/github-native-git/managed/{grantId}",
   "DELETE /api/companies/{companyId}/github-native-git/{grantId}",
   // Workload identity status and key rotation are board-only (assertBoard in routes/workload-identity.ts).
   "GET /api/companies/{companyId}/workload-identity",
@@ -12097,14 +12102,62 @@ for (const route of [
   });
 }
 
+const githubDevicePath = "/api/companies/{companyId}/github-device";
+const githubInstallationId = z.string().regex(/^[1-9][0-9]*$/).max(16);
+const githubDeviceAttempt = z.object({
+  id: z.string().guid(), expiresAt: z.iso.datetime(), nextPollAt: z.iso.datetime(),
+  status: z.enum(["pending", "awaiting_installation", "awaiting_org_approval", "awaiting_installation_selection",
+    "completed", "denied", "expired", "cancelled"]),
+  userCode: z.string().optional(), verificationUrl: z.url().optional(), installationUrl: z.url().optional(),
+  pendingOrganizations: z.array(z.object({ accountLogin: z.string(), ownerType: z.literal("Organization") })).optional(),
+});
+const githubDevicePermission = z.enum(["read", "write", "admin", "none"]).nullable();
+const githubDeviceRepository = z.object({
+  id: z.string(), appId: z.string(), installationId: githubInstallationId, repository: z.string(),
+  repositoryId: z.string(), fullName: z.string(), private: z.boolean(), url: z.url(),
+  ownerType: z.enum(["personal", "organization"]).optional(), connections: z.array(z.string()),
+  capabilities: z.object({ contents: githubDevicePermission, pullRequests: githubDevicePermission }).nullable(),
+});
+for (const { suffix, response, ...operation } of [
+  { method: "get", suffix: "", summary: "Check GitHub device availability", response: z.object({ available: z.boolean() }) },
+  { method: "get", suffix: "/repositories", summary: "List shared GitHub repositories", response: z.array(githubDeviceRepository) },
+  { method: "get", suffix: "/installations", summary: "List approved GitHub installations", response: z.array(z.object({
+    appId: z.string(), installationId: githubInstallationId, ownerLogin: z.string(),
+    ownerType: z.enum(["User", "Organization"]), authorizedAt: z.iso.datetime(),
+  })) },
+  { method: "post", suffix: "/attempts", summary: "Start GitHub authorization", body: z.object({}).strict(), response: githubDeviceAttempt },
+  { method: "post", suffix: "/attempts/{attemptId}/poll", summary: "Check GitHub authorization", response: githubDeviceAttempt },
+  { method: "get", suffix: "/attempts/{attemptId}/installations", summary: "List eligible GitHub installations",
+    response: z.array(z.object({ installationId: githubInstallationId, accountLogin: z.string() })) },
+  { method: "post", suffix: "/attempts/{attemptId}/installations", summary: "Approve a verified GitHub installation",
+    body: z.object({ installationId: githubInstallationId }).strict(), response: githubDeviceAttempt },
+  { method: "delete", suffix: "/attempts/{attemptId}", summary: "Cancel GitHub authorization", response: githubDeviceAttempt },
+  { method: "delete", suffix: "/installations/{installationId}", summary: "Disconnect a GitHub installation",
+    query: z.object({ appId: z.string().optional() }), response: z.object({ disconnected: z.boolean() }) },
+] as const) {
+  registerCurrentRoute({ ...operation, path: githubDevicePath + suffix, tags: ["connection-intents"],
+    responses: { [suffix === "/attempts" ? 201 : 200]: r.ok(response), 400: r.badRequest, 401: r.unauthorized,
+      403: r.forbidden, 404: r.notFound, 422: r.unprocessable } });
+}
+
 const githubNativeGrantSummarySchema = z.object({
   id: z.string().guid(), agentId: z.string().guid(), repository: z.string(), appSlug: z.string(),
   push: z.boolean(), pullRequests: z.boolean(), verifiedAt: z.iso.datetime(), revokedAt: z.iso.datetime().nullable(),
 });
+const githubNativeManagedGrantSummarySchema = z.object({
+  id: z.string().guid(), agentId: z.string().guid(), appId: z.string(), installationId: z.string(),
+  ownerLogin: z.string(), ownerType: z.enum(["User", "Organization"]), push: z.boolean(), pullRequests: z.boolean(),
+  status: z.enum(["active", "revoked", "installation_revoked", "installation_changed"]),
+  authorizedAt: z.iso.datetime(), revokedAt: z.iso.datetime().nullable(),
+});
 for (const { response, ...operation } of [
   { method: "get", path: "/api/companies/{companyId}/github-native-git", summary: "List terminal GitHub App grants", response: z.array(githubNativeGrantSummarySchema) },
   { method: "get", path: "/api/companies/{companyId}/github-native-git/eligible-agents", summary: "List agent IDs eligible for a terminal GitHub App grant", response: z.array(z.string().guid()) },
+  { method: "get", path: "/api/companies/{companyId}/github-native-git/managed", summary: "List reusable agent grants for approved GitHub App installations", response: z.array(githubNativeManagedGrantSummarySchema) },
+  { method: "get", path: "/api/companies/{companyId}/github-native-git/managed/eligible-agents", summary: "List shell agents eligible for company installation grants", response: z.array(z.string().guid()) },
   { method: "post", path: "/api/companies/{companyId}/github-native-git", summary: "Verify and save a terminal GitHub App grant", body: githubNativeSetupSchema, response: githubNativeGrantSummarySchema },
+  { method: "post", path: "/api/companies/{companyId}/github-native-git/managed", summary: "Grant an agent access through an approved company GitHub App installation", body: githubNativeManagedSetupSchema, response: githubNativeManagedGrantSummarySchema },
+  { method: "delete", path: "/api/companies/{companyId}/github-native-git/managed/{grantId}", summary: "Revoke a reusable company installation agent grant", response: githubNativeManagedGrantSummarySchema },
   { method: "delete", path: "/api/companies/{companyId}/github-native-git/{grantId}", summary: "Revoke a terminal GitHub App grant", response: githubNativeGrantSummarySchema },
 ] as const) {
   registerCurrentRoute({ ...operation, tags: ["connection-intents"],

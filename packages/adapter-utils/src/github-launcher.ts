@@ -194,10 +194,45 @@ ${options.brokerFile ? String.raw`
   env.ZDOTDIR = configDirectory;
   env.BASH_ENV = '/dev/null';
   env.GIT_SSH_COMMAND = 'ssh -F /dev/null -o IdentityAgent=none -o IdentitiesOnly=yes -o IdentityFile=none -o BatchMode=yes';
-  const child = spawn(executable, process.argv.slice(2), { env, stdio: 'inherit' });
+  const args = process.argv.slice(2);
+  const failedPrCreate = program === 'gh' && args[0] === 'pr' && args[1] === 'create' && !args.includes('--help') && !args.includes('-h');
+  const explicitHead = (() => {
+    const values = [];
+    for (let index = 2; index < args.length; index++) {
+      if (args[index] === '--head') values.push(args[++index]);
+      else if (args[index].startsWith('--head=')) values.push(args[index].slice('--head='.length));
+    }
+    if (values.length !== 1 || typeof values[0] !== 'string') return null;
+    const branch = values[0];
+    if (branch.length > 255 || branch.startsWith('-') || branch.startsWith('/') || branch.endsWith('/') || branch.endsWith('.') ||
+      branch.includes('..') || branch.includes('//') || branch.includes('@{') || !/^[A-Za-z0-9._/-]+$/.test(branch)) return null;
+    const parts = branch.split('/');
+    if (parts.some(part => !part || part.startsWith('.') || part.endsWith('.lock'))) return null;
+    return branch;
+  })();
+  const explicitRepo = (() => {
+    const values = [];
+    for (let index = 2; index < args.length; index++) {
+      if (args[index] === '--repo') values.push(args[++index]);
+      else if (args[index].startsWith('--repo=')) values.push(args[index].slice('--repo='.length));
+    }
+    if (values.length !== 1 || typeof values[0] !== 'string' || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(values[0])) return null;
+    return values[0];
+  })();
+  const child = spawn(executable, args, { env, stdio: 'inherit' });
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => child.kill(signal));
   child.once('error', () => { process.stderr.write('Proprio: GitHub command could not start.\n'); process.exitCode = 1; });
-  child.once('exit', (code, signal) => { process.exitCode = code === null ? 128 : code; });
+  child.once(failedPrCreate ? 'close' : 'exit', (code, signal) => {
+    process.exitCode = code === null ? 128 : code;
+    if (failedPrCreate && process.exitCode !== 0) {
+      const headCheck = explicitHead
+        ? "Check for an existing PR before retrying with: gh pr view '" + explicitHead + "'" +
+          (explicitRepo ? " --repo '" + explicitRepo + "'." : ".")
+        : 'Check gh pr list for an existing PR before retrying.';
+      process.stderr.write('\nProprio: gh pr create failed. This does not establish whether the branch was pushed. ' + headCheck +
+        ' If no PR exists and the branch is already pushed, retry PR creation only with gh pr create and the intended options.\n');
+    }
+  });
 }
 main().catch(() => { process.stderr.write('Proprio: GitHub launcher_setup_failed.\n'); process.exitCode = 1; });
 `;

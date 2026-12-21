@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
 import os from "node:os";
@@ -525,4 +525,42 @@ it.each([401, 403])("does not wait when the task broker denies the capability (%
   expect(result.stderr).toContain("capability_rejected");
   expect(requests).toBe(1);
   expect(Date.now() - started).toBeLessThan(3000);
+});
+
+it("preserves failed gh pr create output and exit status while giving safe, conditional retry guidance", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "proprio-github-pr-recovery-"));
+  cleanups.push(() => rm(root, { recursive: true, force: true }));
+  const bin = path.join(root, "managed"), real = path.join(root, "real");
+  await mkdir(bin); await mkdir(real);
+  await writeFile(path.join(bin, "gh"), githubLauncherSource(), { mode: 0o700 });
+  await writeFile(path.join(real, "gh"), "#!/bin/sh\nprintf 'gh stdout\\n'\nprintf 'gh original error\\n' >&2\nexit \"$FIXTURE_EXIT_CODE\"\n", { mode: 0o700 });
+  const env = { ...process.env, ...githubBrokerEnvironment({}, { url: "", token: "" }),
+    FIXTURE_EXIT_CODE: "7", PATH: `${bin}:${real}:${process.env.PATH}` };
+  const run = (...args: string[]) => new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+    const child = spawn(process.execPath, [path.join(bin, "gh"), ...args], { env, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "", stderr = "";
+    child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
+    child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+    child.once("error", reject);
+    child.once("close", code => resolve({ code, stdout, stderr }));
+  });
+  const validHead = await run("pr", "create", "--head", "feature/task-7", "--repo", "acme/project", "--body", "private body text");
+  expect(validHead.stderr).toContain("gh original error\n");
+  expect(validHead).toMatchObject({ code: 7, stdout: "gh stdout\n" });
+  expect(validHead.stderr).toContain("gh pr view 'feature/task-7' --repo 'acme/project'");
+  expect(validHead.stderr).toContain("This does not establish whether the branch was pushed");
+  expect(validHead.stderr).toContain("retry PR creation only with gh pr create");
+  expect(validHead.stderr).not.toContain("private body text");
+
+  const unsafeHead = await run("pr", "create", "--head", "bad'; echo token", "--body", "secret body");
+  expect(unsafeHead.code).toBe(7);
+  expect(unsafeHead.stderr).toContain("Check gh pr list");
+  expect(unsafeHead.stderr).not.toContain("bad'; echo token");
+  expect(unsafeHead.stderr).not.toContain("secret body");
+
+  env.FIXTURE_EXIT_CODE = "0";
+  const success = await run("pr", "create", "--head", "feature/task-7");
+  expect(success.code).toBe(0);
+  expect(success.stdout).toBe("gh stdout\n");
+  expect(success.stderr).not.toContain("gh pr create failed");
 });

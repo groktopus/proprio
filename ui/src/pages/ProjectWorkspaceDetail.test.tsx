@@ -395,5 +395,6 @@ describe("ProjectWorkspaceDetail local path under the managed-sandbox-only polic
     expect(container.textContent).not.toContain("/tmp/proprio");
     // The repo fact row does not name the host filesystem, so it stays.
     expect(container.textContent).toContain("Repo URL");
+    expect(container.querySelector('a[href="/apps/connect?source=github"]')?.textContent).toContain("Manage GitHub connection");
   });
 });

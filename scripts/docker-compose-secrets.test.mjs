@@ -47,6 +47,25 @@ function services(result) {
 }
 
 for (const [file, service] of [[quickstart, "proprio"], [fullStack, "server"]]) {
+  test(`${file} keeps the optional GitHub App configuration on the server`, (t) => {
+    const defaults = services(renderCompose(t, [file], testValues))[service].environment;
+    assert.equal(defaults.PROPRIO_GITHUB_DEVICE_ENABLED, "false");
+    assert.equal(defaults.PROPRIO_GITHUB_DEVICE_PRIVATE_KEY, "");
+    const fixture = {
+      PROPRIO_GITHUB_DEVICE_ENABLED: "true",
+      PROPRIO_GITHUB_DEVICE_CLIENT_ID: "fixtureClient",
+      PROPRIO_GITHUB_DEVICE_APP_ID: "123",
+      PROPRIO_GITHUB_DEVICE_APP_SLUG: "fixture-app",
+      PROPRIO_GITHUB_DEVICE_PRIVATE_KEY: "fixture\nmultiline",
+    };
+    const model = services(renderCompose(t, [file], { ...testValues, ...fixture }));
+    for (const [name, config] of Object.entries(model)) {
+      for (const [key, value] of Object.entries(fixture)) {
+        assert.equal(config.environment?.[key], name === service ? value : undefined);
+      }
+    }
+  });
+
   test(`${file} uses the documented setup and production target`, (t) => {
     const model = services(renderCompose(t, [file], testValues));
     const app = model[service];

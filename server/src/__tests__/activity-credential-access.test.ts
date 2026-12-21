@@ -15,6 +15,35 @@ suite("task credential-access run summary", () => {
     db = createDb(temporaryDb.connectionString);
   }, 60_000);
   afterAll(async () => { await temporaryDb?.cleanup(); });
+  it("returns bounded GitHub clone recovery evidence only for an unambiguous failed bootstrap", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Git fixture", issuePrefix: `G${companyId.slice(0, 6)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Codie", role: "engineer", status: "idle", adapterType: "codex_local" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Checkout", status: "blocked", assigneeAgentId: agentId });
+    const connectionFailure = { schemaVersion: 1, provider: "git", operation: "clone", reason: "authentication_failed" };
+    const executionRecovery = { kind: "bootstrap", providerWorkStarted: false };
+    const repoUrl = "https://github.com/fixture/private.git";
+    const resultJson = {
+      connectionFailure: { ...connectionFailure, message: "private diagnostics" },
+      executionRecovery: { ...executionRecovery, privateContext: "hidden" },
+      workspaceValidation: { materializationFailures: [{ repoUrl, error: "hidden" }] },
+    };
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, scopeKind: "issue", issueId, status: "failed", resultJson });
+    const service = activityService(db);
+    const read = async () => (await service.runsForIssue(companyId, issueId, null, undefined, [runId],
+      { skipLivenessBackfill: true }))[0]?.resultJson;
+    expect(await read()).toEqual({ connectionFailure, executionRecovery, workspaceValidation: { materializationFailures: [{ repoUrl }] } });
+    for (const change of [
+      { workspaceValidation: { materializationFailures: [{ repoUrl: "https://secret@github.com/fixture/private" }] } },
+      { workspaceValidation: { materializationFailures: [{ repoUrl }, { repoUrl: "https://github.com/fixture/other" }] } },
+      { executionRecovery: { kind: "bootstrap", providerWorkStarted: true } },
+      { connectionFailure: { ...connectionFailure, reason: "untrusted text" } },
+    ]) {
+      await db.update(heartbeatRuns).set({ resultJson: { ...resultJson, ...change } }).where(eq(heartbeatRuns.id, runId));
+      expect(await read()).toEqual({});
+    }
+  });
+
   it("projects only bounded credential-access display metadata in task runs", async () => {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Credential fixture", issuePrefix: `C${companyId.slice(0, 6)}` });

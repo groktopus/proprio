@@ -1,7 +1,7 @@
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { usePrimaryAgentPresentation } from "./primary-agent/PrimaryAgentPresentation";
 import { useWorkspaceIsolationControls } from "@/hooks/useWorkspaceIsolationControls";
-import { useState, useEffect, useRef, useCallback, useMemo, type CSSProperties } from "react";
+import { lazy, Suspense, useState, useEffect, useRef, useCallback, useMemo, type CSSProperties } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import type { AgentEnvConfig, EnvBinding, IssueWorkMode } from "@groktopus/shared";
@@ -9,7 +9,6 @@ import { useDialog } from "../context/DialogContext";
 import { useCompany } from "../context/CompanyContext";
 import { executionWorkspacesApi } from "../api/execution-workspaces";
 import { issuesApi } from "../api/issues";
-import { MissingUserSecretsBanner } from "../pages/secrets/MissingUserSecretsBanner";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import { agentsApi } from "../api/agents";
 import { accessApi } from "../api/access";
@@ -38,7 +37,6 @@ import { Button } from "@/components/ui/button";
 import { Paperclip as AttachmentIcon, FileText, Flag, PauseCircle, ListTree, X, ShieldAlert, Folder, ChevronDown, Lock } from "lucide-react";
 import type { MentionOption } from "./MarkdownEditor";
 import { TaskChatComposer } from "./task-chat/TaskChatComposer";
-import { ComposerWorktreePicker } from "./task-chat/ComposerWorktreePicker";
 import { TaskChatPresentationProvider } from "./task-chat/presentation-mode";
 import { mergeComposerRunSettings, type ComposerRunSettings } from "./task-chat/composer-run-settings";
 import { useSidebar } from "../context/SidebarContext";
@@ -55,6 +53,8 @@ import { readStagedIssueFiles, writeStagedIssueFiles, type StagedIssueFile } fro
 import { isImageAttachment } from "./task-chat/task-chat-attachments";
 
 const DRAFT_KEY = "proprio:issue-draft";
+const MissingUserSecretsBanner = lazy(() => import("../pages/secrets/MissingUserSecretsBanner").then(module => ({ default: module.MissingUserSecretsBanner })));
+const ComposerWorktreePicker = lazy(() => import("./task-chat/ComposerWorktreePicker").then(module => ({ default: module.ComposerWorktreePicker })));
 /** A create that is waiting to resend: its request body and idempotency key. */
 const PENDING_CREATE_KEY = "proprio:issue-draft:pending-create";
 
@@ -1805,7 +1805,9 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                     ) : null}
 
                     {effectiveCompanyId && neededUserSecretKeys.length > 0 ? (
-                      <MissingUserSecretsBanner companyId={effectiveCompanyId} definitionKeys={neededUserSecretKeys} />
+                      <Suspense fallback={<p role="status">Checking agent connection requirements…</p>}>
+                        <MissingUserSecretsBanner companyId={effectiveCompanyId} definitionKeys={neededUserSecretKeys} />
+                      </Suspense>
                     ) : null}
                   </>
                 ),
@@ -1858,7 +1860,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                       }}
                     />
                     {canChooseWorktrees ? (
-                      <ComposerWorktreePicker
+                      <Suspense fallback={<span role="status">Loading worktree options…</span>}><ComposerWorktreePicker
                         mode={executionWorkspaceMode}
                         workspaceId={selectedExecutionWorkspaceId}
                         selectedWorkspaceLabel={selectedReusableWorktree?.name}
@@ -1879,7 +1881,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                         disabled={submittingRecoveredCreate}
                         mobile={isMobile}
                         contentStyle={entityPickerViewportStyle}
-                      />
+                      /></Suspense>
                     ) : null}
                   </>
                 ),

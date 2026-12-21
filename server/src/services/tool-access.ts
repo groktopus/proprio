@@ -82,6 +82,8 @@ export {
   projectedConnectionToolInputSchema,
 } from "./tool-access/connection-methods.js";
 import { loadGitHubTokenRepositories } from "./tool-access/github-access-discovery.js";
+import { githubDeviceAppConfig } from "./github-device-config.js";
+import { listApprovedGitHubAppInstallations, listApprovedGitHubAppRepositories } from "./github-device-installations.js";
 export { loadGitHubGrantMetadata, loadGitHubTokenRepositories } from "./tool-access/github-access-discovery.js";
 
 import { stableHash } from "./tool-catalog-hash.js";
@@ -4730,6 +4732,27 @@ export function toolAccessService(
           }
         }
         if (failed) failedConnectionCount += 1;
+      }
+      const githubApp = githubDeviceAppConfig();
+      // The installation itself is an active company connection, even when
+      // GitHub currently reports an empty repository catalog. Require the same
+      // company audience as ordinary shared connections before exposing it.
+      if (githubApp && (localTrusted || (!!userId && memberships.length > 0))) {
+        const installations = (await listApprovedGitHubAppInstallations(db, companyId))
+          .filter(installation => installation.appId === String(githubApp.appId));
+        connectionCount += installations.length;
+        if (installations.length) usableConnections.push({ id: "github-app-installations", name: "GitHub App" });
+        try {
+          const rows = await listApprovedGitHubAppRepositories(db, companyId, { app: githubApp });
+          for (const row of rows) {
+            mergeProjectRepository(repositories, {
+              id: row.repositoryId, fullName: row.fullName, private: row.private, ownerType: row.ownerType,
+            }, "GitHub App");
+          }
+        } catch (error) {
+          failedConnectionCount += installations.length || 1;
+          unavailable.push(findRepositoryCatalogUnavailableError(error) ?? new RepositoryCatalogUnavailableError());
+        }
       }
       const availableIds = new Set([...repositories.values()].map(repository => repository.id));
       if (unavailable.length && options?.requiredRepositoryIds.some(id => !availableIds.has(id))) {
