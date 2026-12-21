@@ -122,7 +122,11 @@ type EnrollmentAccessState = {
   grantKind: ConnectionGrantKind;
   installChoice: "specific" | "all";
   agentIds: string[];
+  expiresAt?: string;
 };
+
+// Older enrollment responses without a timestamp still need bounded retry state.
+const githubEnrollmentAccessFallbackMs = 15 * 60 * 1_000;
 
 function enrollmentAccessStorageKey(appKey: string): string {
   return `proprio.connector-enrollment-access:${appKey}`;
@@ -132,6 +136,8 @@ function validEnrollmentAccessState(value: unknown): value is EnrollmentAccessSt
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const candidate = value as Record<string, unknown>;
   if (typeof candidate.companyId !== "string" || !candidate.companyId.trim()) return false;
+  if (candidate.expiresAt !== undefined
+    && (typeof candidate.expiresAt !== "string" || !Number.isFinite(Date.parse(candidate.expiresAt)))) return false;
   if (!(candidate.grantKind === "user" || candidate.grantKind === "agent" || candidate.grantKind === "organization")) {
     return false;
   }
@@ -167,10 +173,17 @@ function readEnrollmentAccessState(appKey: string, consume: boolean): Enrollment
     if (consume) window.sessionStorage.removeItem(key);
     if (!raw) return null;
     const parsed: unknown = JSON.parse(raw);
-    return validEnrollmentAccessState(parsed) ? parsed : null;
+    if (!validEnrollmentAccessState(parsed)) return null;
+    if (!consume && parsed.expiresAt && Date.parse(parsed.expiresAt) <= Date.now()) return null;
+    return parsed;
   } catch {
     return null;
   }
+}
+
+export function clearGitHubEnrollmentAccess(companyId: string) {
+  if (readEnrollmentAccessState("github", false)?.companyId !== companyId) return;
+  try { window.sessionStorage.removeItem(enrollmentAccessStorageKey("github")); } catch { /* Storage may be disabled. */ }
 }
 
 export function githubBrowserSetupNeedsEnrollment(companyId: string) {
@@ -1155,7 +1168,17 @@ function StandardConnectionSetupFlow({
     );
   };
 
+  function abandonLegacyGitHubEnrollment() {
+    if (legacyGitHubEnrollmentRoute && selectedCompanyId) clearGitHubEnrollmentAccess(selectedCompanyId);
+  }
+
+  function cancelSetup() {
+    abandonLegacyGitHubEnrollment();
+    (onCancel ?? (() => navigate("/apps")))();
+  }
+
   const backToGallery = () => {
+    abandonLegacyGitHubEnrollment();
     cancelOAuthLookup();
     // Back is a wizard transition, so keep the selected app and entered draft
     // intact. Picking another connector will replace that state explicitly.
@@ -1267,12 +1290,13 @@ function StandardConnectionSetupFlow({
     oauthPopupRef.current = null;
     setEnrollmentAuthorizationUrl(null);
   }, []);
-  const preserveEnrollmentAccess = useCallback(() => {
+  const preserveEnrollmentAccess = useCallback((expiresAt?: string) => {
     if (!selectedCompanyId || !requestedAppKey) return;
     saveEnrollmentAccessState(selectedCompanyId, requestedAppKey, {
       grantKind,
       installChoice,
       agentIds: installChoice === "specific" ? [...installAgentIds] : [],
+      expiresAt,
     });
   }, [grantKind, installAgentIds, installChoice, requestedAppKey, selectedCompanyId]);
   const openConnectorEnrollment = useCallback((verificationUrl: string) => {
@@ -1300,7 +1324,7 @@ function StandardConnectionSetupFlow({
     void galleryQuery.refetch();
   }, [enrollmentAuthorizationUrl, connectorEnrollmentQuery.data?.status, galleryQuery.refetch, closeEnrollmentPopup]);
   const startConnectorEnrollment = useMutation({
-    mutationFn: () => toolsApi.startCloudConnectorEnrollment(
+    mutationFn: (_pendingExpiresAt: string | undefined) => toolsApi.startCloudConnectorEnrollment(
       selectedCompanyId!,
       selectedCompany?.name,
       requestedAppKey
@@ -1311,7 +1335,14 @@ function StandardConnectionSetupFlow({
           }) + (host === "dialog" ? "&enrollment_host=dialog" : "")
         : undefined,
     ),
-    onSuccess: (status) => {
+    onSuccess: (status, pendingExpiresAt) => {
+      if (requestedAppKey === "github" && selectedCompanyId && status.expiresAt
+        && Number.isFinite(Date.parse(status.expiresAt))) {
+        const pending = readEnrollmentAccessState("github", false);
+        if (pending?.companyId === selectedCompanyId && pending.expiresAt === pendingExpiresAt) {
+          saveEnrollmentAccessState(selectedCompanyId, "github", { ...pending, expiresAt: status.expiresAt });
+        }
+      }
       if (!status.verificationUrl) {
         closeEnrollmentPopup();
         setConnectorEnrollmentError("Proprio Cloud did not return an enrollment link. Try again.");
@@ -2578,7 +2609,7 @@ function StandardConnectionSetupFlow({
         onCancel={() => {
           cancelOAuthLookup();
           oauthHandoffAbortRef.current?.abort();
-          (onCancel ?? (() => navigate("/apps")))();
+          cancelSetup();
         }}
       />
     );
@@ -2624,7 +2655,7 @@ function StandardConnectionSetupFlow({
         onCancel={() => {
           cancelOAuthLookup();
           oauthHandoffAbortRef.current?.abort();
-          (onCancel ?? (() => navigate("/apps")))();
+          cancelSetup();
         }}
       />
     );
@@ -2707,7 +2738,7 @@ function StandardConnectionSetupFlow({
                 : undefined
             }
             unverifiedHost={!entry && !zapierSource && step !== "gallery" ? endpointHost(linkUrl) : null}
-            onCancel={onCancel ?? (() => navigate("/apps"))}
+            onCancel={cancelSetup}
           />
         )
       )}
@@ -2813,10 +2844,12 @@ function StandardConnectionSetupFlow({
                 onClick={() => {
                   setConnectorEnrollmentError(null);
                   reserveOAuthPopup();
-                  preserveEnrollmentAccess();
+                  const expiresAt = requestedAppKey === "github"
+                    ? new Date(Date.now() + githubEnrollmentAccessFallbackMs).toISOString() : undefined;
+                  preserveEnrollmentAccess(expiresAt);
                   // Let the server reuse a live enrollment or replace an expired
                   // one. A cached verification URL may expire while this page is open.
-                  startConnectorEnrollment.mutate();
+                  startConnectorEnrollment.mutate(expiresAt);
                 }}
               >
                 {startConnectorEnrollment.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : null}

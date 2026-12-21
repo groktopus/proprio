@@ -139,7 +139,8 @@ vi.mock("@/lib/browserNavigation", () => ({
 }));
 
 vi.mock("@/lib/router", () => ({
-  Link: ({ to, children }: { to: string; children: React.ReactNode }) => <a href={to}>{children}</a>,
+  Link: ({ to, children, onClick }: { to: string; children: React.ReactNode; onClick?: React.MouseEventHandler<HTMLAnchorElement> }) =>
+    <a href={to} onClick={onClick}>{children}</a>,
   useNavigate: () => mockNavigate,
   useParams: () => mockParams,
   useSearchParams: () => [new URLSearchParams(mockSearch.value), vi.fn()],
@@ -430,6 +431,7 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
       environment: "staging",
       origins: [],
       verificationUrl: "https://my-staging.paperclip.app/connections/enroll?id=enroll-test",
+      expiresAt: "2099-01-02T00:00:00.000Z",
     });
     connectAppMock.mockResolvedValue({
       connectionId: "conn-1",
@@ -2143,12 +2145,48 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
         "https://my-staging.paperclip.app/connections/enroll?id=enroll-test",
       );
       expect(JSON.parse(window.sessionStorage.getItem("proprio.connector-enrollment-access:github") ?? "null"))
-        .toEqual({ companyId: "company-1", grantKind: "agent", installChoice: "specific", agentIds: ["agent-1"] });
+        .toEqual({
+          companyId: "company-1", grantKind: "agent", installChoice: "specific", agentIds: ["agent-1"],
+          expiresAt: "2099-01-02T00:00:00.000Z",
+        });
       expect(navigateTopLevelMock).not.toHaveBeenCalledWith(
         "https://my-staging.paperclip.app/connections/enroll?id=cached",
       );
     },
   );
+
+  it("ignores an abandoned GitHub enrollment after its expiry", async () => {
+    mockSearch.value = "source=github&stage=setup";
+    window.sessionStorage.setItem("proprio.connector-enrollment-access:github", JSON.stringify({
+      companyId: "company-1", grantKind: "agent", installChoice: "specific", agentIds: ["agent-1"],
+      expiresAt: "2020-01-01T00:00:00.000Z",
+    }));
+    listGalleryMock.mockResolvedValue({ apps: [GITHUB] });
+
+    await render();
+
+    expect(getCloudConnectorEnrollmentMock).not.toHaveBeenCalled();
+    expect(container.querySelector('input[type="password"]')).not.toBeNull();
+    expect(container.textContent).not.toContain("Connects as a dedicated agent account");
+  });
+
+  it.each(["Back", "Cancel", "Back to GitHub setup"])("clears saved legacy GitHub enrollment when the operator uses %s", async (label) => {
+    mockSearch.value = "source=github&stage=setup";
+    const key = "proprio.connector-enrollment-access:github";
+    window.sessionStorage.setItem(key, JSON.stringify({
+      companyId: "company-1", grantKind: "user", installChoice: "all", agentIds: [],
+    }));
+    listGalleryMock.mockResolvedValue({ apps: [GITHUB] });
+
+    await render();
+    const control = label === "Back to GitHub setup"
+      ? container.querySelector<HTMLAnchorElement>('a[href="/apps/connect?source=github"]')
+      : buttonByText(label);
+
+    await act(async () => control!.click());
+
+    expect(window.sessionStorage.getItem(key)).toBeNull();
+  });
 
   it("offers a retry instead of token entry when pending GitHub enrollment lost its OAuth profile", async () => {
     mockSearch.value = "source=github&stage=setup";
@@ -2343,6 +2381,7 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
       grantKind: "agent",
       installChoice: "specific",
       agentIds: ["agent-1"],
+      expiresAt: "2099-01-02T00:00:00.000Z",
     });
 
     await act(async () => mountedRoot?.unmount());

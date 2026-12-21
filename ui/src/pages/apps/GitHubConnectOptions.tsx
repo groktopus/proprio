@@ -7,7 +7,7 @@ import { toolsApi } from "@/api/tools";
 import { ProjectGitHubDeviceSignIn } from "@/components/ProjectGitHubDeviceSignIn";
 import { QueryErrorState } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
-import { ConnectionSetupFlow, githubBrowserSetupNeedsEnrollment } from "@/features/connections/ConnectionSetupFlow";
+import { clearGitHubEnrollmentAccess, ConnectionSetupFlow, githubBrowserSetupNeedsEnrollment } from "@/features/connections/ConnectionSetupFlow";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useNavigate, useSearchParams } from "@/lib/router";
 
@@ -64,7 +64,9 @@ export function GitHubConnectOptions({ companyId, step, credentialSource }: {
       return { app: availableMethod ? githubApp : undefined, methodKey: availableMethod };
     });
   }, [availableMethod, chooseToolsMethod, freshCatalog, githubApp]);
-  const back = <Button asChild variant="ghost"><Link to={setupHref}>{backLabel}</Link></Button>;
+  const back = <Button asChild variant="ghost"><Link to={setupHref} onClick={() => {
+    if (step === "legacy-tools") clearGitHubEnrollmentAccess(companyId);
+  }}>{backLabel}</Link></Button>;
 
   if (step === "native") {
     return <Suspense fallback={<>{back}<p role="status">Loading GitHub access management…</p></>}>
