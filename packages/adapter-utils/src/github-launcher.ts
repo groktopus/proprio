@@ -104,12 +104,11 @@ function prCreateRetryCheck(args, defaultRepo) {
   repo = repo ?? (defaultRepo || undefined);
   if (repo !== undefined && !/^(?:[A-Za-z0-9][A-Za-z0-9.-]*\/)?[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) return generic;
   const repoOption = repo === undefined ? '' : " --repo '" + repo + "'";
-  if (!head || head.length > 255 || head.startsWith('-') || head.endsWith('.') ||
+  const unsafeHead = !head || head.length > 255 || head.startsWith('-') || head.endsWith('.') ||
     head.includes('..') || /^\d+$/.test(head) || !/^[A-Za-z0-9._/-]+$/.test(head) ||
-    head.split('/').some(part => !part || part.startsWith('.') || part.endsWith('.lock'))) {
-    return 'Check gh pr list' + repoOption + ' for an existing PR before retrying.';
-  }
-  return "Check for an existing PR before retrying with: gh pr view '" + head + "'" + repoOption + '.';
+    head.split('/').some(part => !part || part.startsWith('.') || part.endsWith('.lock'));
+  const checkCommand = unsafeHead ? 'gh pr list' : "gh pr view '" + head + "'";
+  return 'Check for an existing PR before retrying.\n' + checkCommand + repoOption;
 }
 async function main() {
   let env = { ...process.env };
@@ -260,7 +259,7 @@ ${options.brokerFile ? String.raw`
     process.exitCode = code === null ? 128 : code;
     if (prCreateCheck && process.exitCode !== 0) {
       process.stderr.write('\nProprio: gh pr create failed. This does not establish whether the branch was pushed. ' + prCreateCheck +
-        ' If no PR exists and the branch is already pushed, retry PR creation only with gh pr create and the intended options.\n');
+        '\nIf no PR exists and the branch is already pushed, retry PR creation only with gh pr create and the intended options.\n');
     }
   });
 }

@@ -547,7 +547,7 @@ it("preserves failed gh pr create output and exit status while giving safe, cond
   const validHead = await run("pr", "create", "--head", "feature/task-7", "--repo", "acme/project", "--body", "private body text");
   expect(validHead.stderr).toContain("gh original error\n");
   expect(validHead).toMatchObject({ code: 7, stdout: "gh stdout\n" });
-  expect(validHead.stderr).toContain("gh pr view 'feature/task-7' --repo 'acme/project'");
+  expect(validHead.stderr.split("\n")).toContain("gh pr view 'feature/task-7' --repo 'acme/project'");
   expect(validHead.stderr).toContain("This does not establish whether the branch was pushed");
   expect(validHead.stderr).toContain("retry PR creation only with gh pr create");
   expect(validHead.stderr).not.toContain("private body text");
@@ -560,16 +560,18 @@ it("preserves failed gh pr create output and exit status while giving safe, cond
     ["pr", "create", "-dR", "acme/project", "--head", "feature/task-7"],
     ["pr", "create", "--title", "--repo=private/body", "-R", "acme/project", "-H", "feature/task-7"],
   ]) {
-    expect((await run(...args)).stderr, args.join(" ")).toContain("gh pr view 'feature/task-7' --repo 'acme/project'");
+    expect((await run(...args)).stderr.split("\n"), args.join(" ")).toContain("gh pr view 'feature/task-7' --repo 'acme/project'");
   }
-  expect((await run("pr", "create", "--repo=git.example.com/acme/project", "--head=feature")).stderr)
+  expect((await run("pr", "create", "--repo=git.example.com/acme/project", "--head=feature")).stderr.split("\n"))
     .toContain("gh pr view 'feature' --repo 'git.example.com/acme/project'");
-  expect((await run("pr", "create", "-R", "acme/project")).stderr)
+  expect((await run("pr", "create", "-R", "acme/project")).stderr.split("\n"))
     .toContain("gh pr list --repo 'acme/project'");
+  expect((await run("pr", "create", "--head", "feature")).stderr.split("\n"))
+    .toContain("gh pr view 'feature'");
   env.GH_REPO = "acme/default";
-  expect((await run("pr", "create", "--head", "feature")).stderr)
+  expect((await run("pr", "create", "--head", "feature")).stderr.split("\n"))
     .toContain("gh pr view 'feature' --repo 'acme/default'");
-  expect((await run("pr", "create", "--head", "feature", "-R", "acme/project")).stderr)
+  expect((await run("pr", "create", "--head", "feature", "-R", "acme/project")).stderr.split("\n"))
     .toContain("gh pr view 'feature' --repo 'acme/project'");
   env.GH_REPO = "";
   for (const args of [
@@ -589,7 +591,7 @@ it("preserves failed gh pr create output and exit status while giving safe, cond
 
   const unsafeHead = await run("pr", "create", "--head", "bad'; echo token", "--body", "secret body");
   expect(unsafeHead.code).toBe(7);
-  expect(unsafeHead.stderr).toContain("Check gh pr list");
+  expect(unsafeHead.stderr.split("\n")).toContain("gh pr list");
   expect(unsafeHead.stderr).not.toContain("bad'; echo token");
   expect(unsafeHead.stderr).not.toContain("secret body");
 
