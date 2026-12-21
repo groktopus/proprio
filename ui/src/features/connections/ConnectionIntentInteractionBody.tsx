@@ -67,6 +67,20 @@ export function ConnectionIntentInteractionBody({
   const [open, setOpen] = useState(false);
   const [adoptionConnectionId, setAdoptionConnectionId] = useState<string | null>(null);
   const focusTargetRef = useRef<HTMLDivElement>(null);
+  const grantAccessRef = useRef<HTMLButtonElement>(null);
+  const githubRecheckRef = useCallback((button: HTMLButtonElement | null) => {
+    if (!button) return;
+    return () => {
+      const document = button.ownerDocument;
+      if (document.activeElement !== button) return;
+      // Recheck disappears when access returns. Move focus after React commits the updated card.
+      queueMicrotask(() => {
+        if (button.isConnected || document.activeElement !== document.body) return;
+        const grant = grantAccessRef.current;
+        (grant && !grant.disabled ? grant : focusTargetRef.current)?.focus();
+      });
+    };
+  }, []);
   const setupGeneration = useRef(0);
   const generation = setupGeneration.current;
   const closeSetup = () => {
@@ -417,14 +431,17 @@ export function ConnectionIntentInteractionBody({
     && !setupQuery.data.existingConnections.some(connection => connection.id === accessRequest.connectionId);
   const grantAccessDisabled = accessRequestBusy || !setupQuery.data?.canGrantAccess
     || (githubAccessRequest && (githubConnectionIneligible || setupQuery.isFetching));
+  const githubRecheckDisabled = accessRequestBusy || setupQuery.isFetching;
   const githubAccessRecovery = githubConnectionIneligible && (
     <div className="flex flex-col items-start gap-2">
       <p role="status" className="text-sm text-muted-foreground">
         This GitHub connection is no longer eligible for this access request.
         Review the connection in Connectors, then recheck access.
       </p>
-      <Button size="sm" variant="outline" disabled={accessRequestBusy || setupQuery.isFetching}
-        onClick={() => void setupQuery.refetch()}>Recheck access</Button>
+      <Button ref={githubRecheckRef} size="sm" variant="outline" aria-disabled={githubRecheckDisabled}
+        className="aria-disabled:opacity-50" onClick={() => {
+          if (!githubRecheckDisabled) void setupQuery.refetch({ cancelRefetch: false });
+        }}>Recheck access</Button>
     </div>
   );
   const grantRequestedAccess = () => {
@@ -458,7 +475,7 @@ export function ConnectionIntentInteractionBody({
         {githubAccessRecovery}
         <DecisionCardFooter leading={footerSlot}>
           <Button size="sm" variant="ghost" disabled={accessRequestBusy} onClick={() => declineMutation.mutate()}>Deny</Button>
-          <Button size="sm" disabled={grantAccessDisabled} onClick={grantRequestedAccess}>
+          <Button ref={grantAccessRef} size="sm" disabled={grantAccessDisabled} onClick={grantRequestedAccess}>
             {completeMutation.isPending ? "Granting access…" : "Grant access"}
           </Button>
         </DecisionCardFooter>
@@ -489,7 +506,7 @@ export function ConnectionIntentInteractionBody({
         <DecisionCardFooter leading={footerSlot}>
           <div className={footerSlot ? "flex flex-wrap items-center justify-end gap-2" : "flex items-center justify-between gap-2"}>
           <Button size="sm" variant="ghost" disabled={accessRequestBusy} onClick={() => declineMutation.mutate()}>Not now</Button>
-          <Button size="sm" disabled={grantAccessDisabled} onClick={grantRequestedAccess}>
+          <Button ref={grantAccessRef} size="sm" disabled={grantAccessDisabled} onClick={grantRequestedAccess}>
             {completeMutation.isPending ? "Granting access…" : "Grant access"}
           </Button>
           </div>

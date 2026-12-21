@@ -1016,20 +1016,21 @@ describe("embedded agent access request", () => {
   };
 
   describe.each([{ compact: false }, { compact: true }])("GitHub inline access request (compact: $compact)", ({ compact }) => {
-    function renderGithubAccess() {
-      getAgentMock.mockResolvedValue({ id: githubAccess.payload.requestingAgentId, name: "Researcher" });
-      renderNode(<ConnectionIntentInteractionBody interaction={githubAccess} compact={compact}
+    function renderGithubAccess(request = githubAccess) {
+      getAgentMock.mockResolvedValue({ id: request.payload.requestingAgentId, name: "Researcher" });
+      renderNode(<ConnectionIntentInteractionBody interaction={request} compact={compact}
         currentUserId={issueThreadInteractionFixtureMeta.currentUserId} addresseeLabel="Carol" />);
     }
 
     it("grants the eligible connection for the displayed read tool", async () => {
+      const request = { ...githubAccess, id: `eligible-github-mcp-${compact}` };
       setupOptionsMock.mockResolvedValue({ canGrantAccess: true, existingConnections: [organizationPat] });
-      renderGithubAccess();
+      renderGithubAccess(request);
       await waitForAssertion(() => expect(button("Grant access")?.disabled).toBe(false));
       expect(Array.from(document.body.querySelectorAll('ul[aria-label="Tool permissions"] li'), row => row.textContent))
         .toEqual(["list_branchesAllowed"]);
       await act(() => button("Grant access")?.click());
-      await waitForAssertion(() => expect(completeMock).toHaveBeenCalledExactlyOnceWith(githubAccess.id, organizationPat.id));
+      await waitForAssertion(() => expect(completeMock).toHaveBeenCalledExactlyOnceWith(request.id, organizationPat.id));
     });
 
     it("blocks a removed connection and lets the manager recheck eligibility", async () => {
@@ -1046,8 +1047,36 @@ describe("embedded agent access request", () => {
       await act(() => button("Grant access")?.click());
       expect(completeMock).not.toHaveBeenCalled();
       expect(document.body.textContent).toContain("This GitHub connection is no longer eligible for this access request.");
-      await act(() => button("Recheck access")?.click());
+      const recheck = button("Recheck access")!;
+      await act(() => {
+        recheck.focus();
+        recheck.click();
+      });
       await waitForAssertion(() => expect(button("Grant access")?.disabled).toBe(false));
+      expect(document.activeElement).toBe(button("Grant access"));
+    });
+
+    it("preserves Recheck access focus and gates repeated activation during a refresh", async () => {
+      const staleOptions = { canGrantAccess: true, existingConnections: [] };
+      setupOptionsMock.mockResolvedValueOnce(staleOptions);
+      let finishRefresh: (options: typeof staleOptions) => void = () => {};
+      setupOptionsMock.mockImplementationOnce(() => new Promise<typeof staleOptions>(resolve => { finishRefresh = resolve; }));
+      renderGithubAccess();
+      await waitForAssertion(() => expect(button("Recheck access")).toBeDefined());
+      const recheck = button("Recheck access")!;
+      await act(() => {
+        recheck.focus();
+        recheck.click();
+      });
+      await waitForAssertion(() => expect(recheck.getAttribute("aria-disabled")).toBe("true"));
+      expect(recheck.disabled).toBe(false);
+      expect(document.activeElement).toBe(recheck);
+      await act(() => recheck.click());
+      expect(setupOptionsMock).toHaveBeenCalledTimes(2);
+      await act(() => finishRefresh(staleOptions));
+      await waitForAssertion(() => expect(recheck.getAttribute("aria-disabled")).toBe("false"));
+      expect(document.activeElement).toBe(recheck);
+      expect(button("Grant access")?.disabled).toBe(true);
     });
 
     it("keeps the connection manager message for a non-manager", async () => {
