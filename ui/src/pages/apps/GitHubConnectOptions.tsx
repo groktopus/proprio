@@ -51,7 +51,7 @@ export function GitHubConnectOptions({ companyId, step, credentialSource }: {
   const [toolsAttempt, setToolsAttempt] = useState<{ app?: AppDefinition; methodKey?: string }>();
   const githubApp = gallery.data?.apps.find(app => app?.slug === "github");
   const browserMethod = githubApp?.methods.find(method => method.auth === "oauth" && method.connectorProfile === "github.code");
-  const waitingForEnrollment = step === "legacy-tools" && (
+  const waitingForEnrollment = (step === "tools" || step === "legacy-tools") && (
     searchParams.get("cloud_connector") === "enrolled" || githubBrowserSetupNeedsEnrollment(companyId)
   );
   const availableMethod = step === "manual" ? "mcp-key"
@@ -65,7 +65,7 @@ export function GitHubConnectOptions({ companyId, step, credentialSource }: {
     });
   }, [availableMethod, chooseToolsMethod, freshCatalog, githubApp]);
   const back = <Button asChild variant="ghost"><Link to={setupHref} onClick={() => {
-    if (step === "legacy-tools") clearGitHubEnrollmentAccess(companyId);
+    if (step === "tools" || step === "legacy-tools") clearGitHubEnrollmentAccess(companyId);
   }}>{backLabel}</Link></Button>;
 
   if (step === "native") {
