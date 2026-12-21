@@ -93,9 +93,10 @@ export function GitHubConnectOptions({ companyId, step, credentialSource }: {
             <p role="status">This GitHub authentication method is unavailable. Check again or go back to restart setup.</p>
             <Button variant="outline" disabled={gallery.isFetching} onClick={() => void gallery.refetch()}>Check again</Button>
           </div>}
-          <fieldset disabled={methodUnavailable} className="min-w-0">
+          <fieldset disabled={methodUnavailable} inert={methodUnavailable} className="min-w-0">
             <ConnectionSetupFlow host="page" serviceSlug="github" credentialSource={credentialSource}
               forceNewConnection={Boolean(method)} requiredMethodKey={method} setupApp={toolsAttempt?.app}
+              setupUnavailable={methodUnavailable}
               onCancel={step === "tools" ? () => navigate(setupHref) : undefined} />
           </fieldset>
         </>}
