@@ -7,6 +7,11 @@ log() {
     echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) docker-entrypoint.sh: $*"
 }
 
+if [ "${PROPRIO_GITHUB_DEVICE_CONTAINER:-}" = true ] && [ -n "${PROPRIO_GITHUB_DEVICE_PRIVATE_KEY:-}" ]; then
+    printf '%s\n' 'docker-entrypoint.sh: GitHub App setup requires a protected key file in Compose. Remove PROPRIO_GITHUB_DEVICE_PRIVATE_KEY and recreate the service.' >&2
+    exit 1
+fi
+
 log "starting"
 
 if [ "${PROPRIO_GITHUB_DEVICE_ENABLED:-}" = true ] && [ "${PROPRIO_GITHUB_DEVICE_LEGACY_KEY_CONFIGURED:-}" = true ]; then
@@ -32,6 +37,13 @@ if [ "${PROPRIO_GITHUB_DEVICE_CONTAINER:-}" = true ] && [ "${PROPRIO_GITHUB_DEVI
         log "GitHub App setup requires positive USER_UID and USER_GID values."
         exit 1
     fi
+    case "$(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null || true)" in
+        1|2|3) ;;
+        *)
+            log "GitHub App setup requires Linux Yama kernel.yama.ptrace_scope of 1, 2 or 3."
+            exit 1
+            ;;
+    esac
 fi
 
 # Without root we can neither remap the node user (usermod/groupmod/chown)

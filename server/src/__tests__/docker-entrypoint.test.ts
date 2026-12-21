@@ -446,3 +446,53 @@ it.each([
   })).rejects.toMatchObject({ code: 1, stdout: expect.stringContaining("default root-start Compose command") });
   expect(existsSync(logFile)).toBe(false);
 });
+
+it("rejects a raw Compose key before starting helpers, even with the App disabled", async () => {
+  installStubs({ uid: 0, gid: 0 });
+  writeStub("date", `echo date >> "${logFile}"`);
+  await expect(runEntrypoint({
+    PROPRIO_GITHUB_DEVICE_CONTAINER: "true",
+    PROPRIO_GITHUB_DEVICE_ENABLED: "false",
+    PROPRIO_GITHUB_DEVICE_PRIVATE_KEY: "dummy-key-text",
+  })).rejects.toMatchObject({
+    code: 1,
+    stdout: "",
+    stderr: expect.stringContaining("requires a protected key file in Compose"),
+  });
+  expect(existsSync(logFile)).toBe(false);
+});
+
+it("continues standalone startup when the legacy environment key is present", async () => {
+  installStubs({ uid: 0, gid: 0 });
+  const { stdout } = await runEntrypoint({
+    PROPRIO_GITHUB_DEVICE_ENABLED: "true",
+    PROPRIO_GITHUB_DEVICE_PRIVATE_KEY: "dummy-key-text",
+  });
+  expect(stdout).toContain("ENTRYPOINT-CMD-RAN");
+});
+
+it.each([
+  { scope: "0", expectedMessage: "requires Linux Yama" },
+  { scope: "", expectedMessage: "requires Linux Yama" },
+  { scope: "1", expectedMessage: "repairing ownership of" },
+  { scope: "2", expectedMessage: "repairing ownership of" },
+  { scope: "3", expectedMessage: "repairing ownership of" },
+])("checks Yama scope before opening the Compose key (%j)", async ({ scope, expectedMessage }) => {
+  installStubs({ uid: 0, gid: 0, homeMismatch: true });
+  writeStub("chown", "exit 1");
+  writeStub("cat", `if [ "$1" = /proc/sys/kernel/yama/ptrace_scope ]; then
+    printf '%s\\n' '${scope}'
+  else
+    exec /bin/cat "$@"
+  fi`);
+  await expect(execFileAsync("sh", [ENTRYPOINT, "node", "server/dist-runtime/index.mjs"], {
+    env: {
+      PATH: `${stubDir}:${process.env.PATH}`,
+      PROPRIO_HOME: stubDir,
+      PROPRIO_GITHUB_DEVICE_CONTAINER: "true",
+      PROPRIO_GITHUB_DEVICE_ENABLED: "true",
+      PROPRIO_GITHUB_DEVICE_KEY_OVERLAY: "true",
+    },
+  })).rejects.toMatchObject({ code: 1, stdout: expect.stringContaining(expectedMessage) });
+  expect(existsSync(logFile)).toBe(scope !== "" && scope !== "0");
+});
