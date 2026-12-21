@@ -160,11 +160,11 @@ function saveEnrollmentAccessState(
   }
 }
 
-function consumeEnrollmentAccessState(appKey: string): EnrollmentAccessState | null {
+function readEnrollmentAccessState(appKey: string, consume: boolean): EnrollmentAccessState | null {
   const key = enrollmentAccessStorageKey(appKey);
   try {
     const raw = window.sessionStorage.getItem(key);
-    window.sessionStorage.removeItem(key);
+    if (consume) window.sessionStorage.removeItem(key);
     if (!raw) return null;
     const parsed: unknown = JSON.parse(raw);
     return validEnrollmentAccessState(parsed) ? parsed : null;
@@ -779,13 +779,17 @@ function StandardConnectionSetupFlow({
   const zapierSource = (serviceSlug ?? sourceSlug ?? appKey) === "zapier";
   const requestedAppKey = zapierSource ? undefined : routeAppKey;
   const byo = Boolean(configuredConnection) || (host === "page" && (byoOnly || searchParams.get("byo") === "1"));
-  const [restoredEnrollmentAccess] = useState<EnrollmentAccessState | null>(() =>
-    host === "page"
-      && searchParams.get("cloud_connector") === "enrolled"
-      && requestedAppKey
-      ? consumeEnrollmentAccessState(requestedAppKey)
-      : null,
-  );
+  const returningFromEnrollment = searchParams.get("cloud_connector") === "enrolled";
+  const legacyGitHubEnrollmentRoute = requestedAppKey === "github" && routeStage === "setup"
+    && !searchParams.get("method") && searchParams.get("manual") !== "1"
+    && !resumeConnectionId && !reconnectConnectionId;
+  const [restoredEnrollmentAccess] = useState<EnrollmentAccessState | null>(() => {
+    if (host !== "page" || !requestedAppKey) return null;
+    if (returningFromEnrollment || legacyGitHubEnrollmentRoute) {
+      return readEnrollmentAccessState(requestedAppKey, returningFromEnrollment);
+    }
+    return null;
+  });
 
   // Prefill arrives from the app page for reconnects; read once so later
   // wizard navigation doesn't fight the URL.
@@ -1207,12 +1211,15 @@ function StandardConnectionSetupFlow({
     candidate.transport === "runtime_auth" && candidate.ai
     && candidate.key === (connectionMethodKey || requestedMethodKey),
   ));
-  // The returned URL records browser sign-in intent even when the catalog no
-  // longer advertises the managed GitHub MCP profile.
-  const returningFromGitHubEnrollment = requestedAppKey === "github"
-    && !requestedMethodKey && searchParams.get("cloud_connector") === "enrolled";
+  // Pending enrollment access records the browser sign-in choice before the
+  // return URL receives its callback marker. Use it only in its own company.
+  const hasGitHubEnrollmentIntent = requestedAppKey === "github" && !requestedMethodKey && (
+    returningFromEnrollment || (legacyGitHubEnrollmentRoute && Boolean(
+      restoredEnrollmentAccess && restoredEnrollmentAccess.companyId === selectedCompanyId,
+    ))
+  );
   const requestedDefinitionUsesManagedConnector = !selectedCustomOAuth && !selectedRuntimeAuth && (
-    returningFromGitHubEnrollment || Boolean(fullRequestedDefinition?.methods.some((candidate) =>
+    hasGitHubEnrollmentIntent || Boolean(fullRequestedDefinition?.methods.some((candidate) =>
       candidate.oauthStrategy === "proprio_cloud_connector"
       || candidate.oauthStrategy === "proprio_id_connector"
     ))

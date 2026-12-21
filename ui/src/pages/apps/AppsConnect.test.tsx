@@ -2007,10 +2007,10 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
     "revalidates a cached pending enrollment before continuing (expiry %s)",
     async (expiresAt) => {
       mockSearch.value = "source=github&stage=setup";
-      mockGitHubManagedDefinition();
-      listGalleryMock.mockResolvedValue({
-        apps: [customerOwnedApp(GITHUB)],
-      });
+      window.sessionStorage.setItem("proprio.connector-enrollment-access:github", JSON.stringify({
+        companyId: "company-1", grantKind: "agent", installChoice: "specific", agentIds: ["agent-1"],
+      }));
+      listGalleryMock.mockResolvedValue({ apps: [GITHUB] });
       getCloudConnectorEnrollmentMock.mockResolvedValue({
         configured: false,
         status: "pending",
@@ -2023,8 +2023,9 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
       });
 
       await render();
+      expect(container.querySelector('input[type="password"]')).toBeNull();
       await act(async () => {
-        buttonByText("Continue")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+        buttonByText("Continue")!.click();
       });
       await flushReact();
 
@@ -2034,11 +2035,51 @@ describe("AppsConnect — Connect with a link (M4 frame)", () => {
       expect(popupAssignMock).toHaveBeenCalledWith(
         "https://my-staging.paperclip.app/connections/enroll?id=enroll-test",
       );
+      expect(JSON.parse(window.sessionStorage.getItem("proprio.connector-enrollment-access:github") ?? "null"))
+        .toEqual({ companyId: "company-1", grantKind: "agent", installChoice: "specific", agentIds: ["agent-1"] });
       expect(navigateTopLevelMock).not.toHaveBeenCalledWith(
         "https://my-staging.paperclip.app/connections/enroll?id=cached",
       );
     },
   );
+
+  it("offers a retry instead of token entry when pending GitHub enrollment lost its OAuth profile", async () => {
+    mockSearch.value = "source=github&stage=setup";
+    const enrollmentKey = "proprio.connector-enrollment-access:github";
+    const pendingAccess = { companyId: "company-1", grantKind: "user", installChoice: "all", agentIds: [] };
+    window.sessionStorage.setItem(enrollmentKey, JSON.stringify(pendingAccess));
+    listGalleryMock.mockResolvedValue({ apps: [GITHUB] });
+    getCloudConnectorEnrollmentMock.mockResolvedValue(activeConnectorEnrollment());
+
+    await render();
+
+    expect(container.textContent).toContain("GitHub sign-in is unavailable");
+    expect(container.querySelector('input[type="password"]')).toBeNull();
+    expect(startCloudConnectorEnrollmentMock).not.toHaveBeenCalled();
+    expect(connectAppMock).not.toHaveBeenCalled();
+    expect(window.sessionStorage.getItem(enrollmentKey)).toBe(JSON.stringify(pendingAccess));
+
+    listGalleryMock.mockResolvedValue({ apps: [GITHUB_TOOLS_OAUTH] });
+    await act(async () => buttonByText("Try again")!.click());
+    await flushReact();
+
+    expect(buttonByText("Continue to GitHub")).toBeDefined();
+    expect(container.querySelector('input[type="password"]')).toBeNull();
+  });
+
+  it.each([
+    { companyId: "other-company", grantKind: "user", installChoice: "all", agentIds: [] },
+    { companyId: "company-1", grantKind: "agent", installChoice: "specific", agentIds: [] },
+  ])("ignores enrollment access that fails validation for the current GitHub connection (%j)", async (access) => {
+    mockSearch.value = "source=github&stage=setup";
+    window.sessionStorage.setItem("proprio.connector-enrollment-access:github", JSON.stringify(access));
+    listGalleryMock.mockResolvedValue({ apps: [GITHUB] });
+
+    await render();
+
+    expect(getCloudConnectorEnrollmentMock).not.toHaveBeenCalled();
+    expect(container.querySelector('input[type="password"]')).not.toBeNull();
+  });
 
   it("labels GitHub's setup transition as the provider handoff it now is", async () => {
     mockSearch.value = "source=github&tools=1";
