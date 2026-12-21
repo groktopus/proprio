@@ -20,6 +20,10 @@ PUID=${USER_UID:-1000}
 PGID=${USER_GID:-1000}
 
 if [ "${PROPRIO_GITHUB_DEVICE_CONTAINER:-}" = true ] && [ "${PROPRIO_GITHUB_DEVICE_ENABLED:-}" = true ]; then
+    if [ "${PROPRIO_GITHUB_DEVICE_KEY_OVERLAY:-}" != true ]; then
+        log "GitHub App setup requires the GitHub App Compose override for this layout. See doc/DOCKER.md."
+        exit 1
+    fi
     if [ "$(id -u)" -ne 0 ] || [ "${1:-}" != node ] || [ -n "${NODE_OPTIONS:-}" ]; then
         log "GitHub App setup requires the default root-start Compose command with NODE_OPTIONS unset."
         exit 1
@@ -173,7 +177,7 @@ if [ "${PROPRIO_GITHUB_DEVICE_CONTAINER:-}" = true ] && [ "${PROPRIO_GITHUB_DEVI
         exit 1
     fi
     if ! ulimit -c 0; then
-        log "GitHub App setup could not disable controller core dumps."
+        log "GitHub App setup could not set the controller core file size limit."
         exit 1
     fi
     # Open after initialization and privilege-remapping probes, so only the

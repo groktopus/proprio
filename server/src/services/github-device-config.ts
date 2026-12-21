@@ -1,4 +1,5 @@
 import { closeSync, fstatSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 
 export interface GitHubDeviceAppConfig {
   clientId: string;
@@ -26,7 +27,7 @@ function captureDockerSigningKey() {
     if (file.size === 0 || file.size > 32_000) {
       throw new Error("GitHub App setup requires a signing key file of up to 32000 bytes.");
     }
-    // The entrypoint disables SIGUSR1 inspector activation and core dumps.
+    // The entrypoint disables SIGUSR1 inspector activation and limits core file size.
     // Yama blocks ptrace from sibling and descendant tasks with the same UID.
     const ptraceScope = readFileSync("/proc/sys/kernel/yama/ptrace_scope", "utf8").trim();
     const status = readFileSync("/proc/self/status", "utf8");
@@ -37,6 +38,13 @@ function captureDockerSigningKey() {
     if (!/^[123]$/.test(ptraceScope) || canTrace || !process.getuid || process.getuid() === 0
       || !process.getgid || process.getgid() === 0 || !/^NoNewPrivs:\s*1$/m.test(status) || !inspectorDisabled) {
       throw new Error("GitHub App setup requires Linux Yama ptrace restrictions, no SYS_PTRACE capability, no-new-privileges and the default Compose entrypoint.");
+    }
+    // Linux can ignore RLIMIT_CORE for piped crash handlers. The native module
+    // marks this process nondumpable before any key bytes enter its address space.
+    try {
+      createRequire(import.meta.url)("/usr/local/lib/proprio/github-device-nondumpable.node");
+    } catch (cause) {
+      throw new Error("GitHub App setup could not disable controller memory dumps. Use the supported Compose image.", { cause });
     }
     const privateKey = readFileSync(dockerSigningKeyFd, "utf8");
     controllerApp = readGitHubDeviceAppConfig(process.env, privateKey);
@@ -53,7 +61,12 @@ export function captureGitHubDeviceSigningKey() {
     if (process.env.PROPRIO_GITHUB_DEVICE_PRIVATE_KEY?.trim()) {
       throw new Error("GitHub App setup requires a protected key file in Compose. Remove PROPRIO_GITHUB_DEVICE_PRIVATE_KEY and recreate the service.");
     }
-    if (process.env.PROPRIO_GITHUB_DEVICE_ENABLED === "true" && !controllerApp) captureDockerSigningKey();
+    if (process.env.PROPRIO_GITHUB_DEVICE_ENABLED === "true" && !controllerApp) {
+      if (process.env.PROPRIO_GITHUB_DEVICE_KEY_OVERLAY !== "true") {
+        throw new Error("GitHub App setup requires the GitHub App Compose override for this layout. See doc/DOCKER.md.");
+      }
+      captureDockerSigningKey();
+    }
     return;
   }
   if (process.env.PROPRIO_GITHUB_DEVICE_PRIVATE_KEY === undefined) return;

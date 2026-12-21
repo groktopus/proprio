@@ -163,10 +163,16 @@ describe("Application image Runner", () => {
   it("compiles the Runner only in the runner-artifacts stages", () => {
     const names = [...dockerfile.matchAll(/^FROM \S+ AS (\S+)$/gm)].map((match) => match[1]);
     const application = names.filter((name) => !name.startsWith("runner-artifacts"));
-    expect(application).toEqual(["base", "tailscale-client", "runner-lockfile", "deps", "build", "runner-provider-pack", "production", "cloud-plugins", "cloud-server-deps", "cloud"]);
+    expect(application).toEqual(["base", "tailscale-client", "runner-lockfile", "deps", "build", "runner-provider-pack", "github-device-native", "production", "cloud-plugins", "cloud-server-deps", "cloud"]);
     for (const name of application) {
-      expect(stageBody(dockerfile, name), name).not.toMatch(/\b(?:cargo|rustup|rustc|gcc)\b/);
+      const stage = stageBody(dockerfile, name);
+      expect(stage, name).not.toMatch(/\b(?:cargo|rustup|rustc)\b/);
+      if (name !== "github-device-native") expect(stage, name).not.toMatch(/\bgcc\b/);
     }
+    expect(stageBody(dockerfile, "github-device-native")).toContain("-I/usr/local/include/node");
+    expect(stageBody(dockerfile, "production")).toContain(
+      "COPY --chown=0:0 --chmod=0444 --from=github-device-native /github-device-nondumpable.node /usr/local/lib/proprio/github-device-nondumpable.node",
+    );
   });
 
   it("gives an inline Runner the build commit as its revision and no publication argument", () => {

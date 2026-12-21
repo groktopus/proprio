@@ -100,16 +100,29 @@ With a rootless engine or user namespace remapping, the mounted file must
 appear owned by UID 0 inside the container and be readable by the entrypoint
 before it drops privileges.
 
+When starting Compose with this feature enabled, add the matching override
+after the main file. The override supplies the protected key mount and process
+restrictions. The commands below use the default source-build setup.
+
+```sh
+# Quickstart with embedded PostgreSQL
+docker compose --env-file docker/.env -f docker/docker-compose.quickstart.yml -f docker/docker-compose.github.quickstart.yml up --build -d --wait
+
+# Full stack with PostgreSQL service
+docker compose --env-file docker/.env -f docker/docker-compose.yml -f docker/docker-compose.github.yml up --build -d --wait
+```
+
 If upgrading from `PROPRIO_GITHUB_DEVICE_PRIVATE_KEY`, remove it from the
-Compose environment, configure the key file, and recreate the service. Any
+Compose environment, configure the key file, and recreate the service with
+the override. Any
 containers or saved Compose output from the previous setup may still retain
 the old PEM. Rotate the App key if it was exposed.
 
 GitHub App setup requires the default root-start entrypoint, an unprivileged
 controller UID and GID, and Linux Yama `kernel.yama.ptrace_scope` of at least
 `1`. The entrypoint opens the read-only mount before dropping privileges. The
-controller disables inspector activation and core dumps, then reads and closes
-the descriptor at startup. Leave Compose's `no-new-privileges` and `SYS_PTRACE`
+controller disables inspector activation, marks itself nondumpable so Linux
+also suppresses piped core dumps, then reads and closes the descriptor at startup. Leave Compose's `no-new-privileges` and `SYS_PTRACE`
 settings in place. If your deployment starts the controller directly as a
 non-root container user, leave this Compose option disabled.
 
@@ -138,7 +151,7 @@ Workspace administrators use **Connect GitHub** and select repositories on
 GitHub. Existing MCP connections and explicit terminal grants remain separate.
 
 To stop new device-based issuance, disable the setting and recreate the app
-service. Revoke the installation on GitHub if outstanding access must end
+service without the GitHub App override. Revoke the installation on GitHub if outstanding access must end
 immediately. Preserve the database and signing keys during rollback.
 See [GitHub terminal qualification](GITHUB-TERMINAL-QUALIFICATION.md) before rollout.
 

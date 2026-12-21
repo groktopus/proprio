@@ -49,17 +49,29 @@ it("refuses a Compose process environment key", async () => {
 });
 
 it.skipIf(process.platform !== "linux").each([
-  { ptraceScope: "1", permitted: true },
-  { ptraceScope: "0", permitted: false },
-])("reads the Compose key only with ptrace isolation ($ptraceScope)", async ({ ptraceScope, permitted }) => {
+  { ptraceScope: "1", dumpProtection: true, error: null },
+  { ptraceScope: "0", dumpProtection: true, error: /Yama ptrace restrictions/ },
+  { ptraceScope: "1", dumpProtection: false, error: /could not disable controller memory dumps/ },
+])("checks Compose isolation before reading the key (ptrace=$ptraceScope, nondumpable=$dumpProtection)", async ({ ptraceScope, dumpProtection, error }) => {
   for (const [name, value] of Object.entries(settings)) vi.stubEnv(name, value);
   vi.stubEnv("PROPRIO_GITHUB_DEVICE_CONTAINER", "true");
   vi.stubEnv("PROPRIO_GITHUB_DEVICE_PRIVATE_KEY", undefined);
+  vi.stubEnv("PROPRIO_GITHUB_DEVICE_KEY_OVERLAY", "true");
   const close = vi.fn();
+  const loadBinding = vi.fn(() => {
+    if (!dumpProtection) throw new Error("fixture: requested dump protection failed");
+  });
+  vi.doMock("node:module", async (importOriginal) => ({
+    ...await importOriginal<typeof import("node:module")>(),
+    createRequire: () => loadBinding,
+  }));
   const read = vi.fn((source: number | string) => {
     if (source === "/proc/sys/kernel/yama/ptrace_scope") return ptraceScope;
     if (source === "/proc/self/status") return "CapBnd:\t0000000000000000\nNoNewPrivs:\t1\n";
-    if (source === 3) return "fixture-key";
+    if (source === 3) {
+      expect(loadBinding).toHaveBeenCalledExactlyOnceWith("/usr/local/lib/proprio/github-device-nondumpable.node");
+      return "fixture-key";
+    }
     throw new Error("Unexpected fixture file");
   });
   vi.doMock("node:fs", () => ({
@@ -73,13 +85,13 @@ it.skipIf(process.platform !== "linux").each([
   process.execArgv = ["--disable-sigusr1"];
   try {
     const config = await import("./github-device-config.js");
-    if (permitted) {
+    if (!error) {
       config.captureGitHubDeviceSigningKey();
       expect(config.githubDeviceAppConfig()?.privateKey).toBe("fixture-key");
       expect(process.env.PROPRIO_GITHUB_DEVICE_PRIVATE_KEY).toBeUndefined();
       expect(read).toHaveBeenCalledWith(3, "utf8");
     } else {
-      expect(() => config.captureGitHubDeviceSigningKey()).toThrow(/Yama ptrace restrictions/);
+      expect(() => config.captureGitHubDeviceSigningKey()).toThrow(error);
       expect(config.githubDeviceAppConfig()).toBeNull();
       expect(read).not.toHaveBeenCalledWith(3, "utf8");
     }
@@ -89,5 +101,6 @@ it.skipIf(process.platform !== "linux").each([
     uid.mockRestore();
     gid.mockRestore();
     vi.doUnmock("node:fs");
+    vi.doUnmock("node:module");
   }
 });

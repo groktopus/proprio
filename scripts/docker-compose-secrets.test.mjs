@@ -46,11 +46,18 @@ function services(result) {
   return JSON.parse(result.stdout).services;
 }
 
-for (const [file, service] of [[quickstart, "proprio"], [fullStack, "server"]]) {
+for (const [file, service, githubOverlay] of [
+  [quickstart, "proprio", "docker/docker-compose.github.quickstart.yml"],
+  [fullStack, "server", "docker/docker-compose.github.yml"],
+]) {
   test(`${file} does not pass a GitHub App signing key from the environment`, (t) => {
-    const defaults = services(renderCompose(t, [file], testValues))[service].environment;
-    assert.equal(defaults.PROPRIO_GITHUB_DEVICE_ENABLED, "false");
-    assert.equal(defaults.PROPRIO_GITHUB_DEVICE_PRIVATE_KEY, undefined);
+    const defaults = services(renderCompose(t, [file], testValues))[service];
+    assert.equal(defaults.environment.PROPRIO_GITHUB_DEVICE_ENABLED, "false");
+    assert.equal(defaults.environment.PROPRIO_GITHUB_DEVICE_PRIVATE_KEY, undefined);
+    assert.equal(defaults.environment.PROPRIO_GITHUB_DEVICE_KEY_OVERLAY, undefined);
+    assert.equal(defaults.volumes.some(({ target }) => target === "/run/proprio-github-device-key"), false);
+    assert.equal(defaults.security_opt, undefined);
+    assert.equal(defaults.cap_drop, undefined);
     const metadata = {
       PROPRIO_GITHUB_DEVICE_ENABLED: "true",
       PROPRIO_GITHUB_DEVICE_CLIENT_ID: "fixtureClient",
@@ -72,7 +79,18 @@ for (const [file, service] of [[quickstart, "proprio"], [fullStack, "server"]]) 
       }
       assert.equal(config.environment?.PROPRIO_GITHUB_DEVICE_PRIVATE_KEY_FILE, undefined);
     }
-    const app = model[service];
+    const missingPem = renderCompose(t, [file, githubOverlay], testValues);
+    assert.notEqual(missingPem.status, 0);
+    assert.match(missingPem.stderr, /Set PROPRIO_GITHUB_DEVICE_PRIVATE_KEY_FILE/);
+
+    const configured = services(renderCompose(t, [file, githubOverlay], {
+      ...testValues,
+      ...metadata,
+      PROPRIO_GITHUB_DEVICE_PRIVATE_KEY_FILE: fixture.PROPRIO_GITHUB_DEVICE_PRIVATE_KEY_FILE,
+    }));
+    assert.deepEqual(Object.keys(configured).sort(), Object.keys(model).sort());
+    const app = configured[service];
+    assert.equal(app.environment.PROPRIO_GITHUB_DEVICE_KEY_OVERLAY, "true");
     assert.deepEqual(app.volumes.find(({ target }) => target === "/run/proprio-github-device-key"), {
       type: "bind",
       source: fixture.PROPRIO_GITHUB_DEVICE_PRIVATE_KEY_FILE,

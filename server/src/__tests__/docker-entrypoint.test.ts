@@ -399,8 +399,18 @@ it.each([{ USER_UID: "0" }, { USER_GID: "0" }])("refuses root controller IDs wit
       PATH: `${stubDir}:${process.env.PATH}`,
       PROPRIO_GITHUB_DEVICE_CONTAINER: "true",
       PROPRIO_GITHUB_DEVICE_ENABLED: "true",
+      PROPRIO_GITHUB_DEVICE_KEY_OVERLAY: "true",
       ...ids,
     },
   })).rejects.toMatchObject({ code: 1, stdout: expect.stringContaining("positive USER_UID and USER_GID") });
+  expect(existsSync(logFile)).toBe(false);
+});
+
+it("refuses an enabled Compose App without the key override", async () => {
+  installStubs({ uid: 0, gid: 0 });
+  await expect(runEntrypoint({
+    PROPRIO_GITHUB_DEVICE_CONTAINER: "true",
+    PROPRIO_GITHUB_DEVICE_ENABLED: "true",
+  })).rejects.toMatchObject({ code: 1, stdout: expect.stringContaining("GitHub App Compose override") });
   expect(existsSync(logFile)).toBe(false);
 });

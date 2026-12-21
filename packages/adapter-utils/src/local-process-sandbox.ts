@@ -49,11 +49,7 @@ interface NetworkAllowlistProxy {
 }
 
 const SYSTEM_READ_PATHS = [
-  "/bin",
-  "/sbin",
   "/usr",
-  "/lib",
-  "/lib64",
   "/etc/ca-certificates",
   "/etc/ssl",
   "/etc/resolv.conf",
@@ -65,6 +61,7 @@ const SYSTEM_READ_PATHS = [
   "/etc/timezone",
   "/etc/gitconfig",
 ] as const;
+const SYSTEM_USR_ALIASES = ["/bin", "/sbin", "/lib", "/lib64"] as const;
 
 const PROXY_ENV_KEYS = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] as const;
 const SANDBOX_PROXY_PORT = 31_337;
@@ -386,12 +383,6 @@ export async function buildLocalProcessSandboxSpawnTarget(input: {
 
   if (filesystemScope === "workspace") {
     args.push("--tmpfs", "/", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp");
-    args.push(
-      "--symlink", "usr/bin", "/bin",
-      "--symlink", "usr/sbin", "/sbin",
-      "--symlink", "usr/lib", "/lib",
-      "--symlink", "usr/lib64", "/lib64",
-    );
     const created = new Set<string>(["/", "/proc", "/dev", "/tmp"]);
     const mounted = new Set<string>();
     const mount = async (source: string, access: LocalProcessSandboxAccess) => {
@@ -403,6 +394,19 @@ export async function buildLocalProcessSandboxSpawnTarget(input: {
       created.add(normalized);
     };
     for (const systemPath of SYSTEM_READ_PATHS) await mount(systemPath, "ro");
+    for (const systemPath of SYSTEM_USR_ALIASES) {
+      const link = await fs.readlink(systemPath).catch(() => null);
+      const usrPath = `/usr${systemPath}`;
+      if (link !== null && path.resolve("/", link) === usrPath) {
+        // /usr is already mounted read-only. Recreate the alias without asking
+        // Bubblewrap to bind a directory onto its own symlink destination.
+        args.push("--symlink", usrPath.slice(1), systemPath);
+        mounted.add(systemPath);
+        created.add(systemPath);
+      } else {
+        await mount(systemPath, "ro");
+      }
+    }
     for (const executablePath of await executableReadPaths(input.executable)) await mount(executablePath, "ro");
     if (networkScope === "allowlist") {
       for (const nodePath of await executableReadPaths(process.execPath)) await mount(nodePath, "ro");

@@ -1,0 +1,16 @@
+# Optional operator-owned GitHub App. Add after docker-compose.quickstart.yml.
+services:
+  proprio:
+    environment:
+      PROPRIO_GITHUB_DEVICE_KEY_OVERLAY: "true"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - SYS_PTRACE
+    volumes:
+      - type: bind
+        source: "${PROPRIO_GITHUB_DEVICE_PRIVATE_KEY_FILE:?Set PROPRIO_GITHUB_DEVICE_PRIVATE_KEY_FILE to a protected PEM file}"
+        target: /run/proprio-github-device-key
+        read_only: true
+        bind:
+          create_host_path: false
