@@ -14,6 +14,8 @@ import { readIdleSleepSafety } from "../services/idle-sleep-safety.js";
 import * as idleLocalWork from "../services/idle-local-work.js";
 import * as workspaceRecovery from "../services/workspace-recovery.js";
 import * as workspaceRecoveryWork from "../services/workspace-recovery-work.js";
+import * as controllerLease from "../services/controller-instance-lease.js";
+import * as multipartUploads from "../storage/s3-multipart.js";
 import { idleBackupWakeMarker, markIdleBackupWakeRequired } from "../services/idle-database-backup.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { decisionService, decisionRetentionService, toolAccessService, githubConnectionEventService, reconcileBuiltInAgentsOnStartup, reconcileCodexLocalManagedHomesOnStartup, reconcilePersistedRuntimeServicesOnStartup, expirePendingInteractionsOnClosedIssues } from "../services/index.js";
@@ -1805,7 +1807,7 @@ describe("startServer feedback export wiring", () => {
     const second = new Promise<void>(resolve => { releaseSecond = resolve; });
     const scan = vi.spyOn(workspaceRecovery, "reconcileRetainedWorkspaces").mockResolvedValue([first, second]);
     const register = vi.spyOn(workspaceRecoveryWork, "registerWorkspaceRecoveryWork");
-    const drain = vi.fn(async () => undefined);
+    const drain = vi.fn(async () => ({ unresolvedRunIds: [] }));
     const heartbeat = { ...heartbeatServiceMock,
       drainRunningRunsForShutdown: drain,
       prepareHotRestartShutdown: vi.fn(async () => ({ skipDrain })),
@@ -1909,6 +1911,31 @@ describe("startServer feedback export wiring", () => {
     }
   });
 
+  it("does not publish a stopped owner if run drain reports a failed settlement", async () => {
+    loadConfigMock.mockReturnValue(buildTestConfig({ heartbeatSchedulerEnabled: true }));
+    const drain = vi.fn(async () => ({ unresolvedRunIds: ["unsettled-run"] }));
+    heartbeatServiceFactoryMock.mockReturnValueOnce({
+      ...heartbeatServiceMock,
+      prepareHotRestartShutdown: vi.fn(async () => ({ skipDrain: false })),
+      drainRunningRunsForShutdown: drain,
+    });
+    const recordStopped = vi.fn(async () => {});
+    const prepare = vi.spyOn(controllerLease, "prepareControllerInstanceLeaseStop").mockReturnValue(recordStopped);
+    try {
+      const server = await startServer();
+      await server.shutdown();
+      expect(drain).toHaveBeenCalledOnce();
+      expect(prepare).toHaveBeenCalledOnce();
+      expect(recordStopped).not.toHaveBeenCalled();
+      expect(logger.error).toHaveBeenCalledWith(
+        expect.objectContaining({ unresolvedRunIds: ["unsettled-run"] }),
+        "graceful heartbeat run drain left unresolved runs",
+      );
+    } finally {
+      prepare.mockRestore();
+    }
+  });
+
   it("reserves cleanup time inside the Docker stop envelope even when run drain never settles", async () => {
     loadConfigMock.mockReturnValue(buildTestConfig({ heartbeatSchedulerEnabled: true }));
     const drain = vi.fn(() => new Promise<void>(() => {}));
@@ -1920,10 +1947,20 @@ describe("startServer feedback export wiring", () => {
     const server = await startServer();
     await settleStartupHousekeeping();
     const app = await createAppMock.mock.results.at(-1)!.value as {
-      locals: { proprioShutdown?: (abort: AbortSignal) => Promise<void>; proprioDatabaseClosing?: boolean };
+      locals: {
+        proprioShutdown?: (abort: AbortSignal) => Promise<void>;
+        proprioDisarmExitCleanup?: () => void;
+        proprioShutdownSetupTokenSessions?: () => Promise<void>;
+        proprioDatabaseClosing?: boolean;
+      };
     };
     const shutdownApp = vi.fn(() => new Promise<void>(() => {}));
+    const disarmExitCleanup = vi.fn();
+    const shutdownSetupTokenSessions = vi.fn(async () => {});
     app.locals.proprioShutdown = shutdownApp;
+    app.locals.proprioDisarmExitCleanup = disarmExitCleanup;
+    app.locals.proprioShutdownSetupTokenSessions = shutdownSetupTokenSessions;
+    const abortUploads = vi.spyOn(multipartUploads, "abortInFlightMultipartUploads").mockResolvedValue({ requested: 1, pending: 0 });
 
     vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout", "clearTimeout"] });
     try {
@@ -1932,17 +1969,22 @@ describe("startServer feedback export wiring", () => {
       await vi.advanceTimersByTimeAsync(69_999);
       expect(drain).toHaveBeenCalledOnce();
       expect(shutdownApp).not.toHaveBeenCalled();
+      expect(disarmExitCleanup).toHaveBeenCalledOnce();
+      expect(abortUploads).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(1);
+      expect(abortUploads).toHaveBeenCalledWith(expect.any(Error), { graceMs: 0, signal: expect.any(AbortSignal) });
       expect(shutdownApp).toHaveBeenCalledOnce();
       expect(app.locals.proprioDatabaseClosing).toBeUndefined();
       await vi.advanceTimersByTimeAsync(5_000);
       expect(await stopping).toBe(75_000);
+      expect(shutdownSetupTokenSessions).toHaveBeenCalledOnce();
       expect(app.locals.proprioDatabaseClosing).toBe(true);
       expect(logger.info).toHaveBeenCalledWith(
         expect.objectContaining({ step: "heartbeat_run_drain", durationMs: 70_000 }),
         "shutdown step timed out; continuing shutdown without it",
       );
     } finally {
+      abortUploads.mockRestore();
       vi.useRealTimers();
     }
   });

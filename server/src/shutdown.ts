@@ -12,6 +12,7 @@ export const POST_DRAIN_SHUTDOWN_BUDGET_MS = 20_000;
 // Leave five seconds for process exit inside the shipped Docker 90s grace period.
 export const SERVER_SHUTDOWN_BUDGET_MS = 85_000;
 export const POST_DRAIN_SHUTDOWN_RESERVE_MS = 15_000;
+export const FINAL_TEARDOWN_RESERVE_MS = 11_000;
 
 export type ShutdownStepResult<T> =
   | { outcome: "completed"; value: T; durationMs: number }
@@ -86,15 +87,16 @@ function createShutdownBudget(input: ShutdownBudgetInput, budgetMs: number, skip
   let unresolved = false;
   return {
     get hasUnresolvedSteps() { return unresolved; },
-    async run<T>(step: string, run: (abort: AbortSignal) => Promise<T>, stepLimitMs = Infinity) {
+    async run<T>(step: string, run: (abort: AbortSignal) => Promise<T>, stepLimitMs = Infinity,
+      options: { startIfExpired?: boolean; reserveMs?: number } = {}) {
       const result = await runBoundedShutdownStep({
         step,
         signal: input.signal,
-        timeoutMs: Math.min(stepLimitMs, deadline - now()),
+        timeoutMs: Math.min(stepLimitMs, deadline - now() - (options.reserveMs ?? 0)),
         run,
         log: input.log,
         now,
-        skipIfExpired,
+        skipIfExpired: skipIfExpired && !options.startIfExpired,
       });
       if (result.outcome !== "completed") unresolved = true;
       return result;
@@ -190,6 +192,8 @@ export async function closeHttpListenerForShutdown(input: {
 export async function finalizeServerShutdown(input: {
   signal: "SIGINT" | "SIGTERM";
   shutdownAppServices: ((abort: AbortSignal) => Promise<void>) | undefined;
+  shutdownSetupTokenSessions?: () => Promise<void>;
+  shutdownServerServices?: (abort: AbortSignal) => Promise<void>;
   postDrain?: ReturnType<typeof createPostDrainShutdownBudget>;
   prepareControllerLeaseStop?: () => () => Promise<void>;
   earlierCleanupUnresolved?: boolean;
@@ -220,21 +224,30 @@ export async function finalizeServerShutdown(input: {
   log: ShutdownLogger;
 }): Promise<void> {
   const budget = input.postDrain ?? createPostDrainShutdownBudget(input);
-  const { closeHttpListener, shutdownAppServices, prepareControllerLeaseStop, drainPendingRunFailureReports,
+  const { closeHttpListener, shutdownAppServices, shutdownSetupTokenSessions, shutdownServerServices, prepareControllerLeaseStop, drainPendingRunFailureReports,
     closeDatabase, stopEmbeddedPostgres, shutdownInstrumentation, shutdownSentry } = input;
-  if (closeHttpListener) await budget.run("http_listener_close", closeHttpListener, 2_000);
-  if (shutdownAppServices) await budget.run("app_services_shutdown", shutdownAppServices, 5_000);
+  const dataServicesReserve = shutdownSetupTokenSessions ? 4_000 : 0;
+  if (closeHttpListener) await budget.run("http_listener_close", closeHttpListener, 2_000,
+    { reserveMs: shutdownSetupTokenSessions ? FINAL_TEARDOWN_RESERVE_MS : 0 });
+  if (shutdownAppServices) await budget.run("app_services_shutdown", shutdownAppServices, 5_000,
+    { reserveMs: dataServicesReserve + (shutdownSetupTokenSessions ? 2_000 : 0) });
+  if (shutdownSetupTokenSessions) await budget.run("setup_token_session_shutdown", shutdownSetupTokenSessions, 2_000,
+    { reserveMs: dataServicesReserve });
+  if (shutdownServerServices) await budget.run("server_services_shutdown", shutdownServerServices, 2_000,
+    { reserveMs: dataServicesReserve });
   if (prepareControllerLeaseStop) {
     const recordStopped = prepareControllerLeaseStop();
     if (input.earlierCleanupUnresolved || budget.hasUnresolvedSteps) {
       input.log.info({ signal: input.signal, step: "controller_instance_lease_stop" },
         "shutdown cleanup unresolved; leaving controller lease for expiry and recovery");
     } else {
-      await budget.run("controller_instance_lease_stop", recordStopped, 2_000);
+      await budget.run("controller_instance_lease_stop", recordStopped, 2_000, { reserveMs: dataServicesReserve });
     }
   }
-  if (drainPendingRunFailureReports) await budget.run("run_failure_report_drain", drainPendingRunFailureReports, 2_000);
-  if (closeDatabase) await budget.run("database_client_close", closeDatabase, 5_000);
+  if (drainPendingRunFailureReports) await budget.run("run_failure_report_drain", drainPendingRunFailureReports, 2_000,
+    { reserveMs: dataServicesReserve });
+  if (closeDatabase) await budget.run("database_client_close", closeDatabase, 5_000,
+    { reserveMs: stopEmbeddedPostgres ? dataServicesReserve / 2 : 0 });
   if (stopEmbeddedPostgres) await budget.run("embedded_postgres_stop", stopEmbeddedPostgres, 3_000);
   await budget.run("instrumentation_shutdown", shutdownInstrumentation, 2_000);
   await budget.run("sentry_shutdown", shutdownSentry, 2_000);

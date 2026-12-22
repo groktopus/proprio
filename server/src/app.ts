@@ -1491,6 +1491,12 @@ export async function createApp(
   // second caller (for example the `exit` handler) awaits the same completion
   // instead of starting a second teardown.
   let appServicesShutdown: Promise<void> | null = null;
+  let orderedShutdown = false;
+  const shutdownSetupTokenSessions = async () => {
+    // The reaper needs the durable lease if a live login cannot release it.
+    await setupTokenLoginService?.shutdown();
+    if (serverMetrics) stopServerMetrics(serverMetrics);
+  };
   const shutdownAppServices = (abort?: AbortSignal): Promise<void> => {
     if (appServicesShutdown) return appServicesShutdown;
     const check = () => abort?.throwIfAborted();
@@ -1507,7 +1513,7 @@ export async function createApp(
       jobCoordinator.stop();
       await finishServiceShutdown(() => resourceLifecycleDelivery.dispose(), async () => {
         importSpoolCleanup.unsubscribe();
-        await deliveryWork.stop();
+        if (!orderedShutdown) await deliveryWork.stop();
         check();
         devWatcher?.close();
         viteHtmlRenderer?.dispose();
@@ -1525,13 +1531,7 @@ export async function createApp(
         // render outlives the HTTP teardown.
         await agentAvatars.close();
         check();
-        // Cancel every live setup-token login session and AWAIT the cancellation,
-        // so each direct child stops and the server releases each lease before the
-        // caller stops the database and the provider. A lease release that
-        // fails stays a durable record for the startup reaper.
-        await setupTokenLoginService?.shutdown();
-        check();
-        if (serverMetrics) stopServerMetrics(serverMetrics);
+        if (!orderedShutdown) await shutdownSetupTokenSessions();
       }, abort);
     }, abort);
     return appServicesShutdown;
@@ -1541,9 +1541,15 @@ export async function createApp(
   // The `exit` event is synchronous. It cannot await the teardown, so it runs
   // the best-effort cleanup and drops the returned promise. The orderly signal
   // path awaits `shutdownAppServices` within the shutdown deadline.
-  process.once("exit", () => {
+  const exitCleanup = () => {
     if (!appServicesShutdown) void shutdownAppServices().catch(() => {});
-  });
+  };
+  process.once("exit", exitCleanup);
+  app.locals.proprioDisarmExitCleanup = () => {
+    orderedShutdown = true;
+    process.removeListener("exit", exitCleanup);
+  };
+  app.locals.proprioShutdownSetupTokenSessions = shutdownSetupTokenSessions;
   process.once("beforeExit", () => {
     void flushPluginLogBuffer();
   });

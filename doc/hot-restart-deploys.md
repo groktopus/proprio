@@ -9,6 +9,11 @@ The shipped Docker Compose profile gives Proprio 90 seconds to stop. On
 the signal, leaving five seconds for process exit. HTTP and run drain keep their
 order. The run drain hands off to final cleanup by 70 seconds. Final cleanup
 shares at most 20 seconds and still ends by the 85-second deadline.
+Late worker stops leave time to flush run logs and cancel live setup-token
+sessions before closing the database and its embedded provider. The server
+requests multipart upload cancellation even if run drain uses its entire
+budget. The multipart diagnostic counts local settlement, not confirmed
+deletion by the object store.
 
 If cleanup stalls, look for `shutdown step timed out` with the step name and its
 time limit. A step that never starts because the deadline has passed logs

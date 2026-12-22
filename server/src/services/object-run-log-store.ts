@@ -36,6 +36,7 @@ interface WriterState {
   pendingBytes: number;
   timer?: NodeJS.Timeout;
   flushing?: Promise<void>;
+  finalizing?: ReturnType<RunLogStore["finalize"]>;
   closed: boolean;
   admitting: Set<Promise<unknown>>;
   failure?: unknown;
@@ -59,6 +60,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
   )
     throw new Error("Invalid object log batching limits");
   const writers = new Map<RunLogHandle, WriterState>();
+  const shutdown = new AbortController();
   let totalPendingBytes = 0;
   let admissionBytes = 0;
   let admissions = 0;
@@ -77,30 +79,30 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
     });
   }
   function schedule(state: WriterState) {
-    if (state.closed || state.failure || state.timer || state.flushing || !state.pending.length)
+    if (shutdown.signal.aborted || state.closed || state.failure || state.timer || state.flushing || !state.pending.length)
       return;
     state.timer = setTimeout(() => {
       state.timer = undefined;
       void flush(state).catch(() => undefined);
     }, flushMs);
   }
-  async function flush(state: WriterState, shutdownSignal?: AbortSignal): Promise<void> {
+  async function flush(state: WriterState): Promise<void> {
     if (state.timer) {
       clearTimeout(state.timer);
       state.timer = undefined;
     }
-    shutdownSignal?.throwIfAborted();
     if (state.flushing) {
       await state.flushing;
-      return flush(state, shutdownSignal);
+      return flush(state);
     }
     if (state.failure) throw state.failure;
     if (!state.pending.length) return;
     const batch = state.pending.splice(0);
     const bytes = Buffer.concat(batch.map((p) => p.bytes));
-    const signal = shutdownSignal && state.signal ? AbortSignal.any([shutdownSignal, state.signal]) : shutdownSignal ?? state.signal;
+    const signal = state.signal;
     state.flushing = (async () => {
       let release: (() => void) | undefined;
+      let committed = false;
       try {
         release = await acquireObjectJournalUpload(signal);
         state.writer = await state.journal.append(
@@ -116,6 +118,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
             state.writer.head.sourceCursor,
           ),
         );
+        committed = true;
         if (state.sourcePrefixVerified) {
           try {
             state.writer = await state.journal.recordVerifiedSourcePrefix(
@@ -137,7 +140,13 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
         const waitingBytes = waiting.reduce((sum, item) => sum + item.bytes.length, 0);
         state.pendingBytes -= waitingBytes;
         totalPendingBytes -= waitingBytes;
-        for (const item of [...batch, ...waiting]) item.reject(error);
+        for (const item of batch) {
+          // The shutdown abort can interrupt the optional proof after the
+          // authoritative byte head is already durable.
+          if (committed && shutdown.signal.aborted && error === shutdown.signal.reason) item.resolve(item.bytes.length);
+          else item.reject(error);
+        }
+        for (const item of waiting) item.reject(error);
         throw error;
       } finally {
         state.pendingBytes -= bytes.length;
@@ -233,13 +242,16 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
   }
   return {
     async begin(input) {
+      const signal = input.signal ? AbortSignal.any([input.signal, shutdown.signal]) : shutdown.signal;
+      signal.throwIfAborted();
       const logRef = `${input.companyId}/${input.agentId}/${input.runId}`;
       const store = journal(logRef);
       const writer = await store.claim({
         assertAuthority: () => options.assertWriterAuthority(input),
-        signal: input.signal,
+        signal,
       });
-      const sourcePrefixVerified = writer.head.generation > 1 && await store.hasVerifiedSourcePrefix(writer.head, input.signal);
+      const sourcePrefixVerified = writer.head.generation > 1 && await store.hasVerifiedSourcePrefix(writer.head, signal);
+      signal.throwIfAborted();
       const handle: RunLogHandle = {
         store: "s3_segments",
         logRef,
@@ -256,7 +268,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
         pendingBytes: 0,
         closed: false,
         admitting: new Set(),
-        signal: input.signal,
+        signal,
         releaseUploadDemand: trackObjectJournalWriter(),
         sourcePrefixVerified,
         coverageEligible: true,
@@ -309,31 +321,33 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
     async finalize(handle, finalizeOptions) {
       const state = writers.get(handle);
       if (!state) throw new Error("Object run log writer not found");
-      state.closed = true;
-      capacityChanged();
-      try {
-        await flush(state);
-        await Promise.allSettled([...state.admitting]);
-        await flush(state);
-        state.writer = await state.journal.close(state.writer, state.signal);
-        if (finalizeOptions?.computeDigest === false)
-          return { bytes: state.writer.head.end, sha256: null, compressed: false };
-        const hash = createHash("sha256");
-        for (let start = 0; start < state.writer.head.end; start += MAX_READ_BYTES) {
-          hash.update(
-            await state.journal.readRange(state.writer.head, start, MAX_READ_BYTES, state.signal),
+      return state.finalizing ??= (async () => {
+        state.closed = true;
+        capacityChanged();
+        try {
+          await flush(state);
+          await Promise.allSettled([...state.admitting]);
+          await flush(state);
+          state.writer = await state.journal.close(state.writer, state.signal);
+          if (finalizeOptions?.computeDigest === false)
+            return { bytes: state.writer.head.end, sha256: null, compressed: false };
+          const hash = createHash("sha256");
+          for (let start = 0; start < state.writer.head.end; start += MAX_READ_BYTES) {
+            hash.update(
+              await state.journal.readRange(state.writer.head, start, MAX_READ_BYTES, state.signal),
+            );
+          }
+          return { bytes: state.writer.head.end, sha256: hash.digest("hex"), compressed: false };
+        } catch {
+          process.emitWarning(
+            "Run log persistence is incomplete; final size and digest are unknown.",
           );
+          return { bytes: null, sha256: null, compressed: false };
+        } finally {
+          writers.delete(handle);
+          state.releaseUploadDemand();
         }
-        return { bytes: state.writer.head.end, sha256: hash.digest("hex"), compressed: false };
-      } catch {
-        process.emitWarning(
-          "Run log persistence is incomplete; final size and digest are unknown.",
-        );
-        return { bytes: null, sha256: null, compressed: false };
-      } finally {
-        writers.delete(handle);
-        state.releaseUploadDemand();
-      }
+      })();
     },
     async read(handle, opts = {}) {
       if (handle.store !== "s3_segments" && handle.store !== "s3_archive") throw new Error("Invalid object run log backend");
@@ -406,7 +420,21 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
       await journal(handle.logRef, "background").remove(signal);
     },
     async flushInflightMirrors(signal) {
-      await Promise.all([...writers.values()].map(state => flush(state, signal)));
+      const abort = () => shutdown.abort(signal?.reason);
+      signal?.addEventListener("abort", abort, { once: true });
+      if (signal?.aborted) abort();
+      try {
+        const results = await Promise.allSettled([...writers.values()].map(async state => {
+          if (!state.finalizing) await flush(state);
+          if (state.finalizing && (await state.finalizing).bytes === null) {
+            throw state.failure ?? new Error("Object run log finalization is incomplete");
+          }
+        }));
+        const failure = results.find(result => result.status === "rejected");
+        if (failure) throw failure.reason;
+      } finally {
+        signal?.removeEventListener("abort", abort);
+      }
     },
   };
 }

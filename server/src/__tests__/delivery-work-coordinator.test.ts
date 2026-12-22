@@ -29,6 +29,26 @@ function setup() {
 function task() { return { retryMs: 5000, run: vi.fn(async () => {}), hasPending: vi.fn(async () => false) }; }
 
 describe("delivery work coordinator", () => {
+  it("stops a held worker once across overlapping staged and final shutdown", async () => {
+    const { coordinator } = setup();
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const run = vi.fn(() => held), onStop = vi.fn(), retainedStop = vi.fn();
+    const worker = coordinator.register(DELIVERY_QUEUES.feedback, { ...task(), run, onStop });
+    const retained = coordinator.register(DELIVERY_QUEUES.nativeCancellation, { ...task(), onStop: retainedStop });
+    await retained.ready;
+    expect(run).toHaveBeenCalledOnce();
+    const staged = coordinator.stop(new Set([DELIVERY_QUEUES.nativeCancellation]));
+    const final = coordinator.stop();
+    try {
+      expect(onStop).toHaveBeenCalledOnce();
+      expect(retainedStop).toHaveBeenCalledOnce();
+    } finally {
+      release();
+      await Promise.all([worker.ready, staged, final]);
+    }
+  });
+
   it("leaves empty queues with no deadlines, timers, or periodic queries", async () => {
     const s = setup();
     const tasks = Object.values(DELIVERY_QUEUES).map(queue => {

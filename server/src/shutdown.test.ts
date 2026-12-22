@@ -423,6 +423,41 @@ describe("createRunDrainShutdownBudget", () => {
 });
 
 describe("createPostDrainShutdownBudget", () => {
+  it("keeps setup-token and provider teardown reachable after late worker and plugin stalls", async () => {
+    vi.useFakeTimers();
+    try {
+      const log = stubLogger();
+      const start = performance.now();
+      const budget = createPostDrainShutdownBudget({ signal: "SIGTERM", deadline: start + 15_000, log });
+      const held = new Promise<void>(() => {});
+      const app = vi.fn(() => held), setup = vi.fn(() => held), database = vi.fn(() => held), provider = vi.fn(() => held);
+      const recordStopped = vi.fn(async () => {});
+      const stopping = (async () => {
+        await budget.run("run_log_mirror_flush", () => held, 5_000, { reserveMs: 11_000 });
+        await finalizeServerShutdown({
+          signal: "SIGTERM", postDrain: budget, shutdownAppServices: app, shutdownSetupTokenSessions: setup,
+          prepareControllerLeaseStop: () => recordStopped, closeDatabase: database, stopEmbeddedPostgres: provider,
+          shutdownInstrumentation: async () => {}, shutdownSentry: async () => {}, log,
+        });
+        return performance.now() - start;
+      })();
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(app).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(setup).toHaveBeenCalledOnce();
+      expect(database).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(database).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(provider).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(await stopping).toBe(15_000);
+      expect(recordStopped).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("shares the deadline across workers, finalizer, and flushes without starting expired work", async () => {
     vi.useFakeTimers();
     try {

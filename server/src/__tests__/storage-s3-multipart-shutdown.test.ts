@@ -10,7 +10,7 @@ import { afterStalledShutdownStep, runBoundedShutdownStep } from "../shutdown.js
 
 const MIB = 1024 * 1024;
 
-function heldPartClient() {
+function heldPartClient(holdAbort?: Promise<void>) {
   const client = new S3Client({ region: "us-east-1" }), aborted: string[] = [];
   let partStarted!: () => void;
   const started = new Promise<void>(resolve => { partStarted = resolve; });
@@ -24,7 +24,7 @@ function heldPartClient() {
         signal.addEventListener("abort", () => reject(signal.reason), { once: true });
       });
     }
-    if (command instanceof AbortMultipartUploadCommand) { aborted.push(command.input.UploadId!); return {}; }
+    if (command instanceof AbortMultipartUploadCommand) { aborted.push(command.input.UploadId!); await holdAbort; return {}; }
     throw new Error(`unexpected ${command.constructor.name}`);
   });
   return { client, aborted, started };
@@ -35,7 +35,7 @@ describe("multipart uploads in flight at shutdown", () => {
   afterEach(async () => { vi.restoreAllMocks(); if (root) await fs.rm(root, { recursive: true, force: true }); root = null; });
 
   it("has nothing to abort when no upload is running", async () => {
-    expect(await abortInFlightMultipartUploads(new Error("server_shutdown"))).toBe(0);
+    expect(await abortInFlightMultipartUploads(new Error("server_shutdown"))).toEqual({ requested: 0, pending: 0 });
   });
 
   it("aborts a file upload whose part the store is holding", async () => {
@@ -46,10 +46,10 @@ describe("multipart uploads in flight at shutdown", () => {
     const saving = putS3MultipartFile(client, "bucket", "key", { objectKey: "key", contentType: "application/octet-stream",
       contentLength: 17 * MIB, body: Readable.from([]), sourceFile: file }).catch(error => error);
     await started;
-    expect(await abortInFlightMultipartUploads(new Error("server_shutdown"))).toBe(1);
+    expect(await abortInFlightMultipartUploads(new Error("server_shutdown"))).toEqual({ requested: 1, pending: 0 });
     expect(aborted).toEqual(["held-upload"]);
     expect(((await saving) as Error).message).toBe("server_shutdown");
-    expect(await abortInFlightMultipartUploads(new Error("server_shutdown"))).toBe(0);
+    expect(await abortInFlightMultipartUploads(new Error("server_shutdown"))).toEqual({ requested: 0, pending: 0 });
   });
 
   it("lets an upload that finishes inside the grace complete without aborting it", async () => {
@@ -72,7 +72,7 @@ describe("multipart uploads in flight at shutdown", () => {
     await started;
     const draining = abortInFlightMultipartUploads(new Error("server_shutdown"), { graceMs: 5_000 });
     setTimeout(release, 50);
-    expect(await draining).toBe(0);
+    expect(await draining).toEqual({ requested: 0, pending: 0 });
     expect(await saving).toEqual({ integrity: "server_verified_md5" });
     expect(sent).toContain("CompleteMultipartUploadCommand");
     expect(sent).not.toContain("AbortMultipartUploadCommand");
@@ -87,7 +87,7 @@ describe("multipart uploads in flight at shutdown", () => {
       contentLength: 17 * MIB, body: Readable.from([]), sourceFile: file }).catch(error => error);
     await started;
     const begun = Date.now();
-    expect(await abortInFlightMultipartUploads(new Error("server_shutdown"), { graceMs: 100 })).toBe(1);
+    expect(await abortInFlightMultipartUploads(new Error("server_shutdown"), { graceMs: 100 })).toEqual({ requested: 1, pending: 0 });
     expect(Date.now() - begun).toBeGreaterThanOrEqual(90);
     expect(aborted).toEqual(["held-upload"]);
     expect(((await saving) as Error).message).toBe("server_shutdown");
@@ -99,9 +99,28 @@ describe("multipart uploads in flight at shutdown", () => {
     const saving = putS3Multipart(client, "bucket", "key", { objectKey: "key", contentType: "application/octet-stream",
       contentLength: 17 * MIB, body }).catch(error => error);
     await started;
-    expect(await abortInFlightMultipartUploads(new Error("server_shutdown"))).toBe(1);
+    expect(await abortInFlightMultipartUploads(new Error("server_shutdown"))).toEqual({ requested: 1, pending: 0 });
     expect(aborted).toEqual(["held-upload"]);
     expect(((await saving) as Error).message).toBe("server_shutdown");
+  });
+
+  it("reports a request separately from local settlement when provider abort is still held", async () => {
+    let release!: () => void;
+    const holdAbort = new Promise<void>(resolve => { release = resolve; });
+    const { client, aborted, started } = heldPartClient(holdAbort);
+    const saving = putS3Multipart(client, "bucket", "key", { objectKey: "key", contentType: "application/octet-stream",
+      contentLength: 17 * MIB, body: Readable.from([Buffer.alloc(17 * MIB)]) }).catch(error => error);
+    await started;
+    const deadline = new AbortController();
+    const result = abortInFlightMultipartUploads(new Error("server_shutdown"), { signal: deadline.signal });
+    try {
+      await vi.waitFor(() => expect(aborted).toEqual(["held-upload"]));
+      deadline.abort();
+      expect(await result).toEqual({ requested: 1, pending: 1 });
+    } finally {
+      release();
+      await saving;
+    }
   });
 });
 

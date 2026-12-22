@@ -4,7 +4,7 @@ import path from "node:path";
 import os from "node:os";
 import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
-import { composeRunLogStore, createDurableRunLogStore } from "./run-log-store.js";
+import { composeRunLogStore, createDurableRunLogStore, type RunLogStore } from "./run-log-store.js";
 import { objectLogFixture } from "./heartbeat/__tests__/object-log-fixture.js";
 import type { StorageProvider } from "../storage/types.js";
 
@@ -601,6 +601,46 @@ describe("in-flight mirror", () => {
       expect(put).toHaveBeenCalledOnce();
       expect(await fs.readFile(path.join(baseDir, handle.logRef), "utf8")).toContain("unmirrored-tail");
     } finally {
+      warn.mockRestore();
+      put.mockRestore();
+    }
+  });
+
+  it("aborts a mirror retired by concurrent finalization without starting a replacement PUT", async () => {
+    const { provider, objects } = createMemoryProvider();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const realPut = provider.putObject.bind(provider);
+    const put = vi.spyOn(provider, "putObject").mockImplementation(async input => {
+      if (put.mock.calls.length > 1) return realPut(input);
+      const { body, signal } = input;
+      await Promise.race([gate, new Promise<void>((_resolve, reject) => {
+        signal!.addEventListener("abort", () => reject(signal!.reason), { once: true });
+        if (typeof body === "object" && "on" in body) body.on("error", reject);
+      })]);
+      return realPut(input);
+    });
+    let finalizing: ReturnType<RunLogStore["finalize"]> | undefined;
+    try {
+      const store = createDurableRunLogStore({ basePath: baseDir, s3: { provider, inflightMirrorMs: 10 } });
+      const handle = await store.begin(begin);
+      await store.append(handle, { stream: "stdout", chunk: "final local bytes", ts: "t1" });
+      await vi.waitFor(() => expect(put).toHaveBeenCalledOnce());
+      finalizing = store.finalize(handle);
+      await new Promise<void>(resolve => setImmediate(resolve));
+
+      const controller = new AbortController();
+      const flush = store.flushInflightMirrors!(controller.signal).catch(error => error);
+      controller.abort(new Error("test shutdown deadline"));
+      expect(put.mock.calls[0]![0].signal?.aborted).toBe(true);
+      expect(await flush).toMatchObject({ message: "test shutdown deadline" });
+      expect(await finalizing).toMatchObject({ bytes: expect.any(Number), sha256: expect.any(String) });
+      expect(put).toHaveBeenCalledOnce();
+      expect(objects.size).toBe(0);
+    } finally {
+      release();
+      await finalizing;
       warn.mockRestore();
       put.mockRestore();
     }
