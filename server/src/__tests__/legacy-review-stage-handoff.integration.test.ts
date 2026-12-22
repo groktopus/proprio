@@ -3,6 +3,7 @@ import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { and, eq } from "drizzle-orm";
 import express from "express";
+import { rateLimit } from "express-rate-limit";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -24,6 +25,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 
 const support = await getEmbeddedPostgresTestSupport();
 const reviewerCompletionTimeout = 20_000;
+const fixtureRequestLimit = 30;
 
 const reviewerProgram = `
   async function review() {
@@ -104,6 +106,7 @@ describe.skipIf(!support.supported)("Legacy reviewer handoff through authenticat
       companyId, issueId, heartbeatRunId: runId, provider: "local", status: "pending_cleanup",
     }).returning() : [];
     const app = express();
+    app.use(rateLimit({ windowMs: 60_000, limit: fixtureRequestLimit, standardHeaders: "draft-7", legacyHeaders: false }));
     app.use(express.json());
     app.use(actorMiddleware(db, { deploymentMode: "authenticated" }));
     let arrived = 0;
@@ -192,6 +195,22 @@ describe.skipIf(!support.supported)("Legacy reviewer handoff through authenticat
     }
     expect(workerErrors).toEqual([]);
   }
+
+  it("keeps the loopback API authenticated and rate-limited", async () => {
+    const f = await handoff(true);
+    const unauthenticated = () => request(f.listener).get(f.issuePath);
+    const authenticated = () => request(f.listener).get(f.issuePath).set("Authorization", `Bearer ${f.operatorToken}`);
+    expect((await authenticated()).status).toBe(200);
+    expect((await unauthenticated()).status).toBe(404);
+    let status = 404;
+    for (let attempt = 0; attempt < fixtureRequestLimit && status === 404; attempt += 1) {
+      status = (await unauthenticated()).status;
+    }
+    expect(status).toBe(429);
+    const limited = await authenticated();
+    expect(limited.status).toBe(429);
+    expect(Number(limited.headers["retry-after"])).toBeGreaterThan(0);
+  });
 
   it("saves the first reviewer wake during cleanup and admits it once after restart and lease release", async () => {
     const f = await handoff(true);
