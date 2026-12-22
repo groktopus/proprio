@@ -1914,11 +1914,12 @@ describe("startServer feedback export wiring", () => {
   it("does not publish a stopped owner if run drain reports a failed settlement", async () => {
     loadConfigMock.mockReturnValue(buildTestConfig({ heartbeatSchedulerEnabled: true }));
     const drain = vi.fn(async () => ({ unresolvedRunIds: ["unsettled-run"] }));
-    heartbeatServiceFactoryMock.mockReturnValueOnce({
+    const heartbeat = {
       ...heartbeatServiceMock,
       prepareHotRestartShutdown: vi.fn(async () => ({ skipDrain: false })),
       drainRunningRunsForShutdown: drain,
-    });
+    };
+    heartbeatServiceFactoryMock.mockReturnValueOnce(heartbeat);
     const recordStopped = vi.fn(async () => {});
     const prepare = vi.spyOn(controllerLease, "prepareControllerInstanceLeaseStop").mockReturnValue(recordStopped);
     try {
@@ -1938,12 +1939,13 @@ describe("startServer feedback export wiring", () => {
 
   it("reserves cleanup time inside the Docker stop envelope even when run drain never settles", async () => {
     loadConfigMock.mockReturnValue(buildTestConfig({ heartbeatSchedulerEnabled: true }));
-    const drain = vi.fn(() => new Promise<void>(() => {}));
-    heartbeatServiceFactoryMock.mockReturnValueOnce({
+    const drain = vi.fn(() => new Promise<never>(() => {}));
+    const heartbeat = {
       ...heartbeatServiceMock,
       prepareHotRestartShutdown: vi.fn(async () => ({ skipDrain: false })),
       drainRunningRunsForShutdown: drain,
-    });
+    };
+    heartbeatServiceFactoryMock.mockReturnValueOnce(heartbeat);
     const server = await startServer();
     await settleStartupHousekeeping();
     const app = await createAppMock.mock.results.at(-1)!.value as {
