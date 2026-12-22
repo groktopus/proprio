@@ -588,23 +588,33 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
         for (const controller of activeMirrorWrites.keys()) controller.abort(signal?.reason);
       };
       signal?.addEventListener("abort", abortUploads, { once: true });
+      const failedEntries = new WeakSet<InflightMirrorEntry>();
+      let firstFailure: PromiseRejectedResult | undefined;
       try {
         for (;;) {
           signal?.throwIfAborted();
-          if (signal && shutdownFinalizationFailed) throw new Error("Run log finalization left an unresolved mirror");
-          const entries = [...inflightMirrors].filter(([, entry]) => entry.dirty || entry.upload);
+          const entries = [...inflightMirrors].filter(([, entry]) => !failedEntries.has(entry) && (entry.dirty || entry.upload));
           const work = [
             ...(signal ? [...pendingMirrorAppends, ...pendingMirrorFinalizations, ...activeMirrorWrites.values()] : []),
-            ...entries.map(([logRef, entry]) => flushEntry(logRef, entry)),
+            ...entries.map(([logRef, entry]) => flushEntry(logRef, entry).catch(error => {
+              failedEntries.add(entry);
+              throw error;
+            })),
           ];
-          if (!work.length) return;
+          if (!work.length) {
+            if (firstFailure) throw firstFailure.reason;
+            if (signal && shutdownFinalizationFailed) throw new Error("Run log finalization left an unresolved mirror");
+            return;
+          }
           const results = await Promise.allSettled(work);
-          const failure = results.find(result => result.status === "rejected");
-          if (failure) throw failure.reason;
+          firstFailure ??= results.find(result => result.status === "rejected");
           // A checkpoint without a shutdown signal keeps its original scope.
-          // During shutdown, a different run can become dirty while we await
-          // this round, including before its file append has finished.
-          if (!signal) return;
+          if (!signal) {
+            if (firstFailure) throw firstFailure.reason;
+            return;
+          }
+          // A failed entry cannot retry, but other runs may have started work
+          // during this round and still need the shared deadline's abort.
         }
       } finally {
         // No await separates this fence from the no-work check above.

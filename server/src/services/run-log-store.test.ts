@@ -735,6 +735,72 @@ describe("in-flight mirror", () => {
     }
   });
 
+  it.each(["deadline", "successful final PUT"] as const)(
+    "keeps a late final PUT covered by shutdown after a sibling mirror fails (%s)",
+    async outcome => {
+      const { provider, objects } = createMemoryProvider();
+      const store = createDurableRunLogStore({
+        basePath: baseDir,
+        s3: { provider, keyPrefix: "run-logs", inflightMirrorMs: 60_000 },
+      });
+      const first = await store.begin(begin);
+      await store.append(first, { stream: "stdout", chunk: "first log", ts: "t1" });
+      let startA!: () => void, failA!: (error: Error) => void;
+      const startedA = new Promise<void>(resolve => { startA = resolve; });
+      const heldA = new Promise<void>((_resolve, reject) => { failA = reject; });
+      let startB!: () => void, releaseB!: () => void;
+      const startedB = new Promise<void>(resolve => { startB = resolve; });
+      const heldB = new Promise<void>(resolve => { releaseB = resolve; });
+      const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const realPut = provider.putObject.bind(provider);
+      let signalB: AbortSignal | undefined;
+      const put = vi.spyOn(provider, "putObject").mockImplementation(async input => {
+        if (input.objectKey.endsWith(first.logRef)) {
+          startA();
+          await heldA;
+        } else {
+          signalB = input.signal;
+          startB();
+          await Promise.race([heldB, new Promise<void>((_resolve, reject) => {
+            input.signal?.addEventListener("abort", () => reject(input.signal?.reason), { once: true });
+            if (typeof input.body === "object" && "on" in input.body) input.body.on("error", reject);
+          })]);
+        }
+        return realPut(input);
+      });
+      const shutdown = new AbortController();
+      let done = false;
+      const flushing = store.flushInflightMirrors!(shutdown.signal).catch(error => error).finally(() => { done = true; });
+      let finalizing: ReturnType<RunLogStore["finalize"]> | undefined;
+      try {
+        await startedA;
+        const handle = await store.begin({ ...begin, runId: "late-finalizing-run" });
+        expect(await store.append(handle, { stream: "stdout", chunk: "acked late log", ts: "t2" })).toBeGreaterThan(0);
+        finalizing = store.finalize(handle);
+        await startedB;
+        failA(new Error("first provider write failed"));
+        await new Promise<void>(resolve => setImmediate(resolve));
+        expect(done).toBe(false);
+        if (outcome === "deadline") {
+          shutdown.abort(new Error("shared deadline"));
+          expect(signalB?.aborted).toBe(true);
+          expect(await flushing).toMatchObject({ message: "shared deadline" });
+          expect(objects.size).toBe(0);
+        } else {
+          releaseB();
+          expect(await flushing).toMatchObject({ message: "In-flight run log mirror failed during shutdown" });
+          expect(objects.get(`run-logs/${handle.logRef}`)).toEqual(await fs.readFile(path.join(baseDir, handle.logRef)));
+        }
+        expect((await finalizing).bytes).toBeGreaterThan(0);
+        expect(put).toHaveBeenCalledTimes(2);
+      } finally {
+        releaseB();
+        await Promise.all([flushing, finalizing]);
+        warning.mockRestore();
+      }
+    },
+  );
+
   it("aborts a mirror retired by concurrent finalization without starting a replacement PUT", async () => {
     const { provider, objects } = createMemoryProvider();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
