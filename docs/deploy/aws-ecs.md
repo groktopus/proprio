@@ -429,10 +429,11 @@ After the first user has signed up (which grants admin role), lock down the inst
 
 ```bash
 # Disable public sign-up (prevents unauthorized users from creating accounts)
-# Add to the task definition environment section, then redeploy:
+# Add to the task definition environment section, then deploy a new revision:
 #   { "name": "PROPRIO_AUTH_DISABLE_SIGN_UP", "value": "true" }
 
-# Or update via Secrets Manager / task def override, then force new deployment
+# If the task definition already uses a Secrets Manager value for this setting,
+# update that value and force a new deployment without changing the revision.
 aws ecs update-service \
   --cluster proprio \
   --service proprio-server \
@@ -443,7 +444,7 @@ Use the invite flow (added in v2026.416.0) to grant access to additional users a
 
 ## Deploying Updates
 
-Build, push, and force a new deployment:
+If the application image changed, build and push it:
 
 ```bash
 # Build and push new image
@@ -452,18 +453,43 @@ docker tag proprio-server:latest \
   $AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/proprio-server:latest
 docker push \
   $AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/proprio-server:latest
+```
 
-# Roll out
+If the task definition changed, such as when you adopt the readiness-aware
+container check, render `docker/ecs-task-definition.json` again as shown in
+[ECS Cluster and Task Definition](#8-ecs-cluster-and-task-definition). Keep your
+deployment-specific settings in the rendered file. Register the file and update
+the service with the exact revision ARN returned by ECS:
+
+```bash
+TASK_DEFINITION_ARN=$(aws ecs register-task-definition \
+  --cli-input-json file:///tmp/proprio-task-def.json \
+  --query 'taskDefinition.taskDefinitionArn' \
+  --output text) &&
+aws ecs update-service \
+  --cluster proprio \
+  --service proprio-server \
+  --task-definition "$TASK_DEFINITION_ARN"
+```
+
+If only the image at the configured tag changed, force a new deployment on the
+existing revision. This command does not pick up changes to the task definition
+or its container check:
+
+```bash
 aws ecs update-service \
   --cluster proprio \
   --service proprio-server \
   --force-new-deployment
+```
 
-# Watch the deployment
+Watch the deployment and confirm that the service uses the intended revision:
+
+```bash
 aws ecs describe-services \
   --cluster proprio \
   --services proprio-server \
-  --query 'services[0].deployments[*].{status:status,running:runningCount,desired:desiredCount,rollout:rolloutState}'
+  --query 'services[0].deployments[*].{revision:taskDefinition,status:status,running:runningCount,desired:desiredCount,rollout:rolloutState}'
 ```
 
 ECS performs a rolling update: starts a new task, waits for it to pass health checks, then drains the old task.
