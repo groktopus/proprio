@@ -23,7 +23,7 @@ import { queuedRunDispatchFacts } from "./queued-run-line.js";
 import { QUEUED_RUN_ORDER_CONTEXT_KEYS } from "./queued-run-provenance.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { PersistedExecutionWaitRefusal, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
-import { assignmentWakePayloadSql, isAssignmentWakePayload, issueReviewWakePayloadSql, notifyDeferredExecutionWork } from "../deferred-execution-notifications.js";
+import { assignmentWakePayloadSql, isAssignmentWakePayload, issueReviewWakePayloadSql, notifyDeferredExecutionWork, notifyDeferredWakesForIssue } from "../deferred-execution-notifications.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { notifyQueuedRunDispatch, notifyRunDispatch } from "../run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
@@ -79,6 +79,7 @@ import { taskChatRetrySourceCleanupPending } from "../chat-channels/task-retry-a
 import { validateNativeWorkspaceReconstruction } from "../native-runtime/native-workspace-reconstruction.js";
 import { isConversationAdapter } from "../conversation-continuation.js";
 import { recordExecutionWait } from "../execution-wait.js";
+import { HEARTBEAT_WAKE_ON_DEMAND_DISABLED } from "../heartbeat-policy.js";
 import {
   getNativeReviewAssignment,
   readNativeReviewAssignmentContext,
@@ -1420,7 +1421,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     });
     // All ordinary and comment claims use the same company-scoped issue
     // lock. A batch may claim several runs before executeRun tracks any owner.
-    async function lockIssueExecutionClaim(tx: Db) {
+    async function lockIssueExecutionClaim(tx: Db): Promise<{
+      ownsIssue: boolean;
+      blocked: boolean;
+      cancelled?: typeof heartbeatRuns.$inferSelect;
+    }> {
       const [owner] = issueId ? await tx.select({
         assigneeAgentId: issues.assigneeAgentId,
         status: issues.status,
@@ -1433,17 +1438,24 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       )).for("update") : [];
       const ownsIssue = owner?.assigneeAgentId === run.agentId &&
         context.wakeReason !== "source_scoped_recovery_action";
-      if (!run.startedAt && isIssueReviewWake(context) &&
-          (!owner || !isCurrentIssueReviewWake(owner, run.agentId, context))) {
-        if (run.wakeupRequestId) await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
-          eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.id, run.wakeupRequestId),
-        )).for("update");
+      const [reviewReceipt] = !run.startedAt && run.wakeupRequestId && typeof context.issueReviewWakeVersion === "number"
+        ? await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+          eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.runId, run.id),
+        )).for("update") : [];
+      const reviewIntent = parseObject(reviewReceipt?.payload?.[DEFERRED_WAKE_CONTEXT_KEY]);
+      const reviewContext = isIssueReviewWake(reviewIntent) ? reviewIntent : context;
+      if (!run.startedAt && isIssueReviewWake(reviewContext) &&
+          (!owner || !isCurrentIssueReviewWake(owner, run.agentId, reviewContext))) {
         const error = "The requested review stage is no longer current";
         const [cancelled] = await tx.update(heartbeatRuns).set({
           status: "cancelled", errorCode: "issue_review_superseded", error,
           finishedAt: claimedAt, updatedAt: claimedAt,
+          resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object(
+            'executionRecovery', jsonb_build_object('kind', 'bootstrap', 'providerWorkStarted', false))`,
         }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId),
           eq(heartbeatRuns.agentId, run.agentId), eq(heartbeatRuns.status, "queued"), isNull(heartbeatRuns.startedAt),
+          isNull(heartbeatRuns.processStartedAt), isNull(heartbeatRuns.processPid), isNull(heartbeatRuns.processGroupId),
         )).returning();
         if (cancelled) {
           if (run.wakeupRequestId) await tx.update(agentWakeupRequests).set({
@@ -1457,7 +1469,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               .where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId), eq(issues.executionRunId, run.id)));
             await notifyStatusCardIssueChange(tx, run.companyId);
           }
-          if (issueId) await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId });
+          if (issueId) {
+            await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId });
+            await notifyDeferredWakesForIssue(tx, { companyId: run.companyId, issueId });
+          }
           await notifyExecutionRunWork(tx, { companyId: run.companyId, agentId: run.agentId, runId: run.id });
         }
         return { ownsIssue, blocked: true, cancelled };
@@ -1886,6 +1901,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         },
       });
       publishRunLifecyclePluginEvent(queuedCommentClaim.run);
+      if (queuedCommentClaim.run.errorCode === "issue_review_superseded") {
+        await releaseIssueExecutionAndPromote(queuedCommentClaim.run, { suppressImmediateRecovery: true, deferredPostCommitEffects });
+      }
       // Fire-and-forget: nothing else in this path depends on the emission,
       // so it must not delay the return.
       void emitAgentTaskRun(db, queuedCommentClaim.run);
@@ -1988,6 +2006,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     });
     publishRunLifecyclePluginEvent(claimed);
     if (claimed.status === "cancelled") {
+      await releaseIssueExecutionAndPromote(claimed, { suppressImmediateRecovery: true, deferredPostCommitEffects });
       void emitAgentTaskRun(db, claimed);
       return null;
     }
@@ -3504,7 +3523,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       return null;
     }
     if (source !== "timer" && !policy.wakeOnDemand) {
-      await writeSkippedRequest("heartbeat.wakeOnDemand.disabled", {}, { wakeOnDemand: false });
+      await writeSkippedRequest(HEARTBEAT_WAKE_ON_DEMAND_DISABLED, {}, { wakeOnDemand: false });
       return null;
     }
 

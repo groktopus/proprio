@@ -5,6 +5,8 @@ import { dependencyDiagnosisForViewer } from "./issue-dependency-diagnosis-view.
 import { confirmMcpAttachmentCleanup, recordMcpAttachmentCleanup, type McpAttachmentCleanup } from "../services/public-mcp/upload-cleanup.js";
 import { notifyDeferredExecutionWork } from "../services/deferred-execution-notifications.js";
 import { DEFERRED_WAKE_CONTEXT_KEY } from "../lib/queued-comment-context.js";
+import { HEARTBEAT_WAKE_ON_DEMAND_DISABLED, isHeartbeatWakeOnDemandEnabled } from "../services/heartbeat-policy.js";
+import { isWaitingConversation, type ConversationIdentity } from "../lib/conversation-wake-policy.js";
 import { notifyNativeRecoveryNotices } from "../services/native-recovery-notice-notifications.js";
 import { notifyNativeStatusReassessment } from "../services/native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../services/unsafe-workspace-export-notifications.js";
@@ -3064,14 +3066,14 @@ function buildExecutionStageWakeup(input: {
 
 async function saveLegacyStageReviewWake(
   tx: Db,
-  issue: {
-    id: string; companyId: string; identifier: string | null; externalConversationState: unknown;
+  issue: ConversationIdentity & {
+    id: string; companyId: string; identifier: string | null; externalConversationState?: unknown;
     assigneeAgentId: string | null; status: string;
   },
   stageWake: ReturnType<typeof buildExecutionStageWakeup>,
 ) {
   if (!stageWake || stageWake.wakeup.reason !== "execution_review_requested" ||
-      issue.status !== "in_review" || issue.assigneeAgentId !== stageWake.agentId) return null;
+      issue.status !== "in_review" || issue.assigneeAgentId !== stageWake.agentId || isWaitingConversation(issue)) return null;
   const { agentId, wakeup } = stageWake;
   const sourceRunId = wakeup.payload.interruptedRunId;
   const [predecessor] = await tx.select({ runtimeMode: heartbeatRuns.runtimeMode }).from(heartbeatRuns).where(and(
@@ -3087,11 +3089,18 @@ async function saveLegacyStageReviewWake(
     eq(agentWakeupRequests.idempotencyKey, key),
   )).limit(1);
   if (prior) return { companyId: issue.companyId, requestId: prior.id };
-  const blocker = await getExecutionBlocker(tx, issue.companyId, issue.id);
+  const [reviewer] = await tx.select({ runtimeConfig: agents.runtimeConfig }).from(agents).where(and(
+    eq(agents.companyId, issue.companyId), eq(agents.id, agentId),
+  )).limit(1);
+  if (!reviewer) return null;
+  const disabled = !isHeartbeatWakeOnDemandEnabled(reviewer);
+  const blocker = disabled ? null : await getExecutionBlocker(tx, issue.companyId, issue.id);
   const [receipt] = await tx.insert(agentWakeupRequests).values({
     companyId: issue.companyId, agentId, source: wakeup.source, triggerDetail: wakeup.triggerDetail,
-    reason: wakeup.reason, requestedByActorType: wakeup.requestedByActorType,
-    requestedByActorId: wakeup.requestedByActorId, status: "deferred_issue_execution",
+    reason: disabled ? HEARTBEAT_WAKE_ON_DEMAND_DISABLED : wakeup.reason,
+    requestedByActorType: wakeup.requestedByActorType, requestedByActorId: wakeup.requestedByActorId,
+    status: disabled ? "skipped" : "deferred_issue_execution",
+    finishedAt: disabled ? new Date() : null,
     idempotencyKey: key,
     payload: {
       ...wakeup.payload,
@@ -3099,12 +3108,13 @@ async function saveLegacyStageReviewWake(
         ...wakeup.contextSnapshot,
         ...(issue.externalConversationState && issue.identifier ? { taskKey: issue.identifier } : {}),
       },
+      ...(disabled ? { executionWait: { wakeOnDemand: false, requestedIdempotencyKey: key } } : {}),
       ...(blocker ? { executionWait: { reason: "execution_recovery", recoveryActionId: blocker.recoveryActionId,
         message: blocker.nextAction } } : {}),
     },
   }).returning({ id: agentWakeupRequests.id });
   const scope = { companyId: issue.companyId, requestId: receipt.id };
-  await notifyDeferredExecutionWork(tx, scope);
+  if (!disabled) await notifyDeferredExecutionWork(tx, scope);
   return scope;
 }
 

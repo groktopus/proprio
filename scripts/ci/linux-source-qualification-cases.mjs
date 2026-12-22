@@ -28,9 +28,13 @@ export const requiredCases = {
     'server/src/__tests__/legacy-review-stage-handoff.integration.test.ts': [
       'saves the first reviewer wake during cleanup and admits it once after restart and lease release',
       'admits one reviewer without a retained lease',
+      'honors disabled on-demand reviewer wake (retained lease: true)',
+      'honors disabled on-demand reviewer wake (retained lease: false)',
+      'rechecks the on-demand setting changed during cleanup',
       'recovers the committed review after a failure before post-commit dispatch',
       'cannot promote the former stage when the same reviewer is still assigned',
       'does not dispatch a promoted reviewer whose stage was superseded while queued',
+      'delivers a comment after withdrawing the queued review without stale reviewer authority',
       'does not bypass a genuine execution-reconciliation hold after cleanup',
       'saves one wake for overlapping review requests and allows a later stage re-entry',
     ],

@@ -10,6 +10,7 @@ import {
   environmentLeases, heartbeatRuns, issueRecoveryActions, issues,
 } from "@groktopus/db";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
+import { getServerAdapter } from "../adapters/index.js";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { issueRoutes } from "../routes/issues.js";
@@ -33,7 +34,9 @@ const reviewerProgram = `
         "x-proprio-run-id": process.env.PROPRIO_RUN_ID,
         "content-type": "application/json",
       },
-      body: JSON.stringify(process.env.REVIEW_LEAVE_OPEN
+      body: JSON.stringify(process.env.REVIEW_COMMENT_ONLY
+        ? { status: "blocked", comment: "I received the implementation request. Waiting on a fixture dependency." }
+        : process.env.REVIEW_LEAVE_OPEN
         ? { comment: "Reviewed the work. The decision is still pending." }
         : { status: "done", comment: "Reviewed and approved the saved work." }),
     });
@@ -67,7 +70,7 @@ describe.skipIf(!support.supported)("Legacy reviewer handoff through authenticat
     if (listener) await new Promise<void>(resolve => listener.close(() => resolve()));
   });
 
-  async function handoff(leaseHeld: boolean, failAfterCommit = false, overlap = false) {
+  async function handoff(leaseHeld: boolean, failAfterCommit = false, overlap = false, wakeOnDemand = true) {
     const companyId = randomUUID(), openerId = randomUUID(), reviewerId = randomUUID();
     const issueId = randomUUID(), runId = randomUUID(), stageId = randomUUID(), userId = randomUUID();
     await db.insert(authUsers).values({ id: userId, name: "Test operator", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
@@ -75,7 +78,7 @@ describe.skipIf(!support.supported)("Legacy reviewer handoff through authenticat
     await db.insert(agents).values([
       { id: openerId, companyId, name: "Implementer", status: "running", adapterType: "codex_local" },
       { id: reviewerId, companyId, name: "Reviewer", status: "idle", adapterType: "process",
-        runtimeConfig: { heartbeat: { enabled: true, intervalSec: 0, wakeOnDemand: true } } },
+        runtimeConfig: { heartbeat: { enabled: true, intervalSec: 0, wakeOnDemand } } },
     ]);
     await db.insert(companyMemberships).values([
       { companyId, principalType: "user", principalId: userId, membershipRole: "owner", status: "active" },
@@ -235,6 +238,43 @@ describe.skipIf(!support.supported)("Legacy reviewer handoff through authenticat
     })]);
   }, 45_000);
 
+  it.each([true, false])(
+    "honors disabled on-demand reviewer wake (retained lease: %s)",
+    async (held) => {
+      const f = await handoff(held, false, false, false);
+      expect(await f.wakes()).toEqual([expect.objectContaining({
+        status: "skipped", reason: "heartbeat.wakeOnDemand.disabled", runId: null,
+      })]);
+      await withRestartedController(async restart => {
+        if (f.lease) await environmentService(restart.db).releaseLease(f.lease.id, "released", { cleanupStatus: "success" });
+        await restart.reconcile();
+        await restart.settle();
+        expect(await f.runs()).toEqual([]);
+        expect(await f.wakes()).toEqual([expect.objectContaining({
+          status: "skipped", reason: "heartbeat.wakeOnDemand.disabled", runId: null,
+        })]);
+      }, true);
+    },
+    45_000,
+  );
+
+  it("rechecks the on-demand setting changed during cleanup", async () => {
+    const f = await handoff(true);
+    const [pending] = await f.wakes();
+    expect(pending).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: false } } })
+      .where(eq(agents.id, f.reviewerId));
+    await withRestartedController(async restart => {
+      await environmentService(restart.db).releaseLease(f.lease!.id, "released", { cleanupStatus: "success" });
+      await restart.reconcile();
+      await restart.settle();
+      expect(await f.runs()).toEqual([]);
+      expect(await f.wakes()).toEqual([expect.objectContaining({
+        id: pending.id, status: "skipped", reason: "heartbeat.wakeOnDemand.disabled", runId: null,
+      })]);
+    }, true);
+  });
+
   it("recovers the committed review after a failure before post-commit dispatch", async () => {
     const f = await handoff(true, true);
     const [wake] = await f.wakes();
@@ -267,7 +307,7 @@ describe.skipIf(!support.supported)("Legacy reviewer handoff through authenticat
     });
   });
 
-  it("does not dispatch a promoted reviewer whose stage was superseded while queued", async () => {
+  async function withSupersededQueuedReviewer() {
     const f = await handoff(true);
     const slotId = randomUUID();
     const controller = heartbeatService(db, { runtimeEnv: {} });
@@ -285,12 +325,58 @@ describe.skipIf(!support.supported)("Legacy reviewer handoff through authenticat
       .set("Authorization", `Bearer ${f.operatorToken}`).send({ status: "in_progress" });
     expect(changed.status, JSON.stringify(changed.body)).toBe(200);
     expect(changed.body).toMatchObject({ status: "in_progress", assigneeAgentId: f.reviewerId, executionState: null });
-    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, slotId));
-    await controller.resumeQueuedRunsForAgent(f.companyId, f.reviewerId);
-    await controller.drainActiveRunExecutions();
+    const freeSlot = async () => {
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, slotId));
+      await controller.resumeQueuedRunsForAgent(f.companyId, f.reviewerId);
+      await controller.drainActiveRunExecutions();
+    };
+    return { f, controller, queuedReview, queuedWake, freeSlot };
+  }
+
+  it("does not dispatch a promoted reviewer whose stage was superseded while queued", async () => {
+    const { f, queuedReview, queuedWake, freeSlot } = await withSupersededQueuedReviewer();
+    await freeSlot();
     expect(await queuedReview()).toMatchObject({ status: "cancelled", startedAt: null, errorCode: "issue_review_superseded" });
     expect(await f.wakes()).toEqual([expect.objectContaining({ id: queuedWake.id, runId: queuedWake.runId, status: "cancelled" })]);
   });
+
+  it("delivers a comment after withdrawing the queued review without stale reviewer authority", async () => {
+    const { f, controller, queuedWake, freeSlot } = await withSupersededQueuedReviewer();
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.reviewerId));
+    const adapterConfig = agent.adapterConfig as { env: Record<string, string> };
+    await db.update(agents).set({ adapterConfig: { ...adapterConfig,
+      env: { ...adapterConfig.env, REVIEW_COMMENT_ONLY: "1" } } }).where(eq(agents.id, f.reviewerId));
+    const execute = vi.spyOn(getServerAdapter("process"), "execute");
+    try {
+      const comment = await request(f.listener).post(`${f.issuePath}/comments`)
+        .set("Authorization", `Bearer ${f.operatorToken}`).send({ body: "Continue implementation, not review." });
+      expect(comment.status, JSON.stringify(comment.body)).toBe(201);
+      await expect.poll(f.wakes).toHaveLength(2);
+      await freeSlot();
+      await expect.poll(() => execute.mock.calls.length, { timeout: reviewerCompletionTimeout }).toBeGreaterThan(0)
+        .catch(async error => {
+          throw new Error(JSON.stringify({
+            wakes: (await f.wakes()).map(wake => [wake.reason, wake.status, wake.error]),
+            runs: (await f.runs()).map(run => [run.status, run.errorCode]),
+            blocker: (await getExecutionBlocker(db, f.companyId, f.issueId))?.cause,
+          }), { cause: error });
+        });
+      await controller.drainActiveRunExecutions();
+      const [{ context }] = execute.mock.calls[0];
+      expect(context.proprioWake).toMatchObject({
+        executionStage: null,
+        comments: [expect.objectContaining({ id: comment.body.id, body: "Continue implementation, not review." })],
+      });
+      expect(execute.mock.calls.map(([input]) => ({
+        reason: input.context.wakeReason,
+        comments: (input.context.proprioWake as { comments?: Array<{ id: string }> } | undefined)?.comments?.map(c => c.id),
+      }))).toEqual([{ reason: "issue_commented", comments: [comment.body.id] }]);
+      expect((await f.wakes()).find(wake => wake.id === queuedWake.id)).toMatchObject({ status: "cancelled" });
+      expect((await f.runs()).find(run => run.id === queuedWake.runId)).toMatchObject({ status: "cancelled", startedAt: null });
+    } finally {
+      execute.mockRestore();
+    }
+  }, 45_000);
 
   it("does not bypass a genuine execution-reconciliation hold after cleanup", async () => {
     const f = await handoff(true);

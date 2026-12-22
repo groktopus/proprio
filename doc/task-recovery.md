@@ -274,7 +274,9 @@ is pending. Normal reconciliation admits it only after the old execution
 releases its resources, the same review stage still belongs to that reviewer,
 and no execution reconciliation hold remains. If the review changes after
 admission but before the run starts, the controller cancels the stale queued run
-and its wake receipt.
+and its wake receipt. A later task comment keeps its own wake and does not inherit
+review instructions. Turning off on-demand wakes prevents review admission and
+records a skipped `heartbeat.wakeOnDemand.disabled` receipt instead.
 
 An older `skipped` wake with `execution_reconciliation_required` is not a
 pending request. Do not change or bulk replay those receipts. The saved skip

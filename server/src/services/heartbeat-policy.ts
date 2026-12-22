@@ -1,6 +1,8 @@
 import { agents } from "@groktopus/db";
 import { asBoolean, parseObject } from "../adapters/utils.js";
 
+export const HEARTBEAT_WAKE_ON_DEMAND_DISABLED = "heartbeat.wakeOnDemand.disabled";
+
 /** Runner work needs a task; generic interval heartbeats have no task owner.
  * Task-bound schedules, monitors and external-provider assignments use their
  * existing wake paths and are unaffected by this interval policy.
