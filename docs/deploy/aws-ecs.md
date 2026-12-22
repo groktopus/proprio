@@ -406,7 +406,22 @@ curl -sf https://$PROPRIO_DOMAIN/api/health
 **Healthy indicators:**
 - ECS task status: `RUNNING`, health: `HEALTHY`
 - Logs show `plugin job coordinator started` and `plugin-loader: loadAll complete`
-- `/api/health` returns 200
+- `/api/health` returns HTTP 200 with JSON `status: "ok"`
+
+The task definition's container check requires a successful HTTP response and
+JSON `status: "ok"`. HTTP 200 with `status: "starting"` does not pass while
+startup recovery runs. The ALB target group configured above checks only the HTTP
+status, so it can mark a recovering target healthy and route traffic to it before
+the container passes. ECS counts the task as healthy for the rolling deployment
+only after both checks pass.
+
+If warm standby is enabled, `status: "ok"` means the app can accept a claim.
+The health route skips live PostgreSQL probing in standby, so a passing check is
+not proof that a claim can reach the database. Outside standby, a failed
+PostgreSQL probe returns HTTP 503. A shared database outage can make every active
+task unhealthy and prompt ECS to replace tasks after the configured failures.
+Replacing tasks won't restore a shared database; check PostgreSQL connectivity
+before forcing a redeploy.
 
 ## Post-Deploy Security Hardening
 
