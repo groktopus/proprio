@@ -6,6 +6,7 @@ import { resolve } from "node:path";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { listenOnFetchAllowedPort } from "../fetch-allowed-port";
 import { launchTestDrive } from "../fixtures/test-drive-process";
+import { codexFixtureApiKey } from "../fixtures/codex-fixture-helpers.mjs";
 import { makeDirectoryTreeRemovable } from "../../runner-e2e/directory-cleanup";
 import { isBoundNativePrpEventRow } from "../../runner-e2e/native-event-envelope";
 import { createProcessTreeOwner, stopOwnedProcessTree } from "../../runner-e2e/process-tree-owner";
@@ -286,20 +287,30 @@ for (const journey of [
             (await api("/instance/settings/experimental")).enableNativeRunner,
         )
         .toBe(true);
-      if (agent.adapterType !== "proprio_runner") {
-        await page.goto(base + prefix + `/agents/${agent.id}/configuration`);
-        await page.getByRole("button", { name: "Codex", exact: true }).click();
-        await page.getByRole("button", { name: /Proprio Runner/ }).click();
-        await page
-          .getByRole("button", { name: /^Save(?: changes)?$/ })
-          .first()
-          .click();
-        await expect
-          .poll(async () => (await api(`/agents/${agent.id}`)).adapterType)
-          .toBe("proprio_runner");
+      // Uncertain recovery runs on a separate Executor, not the bootstrap CEO.
+      if (journey !== "uncertain") {
+        if (agent.adapterType !== "proprio_runner") {
+          await page.goto(base + prefix + `/agents/${agent.id}/configuration`);
+          await page.getByRole("button", { name: "Codex", exact: true }).click();
+          await page.getByRole("button", { name: /Proprio Runner/ }).click();
+          await page
+            .getByRole("button", { name: /^Save(?: changes)?$/ })
+            .first()
+            .click();
+          await expect
+            .poll(async () => (await api(`/agents/${agent.id}`)).adapterType)
+            .toBe("proprio_runner");
+        }
+        const nativeAgent = await api(`/agents/${agent.id}`);
+        expect(nativeAgent.adapterConfig.env).toEqual(agent.adapterConfig.env);
       }
-      const nativeAgent = await api(`/agents/${agent.id}`);
-      expect(nativeAgent.adapterConfig.env).toEqual(agent.adapterConfig.env);
+      let aiConnection: { provider: "openai"; method: "api_key"; mode: "delegated"; connectionId: string; grantId: string } | undefined;
+      if (journey === "uncertain") {
+        const { connectionId, grantId } = await api(`/companies/${company.id}/ai-connections`, "POST", {
+          provider: "openai", method: "api_key", ownership: "personal", name: "Fixture Codex account", apiKey: codexFixtureApiKey,
+        });
+        aiConnection = { provider: "openai", method: "api_key", mode: "delegated", connectionId, grantId };
+      }
       if (journey !== "ceo_lineage") {
         const runnerCwd = info.outputPath("runner-workspace");
         await mkdir(runnerCwd, { recursive: true });
@@ -316,21 +327,23 @@ for (const journey of [
             timeoutSec: 50,
             env: {
               CODEX_HOME: codexHome,
-              OPENAI_API_KEY: "not-a-real-model-key",
-              ...(journey === "uncertain" ? { RECOVERY_FIXTURE_EFFECT_URL: `http://127.0.0.1:${port}/effects` } : {}),
+              ...(journey === "uncertain" ? { RECOVERY_FIXTURE_EFFECT_URL: `http://127.0.0.1:${port}/effects` } : { OPENAI_API_KEY: "not-a-real-model-key" }),
             },
           },
+          ...(aiConnection ? { runtimeConfig: { aiConnection } } : {}),
         });
       }
       if (journey === "uncertain") {
         const probeAgent = await api(`/agents/${agent.id}`);
+        expect(probeAgent).toMatchObject({ adapterType: "proprio_runner", runtimeConfig: { aiConnection } });
         const probeResponse = await page.request.post(
           `${base}/api/companies/${company.id}/adapters/proprio_runner/test-environment`,
-          { data: { agentId: agent.id, adapterConfig: probeAgent.adapterConfig } },
+          { data: { agentId: agent.id, adapterConfig: probeAgent.adapterConfig, aiConnection } },
         );
         const probeResult = await probeResponse.json();
         expect(probeResponse.ok(), JSON.stringify(probeResult)).toBe(true);
         expect(probeResult.status, JSON.stringify(probeResult.checks)).toBe("pass");
+        expect(probeResult.checks).toEqual(expect.arrayContaining([expect.objectContaining({ code: "ai_connection_tested" })]));
       }
       const connectionIds = new Set<string>();
       for (const service of ["notion", "gmail"]) {

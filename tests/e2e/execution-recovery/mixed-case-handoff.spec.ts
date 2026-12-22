@@ -6,6 +6,7 @@ import { basename, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { gradeMixedHandoff, type MixedHandoffObservation } from "./mixed-handoff-evidence";
 import { launchTestDrive } from "../fixtures/test-drive-process";
+import { codexFixtureApiKey } from "../fixtures/codex-fixture-helpers.mjs";
 import { makeDirectoryTreeRemovable } from "../../runner-e2e/directory-cleanup";
 import { createProcessTreeOwner, stopOwnedProcessTree } from "../../runner-e2e/process-tree-owner";
 
@@ -81,14 +82,17 @@ for (const scenario of [
     }
     const lead = await processAgent("lead");
     const verifier = await processAgent("verifier");
+    const { connectionId, grantId } = await api(`${companyPath}/ai-connections`, "POST", {
+      provider: "openai", method: "api_key", ownership: "personal", name: "Fixture Codex account", apiKey: codexFixtureApiKey,
+    });
     const builder = await api(`${companyPath}/agents`, "POST", { name: "Fixture builder", role: "engineer", adapterType: "proprio_runner",
       adapterConfig: { provider: "codex", model: "gpt-5.6-sol", cwd: scratch, lifecycleMode: "per_turn", codexPermissionMode: "never", timeoutSec: 50,
-        env: { CODEX_HOME: codexHome, OPENAI_API_KEY: "mixed-handoff-fixture", PROPRIO_MIXED_HANDOFF_CONFIG: fixtureConfig } },
-      runtimeConfig: { heartbeat: { enabled: false } } });
+        env: { CODEX_HOME: codexHome, PROPRIO_MIXED_HANDOFF_CONFIG: fixtureConfig } },
+      runtimeConfig: { heartbeat: { enabled: false }, aiConnection: { provider: "openai", method: "api_key", mode: "delegated", connectionId, grantId } } });
     await expect.poll(async () => {
       const agent = await api(`/agents/${builder.id}`);
-      return { status: agent.status, lifecycleHolds: agent.lifecycleHolds ?? [] };
-    }, { timeout: 25_000 }).toEqual({ status: "idle", lifecycleHolds: [] });
+      return { status: agent.status, lifecycleHolds: agent.lifecycleHolds ?? [], lifecycleError: agent.lifecycleError ?? null };
+    }, { timeout: 25_000 }).toEqual({ status: "idle", lifecycleHolds: [], lifecycleError: null });
     if (restart) {
       await api(`/agents/${builder.id}/pause`, "POST", {});
       await expect.poll(async () => (await api(`/agents/${builder.id}`)).status).toBe("paused");

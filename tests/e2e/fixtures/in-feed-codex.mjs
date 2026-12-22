@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
-import { cliProbeResponse, resultText } from './codex-fixture-helpers.mjs';
+import { assertCodexFixtureAccount, cliProbeResponse, resultText } from './codex-fixture-helpers.mjs';
 if (process.argv.includes('--version') || process.argv.includes('exec')) {
   const response = process.argv.includes('--version')
     ? 'codex-cli 0.115.0 (in-feed fixture)'
@@ -197,6 +197,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   else if (method === 'turn/start') {
     helloProbe = (recoveryFixture || process.argv.includes('--completion-stream-fixture'))
       && JSON.stringify(message.params?.input).includes('Respond only with hello. Do not use tools or inspect files.');
+    if (!helloProbe && recoveryFixture && process.env.RECOVERY_FIXTURE_EFFECT_URL) assertCodexFixtureAccount();
     emitCeoLineage = JSON.stringify(message.params).includes('CEO descendant fixture');
     declined = /connection_intent/.test(JSON.stringify(message.params)) && /rejected/.test(JSON.stringify(message.params));
     for (const part of message.params?.input ?? []) {
