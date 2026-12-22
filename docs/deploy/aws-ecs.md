@@ -415,13 +415,13 @@ status, so it can mark a recovering target healthy and route traffic to it befor
 the container passes. ECS counts the task as healthy for the rolling deployment
 only after both checks pass.
 
-If warm standby is enabled, `status: "ok"` means the app can accept a claim.
-The health route skips live PostgreSQL probing in standby, so a passing check is
-not proof that a claim can reach the database. Outside standby, a failed
-PostgreSQL probe returns HTTP 503. A shared database outage can make every active
-task unhealthy and prompt ECS to replace tasks after the configured failures.
-Replacing tasks won't restore a shared database; check PostgreSQL connectivity
-before forcing a redeploy.
+While the app reports `warmStandby: true`, `status: "ok"` means the app can
+accept a claim. The health route skips live PostgreSQL probing in that state,
+so a passing check does not prove that a claim can reach the database. After a
+claim, live PostgreSQL checks resume. Outside standby, a failed probe returns
+HTTP 503. A shared database outage can make every active task unhealthy and
+prompt ECS to replace tasks after the configured failures. Replacing tasks
+won't restore a shared database; check connectivity before forcing a redeploy.
 
 ## Post-Deploy Security Hardening
 
@@ -443,6 +443,25 @@ aws ecs update-service \
 Use the invite flow (added in v2026.416.0) to grant access to additional users after sign-up is disabled.
 
 ## Deploying Updates
+
+### Set the startup allowance before rollout
+
+A `starting` response fails the container check. After the container's
+`startPeriod`, these failures count toward its health-check retries. ECS can
+replace a task that is still starting. A successful check during `startPeriod`
+ends that protection for subsequent failures.
+
+Before rollout, measure time from container start to the first HTTP 200 with
+`status: "ok"` on a representative deployment. Include startup recovery and
+the expected number of plugins starting together. If that startup can exhaust
+the retry budget, adjust `healthCheck.startPeriod` in the new task definition
+or set the service's `healthCheckGracePeriodSeconds` with
+`--health-check-grace-period-seconds` before deploying it. Base the allowance on
+the measured startup time. A grace period gives ECS time before acting on
+failed checks; it does not mark a task healthy or guarantee it will not be
+replaced. Keep the readiness check strict.
+
+### Roll out the update
 
 If the application image changed, build and push it:
 
