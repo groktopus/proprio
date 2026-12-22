@@ -1,3 +1,4 @@
+import { ok } from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -135,6 +136,7 @@ describe.skipIf(!support.supported)("assembled app tool-call HTTP logging", () =
       expect(crashed.body.result).toEqual({ isError: true, content: [{ type: "text", text: "Internal server error" }] });
       expect(capture).toHaveBeenCalledOnce();
       const [exception] = capture.mock.calls[0]!;
+      ok(exception instanceof Error);
       expect(`${exception.stack}\n${JSON.stringify(exception)}`).not.toMatch(/project-crash-\S+-canary/);
       expect(exception).toMatchObject({
         diagnostics: { routeFamily: "run_content_write", status: 500, originFrames: [] },
@@ -210,10 +212,10 @@ it.each([false, true])("keeps assistant comment crash details out of logs (moder
       config: { origin, resource: `${origin}/mcp/proprio` },
       assertEnabled: async () => {},
       authenticate: async () => principal,
-    } as PublicMcpOAuth;
+    } satisfies Pick<PublicMcpOAuth, "config" | "assertEnabled" | "authenticate">;
     const execute: ReturnType<typeof createPublicMcpExecutor> = (_token, _name, args) =>
       addComment.run(principal, object(args), createMcpApiDispatch(api), origin);
-    const app = express().use(httpLogger).use(express.json()).use(publicMcpIngressRoutes(oauth, execute));
+    const app = express().use(httpLogger).use(express.json()).use(publicMcpIngressRoutes(oauth as unknown as PublicMcpOAuth, execute));
     const call = request(app).post("/mcp/proprio").set("Authorization", "Bearer assistant-header-canary")
       .set("Accept", "application/json, text/event-stream");
     const version = "2026-07-28";
@@ -231,6 +233,7 @@ it.each([false, true])("keeps assistant comment crash details out of logs (moder
     expect(response.text).not.toContain(body);
     expect(capture).toHaveBeenCalledOnce();
     const [error] = capture.mock.calls[0]!;
+    ok(error instanceof Error);
     expect(`${error.stack}\n${JSON.stringify(error)}`).not.toContain(body);
     expect(error).toMatchObject({ diagnostics: {
       routeFamily: "tool_call", routePattern: "/mcp/proprio", errorKind: "type_error", originFrames: [],

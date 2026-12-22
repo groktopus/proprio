@@ -79,7 +79,7 @@ describe("errorHandler", () => {
     [new HttpError(503, "tool-error-canary", { code: "tool-code-canary" }), 503, "http_error"],
     [Object.assign(new Error("tool-error-canary", { cause: new Error("tool-cause-canary") }), { code: "ECONNRESET" }), 500, "error"],
   ] as const)("reports only fixed metadata for a failed tool call (%#)", (error, status, errorKind) => {
-    const req = { ...makeReq(), method: "POST", originalUrl: "/mcp/native-runs/tool-path-canary" };
+    const req = Object.assign(makeReq(), { method: "POST", originalUrl: "/mcp/native-runs/tool-path-canary" });
     const res = makeRes();
 
     errorHandler(error, req, res, vi.fn());
