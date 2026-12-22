@@ -13,6 +13,7 @@ import { heartbeatRun } from "./commands/heartbeat-run.js";
 import { runCommand } from "./commands/run.js";
 import { bootstrapCeoInvite } from "./commands/auth-bootstrap-ceo.js";
 import { dbBackupCommand } from "./commands/db-backup.js";
+import { chatPublicationRestoreCommand } from "./commands/chat-publication-restore.js";
 import { registerEnvLabCommands } from "./commands/env-lab.js";
 import { registerContextCommands } from "./commands/client/context.js";
 import { registerCompanyCommands } from "./commands/client/company.js";
@@ -188,6 +189,15 @@ program
   .action(async (opts) => {
     await dbBackupCommand(opts);
   });
+
+program
+  .command("db:hold-restored-chat-publications")
+  .description("Hold unfinished Slack publications on an offline restored database before cutover")
+  .requiredOption("--company <uuid>", "Company ID on the restored target")
+  .requiredOption("--endpoint <uuid>", "Slack endpoint ID on the restored target")
+  .requiredOption("--restore-id <uuid>", "Stable ID for this restore operation")
+  .option("--confirm-offline", "Confirm no Proprio processes are using the restored target")
+  .action(chatPublicationRestoreCommand);
 
 program
   .command("allowed-hostname")

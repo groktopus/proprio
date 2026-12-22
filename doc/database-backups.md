@@ -182,3 +182,53 @@ and in the default sibling `health/` directory.
 DB backups are not full instance filesystem backups. For full local disaster
 recovery, also back up local storage files and the local encrypted secrets key if
 those providers are enabled.
+
+## Restoring a database with outbound Slack publications
+
+A restore can rewind a publication to pending even though Slack already accepted
+it. The restored database is authoritative for local intent, not for what Slack
+received. Ordinary Slack message receipts do not give Proprio a stable external
+identifier if the receipt itself is lost. Matching text or a missing history
+entry is not proof of non-delivery.
+
+**Do not start Proprio on the restored target until the hold command succeeds for
+each Slack connection being cut over.** Keep both the old source and the target
+workers stopped, including replicas and other processes using the same provider
+credentials. After restoring the archive and before exposing the target to
+ingress or outbound workers, explicitly point `DATABASE_URL` at the restored
+database. Choose and record one UUID for this restore operation. Run:
+
+```sh
+proprio db:hold-restored-chat-publications \
+  --company "$COMPANY_ID" --endpoint "$SLACK_ENDPOINT_ID" \
+  --restore-id "$RESTORE_ID" --confirm-offline
+```
+
+Run the command for every Slack endpoint you will enable. In deployment
+automation make worker startup conditional on every command exiting successfully.
+If a command fails, leave the target stopped and correct the cause. Rerun with the
+same restore ID to verify or recover an interrupted cutover; `held` and
+`already_held` are both successful JSON receipts, and `heldCount` is the original
+number held. Use a new ID only for a new restore operation. `--confirm-offline`
+is an operator assertion, not a check that other processes have stopped.
+
+The command makes no provider calls. It puts restored pending, retrying, and
+in-flight publications on a durable **Delivery unknown** hold, without changing
+the attempt count or touching published rows. After startup, the connection
+operator uses the Slack connection's **Activity** section to check the external
+thread and resolve each hold. Choose **Mark delivered** only when delivery is
+confirmed; it unblocks the queue without claiming a missing provider message ID.
+When delivery cannot be confirmed, leave the publication unresolved or **Cancel
+publication** if it should not be sent. **Retry anyway** is explicit acceptance
+of possible duplicate delivery. A hold blocks later messages in the same thread
+until resolved; it does not block new messages in other threads. If a Slack file
+upload receipt survived, the existing exact file-identity lookup can still
+settle it without another upload.
+
+This procedure covers queued Slack publications present in the restored snapshot.
+It does not reconcile other connectors, independent provider-action queues (such
+as direct tool sends), or intents absent from the snapshot. Keep those outbound
+lanes disabled or reconcile them separately before resuming them. Starting the
+server before the offline step, omitting an affected endpoint, or leaving an old
+worker active can still send duplicates; this command is not an automatic restore
+detector or a provider-side fence.
