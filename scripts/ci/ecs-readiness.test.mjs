@@ -21,7 +21,7 @@ test("the ECS health command requires an HTTP success with status ok", async (t)
     res.end(response.body);
   });
   t.after(() => server.close());
-  server.listen(Number(process.env.PORT ?? 0), "127.0.0.1");
+  server.listen(0, "127.0.0.1");
   await once(server, "listening");
   const port = String(server.address().port);
 
