@@ -195,10 +195,11 @@ entry is not proof of non-delivery.
 each Slack connection being cut over.** Keep both the old source and the target
 workers stopped, including replicas and other processes using the same provider
 credentials. After restoring the archive and before exposing the target to
-ingress or outbound workers, pass the restored database's `DATABASE_URL` with
-an explicit host and database name in the command environment. The command does
-not load the instance `.env` or config. Choose and record one UUID for this
-restore operation.
+ingress or outbound workers, supply `RESTORE_DATABASE_URL` with the restored
+database's explicit host and database name in the command environment. The
+command ignores `DATABASE_URL` and does not load the instance `.env` or config.
+If the target does not use the default port (`5432`), include its port in the URL.
+Choose and record one UUID for this restore operation.
 
 The database must be reachable while Proprio is stopped. The command does not
 start bundled embedded PostgreSQL or open its data directory. For an embedded
@@ -237,14 +238,15 @@ settle it without another upload.
 The hold receipt clears only queued Slack publications present in the snapshot.
 It does not clear Slack for startup. Other connectors, independent provider
 actions, and intents absent from the snapshot need separate reconciliation.
-Startup registers independent workers, including the provider-effect worker
-that can send Slack slash-command notices and identity-link confirmations. The
-publication hold does not stop that worker.
+Startup registers independent workers. The provider-effect worker can send
+Slack slash-command notices and identity-link confirmations, and the Slack
+task-start worker can resume unfinished starts without new ingress. The
+publication hold stops neither worker.
 
 Before starting the target, inventory excluded outboxes on the restored database.
-For example, this read-only query lists Slack provider effects that can still be
-claimed or may have been interrupted, and direct Slack writes with unresolved
-outcomes. It does not print credentials, message bodies or provider payloads.
+For example, this read-only query lists unresolved provider effects, direct
+Slack writes, and Slack task starts. It does not print credentials, message
+bodies or provider payloads.
 
 ```sql
 SELECT a.company_id, a.endpoint_id, a.id, a.kind, a.status
@@ -257,6 +259,10 @@ WHERE e.provider = 'slack'
       OR (a.status = 'failed' AND a.result->>'retryable' = 'true')
     ))
     OR (a.kind = 'slack_tool_write' AND a.status IN ('received', 'processing', 'uncertain'))
+    OR (a.kind = 'slash_task_start' AND a.status IN (
+      'queued', 'provider_confirmed', 'admitting', 'resolving', 'validating',
+      'received', 'delivery_unknown'
+    ))
   );
 ```
 

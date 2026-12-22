@@ -14,18 +14,21 @@ afterEach(() => {
 });
 
 it("never opens a database without an explicit target, offline confirmation, and valid scope", async () => {
-  vi.stubEnv("DATABASE_URL", undefined);
-  await expect(chatPublicationRestoreCommand(options)).rejects.toThrow("DATABASE_URL explicitly");
-  vi.stubEnv("DATABASE_URL", "postgres://localhost/");
+  vi.stubEnv("DATABASE_URL", "postgres://localhost/source");
+  vi.stubEnv("RESTORE_DATABASE_URL", undefined);
+  await expect(chatPublicationRestoreCommand(options)).rejects.toThrow("RESTORE_DATABASE_URL explicitly");
+  vi.stubEnv("RESTORE_DATABASE_URL", "postgres://localhost/");
   await expect(chatPublicationRestoreCommand(options)).rejects.toThrow("host and database name");
-  vi.stubEnv("DATABASE_URL", target);
+  vi.stubEnv("RESTORE_DATABASE_URL", target);
   await expect(chatPublicationRestoreCommand({ ...options, confirmOffline: false })).rejects.toThrow("--confirm-offline");
   await expect(chatPublicationRestoreCommand({ ...options, endpoint: "not a UUID" })).rejects.toThrow("must be UUIDs");
   expect(createDb).not.toHaveBeenCalled();
 });
 
 it.each(["held", "already_held", "failed"] as const)("reports the %s outcome and always closes the target connection", async (outcome) => {
-  vi.stubEnv("DATABASE_URL", target);
+  vi.stubEnv("DATABASE_URL", "postgres://localhost/source");
+  vi.stubEnv("RESTORE_DATABASE_URL", target);
+  vi.stubEnv("PGPORT", "6543");
   const output = vi.spyOn(console, "log").mockImplementation(() => {});
   const end = vi.fn(async () => {});
   const db = { $client: { end } } as unknown as ReturnType<typeof createDb>;
@@ -41,7 +44,7 @@ it.each(["held", "already_held", "failed"] as const)("reports the %s outcome and
       companyId: options.company, endpointId: options.endpoint, restoreId: options.restoreId.toLowerCase(), outcome, heldCount: 2,
     });
   }
-  expect(createDb).toHaveBeenCalledWith(target, { maxConnections: 1 });
+  expect(createDb).toHaveBeenCalledWith("postgres://localhost:5432/isolated_restore_target", { maxConnections: 1 });
   expect(holdRestoredChatPublications).toHaveBeenCalledWith(db, { companyId: options.company, endpointId: options.endpoint, restoreId: options.restoreId.toLowerCase() });
   expect(end).toHaveBeenCalledTimes(1);
 });

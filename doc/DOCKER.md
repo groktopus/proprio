@@ -407,7 +407,7 @@ While only `db` is running, complete the
 for every affected endpoint. Use a Proprio CLI that contains the hold command.
 For host-side CLI access, include the loopback-only
 `docker/docker-compose.local-postgres.yml` override when starting the restored
-database, with a free `PROPRIO_POSTGRES_PORT`. Pass an explicit `DATABASE_URL`
+database, with a free `PROPRIO_POSTGRES_PORT`. Pass an explicit `RESTORE_DATABASE_URL`
 for that restored database to the CLI. Do not start `server` until every hold
 command succeeds. If excluded outboxes still need review, keep `server` stopped
 or retain an enforced provider egress block for a limited rehearsal. Never open

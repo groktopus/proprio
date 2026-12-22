@@ -12,7 +12,8 @@ export async function holdRestoredChatPublications(db: Db, input: {
   endpointId: string;
   restoreId: string;
 }): Promise<{ outcome: "held" | "already_held"; heldCount: number }> {
-  const { companyId, endpointId, restoreId } = input;
+  const { companyId, endpointId } = input;
+  const restoreId = input.restoreId.toLowerCase();
   return db.transaction(async (tx) => {
     // The restore target must be offline. The endpoint lock serializes repeat
     // cutover commands; it is not a fence against a live provider call. Read

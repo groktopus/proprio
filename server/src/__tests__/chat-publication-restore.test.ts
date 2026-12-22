@@ -20,7 +20,7 @@ import { createChatMilestoneFixtures } from "./helpers/chat-milestone-fixtures.j
 
 type Publication = typeof chatPublications.$inferSelect;
 
-function runCutoverCli(instanceHome: string, sourceUrl: string, args: string[], targetUrl?: string) {
+function runCutoverCli(instanceHome: string, sourceUrl: string, args: string[], targetUrl?: string, inheritSourceUrl = false) {
   const repo = fileURLToPath(new URL("../../../", import.meta.url));
   return new Promise<{ exitCode: number | string | undefined; stdout: string; stderr: string }>((resolve) => {
     execFile(process.execPath, ["--import", join(repo, "cli/node_modules/tsx/dist/loader.mjs"), join(repo, "cli/src/index.ts"),
@@ -28,7 +28,8 @@ function runCutoverCli(instanceHome: string, sourceUrl: string, args: string[], 
       cwd: instanceHome,
       env: { PATH: process.env.PATH, HOME: instanceHome, PROPRIO_HOME: instanceHome, PROPRIO_INSTANCE_ID: "default",
         PROPRIO_TELEMETRY_DISABLED: "1", PGDATABASE: new URL(sourceUrl).pathname.slice(1),
-        ...(targetUrl ? { DATABASE_URL: targetUrl } : {}) },
+        ...(inheritSourceUrl ? { DATABASE_URL: sourceUrl } : {}),
+        ...(targetUrl ? { RESTORE_DATABASE_URL: targetUrl } : {}) },
       timeout: 20_000,
     }, (error, stdout, stderr) => {
       const redact = (value: string) => [sourceUrl, targetUrl].reduce<string>((output, url) =>
@@ -162,20 +163,21 @@ const support = await getEmbeddedPostgresTestSupport();
       restored = createDb(targetUrl.toString());
       expect(await read(restored, pending.id)).toMatchObject({ state: "pending", attempts: 0, providerMessageId: null });
       await expect(restored.select().from(chatMessageLinks).where(eq(chatMessageLinks.publicationId, pending.id))).resolves.toEqual([]);
-      const cutover = { companyId: scope.companyId, endpointId: scope.endpointId, restoreId: crypto.randomUUID() };
+      const cutover = { companyId: scope.companyId, endpointId: scope.endpointId, restoreId: `a${crypto.randomUUID().slice(1)}` };
       await expect(holdRestoredChatPublications(restored, { ...cutover, companyId: otherCompany.companyId })).rejects.toThrow("not found in the selected company");
       const instancePath = join(backupDir, "instances", "default");
       await mkdir(instancePath, { recursive: true });
       await writeFile(join(instancePath, ".env"), `DATABASE_URL=${source.connectionString}\n`, { mode: 0o600 });
-      const cli = (target?: string) => runCutoverCli(backupDir, source.connectionString, [
+      const cli = (target?: string, inheritSourceUrl = false) => runCutoverCli(backupDir, source.connectionString, [
         "--company", cutover.companyId, "--endpoint", cutover.endpointId, "--restore-id", cutover.restoreId, "--confirm-offline",
-      ], target);
+      ], target, inheritSourceUrl);
+      expect(await cli(undefined, true)).toEqual({ exitCode: 1, stderr: expect.stringContaining("Set RESTORE_DATABASE_URL explicitly"), stdout: "" });
       const denied = await cli();
-      expect(denied).toEqual({ exitCode: 1, stderr: expect.stringContaining("Set DATABASE_URL explicitly"), stdout: "" });
+      expect(denied).toEqual({ exitCode: 1, stderr: expect.stringContaining("Set RESTORE_DATABASE_URL explicitly"), stdout: "" });
       const unnamed = new URL(source.connectionString);
       unnamed.pathname = "/";
       expect(await cli(unnamed.toString())).toEqual({ exitCode: 1, stderr: expect.stringContaining("database name"), stdout: "" });
-      const applied = await cli(targetUrl.toString());
+      const applied = await cli(targetUrl.toString(), true);
       expect(applied).toMatchObject({ exitCode: 0, stderr: "" });
       expect(JSON.parse(applied.stdout)).toEqual({ ...cutover, outcome: "held", heldCount: 3 });
       const repeats = await Promise.all([holdRestoredChatPublications(restored, cutover), holdRestoredChatPublications(restored, cutover)]);
@@ -202,7 +204,7 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(ledger).toEqual([{ id: "provider-1", text: "Before restore" }]);
 
       const fresh = await insertPublication(restored, "After cutover");
-      await expect(holdRestoredChatPublications(restored, cutover)).resolves.toEqual({ outcome: "already_held", heldCount: 3 });
+      await expect(holdRestoredChatPublications(restored, { ...cutover, restoreId: cutover.restoreId.toUpperCase() })).resolves.toEqual({ outcome: "already_held", heldCount: 3 });
       expect(await read(restored, fresh.id)).toMatchObject({ state: "pending", attempts: 0 });
       await expect(drain()).resolves.toBe(0);
       // The connection operator confirms a match in the surviving provider
