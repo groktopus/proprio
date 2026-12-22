@@ -1,5 +1,6 @@
 import { filterConnectionManagementRows, connectionManagementGuard, connectionRequestContext, connectionRequestUserId, requiredConnectionUserAction } from "./connection-management-authz.js";
 import { Router, type Request, type Response } from "express";
+import { markToolCallFailed } from "../middleware/http-log-policy.js";
 import { and, desc, eq, gte, ilike, inArray, lt, or, sql } from "drizzle-orm";
 import type { Db } from "@groktopus/db";
 import { agents, companies, toolApplications, toolCallEvents, toolConnections, toolInvocations, toolRuntimeSlots } from "@groktopus/db";
@@ -246,6 +247,7 @@ async function handleMcpGatewayProtocol(
       // protocol errors. The service has already recorded the failed invocation.
       if (req.body?.method === "tools/call" &&
           (err.reasonCode === "tool_error" || err.reasonCode === "github_access_denied")) {
+        markToolCallFailed(res);
         res.json({
           jsonrpc: "2.0",
           id,

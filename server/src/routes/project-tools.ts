@@ -5,6 +5,7 @@ import { projectToolContext } from "../services/project-tool-context.js";
 import { callProjectTool, projectToolDefinitions } from "../services/project-tools.js";
 import { assertCompanyAccess } from "./authz.js";
 import { forbidden } from "../errors.js";
+import { markToolCallFailed } from "../middleware/http-log-policy.js";
 
 /** Mounted after actor middleware; connection-scoped tokens cannot authenticate here. */
 export function projectToolRoutes(db: Db) {
@@ -33,6 +34,7 @@ export function projectToolRoutes(db: Db) {
       });
       return send({ content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result });
     } catch (error) {
+      markToolCallFailed(res);
       return send({ isError: true, content: [{ type: "text", text: error instanceof Error ? error.message : "Project tool failed" }] });
     }
   });

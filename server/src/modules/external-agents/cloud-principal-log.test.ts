@@ -193,8 +193,15 @@ describe("Dot private principal actual HTTP logger boundary", () => {
         .send(wire);
       const output = chunks.join("");
       expect(output).not.toContain(bearer);
-      expect(JSON.parse(output.trim()).reqBody).toBe("[REDACTED]");
-      expect(hasByteCopy(JSON.parse(output.trim()))).toBe(false);
+      expect(output).not.toContain(assertion);
+      const log = JSON.parse(output.trim());
+      if (path === "/mcp/proprio") {
+        expect(log.reqBody).toBeUndefined();
+        expect(log.errorCode).toBe("tool_call_rejected");
+      } else {
+        expect(log.reqBody).toBe("[REDACTED]");
+      }
+      expect(hasByteCopy(log)).toBe(false);
     },
   );
 });

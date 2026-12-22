@@ -82,6 +82,22 @@ describe("HTTP response completion logging", () => {
     expect(JSON.stringify(log)).not.toContain("private-token-canary");
   });
 
+  it.each([false, true])("keeps aborted tool-call diagnostics metadata-only (error=%s)", async error => {
+    const { log } = await captureAbortedRequest({
+      path: "http://fixture.invalid/mcp/native-runs/path-canary#fragment-canary",
+      method: "POST",
+      error,
+    });
+    expect(log).toMatchObject({
+      req: { id: 1, method: "POST", url: "/mcp/native-runs/:runId" },
+      res: { statusCode: null },
+      errorCode: "tool_call_aborted",
+      msg: "POST /mcp/native-runs/:runId — request aborted before response",
+    });
+    expect(JSON.stringify(log)).not.toMatch(/canary|Synthetic response failure/);
+    expect(log).not.toHaveProperty("err");
+  });
+
   it("keeps completed success responses unchanged", async () => {
     const logs: Array<Record<string, any>> = [];
     const stream = new Writable({ write(chunk, _encoding, callback) {

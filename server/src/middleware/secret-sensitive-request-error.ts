@@ -48,6 +48,7 @@ export interface SecretSensitiveRequestFacts {
   method: string | undefined;
   /** The matched Express route definition, when the router recorded one. */
   routePath: unknown;
+  metadataOnly?: boolean;
 }
 
 /**
@@ -68,10 +69,10 @@ export class SecretSensitiveRequestError extends Error {
       method: normalizeMethod(facts.method),
       status: original instanceof HttpError && isServerErrorStatus(original.status) ? original.status : 500,
       errorKind: errorKindOf(original),
-      errnoCode: findOwnCode(original, (code) => Object.hasOwn(os.constants.errno, code)),
-      databaseErrorCode: findOwnCode(original, (code) => SQLSTATE_PATTERN.test(code)),
+      errnoCode: facts.metadataOnly ? null : findOwnCode(original, (code) => Object.hasOwn(os.constants.errno, code)),
+      databaseErrorCode: facts.metadataOnly ? null : findOwnCode(original, (code) => SQLSTATE_PATTERN.test(code)),
       routePattern: normalizeRoutePattern(facts.routePath),
-      originFrames: originFramesOf(original),
+      originFrames: facts.metadataOnly ? [] : originFramesOf(original),
     });
   }
 }

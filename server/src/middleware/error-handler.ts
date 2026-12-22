@@ -11,6 +11,9 @@ import { logger } from "./logger.js";
 import {
   isSecretSensitiveHttpRequest,
   secretSensitiveRouteFamily,
+  internalToolRequestRoute,
+  runContentWriteHttpRoute,
+  toolCallHttpRoute,
 } from "./http-log-policy.js";
 import { SecretSensitiveRequestError } from "./secret-sensitive-request-error.js";
 import {
@@ -76,6 +79,16 @@ function attachErrorContext(
 }
 
 function sanitizeSecretSensitiveError(req: Request, error: Error): Error {
+  const toolCallRoute = internalToolRequestRoute(req) ?? toolCallHttpRoute(req.originalUrl);
+  const runWriteRoute = runContentWriteHttpRoute(req);
+  if (toolCallRoute || runWriteRoute) {
+    return new SecretSensitiveRequestError(error, {
+      routeFamily: toolCallRoute ? "tool_call" : "run_content_write",
+      method: req.method,
+      routePath: toolCallRoute ?? runWriteRoute,
+      metadataOnly: true,
+    });
+  }
   const routeFamily = secretSensitiveRouteFamily(req.method, req.originalUrl);
   if (!routeFamily) return error;
   return new SecretSensitiveRequestError(error, {
@@ -211,7 +224,7 @@ export function errorHandler(
       attachErrorContext(
         req,
         res,
-        isSecretSensitiveHttpRequest(req.method, req.originalUrl)
+        reportableError !== err
           ? { message: reportableError.message, name: reportableError.name }
           : {
               message: err.message,
@@ -364,7 +377,7 @@ export function errorHandler(
   attachErrorContext(
     req,
     res,
-    isSecretSensitiveHttpRequest(req.method, req.originalUrl)
+    reportableError !== rootError
       ? { message: reportableError.message, name: reportableError.name }
       : err instanceof Error
         ? { message: err.message, stack: err.stack, name: err.name }

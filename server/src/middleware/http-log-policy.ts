@@ -1,3 +1,5 @@
+import type { IncomingMessage, ServerResponse } from "node:http";
+
 const SILENCED_SUCCESS_METHODS = new Set(["GET", "HEAD"]);
 
 const SILENCED_SUCCESS_API_PATHS = [
@@ -38,6 +40,79 @@ function normalizePath(url: string): string {
   return pathname.length > 0 ? pathname : "/";
 }
 
+function normalizeToolRoutePath(url: string): string {
+  return normalizePath(url.split("#", 1)[0] ?? "").replace(/^https?:\/\/[^/]*/i, "");
+}
+
+const TOOL_CALL_HTTP_ROUTES = [
+  "/api/tool-gateway/tools/call",
+  "/api/tool-gateway/gateways/:gatewayId/mcp",
+  "/mcp/gateways/:gatewayPublicId",
+  "/mcp/native-runs/:runId",
+  "/mcp/runtime-tools",
+  "/runtime-tools/connections/search",
+  "/runtime-tools/connections/request",
+  "/mcp/proprio",
+  "/mcp/runner",
+  "/api/mcp/project-tools",
+  "/api/issues/:issueId/mcp-app-views/:viewId/tool-calls",
+  "/api/tool-connections/:connectionId/test-calls",
+  "/api/plugins/tools/execute",
+  "/api/companies/:companyId/slack/tasks/:issueId/tools",
+].map(route => [new RegExp(`^${route.replace(/:\w+/g, "[^/]+")}/?$`, "i"), route] as const);
+
+/** Classify before routing or parsing and return only a fixed route template. */
+export function toolCallHttpRoute(url: string | undefined): string | undefined {
+  if (!url) return undefined;
+  const pathname = normalizeToolRoutePath(url);
+  return TOOL_CALL_HTTP_ROUTES.find(([pattern]) => pattern.test(pathname))?.[1];
+}
+
+const RUN_CONTENT_WRITE_ROUTES = [
+  ["POST", /^\/api\/companies\/[^/]+\/issues\/?$/i, "/api/companies/:companyId/issues"],
+  ["POST", /^\/api\/companies\/[^/]+\/projects\/?$/i, "/api/companies/:companyId/projects"],
+  ["PUT", /^\/api\/issues\/[^/]+\/title\/?$/i, "/api/issues/:id/title"],
+] as const;
+
+/** These writes also receive project tool inputs over the normal authenticated API. */
+export function runContentWriteHttpRoute(req: {
+  method?: string;
+  originalUrl?: unknown;
+  url?: unknown;
+  actor?: { type: string; source?: string };
+}): string | undefined {
+  if (req.method !== "POST" && req.method !== "PUT") return undefined;
+  // A rejected authentication can leave no verified caller for the second
+  // HTTP hop. Only explicitly authenticated direct callers keep diagnostics.
+  const actor = req.actor;
+  if (actor?.type === "board" && (actor.source === "session" || actor.source === "board_key" || actor.source === "cloud_tenant")) return undefined;
+  if (actor?.type === "agent" && actor.source === "agent_key") return undefined;
+  const url = typeof req.originalUrl === "string" ? req.originalUrl : req.url;
+  if (typeof url !== "string") return undefined;
+  const pathname = normalizeToolRoutePath(url);
+  return RUN_CONTENT_WRITE_ROUTES.find(([method, pattern]) => req.method === method && pattern.test(pathname))?.[2];
+}
+
+const internalToolRequests = new WeakMap<IncomingMessage, "/mcp/proprio" | "/mcp/runner">();
+const failedToolCalls = new WeakSet<ServerResponse>();
+
+export function markInternalToolRequest(req: IncomingMessage, route: "/mcp/proprio" | "/mcp/runner"): void {
+  internalToolRequests.set(req, route);
+}
+
+export function internalToolRequestRoute(req: IncomingMessage): string | undefined {
+  return internalToolRequests.get(req);
+}
+
+/** Protocol owners can signal a failed tool result even when HTTP succeeded. */
+export function markToolCallFailed(res: ServerResponse): void {
+  failedToolCalls.add(res);
+}
+
+export function didToolCallFail(res: ServerResponse): boolean {
+  return failedToolCalls.has(res);
+}
+
 /**
  * A fixed label for the policy branch that made a request secret-sensitive.
  * Labels come from this closed list, never from the request URL.
@@ -55,6 +130,8 @@ export type SecretSensitiveRouteFamily =
   | "chat_endpoint_slack"
   | "voice_sessions"
   | "mcp_oauth"
+  | "tool_call"
+  | "run_content_write"
   | "api_mcp"
   | "chat_endpoint_setup";
 
