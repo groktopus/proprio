@@ -1495,18 +1495,30 @@ export async function createApp(
   // second caller (for example the `exit` handler) awaits the same completion
   // instead of starting a second teardown.
   let appServicesShutdown: Promise<void> | null = null;
-  const shutdownAppServices = (): Promise<void> => {
+  let orderedShutdown = false;
+  const shutdownSetupTokenSessions = async () => {
+    // The reaper needs the durable lease if a live login cannot release it.
+    await setupTokenLoginService?.shutdown();
+    if (serverMetrics) stopServerMetrics(serverMetrics);
+  };
+  const shutdownAppServices = (abort?: AbortSignal): Promise<void> => {
     if (appServicesShutdown) return appServicesShutdown;
+    const check = () => abort?.throwIfAborted();
     appServicesShutdown = finishServiceShutdown(() => scheduler.stop(), async () => {
       await loader.stopActivationTimeoutRecovery();
+      check();
       await agentLifecycle.stop();
+      check();
       unregisterMcpOwners();
       await publicMcpEvents?.stop();
+      check();
       await dotMcpEvents?.stop();
+      check();
       jobCoordinator.stop();
       await finishServiceShutdown(() => resourceLifecycleDelivery.dispose(), async () => {
         importSpoolCleanup.unsubscribe();
-        await deliveryWork.stop();
+        if (!orderedShutdown) await deliveryWork.stop();
+        check();
         devWatcher?.close();
         viteHtmlRenderer?.dispose();
         void viteDevServer?.close().catch(() => undefined);
@@ -1514,29 +1526,34 @@ export async function createApp(
         hostServiceCleanup.disposeAll();
         hostServiceCleanup.teardown();
         await stopMuseMaintenance();
+        check();
         await emailChannels.shutdown();
+        check();
         await chatChannels.shutdown();
+        check();
         // End the avatar worker pool, if a request ever started one, so no
         // render outlives the HTTP teardown.
         await agentAvatars.close();
-        // Cancel every live setup-token login session and AWAIT the cancellation,
-        // so each direct child stops and the server releases each lease before the
-        // caller stops the database and the provider. A lease release that
-        // fails stays a durable record for the startup reaper.
-        await setupTokenLoginService?.shutdown();
-        if (serverMetrics) stopServerMetrics(serverMetrics);
-      });
-    });
+        check();
+        if (!orderedShutdown) await shutdownSetupTokenSessions();
+      }, abort);
+    }, abort);
     return appServicesShutdown;
   };
   app.locals.proprioShutdown = shutdownAppServices;
 
   // The `exit` event is synchronous. It cannot await the teardown, so it runs
   // the best-effort cleanup and drops the returned promise. The orderly signal
-  // path awaits `shutdownAppServices` in full before the process exits.
-  process.once("exit", () => {
-    void shutdownAppServices();
-  });
+  // path awaits `shutdownAppServices` within the shutdown deadline.
+  const exitCleanup = () => {
+    if (!appServicesShutdown) void shutdownAppServices().catch(() => {});
+  };
+  process.once("exit", exitCleanup);
+  app.locals.proprioDisarmExitCleanup = () => {
+    orderedShutdown = true;
+    process.removeListener("exit", exitCleanup);
+  };
+  app.locals.proprioShutdownSetupTokenSessions = shutdownSetupTokenSessions;
   process.once("beforeExit", () => {
     void flushPluginLogBuffer();
   });

@@ -233,14 +233,21 @@ export async function tickControllerInstanceLease(): Promise<void> {
   }
 }
 
-/** Graceful shutdown: this boot no longer owns anything, so its stamps are gone at once. */
-export async function stopControllerInstanceLease(db: Db | null = registeredDb): Promise<void> {
+export function prepareControllerInstanceLeaseStop(db: Db | null = registeredDb): () => Promise<void> {
   const current = state;
   if (current) { current.stopped = true; current.unsubscribe(); }
   state = null;
-  if (!db || current?.epoch == null) return;
-  await db.update(controllerInstances).set({ stoppedAt: sql`now()` })
-    .where(eq(controllerInstances.bootId, currentControllerBootId()))
+  const bootId = currentControllerBootId();
+  return async () => {
+    if (!db || current?.epoch == null) return;
+    await db.update(controllerInstances).set({ stoppedAt: sql`now()` })
+      .where(eq(controllerInstances.bootId, bootId));
+  };
+}
+
+/** Graceful shutdown: this boot no longer owns anything, so its stamps are gone at once. */
+export async function stopControllerInstanceLease(db: Db | null = registeredDb): Promise<void> {
+  await prepareControllerInstanceLeaseStop(db)()
     .catch(error => logger.warn({ err: error }, "controller instance stop record failed"));
 }
 

@@ -126,7 +126,8 @@ export function createDeliveryWorkCoordinator(input: {
         }
         if (event === "settled") { applySettled(hints); wake(); }
       });
-      const worker = { wake, async stop() {
+      let stopping: Promise<void> | undefined;
+      const worker = { wake, stop: () => stopping ??= (async () => {
         workerStopped = true;
         task.onStop?.();
         controller?.abort(new Error("Delivery worker stopped"));
@@ -134,7 +135,7 @@ export function createDeliveryWorkCoordinator(input: {
         scheduler.cancel(queue);
         await running;
         finishIntent?.(); finishIntent = undefined;
-      } };
+      })() };
       workers.set(queue, worker);
       const ready = Promise.resolve().then(() => { start(); return running; });
       return { ready, ...worker };

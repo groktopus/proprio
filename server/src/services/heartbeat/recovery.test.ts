@@ -160,7 +160,7 @@ describe("heartbeat recovery module callbacks", () => {
     const database = guardedDatabase();
     const deps = callbacks(database.db);
     expect(await createHeartbeatRecovery(database.db, deps).drainRunningRunsForShutdown("SIGINT", new Date(), [])).toEqual({
-      interrupted: 0, interruptedRunIds: [], retryRunIds: [], restartSuspendedRunIds: [],
+      interrupted: 0, interruptedRunIds: [], retryRunIds: [], restartSuspendedRunIds: [], unresolvedRunIds: [],
     });
     expect(database.access).not.toHaveBeenCalled();
     expect(deps.cancelHeartbeatNativeRun).not.toHaveBeenCalled();
@@ -985,6 +985,23 @@ describePostgres("heartbeat recovery module ownership", () => {
       control.finish();
       adapterExecutionControls.delete(run.id);
       await drain;
+      await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+    }
+  });
+
+  it("reports an unresolved owned run when the shutdown status write fails", async () => {
+    const run = await seedRun();
+    const deps = callbacks(db);
+    deps.setRunStatusIfRunning.mockImplementationOnce(async id => {
+      await db.execute(sql`update heartbeat_runs set status = null where id = ${id}`);
+      return { updated: false, run: null };
+    });
+    try {
+      const result = await createHeartbeatRecovery(db, deps).drainRunningRunsForShutdown("SIGTERM", new Date(), [run.id]);
+      expect(result).toMatchObject({ interruptedRunIds: [], unresolvedRunIds: [run.id] });
+      expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0]?.status).toBe("running");
+      expect(deps.releaseEnvironmentLeasesForRun).not.toHaveBeenCalled();
+    } finally {
       await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
     }
   });

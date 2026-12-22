@@ -3,8 +3,9 @@ import { describe, expect, it, vi } from "vitest";
 import {
   closeHttpListenerForShutdown,
   coordinateHeartbeatSchedulerShutdown,
+  createPostDrainShutdownBudget,
   createPreDrainShutdownBudget,
-  drainRunExecutionFinalizersForShutdown,
+  createRunDrainShutdownBudget,
   finalizeServerShutdown,
   finishServiceShutdown,
   loadWithoutCoordinatedShutdownSignalHooks,
@@ -26,6 +27,52 @@ function stubLogger() {
 }
 
 describe("finalizeServerShutdown", () => {
+  it.each(["resolves", "rejects"])("leaves ownership for recovery when app cleanup only %s after timeout", async (lateOutcome) => {
+    vi.useFakeTimers();
+    try {
+      const log = stubLogger();
+      const pendingCleanup = deferred();
+      const shutdownAppServices = vi.fn((_abort: AbortSignal) => pendingCleanup.promise);
+      const closeDatabase = vi.fn(async () => {});
+      const recordStopped = vi.fn(async () => {});
+      const prepareControllerLeaseStop = vi.fn(() => recordStopped);
+      const exited = vi.fn();
+      const finalize = finalizeServerShutdown({
+        signal: "SIGTERM",
+        shutdownAppServices,
+        closeDatabase,
+        prepareControllerLeaseStop,
+        stopEmbeddedPostgres: null,
+        shutdownInstrumentation: async () => {},
+        shutdownSentry: async () => {},
+        log,
+      }).then(exited);
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(shutdownAppServices).toHaveBeenCalledOnce();
+      expect(closeDatabase).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(closeDatabase).toHaveBeenCalledOnce();
+      expect(exited).toHaveBeenCalledOnce();
+      expect(shutdownAppServices.mock.calls[0]![0].aborted).toBe(true);
+      expect(prepareControllerLeaseStop).toHaveBeenCalledOnce();
+      expect(recordStopped).not.toHaveBeenCalled();
+      expect(log.info).toHaveBeenCalledWith(
+        expect.objectContaining({ step: "app_services_shutdown" }),
+        expect.stringContaining("timed out"),
+      );
+      await finalize;
+      if (lateOutcome === "rejects") pendingCleanup.reject(new Error("late database failure"));
+      else pendingCleanup.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(recordStopped).not.toHaveBeenCalled();
+      expect(closeDatabase).toHaveBeenCalledOnce();
+      expect(log.error).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("awaits the setup-token cleanup before the database stop and the process exit", async () => {
     const order: string[] = [];
     // The held promise models the setup-token session cancellation and its
@@ -42,6 +89,7 @@ describe("finalizeServerShutdown", () => {
     const closeDatabase = vi.fn(async () => {
       order.push("database:close");
     });
+    const recordStopped = vi.fn(async () => { order.push("controller:stopped"); });
     const stopEmbeddedPostgres = vi.fn(async () => {
       order.push("postgres:stop");
     });
@@ -58,6 +106,7 @@ describe("finalizeServerShutdown", () => {
       shutdownAppServices,
       closeHttpListener,
       closeDatabase,
+      prepareControllerLeaseStop: () => recordStopped,
       stopEmbeddedPostgres,
       shutdownInstrumentation,
       shutdownSentry,
@@ -87,6 +136,7 @@ describe("finalizeServerShutdown", () => {
       "listener:close",
       "appServices:start",
       "appServices:settled",
+      "controller:stopped",
       "database:close",
       "postgres:stop",
       "instrumentation:flush",
@@ -168,7 +218,7 @@ describe("finalizeServerShutdown", () => {
     expect(order).toEqual(["database:close", "postgres:stop"]);
     expect(log.error).toHaveBeenCalledWith(
       expect.objectContaining({ err: closeError, signal: "SIGTERM" }),
-      "Database client shutdown failed",
+      "shutdown step failed; continuing shutdown",
     );
   });
 
@@ -235,7 +285,7 @@ describe("finalizeServerShutdown", () => {
     expect(closeDatabase).toHaveBeenCalledOnce();
     expect(log.error).toHaveBeenCalledWith(
       expect.objectContaining({ err: drainError, signal: "SIGTERM" }),
-      "run-failure report drain failed",
+      "shutdown step failed; continuing shutdown",
     );
   });
 
@@ -256,7 +306,7 @@ describe("finalizeServerShutdown", () => {
 
     expect(shutdownAppServices).toHaveBeenCalledOnce();
     expect(shutdownInstrumentation).toHaveBeenCalledOnce();
-    expect(log.info).not.toHaveBeenCalled();
+    expect(log.info).not.toHaveBeenCalledWith(expect.objectContaining({ step: "embedded_postgres_stop" }), expect.any(String));
   });
 });
 
@@ -335,37 +385,105 @@ describe("closeHttpListenerForShutdown", () => {
   });
 });
 
-describe("drainRunExecutionFinalizersForShutdown", () => {
+describe("createRunDrainShutdownBudget", () => {
   it("awaits bounded execution finalizers", async () => {
     const release = deferred();
     const drain = vi.fn(() => release.promise);
-    const pending = drainRunExecutionFinalizersForShutdown({
+    const budget = createRunDrainShutdownBudget({
       signal: "SIGTERM",
-      drain,
-      timeoutMs: 1_000,
+      deadline: performance.now() + 1_000,
       log: stubLogger(),
     });
+    const pending = budget.run("heartbeat_execution_finalizers", drain);
     await vi.waitFor(() => expect(drain).toHaveBeenCalledOnce());
     release.resolve();
-    await expect(pending).resolves.toBe("drained");
+    await expect(pending).resolves.toMatchObject({ outcome: "completed" });
   });
 
   it("returns after the bounded timeout when an adopted run remains active", async () => {
     vi.useFakeTimers();
     try {
       const log = stubLogger();
-      const pending = drainRunExecutionFinalizersForShutdown({
+      const budget = createRunDrainShutdownBudget({
         signal: "SIGINT",
-        drain: () => new Promise<void>(() => undefined),
-        timeoutMs: 250,
+        deadline: performance.now() + 250,
         log,
       });
+      const pending = budget.run("heartbeat_execution_finalizers", () => new Promise<void>(() => {}), 1_000);
       await vi.advanceTimersByTimeAsync(250);
-      await expect(pending).resolves.toBe("timed_out");
+      await expect(pending).resolves.toMatchObject({ outcome: "timed_out" });
       expect(log.info).toHaveBeenCalledWith(
         expect.objectContaining({ timeoutMs: 250 }),
         expect.stringContaining("timed out"),
       );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("createPostDrainShutdownBudget", () => {
+  it("keeps setup-token and provider teardown reachable after late worker and plugin stalls", async () => {
+    vi.useFakeTimers();
+    try {
+      const log = stubLogger();
+      const start = performance.now();
+      const budget = createPostDrainShutdownBudget({ signal: "SIGTERM", deadline: start + 15_000, log });
+      const held = new Promise<void>(() => {});
+      const app = vi.fn(() => held), setup = vi.fn(() => held), database = vi.fn(() => held), provider = vi.fn(() => held);
+      const recordStopped = vi.fn(async () => {});
+      const stopping = (async () => {
+        await budget.run("run_log_mirror_flush", () => held, 5_000, { reserveMs: 11_000 });
+        await finalizeServerShutdown({
+          signal: "SIGTERM", postDrain: budget, shutdownAppServices: app, shutdownSetupTokenSessions: setup,
+          prepareControllerLeaseStop: () => recordStopped, closeDatabase: database, stopEmbeddedPostgres: provider,
+          shutdownInstrumentation: async () => {}, shutdownSentry: async () => {}, log,
+        });
+        return performance.now() - start;
+      })();
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(app).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(setup).toHaveBeenCalledOnce();
+      expect(database).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(database).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(provider).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(await stopping).toBe(15_000);
+      expect(recordStopped).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shares the deadline across workers, finalizer, and flushes without starting expired work", async () => {
+    vi.useFakeTimers();
+    try {
+      const log = stubLogger();
+      const budget = createPostDrainShutdownBudget({ signal: "SIGTERM", deadline: performance.now() + 750, log });
+      const stall = vi.fn(() => new Promise<void>(() => {}));
+      const closeDatabase = vi.fn(async () => {});
+      const flush = vi.fn(async () => {});
+      const stopping = (async () => {
+        await budget.run("delivery_work_final_stop", stall, 500);
+        await finalizeServerShutdown({
+          signal: "SIGTERM", postDrain: budget, shutdownAppServices: stall,
+          closeDatabase, stopEmbeddedPostgres: null, shutdownInstrumentation: flush, shutdownSentry: flush, log,
+        });
+      })();
+
+      await vi.advanceTimersByTimeAsync(749);
+      expect(stall).toHaveBeenCalledTimes(2);
+      expect(closeDatabase).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      await stopping;
+      expect(flush).not.toHaveBeenCalled();
+      expect(log.info).toHaveBeenCalledWith(
+        expect.objectContaining({ step: "app_services_shutdown", timeoutMs: 250 }), expect.stringContaining("timed out"));
+      expect(log.info).toHaveBeenCalledWith(
+        expect.objectContaining({ step: "database_client_close", started: false }), expect.stringContaining("deadline already expired"));
     } finally {
       vi.useRealTimers();
     }

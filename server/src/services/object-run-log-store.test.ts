@@ -66,6 +66,49 @@ const event = (seq: number) => ({
 });
 
 describe("S3 run log store", () => {
+  it("keeps shutdown waiting for an active segmented upload after another writer fails", async () => {
+    const m = memory();
+    const store = createObjectRunLogStore({ provider: m.provider, keyPrefix: "logs", segmentBytes: 1024,
+      assertWriterAuthority: async () => undefined });
+    const failed = await store.begin({ ...input, runId: "failed" });
+    const held = await store.begin({ ...input, runId: "held" });
+    const original = m.provider.putObjectConditional!;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let entered = false;
+    let uploadSignal: AbortSignal | undefined;
+    m.provider.putObjectConditional = async value => {
+      if (!value.objectKey.includes("/objects/")) return original(value);
+      if (value.objectKey.includes("/failed/")) throw new Error("one writer failed");
+      if (!entered && value.objectKey.includes("/held/")) {
+        entered = true;
+        uploadSignal = value.signal;
+        await Promise.race([gate, new Promise<void>((_resolve, reject) => {
+          value.signal?.addEventListener("abort", () => reject(value.signal?.reason), { once: true });
+        })]);
+      }
+      return original(value);
+    };
+    const controller = new AbortController();
+    let flushing: Promise<unknown> | undefined;
+    try {
+      const appendHeld = store.append(held, { ...event(1), chunk: "held".repeat(512) }).catch(error => error);
+      await vi.waitFor(() => expect(entered).toBe(true));
+      await expect(store.append(failed, { ...event(1), chunk: "failed".repeat(512) })).rejects.toThrow("one writer failed");
+      let settled = false;
+      flushing = store.flushInflightMirrors!(controller.signal).catch(error => error).finally(() => { settled = true; });
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(settled).toBe(false);
+      controller.abort(new Error("shutdown deadline"));
+      expect(uploadSignal?.aborted).toBe(true);
+      expect(await appendHeld).toMatchObject({ message: "shutdown deadline" });
+      expect(await flushing).toMatchObject({ message: "one writer failed" });
+    } finally {
+      release();
+      await flushing;
+    }
+  });
+
   it("removes every object of a finalized log and stays removable", async () => {
     const m = memory(), store = createObjectRunLogStore({ provider: m.provider, keyPrefix: "logs",
       assertWriterAuthority: async () => undefined });
@@ -77,6 +120,42 @@ describe("S3 run log store", () => {
     await store.remove!(handle);
     expect([...m.objects.keys()].filter((key) => key.includes(handle.logRef) && !key.endsWith("/head.json"))).toEqual([]);
     await expect(store.read(handle)).rejects.toThrow("Run log not found");
+  });
+
+  it("joins a closing segmented head and still reads committed bytes if shutdown interrupts it", async () => {
+    const m = memory(), store = createObjectRunLogStore({ provider: m.provider, keyPrefix: "logs", flushMs: 1,
+      assertWriterAuthority: async () => undefined });
+    const handle = await store.begin(input);
+    const committed = await store.append(handle, event(1));
+    const put = m.provider.putObjectConditional!;
+    let entered!: () => void, release!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const held = new Promise<void>(resolve => { release = resolve; });
+    m.provider.putObjectConditional = async value => {
+      if (value.objectKey.endsWith("/head.json") && Buffer.isBuffer(value.body) && JSON.parse(value.body.toString()).closed) {
+        entered();
+        await Promise.race([held, new Promise<void>((_resolve, reject) => {
+          value.signal?.addEventListener("abort", () => reject(value.signal?.reason), { once: true });
+        })]);
+      }
+      return put(value);
+    };
+    const finalizing = store.finalize(handle, { computeDigest: false });
+    await started;
+    const shutdown = new AbortController();
+    let finished = false;
+    const flushing = store.flushInflightMirrors!(shutdown.signal).catch(error => error).finally(() => { finished = true; });
+    try {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(finished).toBe(false);
+      shutdown.abort(new Error("shutdown deadline"));
+      expect((await finalizing).bytes).toBeNull();
+      expect(await flushing).toMatchObject({ message: "Object run log finalization is incomplete" });
+      expect(Buffer.byteLength((await store.read(handle)).content)).toBe(committed);
+    } finally {
+      release();
+      await finalizing;
+    }
   });
   it("awaits a successor flush started by another drain waiter before finalizing", async () => {
     const m = memory(), store = createObjectRunLogStore({ provider: m.provider, keyPrefix: "logs", flushMs: 1000,
@@ -197,7 +276,7 @@ describe("S3 run log store", () => {
     expect(final.initialSourcePrefixVerified).toBe(false);
   });
 
-  it.each(["internal-deadline", "caller-abort"] as const)("distinguishes proof %s after the byte head committed", async kind => {
+  it.each(["internal-deadline", "caller-abort", "shutdown"] as const)("distinguishes proof %s after the byte head committed", async kind => {
     const m = memory(), caller = new AbortController();
     const options = { provider: m.provider, keyPrefix: "logs", flushMs: 1,
       assertWriterAuthority: async () => undefined };
@@ -218,14 +297,25 @@ describe("S3 run log store", () => {
     const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
     let first: unknown;
     const callerReason = new Error("caller revoked writer");
+    const shutdown = new AbortController();
+    let shutdownFlush: Promise<unknown> | undefined;
     try {
       const pending = store.append(handle, { ...event(1), sourceCursor: 2, preservesSourceCoverage: true })
         .catch(error => error);
       await proofStarted;
       if (kind === "internal-deadline") deadline.abort(new DOMException("proof deadline", "TimeoutError"));
-      else caller.abort(callerReason);
+      else if (kind === "caller-abort") caller.abort(callerReason);
+      else {
+        shutdownFlush = store.flushInflightMirrors!(shutdown.signal).catch(error => error);
+        shutdown.abort(new Error("shutdown deadline"));
+        expect(await Promise.race([pending, new Promise(resolve => setImmediate(() => resolve("still waiting")))])).toBeTypeOf("number");
+      }
       first = await pending;
-    } finally { timeout.mockRestore(); m.provider.putObjectConditional = put; }
+    } finally {
+      if (kind === "shutdown") caller.abort(callerReason);
+      timeout.mockRestore();
+      m.provider.putObjectConditional = put;
+    }
     const second = await store.append(handle, { ...event(2), sourceCursor: 5, preservesSourceCoverage: true })
       .catch(error => error);
     const summary = await store.finalize(handle);
@@ -237,10 +327,15 @@ describe("S3 run log store", () => {
       expect(second).toBeTypeOf("number");
       expect(summary.bytes).not.toBeNull();
       expect(resumed.initialSourceCursor).toBe(5);
-    } else {
+    } else if (kind === "caller-abort") {
       expect(first).toBe(callerReason);
       expect(second).toBe(callerReason);
       expect(summary.bytes).toBeNull();
+      expect(resumed.initialSourceCursor).toBe(2);
+    } else {
+      expect(first).toBeTypeOf("number");
+      expect(second).toBe(shutdown.signal.reason);
+      expect(await shutdownFlush).toBe(shutdown.signal.reason);
       expect(resumed.initialSourceCursor).toBe(2);
     }
   });

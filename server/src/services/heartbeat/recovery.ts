@@ -1338,6 +1338,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         interruptedRunIds: [],
         retryRunIds: [],
         restartSuspendedRunIds: [],
+        unresolvedRunIds: [],
       };
     }
     const activeRuns = await db
@@ -1359,6 +1360,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     const interruptedRunIds: string[] = [];
     const retryRunIds: string[] = [];
     const restartSuspendedRunIds: string[] = [];
+    const unresolvedRunIds: string[] = [];
     const nativeController = await currentNativeControllerIdentity();
 
     const settlementDeadline = new Date(Date.now() + 30_000);
@@ -1511,12 +1513,16 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           runId: run.id, adapterType: agent.adapterType, runtimeMode: run.runtimeMode, abortRequested: true,
         }, control);
       } catch {
-        logger.warn({ runId: run.id }, "Shutdown workspace settlement continues in the finalizer drain");
+        unresolvedRunIds.push(run.id);
+        logger.warn({ runId: run.id }, "Shutdown workspace settlement not confirmed");
       }
     }));
     for (const [index, settlement] of settlements.entries()) {
-      if (settlement.status === "rejected") logger.warn({ runId: activeRuns[index]!.run.id,
-        errorKind: "shutdown_settlement_failed" }, "Shutdown settlement failed; durable cleanup protection remains in place");
+      if (settlement.status === "rejected") {
+        const runId = activeRuns[index]!.run.id;
+        unresolvedRunIds.push(runId);
+        logger.warn({ runId, errorKind: "shutdown_settlement_failed" }, "Shutdown settlement failed; durable cleanup protection remains in place");
+      }
     }
 
     if (interruptedRunIds.length > 0) {
@@ -1536,6 +1542,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       interruptedRunIds,
       retryRunIds,
       restartSuspendedRunIds,
+      unresolvedRunIds,
     };
   }
 

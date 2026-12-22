@@ -23,19 +23,28 @@ function trackUpload(abort: (reason: unknown) => void) {
   return () => { inFlightUploads.delete(entry); settle(); };
 }
 
-function settledWithin(entries: Array<{ settled: Promise<void> }>, ms: number) {
+function settledWithin(entries: Array<{ settled: Promise<void> }>, ms: number, signal?: AbortSignal) {
+  if (signal?.aborted) return Promise.resolve();
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let abort: (() => void) | undefined;
   return Promise.race([Promise.all(entries.map(entry => entry.settled)).then(() => undefined),
-    new Promise<void>(resolve => { timer = setTimeout(resolve, ms); })]).finally(() => clearTimeout(timer));
+    new Promise<void>(resolve => {
+      abort = resolve;
+      signal?.addEventListener("abort", abort, { once: true });
+      timer = setTimeout(resolve, ms);
+    })]).finally(() => {
+      if (abort) signal?.removeEventListener("abort", abort);
+      clearTimeout(timer);
+    });
 }
 
-export async function abortInFlightMultipartUploads(reason: unknown, options: { graceMs?: number; timeoutMs?: number } = {}) {
-  if (options.graceMs && inFlightUploads.size) await settledWithin([...inFlightUploads], options.graceMs);
+export async function abortInFlightMultipartUploads(reason: unknown, options: { graceMs?: number; timeoutMs?: number; signal?: AbortSignal } = {}) {
+  if (options.graceMs && inFlightUploads.size) await settledWithin([...inFlightUploads], options.graceMs, options.signal);
   const entries = [...inFlightUploads];
-  if (!entries.length) return 0;
+  if (!entries.length) return { requested: 0, pending: 0 };
   for (const entry of entries) entry.abort(reason);
-  await settledWithin(entries, options.timeoutMs ?? 2 * STORAGE_FAILURE_CLEANUP_MS);
-  return entries.length;
+  await settledWithin(entries, options.timeoutMs ?? 2 * STORAGE_FAILURE_CLEANUP_MS, options.signal);
+  return { requested: entries.length, pending: entries.filter(entry => inFlightUploads.has(entry)).length };
 }
 
 /** Each part is streamed too: multipart must not become another whole-file

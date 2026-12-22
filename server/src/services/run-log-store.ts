@@ -89,7 +89,7 @@ export interface RunLogStore {
   // Optional so existing fakes/fixtures keep compiling: uploads every dirty
   // in-flight mirror immediately (graceful-shutdown path). No-op when the
   // in-flight mirror is not enabled.
-  flushInflightMirrors?(): Promise<void>;
+  flushInflightMirrors?(signal?: AbortSignal): Promise<void>;
 }
 
 function safeSegments(...segments: string[]) {
@@ -154,6 +154,7 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
   // but finalize must include every file append already accepted on that handle.
   // Weak collections let completed handles disappear with their owning runs.
   const pendingAppends = new WeakMap<RunLogHandle, Set<Promise<void>>>();
+  const pendingMirrorAppends = new Set<Promise<void>>();
   const closingHandles = new WeakSet<RunLogHandle>();
   const abandonedHandles = new WeakSet<RunLogHandle>();
 
@@ -174,12 +175,30 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
     upload: Promise<boolean> | null;
   }
   const inflightMirrors = new Map<string, InflightMirrorEntry>();
+  let shutdownMirrorSignal: AbortSignal | undefined;
+  let mirrorAdmissionClosed = false;
+  let shutdownFinalizationFailed = false;
+  const pendingMirrorFinalizations = new Set<ReturnType<RunLogStore["finalize"]>>();
+  // Finalization retires the timer entry before it joins the partial PUT.
+  // Track the actual uploads separately so shutdown can still join and abort them.
+  const activeMirrorWrites = new Map<AbortController, Promise<unknown>>();
+
+  function trackMirrorWrite<T>(write: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const controller = new AbortController();
+    const result = Promise.resolve().then(() => {
+      shutdownMirrorSignal?.throwIfAborted();
+      return write(controller.signal);
+    }).finally(() => { activeMirrorWrites.delete(controller); });
+    activeMirrorWrites.set(controller, result);
+    return result;
+  }
 
   function mirrorInflightNow(logRef: string, entry: InflightMirrorEntry): Promise<boolean> {
     entry.dirty = false;
-    const upload = (async () => {
+    const upload = trackMirrorWrite(async signal => {
       const absPath = resolveWithin(basePath, logRef);
       const stat = await fs.stat(absPath);
+      signal.throwIfAborted();
       if (stat.size === 0) return true;
       await s3!.provider.putObject({
         objectKey: s3Key(logRef),
@@ -187,12 +206,13 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
         // and an unbounded stream that grows past stat.size would violate
         // the declared contentLength and fail (or truncate) the upload.
         // Bytes appended after the stat stay dirty and ride the next mirror.
-        body: createReadStream(absPath, { start: 0, end: stat.size - 1 }),
+        body: createReadStream(absPath, { start: 0, end: stat.size - 1, signal }),
         contentType: "application/x-ndjson",
         contentLength: stat.size,
+        signal,
       });
       return true;
-    })().catch((err) => {
+    }).catch((err) => {
       // Best-effort like the finalize mirror: a failing upload must never
       // break the run, but a persistently broken mirror should be visible.
       console.warn(
@@ -215,7 +235,7 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
   }
 
   function scheduleInflightMirror(logRef: string, entry: InflightMirrorEntry): void {
-    if (inflightMirrors.get(logRef) !== entry) return;
+    if (shutdownMirrorSignal || inflightMirrors.get(logRef) !== entry) return;
     if (entry.timer || entry.upload) return;
     const delay = Math.max(0, inflightMirrorMs - (Date.now() - entry.lastMirrorAt));
     entry.timer = setTimeout(() => {
@@ -330,6 +350,68 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
     });
   }
 
+  async function finalizeLocalLog(handle: RunLogHandle): ReturnType<RunLogStore["finalize"]> {
+    if (handle.store !== "local_file") return { bytes: 0, compressed: false };
+    if (abandonedHandles.has(handle)) return { bytes: null, sha256: null, compressed: false };
+    // Close admission before the first await. Drain file writes only, not
+    // heartbeat's later DB/live-event persistence, then freeze one consistent
+    // byte count, hash, and durable copy. Late diagnostics cannot mutate it.
+    closingHandles.add(handle);
+    let drainTimer: NodeJS.Timeout | undefined;
+    const drained = await Promise.race([
+      Promise.allSettled(pendingAppends.get(handle) ?? []).then(() => true),
+      new Promise<boolean>((resolve) => {
+        drainTimer = setTimeout(() => resolve(false), 3_000);
+        drainTimer.unref?.();
+      }),
+    ]).finally(() => clearTimeout(drainTimer));
+    if (!drained) {
+      // An in-flight fs append cannot be cancelled safely. Do not hash or
+      // mirror a file it may still change, and never re-arm mirroring when
+      // that write eventually finishes. Terminal run status can still settle.
+      abandonedHandles.add(handle);
+      if (shutdownMirrorSignal) shutdownFinalizationFailed = true;
+      void retireInflightMirror(handle.logRef).catch(() => undefined);
+      console.warn("[run-log-store] Pending log writes did not settle within 3000ms; final log size and hash are unknown.");
+      return { bytes: null, sha256: null, compressed: false };
+    }
+    await retireInflightMirror(handle.logRef);
+    const absPath = resolveWithin(basePath, handle.logRef);
+    const stat = await fs.stat(absPath).catch(() => null);
+    if (!stat) throw notFound("Run log not found");
+    const hash = await sha256File(absPath);
+
+    // Mirror the completed log to object storage so it survives a pod roll.
+    // Best-effort upload failures must NOT fail run finalization (which also
+    // records cost/usage); the local copy still serves reads until the pod
+    // rolls, and a failed mirror only loses durability for that one run.
+    if (s3) {
+      try {
+        // Stream from disk instead of buffering the whole .ndjson in the
+        // heap; long agent sessions can produce large logs. The file is
+        // complete at this point, so stat.size is the exact content length.
+        await trackMirrorWrite(signal => s3.provider.putObject({
+          objectKey: s3Key(handle.logRef),
+          body: createReadStream(absPath, { signal }),
+          contentType: "application/x-ndjson",
+          contentLength: stat.size,
+          signal,
+        }));
+      } catch (err) {
+        if (shutdownMirrorSignal) shutdownFinalizationFailed = true;
+        // Best-effort: finalization must not break, but a persistently
+        // failing mirror (bad creds/bucket/endpoint) should be visible to
+        // operators before a pod roll makes the logs unreadable.
+        console.warn(
+          `[run-log-store] Failed to mirror run log to object storage (key: ${s3Key(handle.logRef)}):`,
+          err,
+        );
+      }
+    }
+
+    return { bytes: stat.size, sha256: hash, compressed: false };
+  }
+
   return {
     async begin(input) {
       const [companyId, agentId] = safeSegments(input.companyId, input.agentId);
@@ -338,7 +420,7 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
       const relPath = path.join(relDir, `${runId}.ndjson`);
       await ensureDir(relDir);
       const absPath = resolveWithin(basePath, relPath);
-      await retireInflightMirror(relPath);
+      if (!shutdownMirrorSignal) await retireInflightMirror(relPath);
       // Retries share a run ID. Never truncate their earlier evidence. On a
       // new pod, restore the durable prefix before opening another attempt.
       // A proven-new run has no prefix, so skip the remote round trip.
@@ -374,6 +456,9 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
 
     async append(handle, event) {
       if (handle.store !== "local_file" || closingHandles.has(handle)) return 0;
+      if (inflightMirrorMs > 0 && (mirrorAdmissionClosed || shutdownMirrorSignal?.aborted)) {
+        throw new Error("Run log mirror admission closed for shutdown");
+      }
       const absPath = resolveWithin(basePath, handle.logRef);
       const line = JSON.stringify({
         ts: event.ts,
@@ -395,71 +480,27 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
         if (!closingHandles.has(handle)) noteInflightAppend(handle.logRef);
       });
       pending.add(write);
+      if (inflightMirrorMs > 0) pendingMirrorAppends.add(write);
       try {
         await write;
       } finally {
         pending.delete(write);
+        pendingMirrorAppends.delete(write);
       }
       return Buffer.byteLength(persisted, "utf8");
     },
 
     async finalize(handle) {
-      if (handle.store !== "local_file") return { bytes: 0, compressed: false };
-      if (abandonedHandles.has(handle)) return { bytes: null, sha256: null, compressed: false };
-      // Close admission before the first await. Drain file writes only, not
-      // heartbeat's later DB/live-event persistence, then freeze one consistent
-      // byte count, hash, and durable copy. Late diagnostics cannot mutate it.
-      closingHandles.add(handle);
-      let drainTimer: NodeJS.Timeout | undefined;
-      const drained = await Promise.race([
-        Promise.allSettled(pendingAppends.get(handle) ?? []).then(() => true),
-        new Promise<boolean>((resolve) => {
-          drainTimer = setTimeout(() => resolve(false), 3_000);
-          drainTimer.unref?.();
-        }),
-      ]).finally(() => clearTimeout(drainTimer));
-      if (!drained) {
-        // An in-flight fs append cannot be cancelled safely. Do not hash or
-        // mirror a file it may still change, and never re-arm mirroring when
-        // that write eventually finishes. Terminal run status can still settle.
-        abandonedHandles.add(handle);
-        void retireInflightMirror(handle.logRef).catch(() => undefined);
-        console.warn("[run-log-store] Pending log writes did not settle within 3000ms; final log size and hash are unknown.");
-        return { bytes: null, sha256: null, compressed: false };
+      const finalization = finalizeLocalLog(handle);
+      if (s3) pendingMirrorFinalizations.add(finalization);
+      try {
+        return await finalization;
+      } catch (error) {
+        if (shutdownMirrorSignal) shutdownFinalizationFailed = true;
+        throw error;
+      } finally {
+        pendingMirrorFinalizations.delete(finalization);
       }
-      await retireInflightMirror(handle.logRef);
-      const absPath = resolveWithin(basePath, handle.logRef);
-      const stat = await fs.stat(absPath).catch(() => null);
-      if (!stat) throw notFound("Run log not found");
-      const hash = await sha256File(absPath);
-
-      // Mirror the completed log to object storage so it survives a pod roll.
-      // Best-effort upload failures must NOT fail run finalization (which also
-      // records cost/usage); the local copy still serves reads until the pod
-      // rolls, and a failed mirror only loses durability for that one run.
-      if (s3) {
-        try {
-          // Stream from disk instead of buffering the whole .ndjson in the
-          // heap; long agent sessions can produce large logs. The file is
-          // complete at this point, so stat.size is the exact content length.
-          await s3.provider.putObject({
-            objectKey: s3Key(handle.logRef),
-            body: createReadStream(absPath),
-            contentType: "application/x-ndjson",
-            contentLength: stat.size,
-          });
-        } catch (err) {
-          // Best-effort: finalization must not break, but a persistently
-          // failing mirror (bad creds/bucket/endpoint) should be visible to
-          // operators before a pod roll makes the logs unreadable.
-          console.warn(
-            `[run-log-store] Failed to mirror run log to object storage (key: ${s3Key(handle.logRef)}):`,
-            err,
-          );
-        }
-      }
-
-      return { bytes: stat.size, sha256: hash, compressed: false };
     },
 
     async read(handle, opts) {
@@ -503,8 +544,10 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
       if (s3) await s3.provider.deleteObject({ objectKey: s3Key(handle.logRef), signal });
     },
 
-    async flushInflightMirrors() {
-      if (!s3 || inflightMirrorMs <= 0) return;
+    async flushInflightMirrors(signal) {
+      if (!s3) return;
+      signal?.throwIfAborted();
+      shutdownMirrorSignal ??= signal;
       const flushEntry = async (logRef: string, entry: InflightMirrorEntry) => {
         // Loop until the entry is clean: an append that lands while an
         // upload is on the wire re-dirties the entry, and its follow-up
@@ -513,13 +556,17 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
         // a single pass. A FAILED attempt ends the loop instead of retrying:
         // hot-looping a down endpoint at shutdown would spin forever, and
         // the flush is best-effort by design.
-        for (;;) {
+        while (inflightMirrors.get(logRef) === entry) {
           if (entry.timer) {
             clearTimeout(entry.timer);
             entry.timer = null;
           }
+          signal?.throwIfAborted();
           if (entry.upload) {
-            await entry.upload;
+            if (!await entry.upload && signal) {
+              signal.throwIfAborted();
+              throw new Error("In-flight run log mirror failed during shutdown");
+            }
             continue;
           }
           if (!entry.dirty) return;
@@ -529,11 +576,51 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
               clearTimeout(entry.timer);
               entry.timer = null;
             }
+            if (signal) {
+              signal.throwIfAborted();
+              throw new Error("In-flight run log mirror failed during shutdown");
+            }
             return;
           }
         }
       };
-      await Promise.all([...inflightMirrors].map(([logRef, entry]) => flushEntry(logRef, entry)));
+      const abortUploads = () => {
+        for (const controller of activeMirrorWrites.keys()) controller.abort(signal?.reason);
+      };
+      signal?.addEventListener("abort", abortUploads, { once: true });
+      const failedEntries = new WeakSet<InflightMirrorEntry>();
+      let firstFailure: PromiseRejectedResult | undefined;
+      try {
+        for (;;) {
+          signal?.throwIfAborted();
+          const entries = [...inflightMirrors].filter(([, entry]) => !failedEntries.has(entry) && (entry.dirty || entry.upload));
+          const work = [
+            ...(signal ? [...pendingMirrorAppends, ...pendingMirrorFinalizations, ...activeMirrorWrites.values()] : []),
+            ...entries.map(([logRef, entry]) => flushEntry(logRef, entry).catch(error => {
+              failedEntries.add(entry);
+              throw error;
+            })),
+          ];
+          if (!work.length) {
+            if (firstFailure) throw firstFailure.reason;
+            if (signal && shutdownFinalizationFailed) throw new Error("Run log finalization left an unresolved mirror");
+            return;
+          }
+          const results = await Promise.allSettled(work);
+          firstFailure ??= results.find(result => result.status === "rejected");
+          // A checkpoint without a shutdown signal keeps its original scope.
+          if (!signal) {
+            if (firstFailure) throw firstFailure.reason;
+            return;
+          }
+          // A failed entry cannot retry, but other runs may have started work
+          // during this round and still need the shared deadline's abort.
+        }
+      } finally {
+        // No await separates this fence from the no-work check above.
+        if (signal && inflightMirrorMs > 0) mirrorAdmissionClosed = true;
+        signal?.removeEventListener("abort", abortUploads);
+      }
     },
   };
 }
@@ -616,7 +703,11 @@ export function composeRunLogStore(local: RunLogStore, external: RunLogStore | n
       }
       await local.remove({ store: "local_file", logRef: `${base}.ndjson` }, signal);
     },
-    flushInflightMirrors: async () => { await Promise.all([local.flushInflightMirrors?.(), external?.flushInflightMirrors?.()]); },
+    flushInflightMirrors: async signal => {
+      const results = await Promise.allSettled([local.flushInflightMirrors?.(signal), external?.flushInflightMirrors?.(signal)]);
+      const failure = results.find(result => result.status === "rejected");
+      if (failure) throw failure.reason;
+    },
   };
 }
 
@@ -642,8 +733,8 @@ export function getRunLogStore() {
 // the process exits, so an orderly restart (deploy, SIGTERM) loses nothing
 // even for runs that never reach finalize. No-op when the store was never
 // created or in-flight mirroring is off.
-export async function flushInFlightRunLogMirrors(): Promise<void> {
-  await cachedStore?.flushInflightMirrors?.();
+export async function flushInFlightRunLogMirrors(signal?: AbortSignal): Promise<void> {
+  await cachedStore?.flushInflightMirrors?.(signal);
 }
 
 

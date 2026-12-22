@@ -4,7 +4,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { agents, companies, controllerInstanceLeaseDb, controllerInstances, createDb, environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, workspaceOperations } from "@groktopus/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import {
-  RENEW_STATEMENT_TIMEOUT_MS, controllerInstanceLeaseEnabled, proveControllerInstance, registerControllerInstanceDb, registerControllerInstanceLeaseWork,
+  RENEW_STATEMENT_TIMEOUT_MS, controllerInstanceLeaseEnabled, prepareControllerInstanceLeaseStop, proveControllerInstance, registerControllerInstanceDb, registerControllerInstanceLeaseWork,
   resetControllerInstanceLeaseForTests, stopControllerInstanceLease, tickControllerInstanceLease,
 } from "../services/controller-instance-lease.js";
 import { currentControllerBootId, currentControllerProcessStamp, currentProcessSpaceHash } from "../services/controller-process-identity.js";
@@ -314,6 +314,26 @@ suite("controller instance lease: a replaced container's records are provable", 
     await db.update(controllerInstances).set({ stoppedAt: sql`now()` }).where(eq(controllerInstances.bootId, stopped));
     registerControllerInstanceDb(db);
     expect(await proveOwnerGone(stampOf(stopped))).toEqual({ verdict: "gone", reason: "controller_stopped" });
+  });
+
+  it("quiesces renewal without recording a stopped owner before cleanup settles", async () => {
+    await startHere();
+    const bootId = currentControllerBootId();
+    const readLease = async () => (await db.select().from(controllerInstances)
+      .where(eq(controllerInstances.bootId, bootId)))[0]!;
+    const before = await readLease();
+    expect(before.stoppedAt).toBeNull();
+    const recordStopped = prepareControllerInstanceLeaseStop();
+
+    currentControllerProcessStamp();
+    await tickControllerInstanceLease();
+    const deferred = await readLease();
+    expect(deferred.stoppedAt).toBeNull();
+    expect(deferred.renewedAt).toEqual(before.renewedAt);
+    expect(await proveControllerInstance(db, bootId, null, { readOnly: true })).toBe("live");
+
+    await recordStopped();
+    expect(await proveControllerInstance(db, bootId, null, { readOnly: true })).toBe("stopped");
   });
 
   it("keeps a record that names a process group unprovable: agent processes may outlive their server", async () => {
