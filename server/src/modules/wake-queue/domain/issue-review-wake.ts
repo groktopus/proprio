@@ -16,5 +16,7 @@ export function isCurrentIssueReviewWake(
   return issue.status === "in_review" && issue.statusVersion === context.issueReviewWakeVersion &&
     issue.assigneeAgentId === agentId && state.status === "pending" && state.currentStageType === "review" &&
     typeof stage.stageId === "string" && state.currentStageId === stage.stageId &&
+    (context.issueReviewWakeDecisionId === undefined ||
+      (state.lastDecisionId ?? null) === context.issueReviewWakeDecisionId) &&
     participant.type === "agent" && participant.agentId === agentId;
 }

@@ -265,13 +265,16 @@ Adoption alone is not proof that files were recovered.
 
 ### Legacy reviewer handoffs
 
-When the issue update assigns a configured agent reviewer, an outgoing Legacy
-execution can still be cleaning up. Wake diagnostics
+When the task enters a configured agent review after a Legacy run, the task
+update saves the first reviewer wake in the same transaction. The outgoing run
+can still be cleaning up. Wake diagnostics
 (`GET /api/issues/:id/diagnostics/wakes`) show a deferred
 `execution_review_requested` wake. Do not send a second wake while that receipt
 is pending. Normal reconciliation admits it only after the old execution
 releases its resources, the same review stage still belongs to that reviewer,
-and no execution reconciliation hold remains.
+and no execution reconciliation hold remains. If the review changes after
+admission but before the run starts, the controller cancels the stale queued run
+and its wake receipt.
 
 An older `skipped` wake with `execution_reconciliation_required` is not a
 pending request. Do not change or bulk replay those receipts. The saved skip

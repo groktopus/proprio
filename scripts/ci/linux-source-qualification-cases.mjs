@@ -28,8 +28,11 @@ export const requiredCases = {
     'server/src/__tests__/legacy-review-stage-handoff.integration.test.ts': [
       'saves the first reviewer wake during cleanup and admits it once after restart and lease release',
       'admits one reviewer without a retained lease',
+      'recovers the committed review after a failure before post-commit dispatch',
       'cannot promote the former stage when the same reviewer is still assigned',
+      'does not dispatch a promoted reviewer whose stage was superseded while queued',
       'does not bypass a genuine execution-reconciliation hold after cleanup',
+      'saves one wake for overlapping review requests and allows a later stage re-entry',
     ],
     'server/src/services/native-runtime/native-execution-policy-review-stage.test.ts': [
       'starts a configured agent review stage and wakes that reviewer',

@@ -1423,7 +1423,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     async function lockIssueExecutionClaim(tx: Db) {
       const [owner] = issueId ? await tx.select({
         assigneeAgentId: issues.assigneeAgentId,
+        status: issues.status,
         statusVersion: issues.statusVersion,
+        executionState: issues.executionState,
         executionRunId: issues.executionRunId,
         checkoutRunId: issues.checkoutRunId,
       }).from(issues).where(and(
@@ -1431,6 +1433,35 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       )).for("update") : [];
       const ownsIssue = owner?.assigneeAgentId === run.agentId &&
         context.wakeReason !== "source_scoped_recovery_action";
+      if (!run.startedAt && isIssueReviewWake(context) &&
+          (!owner || !isCurrentIssueReviewWake(owner, run.agentId, context))) {
+        if (run.wakeupRequestId) await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.id, run.wakeupRequestId),
+        )).for("update");
+        const error = "The requested review stage is no longer current";
+        const [cancelled] = await tx.update(heartbeatRuns).set({
+          status: "cancelled", errorCode: "issue_review_superseded", error,
+          finishedAt: claimedAt, updatedAt: claimedAt,
+        }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId),
+          eq(heartbeatRuns.agentId, run.agentId), eq(heartbeatRuns.status, "queued"), isNull(heartbeatRuns.startedAt),
+        )).returning();
+        if (cancelled) {
+          if (run.wakeupRequestId) await tx.update(agentWakeupRequests).set({
+            status: "cancelled", error, finishedAt: claimedAt, updatedAt: claimedAt,
+          }).where(and(eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+            eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.runId, run.id),
+            eq(agentWakeupRequests.status, "queued"),
+          ));
+          if (issueId && owner?.executionRunId === run.id) {
+            await tx.update(issues).set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null })
+              .where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId), eq(issues.executionRunId, run.id)));
+            await notifyStatusCardIssueChange(tx, run.companyId);
+          }
+          if (issueId) await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId });
+          await notifyExecutionRunWork(tx, { companyId: run.companyId, agentId: run.agentId, runId: run.id });
+        }
+        return { ownsIssue, blocked: true, cancelled };
+      }
       const [handoff] = issueId ? await tx.select().from(caseHandoffs).where(and(eq(caseHandoffs.companyId, run.companyId), eq(caseHandoffs.issueId, issueId),
         inArray(caseHandoffs.state, CASE_HANDOFF_OPEN_AGENT_STATES))).limit(1) : [];
       const declined = (reason: string, predecessorRunId?: string) => {
@@ -1532,6 +1563,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               // claimed wake and return an explicit conflict; if discard wins,
               // this claim observes the cancelled queue and does no work.
               const issueClaim = await lockIssueExecutionClaim(tx as unknown as Db);
+              if (issueClaim.cancelled) return { kind: "cancelled" as const, run: issueClaim.cancelled };
               if (issueClaim.blocked) return { kind: "stale" as const, run: null };
               const wake = await tx
                 .select()
@@ -1886,6 +1918,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           }
           return tx.transaction(async (claimTx) => {
             const issueClaim = await lockIssueExecutionClaim(claimTx as unknown as Db);
+            if (issueClaim.cancelled) return issueClaim.cancelled;
             if (issueClaim.blocked) return null;
             const [wake] = run.wakeupRequestId ? await claimTx.select({
               status: agentWakeupRequests.status, runId: agentWakeupRequests.runId, payload: agentWakeupRequests.payload,
@@ -1954,6 +1987,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       },
     });
     publishRunLifecyclePluginEvent(claimed);
+    if (claimed.status === "cancelled") {
+      void emitAgentTaskRun(db, claimed);
+      return null;
+    }
 
     if (!nativeReviewContext) {
       crashPoint("wake.claim.after_run_running_before_wakeup_claimed");

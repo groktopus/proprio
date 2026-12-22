@@ -18,9 +18,11 @@ import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordin
 import { environmentService } from "../services/environments.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import * as services from "../services/index.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 const support = await getEmbeddedPostgresTestSupport();
+const reviewerCompletionTimeout = 20_000;
 
 const reviewerProgram = `
   async function review() {
@@ -31,7 +33,9 @@ const reviewerProgram = `
         "x-proprio-run-id": process.env.PROPRIO_RUN_ID,
         "content-type": "application/json",
       },
-      body: JSON.stringify({ status: "done", comment: "Reviewed and approved the saved work." }),
+      body: JSON.stringify(process.env.REVIEW_LEAVE_OPEN
+        ? { comment: "Reviewed the work. The decision is still pending." }
+        : { status: "done", comment: "Reviewed and approved the saved work." }),
     });
     if (!response.ok) throw new Error("Review rejected: " + response.status + " " + await response.text());
     console.log("review-handoff-canary");
@@ -63,7 +67,7 @@ describe.skipIf(!support.supported)("Legacy reviewer handoff through authenticat
     if (listener) await new Promise<void>(resolve => listener.close(() => resolve()));
   });
 
-  async function handoff(leaseHeld: boolean) {
+  async function handoff(leaseHeld: boolean, failAfterCommit = false, overlap = false) {
     const companyId = randomUUID(), openerId = randomUUID(), reviewerId = randomUUID();
     const issueId = randomUUID(), runId = randomUUID(), stageId = randomUUID(), userId = randomUUID();
     await db.insert(authUsers).values({ id: userId, name: "Test operator", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
@@ -81,19 +85,40 @@ describe.skipIf(!support.supported)("Legacy reviewer handoff through authenticat
       assigneeAgentId: openerId, responsibleUserId: userId, executionPolicy: { mode: "normal", commentRequired: true,
         stages: [{ id: stageId, type: "review", approvalsNeeded: 1, participants: [{ type: "agent", agentId: reviewerId }] }] } });
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: openerId, issueId, scopeKind: "issue",
-      status: "running", runtimeMode: "legacy", responsibleUserId: userId, startedAt: new Date(),
+      status: overlap ? "cancelled" : "running", finishedAt: overlap ? new Date() : null,
+      errorCode: overlap ? "issue_reassigned" : null,
+      runtimeMode: "legacy", responsibleUserId: userId, startedAt: new Date(),
       // No provider process is started in this fixture. The lease is the only
       // unsettled execution resource, not proof of an unknown provider outcome.
       resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
       contextSnapshot: { issueId }, runnerProfileJson: { adapterDispatch: { adapterType: "codex_local" } } });
-    await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
+    if (!overlap) await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
     const [lease] = leaseHeld ? await db.insert(environmentLeases).values({
       companyId, issueId, heartbeatRunId: runId, provider: "local", status: "pending_cleanup",
     }).returning() : [];
     const app = express();
     app.use(express.json());
     app.use(actorMiddleware(db, { deploymentMode: "authenticated" }));
+    let arrived = 0;
+    let releaseBarrier!: () => void;
+    const barrier = new Promise<void>(resolve => { releaseBarrier = resolve; });
+    const createIssueService = services.issueService;
+    const readBarrier = overlap ? vi.spyOn(services, "issueService").mockImplementation((...args) => {
+      const issueService = createIssueService(...args);
+      const getById = issueService.getById;
+      return { ...issueService, async getById(...readArgs) {
+        const snapshot = await getById(...readArgs);
+        if (snapshot?.id === issueId && arrived < 2) {
+          expect(snapshot.status).toBe("in_progress");
+          arrived += 1;
+          if (arrived === 2) releaseBarrier();
+          await barrier;
+        }
+        return snapshot;
+      } };
+    }) : null;
     app.use("/api", issueRoutes(db, {} as Parameters<typeof issueRoutes>[1]));
+    readBarrier?.mockRestore();
     app.use(errorHandler);
     const listener = await new Promise<Server>(resolve => {
       const started = app.listen(0, "127.0.0.1", () => resolve(started));
@@ -103,19 +128,42 @@ describe.skipIf(!support.supported)("Legacy reviewer handoff through authenticat
     const issuePath = `/api/issues/${issueId}`;
     const url = `http://127.0.0.1:${(listener.address() as AddressInfo).port}${issuePath}`;
     await db.update(agents).set({ adapterConfig: { command: process.execPath, args: ["-e", reviewerProgram],
-      cwd: process.cwd(), env: { REVIEW_FIXTURE_URL: url } } }).where(eq(agents.id, reviewerId));
-    const response = await request(listener).patch(issuePath).set("Authorization", `Bearer ${token}`)
-      .set("X-Proprio-Run-Id", runId).send({ status: "in_review", comment: "Please review the saved work." });
-    expect(response.status, JSON.stringify(response.body)).toBe(200);
-    expect(response.body).toMatchObject({ status: "in_review", assigneeAgentId: reviewerId });
-    expect(response.body.executionState).toMatchObject({ status: "pending", currentStageId: stageId });
+      cwd: process.cwd(), env: { REVIEW_FIXTURE_URL: url, ...(overlap ? { REVIEW_LEAVE_OPEN: "1" } : {}) } } }).where(eq(agents.id, reviewerId));
+    const operator = await boardAuthService(db).createNamedBoardApiKey({ userId, name: "Task operator" });
+    const boardPatch = (data: { status: string; comment?: string; assigneeAgentId?: null; assigneeUserId?: string }) =>
+      request(listener).patch(issuePath).set("Authorization", `Bearer ${operator.token}`).send(data);
+    const transaction = db.transaction.bind(db);
+    const crash = failAfterCommit ? vi.spyOn(db, "transaction").mockImplementation(async (callback, config) => {
+      const result = await transaction(callback, config);
+      if (result && typeof result === "object" && "id" in result && result.id === issueId &&
+          "status" in result && result.status === "in_review") throw new Error("fixture: stopped after review commit");
+      return result;
+    }) : null;
+    try {
+      const responses = overlap
+        ? await Promise.all(["First review request", "Second review request"].map(comment =>
+          boardPatch({ status: "in_review", comment }).timeout({ deadline: 5_000 })))
+        : [await request(listener).patch(issuePath).set("Authorization", `Bearer ${token}`)
+          .set("X-Proprio-Run-Id", runId).send({ status: "in_review", comment: "Please review the saved work." })];
+      if (overlap) expect(arrived).toBe(2);
+      for (const response of responses) {
+        expect(response.status, JSON.stringify(response.body)).toBe(failAfterCommit ? 500 : 200);
+        const task = failAfterCommit
+          ? (await db.select().from(issues).where(eq(issues.id, issueId)))[0] : response.body;
+        expect(task).toMatchObject({ status: "in_review", assigneeAgentId: reviewerId,
+          executionState: { status: "pending", currentStageId: stageId } });
+      }
+    } finally {
+      releaseBarrier();
+      crash?.mockRestore();
+    }
     const wakes = () => db.select().from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, reviewerId)));
     const runs = () => db.select().from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, reviewerId)));
-    await expect.poll(wakes).toHaveLength(1);
-    const operator = await boardAuthService(db).createNamedBoardApiKey({ userId, name: "Diagnostics operator" });
-    return { listener, companyId, issueId, issuePath, lease, reviewerId, runId, stageId, wakes, runs, operatorToken: operator.token };
+    if (failAfterCommit) expect(await wakes()).toHaveLength(1);
+    else await expect.poll(wakes).toHaveLength(1);
+    return { listener, companyId, issueId, issuePath, lease, reviewerId, runId, stageId, userId, wakes, runs, boardPatch, operatorToken: operator.token };
   }
 
   async function withRestartedController(check: (restart: {
@@ -159,7 +207,7 @@ describe.skipIf(!support.supported)("Legacy reviewer handoff through authenticat
       expect((await f.wakes())[0]).toMatchObject({ id: wake.id, runId: null, status: "deferred_issue_execution" });
       const released = await environmentService(restart.db).releaseLease(f.lease!.id, "released", { cleanupStatus: "success" });
       expect(await getExecutionBlocker(restart.db, f.companyId, f.issueId)).toBeNull();
-      await expect.poll(async () => (await f.runs())[0]?.status, { timeout: 8_000 }).toBe("succeeded");
+      await expect.poll(async () => (await f.runs())[0]?.status, { timeout: reviewerCompletionTimeout }).toBe("succeeded");
       await restart.reconcile();
       await restart.reconcile();
       await restart.settle();
@@ -176,15 +224,32 @@ describe.skipIf(!support.supported)("Legacy reviewer handoff through authenticat
       const [task] = await restart.db.select().from(issues).where(eq(issues.id, f.issueId));
       expect(task).toMatchObject({ status: "done", executionState: { status: "completed", lastDecisionOutcome: "approved" } });
     }, true);
-  });
+  }, 45_000);
 
   it("admits one reviewer without a retained lease", async () => {
     const f = await handoff(false);
+    await expect.poll(async () => (await f.runs())[0]?.status, { timeout: reviewerCompletionTimeout }).toBe("succeeded");
     await heartbeatService(db).drainActiveRunExecutions();
     expect(await f.runs()).toEqual([expect.objectContaining({
       status: "succeeded", contextSnapshot: expect.objectContaining({ wakeReason: "execution_review_requested" }),
     })]);
-  });
+  }, 45_000);
+
+  it("recovers the committed review after a failure before post-commit dispatch", async () => {
+    const f = await handoff(true, true);
+    const [wake] = await f.wakes();
+    expect(wake).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    expect(await f.runs()).toEqual([]);
+    await withRestartedController(async restart => {
+      await environmentService(restart.db).releaseLease(f.lease!.id, "released", { cleanupStatus: "success" });
+      await expect.poll(async () => (await f.runs())[0]?.status, { timeout: reviewerCompletionTimeout }).toBe("succeeded");
+      await restart.settle();
+      await restart.reconcile();
+      await restart.reconcile();
+      expect(await f.runs()).toEqual([expect.objectContaining({ wakeupRequestId: wake.id, status: "succeeded" })]);
+      expect(await f.wakes()).toEqual([expect.objectContaining({ id: wake.id, runId: (await f.runs())[0].id })]);
+    }, true);
+  }, 45_000);
 
   it("cannot promote the former stage when the same reviewer is still assigned", async () => {
     const f = await handoff(true);
@@ -202,6 +267,31 @@ describe.skipIf(!support.supported)("Legacy reviewer handoff through authenticat
     });
   });
 
+  it("does not dispatch a promoted reviewer whose stage was superseded while queued", async () => {
+    const f = await handoff(true);
+    const slotId = randomUUID();
+    const controller = heartbeatService(db, { runtimeEnv: {} });
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1, wakeOnDemand: true } } })
+      .where(eq(agents.id, f.reviewerId));
+    await db.insert(heartbeatRuns).values({ id: slotId, companyId: f.companyId, agentId: f.reviewerId,
+      status: "running", startedAt: new Date(), runtimeMode: "legacy" });
+    await environmentService(db).releaseLease(f.lease!.id, "released", { cleanupStatus: "success" });
+    await controller.resumeQueuedRuns();
+    const queuedReview = async () => (await f.runs()).find(run => run.id !== slotId);
+    await expect.poll(async () => (await queuedReview())?.status).toBe("queued");
+    const [queuedWake] = await f.wakes();
+    expect(queuedWake.runId).toBe((await queuedReview())?.id);
+    const changed = await request(f.listener).patch(f.issuePath)
+      .set("Authorization", `Bearer ${f.operatorToken}`).send({ status: "in_progress" });
+    expect(changed.status, JSON.stringify(changed.body)).toBe(200);
+    expect(changed.body).toMatchObject({ status: "in_progress", assigneeAgentId: f.reviewerId, executionState: null });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, slotId));
+    await controller.resumeQueuedRunsForAgent(f.companyId, f.reviewerId);
+    await controller.drainActiveRunExecutions();
+    expect(await queuedReview()).toMatchObject({ status: "cancelled", startedAt: null, errorCode: "issue_review_superseded" });
+    expect(await f.wakes()).toEqual([expect.objectContaining({ id: queuedWake.id, runId: queuedWake.runId, status: "cancelled" })]);
+  });
+
   it("does not bypass a genuine execution-reconciliation hold after cleanup", async () => {
     const f = await handoff(true);
     await db.insert(issueRecoveryActions).values({
@@ -216,4 +306,41 @@ describe.skipIf(!support.supported)("Legacy reviewer handoff through authenticat
       expect(await f.wakes()).toEqual([expect.objectContaining({ status: "deferred_issue_execution", runId: null })]);
     });
   });
+
+  it("saves one wake for overlapping review requests and allows a later stage re-entry", async () => {
+    const f = await handoff(true, false, true);
+    expect(await f.runs()).toEqual([]);
+    expect(await f.wakes()).toEqual([expect.objectContaining({
+      reason: "execution_review_requested", runId: null, status: "deferred_issue_execution",
+    })]);
+    const stageRuns = async () => (await f.runs()).filter(run =>
+      run.contextSnapshot?.wakeReason === "execution_review_requested");
+    await withRestartedController(async restart => {
+      await environmentService(restart.db).releaseLease(f.lease!.id, "released", { cleanupStatus: "success" });
+      await expect.poll(async () => (await stageRuns())[0]?.status, { timeout: reviewerCompletionTimeout }).toBe("succeeded");
+      await restart.settle();
+      expect(await stageRuns()).toHaveLength(1);
+      const [first] = await stageRuns();
+      const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      // A no-verdict legacy run can enter the existing reviewer recovery policy.
+      // It must leave this stage pending, regardless of that policy's task status.
+      expect(task.executionState).toMatchObject({ status: "pending", currentStageId: f.stageId });
+      await f.boardPatch({ status: "in_progress", assigneeAgentId: null, assigneeUserId: f.userId }).expect(200);
+      const reentered = await f.boardPatch({ status: "in_review", comment: "Please review this new version." });
+      expect(reentered.status, JSON.stringify(reentered.body)).toBe(200);
+      await expect.poll(async () => (await stageRuns()).filter(run => run.status === "succeeded").length,
+        { timeout: reviewerCompletionTimeout }).toBe(2);
+      await restart.settle();
+      expect(await stageRuns()).toHaveLength(2);
+      const second = (await stageRuns()).find(run => run.id !== first.id)!;
+      expect(second.contextSnapshot?.issueReviewWakeVersion).not.toBe(first.contextSnapshot?.issueReviewWakeVersion);
+      const generationReceipts = (await f.wakes()).filter(wake => wake.idempotencyKey?.startsWith("legacy-stage-review:"));
+      expect(generationReceipts).toHaveLength(2);
+      expect(generationReceipts).toEqual(expect.arrayContaining([
+        expect.objectContaining({ runId: first.id }),
+        expect.objectContaining({ runId: second.id }),
+      ]));
+      expect(new Set(generationReceipts.map(wake => wake.idempotencyKey)).size).toBe(2);
+    }, true);
+  }, 60_000);
 });
