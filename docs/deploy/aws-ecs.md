@@ -409,8 +409,9 @@ curl -sf https://$PROPRIO_DOMAIN/api/health
 - `/api/health` returns HTTP 200 with JSON `status: "ok"`
 
 The task definition's container check requires a successful HTTP response and
-JSON `status: "ok"`. HTTP 200 with `status: "starting"` does not pass while
-startup recovery runs. The ALB target group configured above checks only the HTTP
+JSON `status: "ok"`. The probe connects directly over loopback and uses the full
+ECS check timeout. HTTP 200 with `status: "starting"` does not pass while startup
+recovery runs. The ALB target group configured above checks only the HTTP
 status, so it can mark a recovering target healthy and route traffic to it before
 the container passes. ECS counts the task as healthy for the rolling deployment
 only after both checks pass.
