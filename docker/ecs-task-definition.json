@@ -61,7 +61,12 @@
         }
       ],
       "healthCheck": {
-        "command": ["CMD-SHELL", "curl -f http://localhost:3100/api/health || exit 1"],
+        "command": [
+          "CMD",
+          "node",
+          "-e",
+          "process.exitCode = 1; const { json } = require('node:stream/consumers'); require('node:http').get({ host: '127.0.0.1', port: Number(process.env.PORT) || 3100, path: '/api/health', agent: false }, async res => { if (res.statusCode < 200 || res.statusCode >= 300) { res.destroy(); return; } try { if ((await json(res))?.status === 'ok') process.exitCode = 0; } catch {} }).on('error', () => {});"
+        ],
         "interval": 30,
         "timeout": 5,
         "retries": 3,

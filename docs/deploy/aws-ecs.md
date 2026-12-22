@@ -406,7 +406,23 @@ curl -sf https://$PROPRIO_DOMAIN/api/health
 **Healthy indicators:**
 - ECS task status: `RUNNING`, health: `HEALTHY`
 - Logs show `plugin job coordinator started` and `plugin-loader: loadAll complete`
-- `/api/health` returns 200
+- `/api/health` returns HTTP 200 with JSON `status: "ok"`
+
+The task definition's container check requires a successful HTTP response and
+JSON `status: "ok"`. The probe connects directly over loopback and uses the full
+ECS check timeout. HTTP 200 with `status: "starting"` does not pass while startup
+recovery runs. The ALB target group configured above checks only the HTTP
+status, so it can mark a recovering target healthy and route traffic to it before
+the container passes. ECS counts the task as healthy for the rolling deployment
+only after both checks pass.
+
+While the app reports `warmStandby: true`, `status: "ok"` means the app can
+accept a claim. The health route skips live PostgreSQL probing in that state,
+so a passing check does not prove that a claim can reach the database. After a
+claim, live PostgreSQL checks resume. Outside standby, a failed probe returns
+HTTP 503. A shared database outage can make every active task unhealthy and
+prompt ECS to replace tasks after the configured failures. Replacing tasks
+won't restore a shared database; check connectivity before forcing a redeploy.
 
 ## Post-Deploy Security Hardening
 
@@ -414,10 +430,11 @@ After the first user has signed up (which grants admin role), lock down the inst
 
 ```bash
 # Disable public sign-up (prevents unauthorized users from creating accounts)
-# Add to the task definition environment section, then redeploy:
+# Add to the task definition environment section, then deploy a new revision:
 #   { "name": "PROPRIO_AUTH_DISABLE_SIGN_UP", "value": "true" }
 
-# Or update via Secrets Manager / task def override, then force new deployment
+# If the task definition already uses a Secrets Manager value for this setting,
+# update that value and force a new deployment without changing the revision.
 aws ecs update-service \
   --cluster proprio \
   --service proprio-server \
@@ -428,7 +445,26 @@ Use the invite flow (added in v2026.416.0) to grant access to additional users a
 
 ## Deploying Updates
 
-Build, push, and force a new deployment:
+### Set the startup allowance before rollout
+
+A `starting` response fails the container check. After the container's
+`startPeriod`, these failures count toward its health-check retries. ECS can
+replace a task that is still starting. A successful check during `startPeriod`
+ends that protection for subsequent failures.
+
+Before rollout, measure time from container start to the first HTTP 200 with
+`status: "ok"` on a representative deployment. Include startup recovery and
+the expected number of plugins starting together. If that startup can exhaust
+the retry budget, adjust `healthCheck.startPeriod` in the new task definition
+or set the service's `healthCheckGracePeriodSeconds` with
+`--health-check-grace-period-seconds` before deploying it. Base the allowance on
+the measured startup time. A grace period gives ECS time before acting on
+failed checks; it does not mark a task healthy or guarantee it will not be
+replaced. Keep the readiness check strict.
+
+### Roll out the update
+
+If the application image changed, build and push it:
 
 ```bash
 # Build and push new image
@@ -437,18 +473,43 @@ docker tag proprio-server:latest \
   $AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/proprio-server:latest
 docker push \
   $AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/proprio-server:latest
+```
 
-# Roll out
+If the task definition changed, such as when you adopt the readiness-aware
+container check, render `docker/ecs-task-definition.json` again as shown in
+[ECS Cluster and Task Definition](#8-ecs-cluster-and-task-definition). Keep your
+deployment-specific settings in the rendered file. Register the file and update
+the service with the exact revision ARN returned by ECS:
+
+```bash
+TASK_DEFINITION_ARN=$(aws ecs register-task-definition \
+  --cli-input-json file:///tmp/proprio-task-def.json \
+  --query 'taskDefinition.taskDefinitionArn' \
+  --output text) &&
+aws ecs update-service \
+  --cluster proprio \
+  --service proprio-server \
+  --task-definition "$TASK_DEFINITION_ARN"
+```
+
+If only the image at the configured tag changed, force a new deployment on the
+existing revision. This command does not pick up changes to the task definition
+or its container check:
+
+```bash
 aws ecs update-service \
   --cluster proprio \
   --service proprio-server \
   --force-new-deployment
+```
 
-# Watch the deployment
+Watch the deployment and confirm that the service uses the intended revision:
+
+```bash
 aws ecs describe-services \
   --cluster proprio \
   --services proprio-server \
-  --query 'services[0].deployments[*].{status:status,running:runningCount,desired:desiredCount,rollout:rolloutState}'
+  --query 'services[0].deployments[*].{revision:taskDefinition,status:status,running:runningCount,desired:desiredCount,rollout:rolloutState}'
 ```
 
 ECS performs a rolling update: starts a new task, waits for it to pass health checks, then drains the old task.
