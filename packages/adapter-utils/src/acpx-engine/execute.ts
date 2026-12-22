@@ -2647,6 +2647,11 @@ async function buildRuntime(input: {
     stagedRuntime = placedStaged?.stagedRuntime ?? null;
     if (copiesSshWorkspace && stagedRuntime?.workspaceRemoteDir) {
       sessionCwd = stagedRuntime.workspaceRemoteDir;
+      if (stagedRuntime.runtimeRootDir && env.PROPRIO_GITHUB_AUTH_MODE === "managed" && env.PROPRIO_GITHUB_LAUNCHER_DIR) {
+        // The launcher stays in the remote root. Each operation creates its
+        // private config under the writable SSH runtime and cleans it up on exit.
+        env.GH_CONFIG_DIR = path.posix.join(stagedRuntime.runtimeRootDir, "gh-config");
+      }
       Object.assign(env, rewriteWorkspaceCwdEnvVarsForExecution({
         env,
         workspaceCwd: effectiveExecutionCwd,
