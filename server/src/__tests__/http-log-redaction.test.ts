@@ -373,6 +373,67 @@ describe("HTTP logger redaction", () => {
     },
   );
 
+  it.each([
+    ["gateway REST", "/API/Tool-Gateway/Tools/Call/", "/api/tool-gateway/tools/call"],
+    ["named gateway MCP", "/api/tool-gateway/gateways/path-canary/mcp", "/api/tool-gateway/gateways/:gatewayId/mcp"],
+    ["public gateway MCP", "/mcp/gateways/path-canary", "/mcp/gateways/:gatewayPublicId"],
+    ["native run MCP", "/mcp/native-runs/path-canary", "/mcp/native-runs/:runId"],
+    ["runtime MCP", "/mcp/runtime-tools", "/mcp/runtime-tools"],
+    ["runtime REST search", "/runtime-tools/connections/search", "/runtime-tools/connections/search"],
+    ["runtime REST request", "/runtime-tools/connections/request", "/runtime-tools/connections/request"],
+    ["assistant MCP", "/mcp/proprio", "/mcp/proprio"],
+    ["external runner MCP", "/mcp/runner", "/mcp/runner"],
+    ["project MCP", "/api/mcp/project-tools", "/api/mcp/project-tools"],
+    ["MCP App", "/api/issues/path-canary/mcp-app-views/view/tool-calls", "/api/issues/:issueId/mcp-app-views/:viewId/tool-calls"],
+    ["connection test", "/api/tool-connections/path-canary/test-calls", "/api/tool-connections/:connectionId/test-calls"],
+    ["plugin dispatch", "/api/plugins/tools/execute", "/api/plugins/tools/execute"],
+    ["Slack dispatch", "/api/companies/path-canary/slack/tasks/task/tools", "/api/companies/:companyId/slack/tasks/:issueId/tools"],
+  ])("keeps %s HTTP failure records metadata-only", async (_name, path, route) => {
+    const chunks: string[] = [];
+    const stream = new Writable({ write(chunk, _encoding, callback) { chunks.push(chunk.toString()); callback(); } });
+    const app = express();
+    app.use(createHttpLogger(pino({ redact: [...HTTP_LOG_REDACT_PATHS] }, stream)));
+    app.use(express.json());
+    app.post(route, (req, res, next) => {
+      res.setHeader("x-fixture-echo", "response-header-canary");
+      if (req.body.fail === "context") {
+        next(new HttpError(503, "structured-error-canary", { code: "untrusted-code-canary", text: "detail-canary" }));
+        return;
+      }
+      if (req.body.fail === "raw") {
+        Object.assign(res, { err: new Error("raw-error-canary") });
+        res.status(502).end();
+        return;
+      }
+      res.status(409).end();
+    });
+    app.use(errorHandler);
+    for (const [fail, status] of [["rejected", 409], ["context", 503], ["raw", 502]] as const) {
+      await request(app).post(path).query({ q: "query-canary" }).set("x-fixture", "request-header-canary")
+        .send({ fail, parameters: { text: "body-canary" } }).expect(status);
+    }
+    await request(app).post(path).type("json").send('{"text":"parser-canary",}').expect(400);
+
+    const output = chunks.join("");
+    expect(output).not.toMatch(/(?:path|response-header|structured-error|untrusted-code|detail|raw-error|query|request-header|body|parser)-canary/);
+    const logs = output.trim().split("\n").map(line => JSON.parse(line));
+    expect(logs).toHaveLength(4);
+    const statusAndCode = [
+      [409, "tool_call_rejected"],
+      [503, "tool_call_server_error"],
+      [502, "tool_call_server_error"],
+      [400, "tool_call_rejected"],
+    ] as const;
+    for (const [index, [statusCode, errorCode]] of statusAndCode.entries()) {
+      expect(logs[index].req).toEqual({ id: index + 1, method: "POST", url: route });
+      expect(logs[index].res).toEqual({ statusCode });
+      expect(logs[index].errorCode).toBe(errorCode);
+      expect(logs[index]).not.toHaveProperty("reqBody");
+      expect(logs[index]).not.toHaveProperty("errorContext");
+      expect(logs[index]).not.toHaveProperty("err");
+    }
+  });
+
   it("preserves ordinary request diagnostics outside the exact webhook route", async () => {
     const chunks: string[] = [];
     const stream = new Writable({
@@ -509,17 +570,23 @@ describe("HTTP logger redaction", () => {
     const app = express();
     app.use(createHttpLogger(pino({ redact: [...HTTP_LOG_REDACT_PATHS] }, stream)));
     const path = "/mcp/native-runs/00000000-0000-4000-8000-000000000762";
-    app.post(path, (_req, res) => { res.status(status).json({ status }); });
+    const ordinaryPath = "/api/tool-gateway/sessions";
+    app.post([path, ordinaryPath], (_req, res) => { res.status(status).json({ status }); });
 
     await request(app).post(path)
       .set("X-Proprio-Runner-Scope-Token", "Bearer " + capability)
       .send({}).expect(status);
+    await request(app).post(ordinaryPath)
+      .set("X-Proprio-Runner-Scope-Token", "Bearer " + capability)
+      .send({}).expect(status);
 
     expect(chunks.join("")).not.toContain(capability);
-    const log = JSON.parse(chunks.join("").trim());
-    expect(log.req.headers["x-proprio-runner-scope-token"]).toBe("[Redacted]");
-    expect(log.req.url).toBe(path);
-    expect(log.res.statusCode).toBe(status);
+    const [toolLog, ordinaryLog] = chunks.join("").trim().split("\n").map(line => JSON.parse(line));
+    expect(toolLog.req).toEqual({ id: 1, method: "POST", url: "/mcp/native-runs/:runId" });
+    expect(toolLog.res.statusCode).toBe(status);
+    expect(ordinaryLog.req.headers["x-proprio-runner-scope-token"]).toBe("[Redacted]");
+    expect(ordinaryLog.req.url).toBe(ordinaryPath);
+    expect(ordinaryLog.res.statusCode).toBe(status);
   });
 
   it.each([200, 403, 500])("redacts runtime GitHub capabilities from HTTP %i logs", async (status) => {

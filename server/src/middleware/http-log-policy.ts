@@ -38,6 +38,30 @@ function normalizePath(url: string): string {
   return pathname.length > 0 ? pathname : "/";
 }
 
+const TOOL_CALL_HTTP_ROUTES = [
+  "/api/tool-gateway/tools/call",
+  "/api/tool-gateway/gateways/:gatewayId/mcp",
+  "/mcp/gateways/:gatewayPublicId",
+  "/mcp/native-runs/:runId",
+  "/mcp/runtime-tools",
+  "/runtime-tools/connections/search",
+  "/runtime-tools/connections/request",
+  "/mcp/proprio",
+  "/mcp/runner",
+  "/api/mcp/project-tools",
+  "/api/issues/:issueId/mcp-app-views/:viewId/tool-calls",
+  "/api/tool-connections/:connectionId/test-calls",
+  "/api/plugins/tools/execute",
+  "/api/companies/:companyId/slack/tasks/:issueId/tools",
+].map(route => [new RegExp(`^${route.replace(/:\w+/g, "[^/]+")}/?$`, "i"), route] as const);
+
+/** Classify before routing or parsing and return only a fixed route template. */
+export function toolCallHttpRoute(url: string | undefined): string | undefined {
+  if (!url) return undefined;
+  const pathname = normalizePath(url.split("#", 1)[0] ?? "").replace(/^https?:\/\/[^/]*/i, "");
+  return TOOL_CALL_HTTP_ROUTES.find(([pattern]) => pattern.test(pathname))?.[1];
+}
+
 /**
  * A fixed label for the policy branch that made a request secret-sensitive.
  * Labels come from this closed list, never from the request URL.
@@ -55,6 +79,7 @@ export type SecretSensitiveRouteFamily =
   | "chat_endpoint_slack"
   | "voice_sessions"
   | "mcp_oauth"
+  | "tool_call"
   | "api_mcp"
   | "chat_endpoint_setup";
 

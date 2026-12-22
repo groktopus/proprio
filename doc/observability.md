@@ -159,6 +159,15 @@ for this workload; everything else from
   `PROPRIO_POSTHOG_PROJECT_TOKEN` and `PROPRIO_POSTHOG_BROWSER_ENABLED=1`.
   See [Cloud browser product analytics](cloud-browser-analytics.md).
 
+## HTTP tool-call diagnostics
+
+Tool-call HTTP logs use fixed route templates instead of request URLs or route
+parameter values. Failure records keep the request ID, HTTP status, and a fixed
+`errorCode` for rejection, server failure, or an aborted call. They do not include
+headers, request bodies, query values, or free-form error details. This applies
+even when the JSON parser rejects a request before the tool handler runs.
+Tool-call records in the access-controlled audit trail are unchanged.
+
 ## Sentry Error Monitoring
 
 Proprio ships with **opt-in** Sentry error monitoring for the server

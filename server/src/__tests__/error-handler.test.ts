@@ -75,6 +75,28 @@ describe("errorHandler", () => {
     expect(res.__errorContext?.error?.message).toBe("boom");
   });
 
+  it.each([
+    [new HttpError(503, "tool-error-canary", { code: "tool-code-canary" }), 503],
+    [new Error("tool-error-canary", { cause: new Error("tool-cause-canary") }), 500],
+  ] as const)("reports only fixed metadata for a failed tool call (%#)", (error, status) => {
+    const req = { ...makeReq(), method: "POST", originalUrl: "/mcp/native-runs/tool-path-canary" };
+    const res = makeRes();
+
+    errorHandler(error, req, res, vi.fn());
+
+    expect(res.status).toHaveBeenCalledWith(status);
+    expect(captureExceptionMock).toHaveBeenCalledOnce();
+    const [reported] = captureExceptionMock.mock.calls[0]!;
+    expect(reported.diagnostics).toMatchObject({
+      routeFamily: "tool_call",
+      routePattern: "/mcp/native-runs/:runId",
+      status,
+      method: "POST",
+    });
+    expect(`${reported.stack}\n${JSON.stringify(reported)}`).not.toMatch(/tool-\w+-canary/);
+    expect(reported).not.toHaveProperty("cause");
+  });
+
   it("ends aborted client requests without reporting a crash", () => {
     // A closed tab or dropped network surfaces as `Error: aborted` with
     // ECONNRESET; there is no server fault and nobody left to answer.
