@@ -4,6 +4,12 @@ export const cliProbeResponse = () => JSON.stringify({
 
 export const codexFixtureApiKey = "synthetic-codex-fixture-key";
 
+export function assertCodexFixtureAccount() {
+  if (process.env.OPENAI_API_KEY !== codexFixtureApiKey) {
+    throw new Error("The Codex fixture did not receive its saved synthetic account");
+  }
+}
+
 export function installCodexFixtureAccountProbe() {
   if (process.env.NODE_ENV !== "test") throw new Error("Codex fixture account probe requires NODE_ENV=test");
   const request = globalThis.fetch;

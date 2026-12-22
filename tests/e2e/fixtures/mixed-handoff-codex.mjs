@@ -1,7 +1,7 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { randomUUID } from "node:crypto";
-import { cliProbeResponse } from "./codex-fixture-helpers.mjs";
+import { assertCodexFixtureAccount, cliProbeResponse } from "./codex-fixture-helpers.mjs";
 
 if (process.argv.includes("--version") || process.argv.includes("exec")) {
   const response = process.argv.includes("--version") ? "codex-cli 0.140.0"
@@ -65,6 +65,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   } else if (message.method === "thread/turns/list") {
     send({ id: message.id, result: { data: active ? [{ id: turnId, status: "inProgress", items: [], itemsView: "notLoaded" }] : [], nextCursor: null } });
   } else if (message.method === "turn/start") {
+    if (!setupProbe) assertCodexFixtureAccount();
     active = true;
     send({ id: message.id, result: { turn: { id: turnId, status: "inProgress" } } });
     send({ method: "turn/started", params: { threadId, turn: { id: turnId, status: "inProgress" } } });
