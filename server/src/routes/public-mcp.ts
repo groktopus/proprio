@@ -13,6 +13,7 @@ import { DOT_RUNNER_MCP_PATH, mcpConsentSchema, mcpInvitation, mcpSetupUrl } fro
 import { renderMcpSetup, mcpSetupMarkdown } from "../services/public-mcp/setup.js";
 import { McpOAuthError, type PublicMcpOAuth } from "../services/public-mcp/oauth.js";
 import { McpApiError, McpCapabilityError, publicMcpCapabilities, type createPublicMcpExecutor } from "../services/public-mcp/capabilities.js";
+import { markToolCallFailed } from "../middleware/http-log-policy.js";
 
 const oauthErrors: ErrorRequestHandler = (error, _req, res, next) => {
   if (res.headersSent) { next(error); return; }
@@ -103,8 +104,11 @@ export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: ReturnTyp
         const result = extensionTools.some(t => t.name === request.params.name)
           ? await extension!.callTool(principal!, request.params.name, request.params.arguments ?? {})
           : agentConnection ? (() => { throw new McpOAuthError("access_denied", "This tool is unavailable on the agent connection."); })() : await execute(token!, request.params.name, request.params.arguments ?? {});
-        return { isError: result.outcome === "unknown" || result.outcome === "rejected", content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result };
+        const isError = result.outcome === "unknown" || result.outcome === "rejected";
+        if (isError) markToolCallFailed(res);
+        return { isError, content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result };
       } catch (error) {
+        markToolCallFailed(res);
         if (error instanceof z.ZodError) {
           const issues = error.issues.slice(0, 12).map(issue => ({
             path: issue.path.slice(0, 8).filter(part => typeof part === "number" || (typeof part === "string" && /^[a-zA-Z][a-zA-Z0-9_]{0,80}$/.test(part))).join("."),

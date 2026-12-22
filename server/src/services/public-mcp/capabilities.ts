@@ -6,6 +6,7 @@ import { z } from "zod";
 import { type Db, mcpMutationReceipts } from "@groktopus/db";
 import { ISSUE_STATUSES } from "@groktopus/shared";
 import { errorHandler } from "../../middleware/error-handler.js";
+import { markInternalToolRequest } from "../../middleware/http-log-policy.js";
 import { DEFAULT_JSON_BODY_LIMIT } from "../../http/body-limits.js";
 import { logActivity } from "../activity-log.js";
 import { hashMcpSecret, type McpPrincipal, type PublicMcpOAuth } from "./oauth.js";
@@ -22,7 +23,7 @@ import { expandedMcpCapabilities } from "./expanded-capabilities.js";
  * `parentLocals` is the main app's locals; the orderly-shutdown flag is read
  * through it so a call that outlives the database pool is recognized.
  */
-export function createMcpApiDispatch(api: Router, parentLocals?: Record<string, unknown>): ApiDispatch {
+export function createMcpApiDispatch(api: Router, parentLocals?: Record<string, unknown>, toolRoute: "/mcp/proprio" | "/mcp/runner" = "/mcp/proprio"): ApiDispatch {
   return async (principal, method, path, body) => {
     const app = express();
     if (parentLocals) {
@@ -36,6 +37,7 @@ export function createMcpApiDispatch(api: Router, parentLocals?: Record<string, 
       const parent = Object.getPrototypeOf(target);
       Object.setPrototypeOf(target, Object.create(Object.getPrototypeOf(parent), Object.getOwnPropertyDescriptors(parent)));
     }
+    app.use((req, _res, next) => { markInternalToolRequest(req, toolRoute); next(); });
     app.use(express.json({ limit: DEFAULT_JSON_BODY_LIMIT }));
     app.use((req, _res, next) => { req.actor = principal.actor; next(); });
     app.use("/api", api);

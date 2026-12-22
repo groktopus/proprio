@@ -166,6 +166,18 @@ parameter values. Failure records keep the request ID, HTTP status, and a fixed
 `errorCode` for rejection, server failure, or an aborted call. They do not include
 headers, request bodies, query values, or free-form error details. This applies
 even when the JSON parser rejects a request before the tool handler runs.
+MCP tool results that report failure with HTTP 200 use `tool_call_failed` when
+Proprio owns the protocol result. The HTTP logger does not parse responses
+from opaque relays.
+
+Project tools also send normal authenticated API requests to create a task or
+project, or set a task title. Failure logs on those three writes omit bodies and
+free-form errors for run JWT callers and callers without an explicit verified
+identity. Operators still get the route, status, and request ID. Direct writes
+by an authenticated board or API-key actor keep their ordinary diagnostics.
+Internal assistant tool dispatch also keeps query failure details out of crash
+reports.
+
 Tool-call records in the access-controlled audit trail are unchanged.
 
 ## Sentry Error Monitoring

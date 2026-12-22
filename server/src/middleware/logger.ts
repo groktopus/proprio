@@ -11,6 +11,8 @@ import {
   isPrivateMuseHttpRequest,
   isPrivateDotPrincipalHttpRequest,
   shouldSilenceHttpSuccessLog,
+  didToolCallFail,
+  runContentWriteHttpRoute,
   toolCallHttpRoute,
 } from "./http-log-policy.js";
 import {
@@ -74,13 +76,9 @@ function privateWebhookLogUrl(url: unknown) {
     : "/api/chat-webhooks/:publicId/:provider";
 }
 
-function requestLogUrl(req: {
-  method?: string;
-  originalUrl?: unknown;
-  url?: unknown;
-}) {
-  const toolCallRoute = toolCallHttpRoute(requestClassificationUrl(req));
-  if (toolCallRoute) return toolCallRoute;
+function requestLogUrl(req: Parameters<typeof runContentWriteHttpRoute>[0]) {
+  const privateRoute = toolCallHttpRoute(requestClassificationUrl(req)) ?? runContentWriteHttpRoute(req);
+  if (privateRoute) return privateRoute;
   if(isPrivateDotPrincipalHttpRequest(requestClassificationUrl(req)))return "/mcp/runner/oauth/cloud-principal";
   if(isPrivateMuseHttpRequest(requestClassificationUrl(req)))return "/api/muse/:protocol";
   if (isPrivateAgentObservabilityHttpRequest(requestClassificationUrl(req))) return "/api/companies/:companyId/observability";
@@ -155,7 +153,7 @@ export function createHttpLogger(baseLogger: Logger) {
       ) {
         // A provider error may also be reflected in response headers. Keep the
         // same content-free contract on both sides of a webhook request.
-        return res.raw?.req && (toolCallHttpRoute(requestClassificationUrl(res.raw.req)) || isPrivateWebhook(res.raw.req) || isPrivateMuseHttpRequest(requestClassificationUrl(res.raw.req)) || isPrivateDotPrincipalHttpRequest(requestClassificationUrl(res.raw.req)) || isPrivateAgentCommentaryHttpRequest(requestClassificationUrl(res.raw.req)) || isPrivateAgentObservabilityHttpRequest(requestClassificationUrl(res.raw.req)))
+        return res.raw?.req && (toolCallHttpRoute(requestClassificationUrl(res.raw.req)) || runContentWriteHttpRoute(res.raw.req) || isPrivateWebhook(res.raw.req) || isPrivateMuseHttpRequest(requestClassificationUrl(res.raw.req)) || isPrivateDotPrincipalHttpRequest(requestClassificationUrl(res.raw.req)) || isPrivateAgentCommentaryHttpRequest(requestClassificationUrl(res.raw.req)) || isPrivateAgentObservabilityHttpRequest(requestClassificationUrl(res.raw.req)))
           ? { statusCode: res.statusCode }
           : res;
       },
@@ -163,6 +161,7 @@ export function createHttpLogger(baseLogger: Logger) {
     customLogLevel(_req, res, err) {
       if (err || (res as ServerResponse & { err?: unknown }).err || res.statusCode >= 500) return "error";
       if (isAbortedRequest(_req, res)) return "warn";
+      if (didToolCallFail(res)) return "warn";
       if (shouldSilenceHttpSuccessLog(_req.method, _req.url, res.statusCode)) {
         return "silent";
       }
@@ -173,9 +172,11 @@ export function createHttpLogger(baseLogger: Logger) {
       return abortedRequestMessage(req, res) ?? `${req.method} ${requestLogUrl(req)} ${res.statusCode}`;
     },
     customSuccessObject(req, res, value) {
-      if (!toolCallHttpRoute(requestClassificationUrl(req))) return value;
-      if (isAbortedRequest(req, res)) return { ...value, errorCode: "tool_call_aborted" };
-      if (res.statusCode >= 400) return { ...value, errorCode: "tool_call_rejected" };
+      const toolCall = toolCallHttpRoute(requestClassificationUrl(req));
+      if (!toolCall && !runContentWriteHttpRoute(req)) return value;
+      if (isAbortedRequest(req, res)) return { ...value, errorCode: toolCall ? "tool_call_aborted" : "request_aborted" };
+      if (res.statusCode >= 400) return { ...value, errorCode: toolCall ? "tool_call_rejected" : "request_rejected" };
+      if (toolCall && didToolCallFail(res)) return { ...value, errorCode: "tool_call_failed" };
       return value;
     },
     customErrorMessage(req, res, err) {
@@ -183,6 +184,7 @@ export function createHttpLogger(baseLogger: Logger) {
       if (abortedMessage) return abortedMessage;
       if (
         toolCallHttpRoute(requestClassificationUrl(req)) ||
+        runContentWriteHttpRoute(req) ||
         isSecretSensitiveHttpRequest(req.method, requestClassificationUrl(req))
       ) {
         return `${req.method} ${requestLogUrl(req)} ${res.statusCode} — request failed`;
@@ -196,12 +198,15 @@ export function createHttpLogger(baseLogger: Logger) {
       return `${req.method} ${stripSecretBearingUrlParts(req.url ?? "")} ${res.statusCode} — ${errMsg}`;
     },
     customErrorObject(req, res, _err, value) {
-      if (toolCallHttpRoute(requestClassificationUrl(req))) {
+      const toolCall = toolCallHttpRoute(requestClassificationUrl(req));
+      if (toolCall || runContentWriteHttpRoute(req)) {
         // pino-http would otherwise serialize the raw error separately from customProps.
         return {
           res: value.res,
           responseTime: value.responseTime,
-          errorCode: isAbortedRequest(req, res) ? "tool_call_aborted" : "tool_call_server_error",
+          errorCode: isAbortedRequest(req, res)
+            ? (toolCall ? "tool_call_aborted" : "request_aborted")
+            : (toolCall ? "tool_call_server_error" : "request_server_error"),
         };
       }
       if (isPrivateAgentObservabilityHttpRequest(requestClassificationUrl(req))) {
@@ -222,7 +227,7 @@ export function createHttpLogger(baseLogger: Logger) {
         : value;
     },
     customProps(req, res) {
-      if (toolCallHttpRoute(requestClassificationUrl(req))) return {};
+      if (toolCallHttpRoute(requestClassificationUrl(req)) || runContentWriteHttpRoute(req)) return {};
       if (res.statusCode >= 400) {
         const ctx = (res as any).__errorContext;
         if (/^\/mcp\/(?:oauth|proprio)(?:\/|$)/.test(requestClassificationUrl(req) ?? "")) {

@@ -76,9 +76,9 @@ describe("errorHandler", () => {
   });
 
   it.each([
-    [new HttpError(503, "tool-error-canary", { code: "tool-code-canary" }), 503],
-    [new Error("tool-error-canary", { cause: new Error("tool-cause-canary") }), 500],
-  ] as const)("reports only fixed metadata for a failed tool call (%#)", (error, status) => {
+    [new HttpError(503, "tool-error-canary", { code: "tool-code-canary" }), 503, "http_error"],
+    [Object.assign(new Error("tool-error-canary", { cause: new Error("tool-cause-canary") }), { code: "ECONNRESET" }), 500, "error"],
+  ] as const)("reports only fixed metadata for a failed tool call (%#)", (error, status, errorKind) => {
     const req = { ...makeReq(), method: "POST", originalUrl: "/mcp/native-runs/tool-path-canary" };
     const res = makeRes();
 
@@ -92,6 +92,10 @@ describe("errorHandler", () => {
       routePattern: "/mcp/native-runs/:runId",
       status,
       method: "POST",
+      errorKind,
+      originFrames: [],
+      errnoCode: null,
+      databaseErrorCode: null,
     });
     expect(`${reported.stack}\n${JSON.stringify(reported)}`).not.toMatch(/tool-\w+-canary/);
     expect(reported).not.toHaveProperty("cause");
