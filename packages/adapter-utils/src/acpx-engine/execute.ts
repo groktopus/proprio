@@ -1632,18 +1632,25 @@ function buildCodexStartupConfig(input: {
   };
 }
 
-function isCompatibleSession(
+function hasCompatibleSessionIdentity(
   params: Record<string, unknown>,
-  runtime: Pick<AcpxPreparedRuntime, "fingerprint" | "sessionKey" | "cwd" | "mode" | "acpxAgent" | "remoteExecutionIdentity">,
+  runtime: Pick<AcpxPreparedRuntime, "fingerprint" | "sessionKey" | "mode" | "acpxAgent" | "remoteExecutionIdentity">,
 ): boolean {
   if (asString(params.configFingerprint, "") !== runtime.fingerprint) return false;
   if (asString(params.sessionKey, "") !== runtime.sessionKey) return false;
   if (asString(params.agent, "") !== runtime.acpxAgent) return false;
   if (asString(params.mode, "") !== runtime.mode) return false;
-  const savedCwd = asString(params.cwd, "");
-  if (!savedCwd || path.resolve(savedCwd) !== path.resolve(runtime.cwd)) return false;
   const savedRemote = parseObject(params.remoteExecution);
   return stableJson(savedRemote) === stableJson(runtime.remoteExecutionIdentity ?? {});
+}
+
+function isCompatibleSession(
+  params: Record<string, unknown>,
+  runtime: Pick<AcpxPreparedRuntime, "fingerprint" | "sessionKey" | "cwd" | "mode" | "acpxAgent" | "remoteExecutionIdentity">,
+): boolean {
+  const savedCwd = asString(params.cwd, "");
+  return savedCwd !== "" && path.resolve(savedCwd) === path.resolve(runtime.cwd)
+    && hasCompatibleSessionIdentity(params, runtime);
 }
 
 function buildSessionParams(input: {
@@ -1787,8 +1794,7 @@ async function stageAcpRemoteRuntime(input: {
   syncWorkspace?: boolean;
   adapterKey: string;
   workspaceLocalDir: string;
-  // Pin the in-sandbox workspace dir so it provably equals the deterministic
-  // `sessionCwd` the engine folded into the session fingerprint (PR 3).
+  // SSH staging uses this as the base for an attempt-owned workspace copy.
   workspaceRemoteDir?: string;
   timeoutSec: number;
   assets?: AdapterManagedRuntimeAsset[];
@@ -2337,22 +2343,12 @@ async function buildRuntime(input: {
     executionTarget?.kind === "remote" &&
     executionTarget.transport === "sandbox" &&
     executionTarget.effectiveCapabilities?.incrementalSessionOutput === true;
-  // The ACP `session/new` cwd and every cwd-keyed session-state site
-  // (fingerprint, compat, persist, ensureSession, error) bind to THIS single
-  // value so a warm/resumable session created with the in-sandbox cwd is reused
-  // — not invalidated — on the next run. Remote runner-backed → the in-sandbox
-  // workspace dir; local and the runner-less fallback → the HOST cwd.
+  // Copied SSH workspaces have an attempt-owned path. Fingerprint the
+  // configured root, then bind the session to the path returned by staging.
+  const copiesSshWorkspace = useRemoteProcessSession && executionTarget?.kind === "remote"
+    && executionTarget.transport === "ssh" && !sshWorkspaceInPlace && config.probeWorkspaceIsolated !== true;
   // Local Gemini resolves tool paths through realpath. Give its ACP filesystem
   // client the same canonical root so workspace aliases stay within that root.
-  //
-  // PR 3: the staging transport derives the in-sandbox workspace dir
-  // deterministically from the target's `remoteCwd` (it is exactly `remoteCwd`
-  // for the sandbox transport), so we resolve `sessionCwd` — and therefore the
-  // session fingerprint / cache key — BEFORE staging. That lets a compatible
-  // resume decide to reuse an already-staged runtime instead of re-shipping the
-  // workspace / re-seeding the managed home. The stage call below pins its
-  // `workspaceRemoteDir` to this same value, so the staged cwd can never
-  // diverge from the cwd that fed the fingerprint.
   let sessionCwd =
     useRemoteProcessSession && executionTarget?.kind === "remote"
       ? executionTarget.remoteCwd
@@ -2419,13 +2415,6 @@ async function buildRuntime(input: {
     fingerprintIdentity = { ...fingerprintIdentity, skillsIdentity: skills };
   }
   const taskKey = asString(input.ctx.runtime.taskKey, "") || wakeTaskId || workspaceId || "default";
-  const sshWorkspaceRunId = useRemoteProcessSession && executionTarget?.kind === "remote" && executionTarget.transport === "ssh"
-    ? shortHash({ companyId: agent.companyId, agentId: agent.id, taskKey, fingerprintIdentity })
-    : null;
-  if (sshWorkspaceRunId && executionTarget?.kind === "remote" && executionTarget.workspaceRealization?.mode !== "in_place") {
-    sessionCwd = path.posix.join(executionTarget.remoteCwd, ".proprio-runtime", "runs", sshWorkspaceRunId, "workspace");
-    fingerprintIdentity = { ...fingerprintIdentity, cwd: sessionCwd };
-  }
   const fingerprint = buildSessionFingerprint(fingerprintIdentity);
   // Company, agent, and task identity for the outer session key. These parts
   // stay out of the fingerprint hash.
@@ -2473,14 +2462,10 @@ async function buildRuntime(input: {
   const stagedRuntimes = input.deps.stagedRuntimes ?? defaultStagedRuntimes;
   const stagingLocks = input.deps.stagingLocks ?? defaultStagingLocks;
   const previousParams = parseObject(input.ctx.runtime.sessionParams);
-  const isCompatibleResume = isCompatibleSession(previousParams, {
-    fingerprint,
-    sessionKey,
-    cwd: sessionCwd,
-    mode,
-    acpxAgent,
-    remoteExecutionIdentity,
-  });
+  const sessionIdentity = { fingerprint, sessionKey, mode, acpxAgent, remoteExecutionIdentity };
+  const isCompatibleResume = copiesSshWorkspace
+    ? hasCompatibleSessionIdentity(previousParams, sessionIdentity)
+    : isCompatibleSession(previousParams, { ...sessionIdentity, cwd: sessionCwd });
   let stagedRuntime: PreparedAdapterExecutionTargetRuntime | null = null;
   let remoteManagedHomeTeardown: (() => Promise<WorkspaceRestoreOutcome>) | null = null;
   let remoteStagingDispose: (() => Promise<void>) | null = null;
@@ -2508,11 +2493,12 @@ async function buildRuntime(input: {
       env,
       managedHomeRunBinding: { env: { ...env }, onLog: input.ctx.onLog },
       isCompatibleResume,
+      ...(copiesSshWorkspace ? { previousWorkspaceCwd: asString(previousParams.cwd, "") } : {}),
       signal: input.ctx.signal,
       observabilityCompatibilityKey: input.ctx.observability?.compatibilityKey,
       stage: async (assets) => {
         const staged = await stageAcpRemoteRuntime({
-          runId: sshWorkspaceRunId ?? runId,
+          runId,
           privateRuntime: remoteTarget.transport === "ssh",
           // Environment probes may carry managed credential assets without
           // uploading or restoring the caller's workspace. The adapter marks
@@ -2520,7 +2506,7 @@ async function buildRuntime(input: {
           // transport/workspace policy.
           syncWorkspace: config.probeWorkspaceIsolated === true
             ? false
-            : remoteTarget.transport === "ssh" ? remoteTarget.workspaceRealization?.mode !== "in_place" : undefined,
+            : remoteTarget.transport === "ssh" ? copiesSshWorkspace : undefined,
           target: remoteTarget,
           adapterKey: input.engine.adapterType,
           workspaceLocalDir: cwd,
@@ -2572,12 +2558,13 @@ async function buildRuntime(input: {
           runId,
           target: remoteTarget,
           stagedRuntime: freshStagedRuntime,
-          cwd: sessionCwd,
+          cwd: copiesSshWorkspace ? freshStagedRuntime.workspaceRemoteDir ?? sessionCwd : sessionCwd,
           timeoutSec: stageTimeoutSec(),
           onLog: input.ctx.onLog,
         }),
       measureStageStep: (run) => measureStartupStep(input.ctx, nowMs, "stage.sync", run, stepMetrics),
       publishStagedProjectHints: (stagedProjectDirs) => {
+        if (copiesSshWorkspace) return;
         const shapedHints = shapeProprioWorkspaceEnvForExecution({
           workspaceCwd: effectiveWorkspaceCwd,
           workspaceWorktreePath,
@@ -2657,8 +2644,30 @@ async function buildRuntime(input: {
     await sandboxSite.placeWorkspace({ sessionKey } as unknown as AcpRunContext);
     await emitRunPhaseTiming(input.ctx, "place_workspace", nowMs() - placeWorkspaceStart, "ok");
     const placedStaged = sandboxSite.staged;
-    await input.onWorkspaceReuse?.(placedStaged?.reused === true, isCompatibleResume);
     stagedRuntime = placedStaged?.stagedRuntime ?? null;
+    if (copiesSshWorkspace && stagedRuntime?.workspaceRemoteDir) {
+      sessionCwd = stagedRuntime.workspaceRemoteDir;
+      Object.assign(env, rewriteWorkspaceCwdEnvVarsForExecution({
+        env,
+        workspaceCwd: effectiveExecutionCwd,
+        executionCwd: sessionCwd,
+        executionTargetIsRemote,
+      }));
+      const shapedHints = shapeProprioWorkspaceEnvForExecution({
+        workspaceCwd: effectiveWorkspaceCwd,
+        workspaceHints,
+        executionTargetIsRemote,
+        executionCwd: sessionCwd,
+        stagedProjectDirs: stagedRuntime.additionalSourceDirs,
+      }).workspaceHints;
+      if (shapedHints.length > 0) {
+        env.PROPRIO_WORKSPACES_JSON = JSON.stringify(shapedHints);
+      }
+    }
+    await input.onWorkspaceReuse?.(
+      placedStaged?.reused === true,
+      isCompatibleSession(previousParams, { ...sessionIdentity, cwd: sessionCwd }),
+    );
     remoteManagedHomeTeardown = placedStaged?.teardown ?? null;
     remoteStagingDispose = placedStaged?.dispose ?? null;
     remoteStagingOwner = { teardown: remoteManagedHomeTeardown, dispose: remoteStagingDispose, rebindRun: placedStaged?.rebindRun };
@@ -2738,6 +2747,9 @@ async function buildRuntime(input: {
       // sequencing point, settles both starts, and returns the started handles
       // plus the finalized launch env. On a partial failure it stops nothing and
       // rethrows; the catch below stops whichever bridge the site started.
+      if (copiesSshWorkspace && !stagedRuntime?.workspaceRemoteDir) {
+        throw new Error("SSH staging did not return a workspace directory");
+      }
       const transport = await sandboxSite.startTransport({ sessionKey } as unknown as AcpRunContext);
       proprioBridge = transport.controlBridge;
       processSessionBridge = transport.agentBridge;
@@ -4790,9 +4802,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
           cwd: prepared.cwd,
           // Host-only spawn cwd for the relay proxy on the remote process-session
           // lane; `undefined` elsewhere so acpx falls back to `cwd` (byte-identical).
-          // The advertised `session/new` cwd (`prepared.cwd` = `remoteCwd`) and the
-          // fingerprint / compat key are unaffected — this redirects ONLY the host
-          // `spawn()` `chdir`, not the in-sandbox data path.
+          // ACP session requests still receive the remote workspace path.
           spawnCwd: prepared.hostSpawnCwd,
           sessionStore: runtimeStore,
           agentRegistry: prepared.agentRegistry,
