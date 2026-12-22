@@ -16,6 +16,8 @@ afterEach(() => {
 it("never opens a database without an explicit target, offline confirmation, and valid scope", async () => {
   vi.stubEnv("DATABASE_URL", undefined);
   await expect(chatPublicationRestoreCommand(options)).rejects.toThrow("DATABASE_URL explicitly");
+  vi.stubEnv("DATABASE_URL", "postgres://localhost/");
+  await expect(chatPublicationRestoreCommand(options)).rejects.toThrow("host and database name");
   vi.stubEnv("DATABASE_URL", target);
   await expect(chatPublicationRestoreCommand({ ...options, confirmOffline: false })).rejects.toThrow("--confirm-offline");
   await expect(chatPublicationRestoreCommand({ ...options, endpoint: "not a UUID" })).rejects.toThrow("must be UUIDs");

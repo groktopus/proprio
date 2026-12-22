@@ -326,7 +326,15 @@ docker compose -p proprio-restore --env-file docker/restore.env \
   server/scripts/reconcile-run-evidence-deletions.ts --embedded /run/deletions.json
 ```
 
-Start the application after reconciliation and verification succeed.
+When the restore contains an affected Slack connection, start the application
+for an **isolated rehearsal only** after the applicable evidence deletion
+reconciliation and verification succeed. Keep the external egress block in place. The
+[Slack publication cutover](database-backups.md#restoring-a-database-with-outbound-slack-publications)
+requires a running database without application workers. The command does not
+start bundled embedded PostgreSQL. Do not start this embedded restore with
+production egress for an affected Slack connection. Use a separate PostgreSQL
+restore target to complete the supported outbound cutover. For other embedded
+restores, use the normal startup checks below.
 
 ```bash
 docker compose -p proprio-restore --env-file docker/restore.env \
@@ -393,6 +401,17 @@ docker compose -p proprio-restore --env-file docker/restore.env \
   node --import ./server/node_modules/tsx/dist/loader.mjs \
   server/scripts/reconcile-run-evidence-deletions.ts /run/deletions.json
 ```
+
+While only `db` is running, complete the
+[Slack publication cutover](database-backups.md#restoring-a-database-with-outbound-slack-publications)
+for every affected endpoint. Use a Proprio CLI that contains the hold command.
+For host-side CLI access, include the loopback-only
+`docker/docker-compose.local-postgres.yml` override when starting the restored
+database, with a free `PROPRIO_POSTGRES_PORT`. Pass an explicit `DATABASE_URL`
+for that restored database to the CLI. Do not start `server` until every hold
+command succeeds. If excluded outboxes still need review, keep `server` stopped
+or retain an enforced provider egress block for a limited rehearsal. Never open
+production egress until the outbox review is complete.
 
 ```bash
 docker compose -p proprio-restore --env-file docker/restore.env \

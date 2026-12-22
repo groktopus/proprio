@@ -5,6 +5,10 @@ type RestoreOptions = { company: string; endpoint: string; restoreId: string; co
 export async function chatPublicationRestoreCommand(options: RestoreOptions): Promise<void> {
   const connectionString = process.env.DATABASE_URL?.trim();
   if (!connectionString) throw new Error("Set DATABASE_URL explicitly to the offline restored target");
+  const target = URL.canParse(connectionString) ? new URL(connectionString) : null;
+  if (!target || !["postgres:", "postgresql:"].includes(target.protocol) || !target.hostname || target.pathname.length <= 1) {
+    throw new Error("DATABASE_URL must be a PostgreSQL URL with an explicit host and database name");
+  }
   if (!options.confirmOffline) throw new Error("Stop all Proprio processes using the restored target, then pass --confirm-offline");
   const uuid = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i;
   if (![options.company, options.endpoint, options.restoreId].every((value) => uuid.test(value))) {

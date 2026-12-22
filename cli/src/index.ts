@@ -64,6 +64,7 @@ import {
 const program = new Command();
 const DATA_DIR_OPTION_HELP =
   "Proprio data directory root (isolates state from ~/.proprio)";
+const RESTORED_CHAT_HOLD_COMMAND = "db:hold-restored-chat-publications";
 
 program.enablePositionalOptions();
 
@@ -104,6 +105,8 @@ program
 
 program.hook("preAction", async (_thisCommand, actionCommand) => {
   if (actionCommand.parent?.name() === "runtime") return; // Public runtime setup never reads instance config or credentials.
+  // An instance .env can point at the live source with the same endpoint IDs.
+  if (actionCommand.name() === RESTORED_CHAT_HOLD_COMMAND) return;
   const options = actionCommand.optsWithGlobals() as DataDirOptionLike & TestDriveOptions;
   let dataDirOptions: DataDirOptionLike = options;
   if (actionCommand.name() === "test-drive") {
@@ -191,7 +194,7 @@ program
   });
 
 program
-  .command("db:hold-restored-chat-publications")
+  .command(RESTORED_CHAT_HOLD_COMMAND)
   .description("Hold unfinished Slack publications on an offline restored database before cutover")
   .requiredOption("--company <uuid>", "Company ID on the restored target")
   .requiredOption("--endpoint <uuid>", "Slack endpoint ID on the restored target")

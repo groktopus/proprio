@@ -1,8 +1,10 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { and, eq } from "drizzle-orm";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   activityLog, chatConversations, chatEndpoints, chatMessageLinks, chatPublications, createDb, ensurePostgresDatabase,
   getEmbeddedPostgresTestSupport, holdRestoredChatPublications, runDatabaseBackup, runDatabaseRestore,
@@ -17,6 +19,24 @@ import { chatCredentialMutationLease } from "../services/chat-credential-mutatio
 import { createChatMilestoneFixtures } from "./helpers/chat-milestone-fixtures.js";
 
 type Publication = typeof chatPublications.$inferSelect;
+
+function runCutoverCli(instanceHome: string, sourceUrl: string, args: string[], targetUrl?: string) {
+  const repo = fileURLToPath(new URL("../../../", import.meta.url));
+  return new Promise<{ exitCode: number | string | undefined; stdout: string; stderr: string }>((resolve) => {
+    execFile(process.execPath, ["--import", join(repo, "cli/node_modules/tsx/dist/loader.mjs"), join(repo, "cli/src/index.ts"),
+      "db:hold-restored-chat-publications", ...args], {
+      cwd: instanceHome,
+      env: { PATH: process.env.PATH, HOME: instanceHome, PROPRIO_HOME: instanceHome, PROPRIO_INSTANCE_ID: "default",
+        PROPRIO_TELEMETRY_DISABLED: "1", PGDATABASE: new URL(sourceUrl).pathname.slice(1),
+        ...(targetUrl ? { DATABASE_URL: targetUrl } : {}) },
+      timeout: 20_000,
+    }, (error, stdout, stderr) => {
+      const redact = (value: string) => [sourceUrl, targetUrl].reduce<string>((output, url) =>
+        url ? output.replaceAll(url, "[database URL]") : output, value);
+      resolve({ exitCode: error ? error.code ?? undefined : 0, stdout: redact(stdout), stderr: redact(stderr) });
+    });
+  });
+}
 
 async function startWorker(db: Db, scope: { endpointId: string; conversationId: string }, ledger: Array<{ id: string; text: string }>) {
   const [endpoint] = await db.select().from(chatEndpoints).where(eq(chatEndpoints.id, scope.endpointId));
@@ -91,12 +111,11 @@ const support = await getEmbeddedPostgresTestSupport();
     const backupDir = await mkdtemp(join(tmpdir(), "chat-restore-backup-"));
     const db = createDb(source.connectionString);
     let restored: Db | undefined;
-    const adminUrl = new URL(source.connectionString);
-    adminUrl.pathname = "/postgres";
+    const adminUrl = process.env.PROPRIO_TEST_POSTGRES_ADMIN_URL?.trim() || source.connectionString;
     const targetName = `chat_restore_${crypto.randomUUID().replaceAll("-", "")}`;
     const targetUrl = new URL(source.connectionString);
     targetUrl.pathname = `/${targetName}`;
-    const admin = createDb(adminUrl.toString());
+    const admin = createDb(adminUrl);
     let targetCreated = false;
     try {
       const fixtures = createChatMilestoneFixtures(db);
@@ -137,7 +156,7 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(await read(db, pending.id)).toMatchObject({ state: "published", providerMessageId: "provider-1" });
       expect(ledger).toEqual([{ id: "provider-1", text: "Before restore" }]);
 
-      expect(await ensurePostgresDatabase(adminUrl.toString(), targetName)).toBe("created");
+      expect(await ensurePostgresDatabase(adminUrl, targetName)).toBe("created");
       targetCreated = true;
       await runDatabaseRestore({ connectionString: targetUrl.toString(), backupFile: archive.backupFile });
       restored = createDb(targetUrl.toString());
@@ -145,8 +164,25 @@ const support = await getEmbeddedPostgresTestSupport();
       await expect(restored.select().from(chatMessageLinks).where(eq(chatMessageLinks.publicationId, pending.id))).resolves.toEqual([]);
       const cutover = { companyId: scope.companyId, endpointId: scope.endpointId, restoreId: crypto.randomUUID() };
       await expect(holdRestoredChatPublications(restored, { ...cutover, companyId: otherCompany.companyId })).rejects.toThrow("not found in the selected company");
-      const results = await Promise.all([holdRestoredChatPublications(restored, cutover), holdRestoredChatPublications(restored, cutover)]);
-      expect(results).toEqual(expect.arrayContaining([{ outcome: "held", heldCount: 3 }, { outcome: "already_held", heldCount: 3 }]));
+      const instancePath = join(backupDir, "instances", "default");
+      await mkdir(instancePath, { recursive: true });
+      await writeFile(join(instancePath, ".env"), `DATABASE_URL=${source.connectionString}\n`, { mode: 0o600 });
+      const cli = (target?: string) => runCutoverCli(backupDir, source.connectionString, [
+        "--company", cutover.companyId, "--endpoint", cutover.endpointId, "--restore-id", cutover.restoreId, "--confirm-offline",
+      ], target);
+      const denied = await cli();
+      expect(denied).toEqual({ exitCode: 1, stderr: expect.stringContaining("Set DATABASE_URL explicitly"), stdout: "" });
+      const unnamed = new URL(source.connectionString);
+      unnamed.pathname = "/";
+      expect(await cli(unnamed.toString())).toEqual({ exitCode: 1, stderr: expect.stringContaining("database name"), stdout: "" });
+      const applied = await cli(targetUrl.toString());
+      expect(applied).toMatchObject({ exitCode: 0, stderr: "" });
+      expect(JSON.parse(applied.stdout)).toEqual({ ...cutover, outcome: "held", heldCount: 3 });
+      const repeats = await Promise.all([holdRestoredChatPublications(restored, cutover), holdRestoredChatPublications(restored, cutover)]);
+      expect(repeats).toEqual([{ outcome: "already_held", heldCount: 3 }, { outcome: "already_held", heldCount: 3 }]);
+      expect(await read(db, delayed.id)).toMatchObject({ state: "retry", attempts: 2 });
+      expect(await read(db, priorAttempt.id)).toMatchObject({ state: "streaming", attempts: 1 });
+      expect(await db.select().from(activityLog).where(eq(activityLog.action, "chat.publication_restore_cutover"))).toEqual([]);
       expect(await read(restored, terminal.id)).toMatchObject({ state: "published", providerMessageId: "existing-receipt" });
       expect(await read(restored, unchangedEndpoint.id)).toMatchObject({ state: "pending" });
       expect(await read(restored, unchangedCompany.id)).toMatchObject({ state: "pending" });
@@ -185,4 +221,57 @@ const support = await getEmbeddedPostgresTestSupport();
       await rm(backupDir, { recursive: true, force: true });
     }
   }, 90_000);
+
+  it("serializes fresh cutovers with the same ID under a repeatable-read default", async () => {
+    const database = await startEmbeddedPostgresTestDatabase("chat-restore-isolation-");
+    const admin = createDb(database.connectionString, { maxConnections: 1 });
+    const databaseName = new URL(database.connectionString).pathname.slice(1);
+    const db = createDb(database.connectionString, { maxConnections: 4 });
+    try {
+      await admin.$client`ALTER DATABASE ${admin.$client(databaseName)} SET default_transaction_isolation TO 'repeatable read'`;
+      const [isolation] = await db.$client`SHOW default_transaction_isolation`;
+      expect(isolation.default_transaction_isolation).toBe("repeatable read");
+      const scope = await createChatMilestoneFixtures(db).create();
+      const [pending] = await db.insert(chatPublications).values({
+        companyId: scope.companyId, endpointId: scope.endpointId, conversationId: scope.conversationId,
+        issueId: scope.issueId, idempotencyKey: "competing-restore", payload: { text: "Restored publication" },
+      }).returning();
+      const acquired = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const locker = db.transaction(async tx => {
+        await tx.select({ id: chatEndpoints.id }).from(chatEndpoints).where(eq(chatEndpoints.id, scope.endpointId)).for("update");
+        acquired.resolve();
+        await release.promise;
+      });
+      locker.catch(acquired.reject);
+      const cutover = { companyId: scope.companyId, endpointId: scope.endpointId, restoreId: crypto.randomUUID() };
+      let results: Promise<PromiseSettledResult<Awaited<ReturnType<typeof holdRestoredChatPublications>>>[]> | undefined;
+      try {
+        await acquired.promise;
+        results = Promise.allSettled([holdRestoredChatPublications(db, cutover), holdRestoredChatPublications(db, cutover)]);
+        // Both attempts must reach the locked endpoint before either can find
+        // the restore receipt. A sequential replay does not test the snapshot.
+        await vi.waitFor(async () => {
+          const [row] = await admin.$client`select count(*)::int as blocked from pg_stat_activity
+            where datname = ${databaseName} and wait_event_type = 'Lock' and query like 'select%chat_endpoints%for update'`;
+          expect(row.blocked).toBe(2);
+        }, { timeout: 5_000 });
+      } finally {
+        release.resolve();
+        await locker;
+        await results;
+      }
+      expect(await results).toEqual(expect.arrayContaining([
+        { status: "fulfilled", value: { outcome: "held", heldCount: 1 } },
+        { status: "fulfilled", value: { outcome: "already_held", heldCount: 1 } },
+      ]));
+      expect(await db.select({ state: chatPublications.state }).from(chatPublications).where(eq(chatPublications.id, pending.id)))
+        .toEqual([{ state: "delivery_unknown" }]);
+      expect(await db.select().from(activityLog).where(eq(activityLog.action, "chat.publication_restore_cutover"))).toHaveLength(1);
+    } finally {
+      await db.$client.end({ timeout: 1 });
+      await admin.$client.end({ timeout: 1 });
+      await database.cleanup();
+    }
+  }, 60_000);
 });

@@ -195,8 +195,17 @@ entry is not proof of non-delivery.
 each Slack connection being cut over.** Keep both the old source and the target
 workers stopped, including replicas and other processes using the same provider
 credentials. After restoring the archive and before exposing the target to
-ingress or outbound workers, explicitly point `DATABASE_URL` at the restored
-database. Choose and record one UUID for this restore operation. Run:
+ingress or outbound workers, pass the restored database's `DATABASE_URL` with
+an explicit host and database name in the command environment. The command does
+not load the instance `.env` or config. Choose and record one UUID for this
+restore operation.
+
+The database must be reachable while Proprio is stopped. The command does not
+start bundled embedded PostgreSQL or open its data directory. For an embedded
+restore with pending Slack work, keep the target isolated. Use a separately
+running PostgreSQL restore target for a supported outbound cutover.
+
+Run:
 
 ```sh
 proprio db:hold-restored-chat-publications \
@@ -225,10 +234,39 @@ until resolved; it does not block new messages in other threads. If a Slack file
 upload receipt survived, the existing exact file-identity lookup can still
 settle it without another upload.
 
-This procedure covers queued Slack publications present in the restored snapshot.
-It does not reconcile other connectors, independent provider-action queues (such
-as direct tool sends), or intents absent from the snapshot. Keep those outbound
-lanes disabled or reconcile them separately before resuming them. Starting the
-server before the offline step, omitting an affected endpoint, or leaving an old
-worker active can still send duplicates; this command is not an automatic restore
-detector or a provider-side fence.
+The hold receipt clears only queued Slack publications present in the snapshot.
+It does not clear Slack for startup. Other connectors, independent provider
+actions, and intents absent from the snapshot need separate reconciliation.
+Startup registers independent workers, including the provider-effect worker
+that can send Slack slash-command notices and identity-link confirmations. The
+publication hold does not stop that worker.
+
+Before starting the target, inventory excluded outboxes on the restored database.
+For example, this read-only query lists Slack provider effects that can still be
+claimed or may have been interrupted, and direct Slack writes with unresolved
+outcomes. It does not print credentials, message bodies or provider payloads.
+
+```sql
+SELECT a.company_id, a.endpoint_id, a.id, a.kind, a.status
+FROM chat_actions AS a
+JOIN chat_endpoints AS e ON e.company_id = a.company_id AND e.id = a.endpoint_id
+WHERE e.provider = 'slack'
+  AND (
+    (a.kind = 'provider_effect' AND (
+      a.status IN ('received', 'processing', 'delivery_unknown')
+      OR (a.status = 'failed' AND a.result->>'retryable' = 'true')
+    ))
+    OR (a.kind = 'slack_tool_write' AND a.status IN ('received', 'processing', 'uncertain'))
+  );
+```
+
+Treat rows from this query and other unresolved excluded work as cutover
+blockers. The deployment operator must verify their provider outcomes and settle
+them through the owning recovery procedure before allowing outbound traffic. Do
+not clear intent or retry a send based on this query. An empty result is not
+proof that other outboxes or work regenerated from restored inbound events are
+safe. If you cannot complete that review offline, keep the instance stopped, or
+enforce and verify a deployment-level block on provider egress before starting
+any worker. Keep that block in place until the separate review is complete. A
+publication hold alone is not an egress block. Starting early, omitting an
+affected endpoint, or leaving an old worker active can still send duplicates.

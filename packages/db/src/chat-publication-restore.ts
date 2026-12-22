@@ -15,7 +15,8 @@ export async function holdRestoredChatPublications(db: Db, input: {
   const { companyId, endpointId, restoreId } = input;
   return db.transaction(async (tx) => {
     // The restore target must be offline. The endpoint lock serializes repeat
-    // cutover commands; it is not a fence against a live provider call.
+    // cutover commands; it is not a fence against a live provider call. Read
+    // committed lets a waiter see the preceding transaction's receipt.
     const [endpoint] = await tx.select({ provider: chatEndpoints.provider }).from(chatEndpoints)
       .where(and(eq(chatEndpoints.companyId, companyId), eq(chatEndpoints.id, endpointId)))
       .for("update");
@@ -50,5 +51,5 @@ export async function holdRestoredChatPublications(db: Db, input: {
       details: { restoreId, heldCount, reason: "database_restore", owner: "connection_operator", nextAction: "check_provider_and_resolve_publication" },
     });
     return { outcome: "held", heldCount };
-  });
+  }, { isolationLevel: "read committed" });
 }
