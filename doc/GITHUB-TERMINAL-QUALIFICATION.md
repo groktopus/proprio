@@ -123,7 +123,12 @@ feature branch push proves nothing about restrictions on other branches.
 Use a separate worker with a pinned SSH host key and managed credentials.
 Keep the controller data directory, App key and Docker socket off the worker.
 For native Runner, configure the [Runner WebSocket URL and CA bundle](../docs/deploy/environment-variables.md).
-Verify the selected worker from the run record.
+Verify the selected worker from the run record. For Codex Local, check that
+the worker can start `codex-acp` and reach the authenticated runtime tools
+and GitHub credential endpoints. Keep the board API private.
+Check that `gh --version` produces no launcher warning on stderr. A copied
+SSH workspace uses the private runtime directory for temporary GitHub CLI
+configuration. The task must not need write access to the launcher directory.
 
 For a synchronized Codex workspace, verify the shell starts in the directory
 that received the checkout. Verify that a warm turn reuses the same directory.

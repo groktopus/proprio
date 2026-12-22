@@ -4755,6 +4755,8 @@ describe("ACPX engine remote managed-home seam (PR 2: per-adapter home seed)", (
     const home = path.join(homes[0]!, "provider");
     const stagedWorkspaces: string[] = [];
     const runtimeRootDir = path.join(root, "private-runtime");
+    const githubLauncherDir = path.posix.join(remoteCwd, ".proprio-runtime", "github", "fixture-run");
+    const ghConfigDir = path.posix.join(githubLauncherDir, "gh-config");
     const executionTarget = { kind: "remote", transport: "ssh", remoteCwd, spec: { useHostAuth: false, host: "ssh.example.test", port: 22, username: "agent", remoteCwd, remoteWorkspacePath: remoteCwd, privateKey: null, knownHosts: null, strictHostKeyChecking: true } };
     if (inPlace) Object.assign(executionTarget, { workspaceRealization: { mode: "in_place", authoritativeRoot: remoteCwd, pathAliases: [], outboundRestorePaths: [] } });
     let copybackHome = "";
@@ -4785,7 +4787,8 @@ describe("ACPX engine remote managed-home seam (PR 2: per-adapter home seed)", (
         proprioSkillKeys: [], proprioRuntimeSkills: [],
         managedAiConnection: { identity: `credential-revision-${turn}`, sessionIdentity: "selected-agent-account" },
         env: { CODEX_HOME: path.join(homes[turn]!, "provider"), HOME: homes[turn]!, XDG_CONFIG_HOME: path.join(homes[turn]!, "config"),
-          XDG_DATA_HOME: path.join(homes[turn]!, "data"), OPENAI_API_KEY: `fixture-token-${turn}`, USER_OPTION: "kept" }, mode: "persistent" });
+          XDG_DATA_HOME: path.join(homes[turn]!, "data"), OPENAI_API_KEY: `fixture-token-${turn}`, USER_OPTION: "kept",
+          PROPRIO_GITHUB_AUTH_MODE: "managed", PROPRIO_GITHUB_LAUNCHER_DIR: githubLauncherDir, GH_CONFIG_DIR: ghConfigDir }, mode: "persistent" });
       const config = configForTurn(0);
       let failTurn = false;
       const options = { authToken: "run-fixture", executionTarget, prepareRemoteManagedHome: seam, stagedRuntimes,
@@ -4844,6 +4847,8 @@ describe("ACPX engine remote managed-home seam (PR 2: per-adapter home seed)", (
       const env = typeof bridgeInput.env === "function" ? await bridgeInput.env() : bridgeInput.env;
       expect(env.CODEX_HOME).toBe(path.posix.join(runtimeRootDir, "home"));
       expect(env.HOME).toBe(runtimeRootDir);
+      expect(env.PROPRIO_GITHUB_LAUNCHER_DIR).toBe(githubLauncherDir);
+      expect(env.GH_CONFIG_DIR).toBe(inPlace ? ghConfigDir : path.posix.join(runtimeRootDir, "gh-config"));
       const bin = path.join(root, "remote-user-bin");
       await fs.mkdir(bin);
       await fs.writeFile(path.join(bin, "fixture-acp-client"), '#!/bin/sh\nprintf "%s" "$HOME"\n', { mode: 0o700 });
@@ -4868,6 +4873,7 @@ describe("ACPX engine remote managed-home seam (PR 2: per-adapter home seed)", (
       expect(resumeBridge.cwd).toBe(workspace);
       const resumedEnv = typeof resumeBridge.env === "function" ? await resumeBridge.env() : resumeBridge.env;
       expect(resumedEnv.OPENAI_API_KEY).toBe("fixture-token-1");
+      expect(resumedEnv.GH_CONFIG_DIR).toBe(inPlace ? ghConfigDir : path.posix.join(runtimeRootDir, "gh-config"));
       expect(seam).toHaveBeenCalledOnce();
       expect(restore).toHaveBeenCalledTimes(2);
       await expect(fs.readFile(path.join(homes[1]!, "provider", "copyback"), "utf8")).resolves.toBe("fixture refreshed credential");
