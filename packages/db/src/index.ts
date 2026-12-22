@@ -58,6 +58,7 @@ export {
   type RunDatabaseBackupResult,
   type RunDatabaseRestoreOptions,
 } from "./backup-lib.js";
+export { holdRestoredChatPublications } from "./chat-publication-restore.js";
 export {
   createEmbeddedPostgresLogBuffer,
   formatEmbeddedPostgresError,

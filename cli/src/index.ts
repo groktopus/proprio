@@ -13,6 +13,7 @@ import { heartbeatRun } from "./commands/heartbeat-run.js";
 import { runCommand } from "./commands/run.js";
 import { bootstrapCeoInvite } from "./commands/auth-bootstrap-ceo.js";
 import { dbBackupCommand } from "./commands/db-backup.js";
+import { chatPublicationRestoreCommand } from "./commands/chat-publication-restore.js";
 import { registerEnvLabCommands } from "./commands/env-lab.js";
 import { registerContextCommands } from "./commands/client/context.js";
 import { registerCompanyCommands } from "./commands/client/company.js";
@@ -63,6 +64,7 @@ import {
 const program = new Command();
 const DATA_DIR_OPTION_HELP =
   "Proprio data directory root (isolates state from ~/.proprio)";
+const RESTORED_CHAT_HOLD_COMMAND = "db:hold-restored-chat-publications";
 
 program.enablePositionalOptions();
 
@@ -103,6 +105,8 @@ program
 
 program.hook("preAction", async (_thisCommand, actionCommand) => {
   if (actionCommand.parent?.name() === "runtime") return; // Public runtime setup never reads instance config or credentials.
+  // An instance .env can point at the live source with the same endpoint IDs.
+  if (actionCommand.name() === RESTORED_CHAT_HOLD_COMMAND) return;
   const options = actionCommand.optsWithGlobals() as DataDirOptionLike & TestDriveOptions;
   let dataDirOptions: DataDirOptionLike = options;
   if (actionCommand.name() === "test-drive") {
@@ -188,6 +192,15 @@ program
   .action(async (opts) => {
     await dbBackupCommand(opts);
   });
+
+program
+  .command(RESTORED_CHAT_HOLD_COMMAND)
+  .description("Hold unfinished Slack publications on an offline restored database before cutover")
+  .requiredOption("--company <uuid>", "Company ID on the restored target")
+  .requiredOption("--endpoint <uuid>", "Slack endpoint ID on the restored target")
+  .requiredOption("--restore-id <uuid>", "Stable ID for this restore operation")
+  .option("--confirm-offline", "Confirm no Proprio processes are using the restored target")
+  .action(chatPublicationRestoreCommand);
 
 program
   .command("allowed-hostname")
