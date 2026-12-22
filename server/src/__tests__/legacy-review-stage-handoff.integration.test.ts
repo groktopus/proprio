@@ -35,7 +35,11 @@ const reviewerProgram = `
         "content-type": "application/json",
       },
       body: JSON.stringify(process.env.REVIEW_COMMENT_ONLY
-        ? { status: "blocked", comment: "I received the implementation request. Waiting on a fixture dependency." }
+        ? {
+            status: "blocked",
+            comment: "I received the implementation request. Waiting on a fixture dependency.",
+            unblockDescriptor: { owner: { agentId: process.env.PROPRIO_AGENT_ID }, action: "Obtain the fixture dependency." },
+          }
         : process.env.REVIEW_LEAVE_OPEN
         ? { comment: "Reviewed the work. The decision is still pending." }
         : { status: "done", comment: "Reviewed and approved the saved work." }),
@@ -373,6 +377,12 @@ describe.skipIf(!support.supported)("Legacy reviewer handoff through authenticat
       }))).toEqual([{ reason: "issue_commented", comments: [comment.body.id] }]);
       expect((await f.wakes()).find(wake => wake.id === queuedWake.id)).toMatchObject({ status: "cancelled" });
       expect((await f.runs()).find(run => run.id === queuedWake.runId)).toMatchObject({ status: "cancelled", startedAt: null });
+      const [execution] = execute.mock.calls[0];
+      const completed = (await f.runs()).find(run => run.id === execution.runId);
+      expect(completed?.status, String(completed?.resultJson?.stderr ?? "")).toBe("succeeded");
+      expect(completed?.stdoutExcerpt).toContain("review-handoff-canary");
+      const [task] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, f.issueId));
+      expect(task.status).toBe("blocked");
     } finally {
       execute.mockRestore();
     }
