@@ -4932,6 +4932,90 @@ describe("ACPX engine remote managed-home seam (PR 2: per-adapter home seed)", (
     }
   });
 
+  it.each(["different saved cwd", "missing cache entry"])(
+    "stages a fresh copied SSH workspace for a matching session with %s",
+    async (scenario) => {
+      const { root, stateDir, localCwd, remoteCwd } = await setupRemoteSandbox();
+      const executionTarget = {
+        kind: "remote",
+        transport: "ssh",
+        remoteCwd,
+        spec: {
+          useHostAuth: false,
+          host: "ssh.example.test",
+          port: 22,
+          username: "agent",
+          remoteCwd,
+          remoteWorkspacePath: remoteCwd,
+          privateKey: null,
+          knownHosts: null,
+          strictHostKeyChecking: true,
+        },
+      };
+      const workspaceForAttempt = () => path.posix.join(remoteCwd, ".proprio-runtime", "runs", randomUUID(), "workspace");
+      const firstWorkspace = workspaceForAttempt();
+      const secondWorkspace = workspaceForAttempt();
+      const disposeFirst = vi.fn(async () => {});
+      const stagedRuntimes: NonNullable<AcpxEngineExecutorOptions["stagedRuntimes"]> = new Map();
+      const stage = vi.mocked(prepareAdapterExecutionTargetRuntime);
+      const controlBridge = vi.mocked(startAdapterExecutionTargetProprioBridge);
+      const processBridge = vi.mocked(startAdapterExecutionTargetProcessSessionBridge);
+      const actual = await vi.importActual<typeof import("@groktopus/adapter-utils/execution-target")>("@groktopus/adapter-utils/execution-target");
+      const staged = (workspaceRemoteDir: string, disposeRuntime = async () => {}): Awaited<ReturnType<typeof stage>> => ({
+        target: executionTarget as never,
+        workspaceRemoteDir,
+        runtimeRootDir: path.join(root, "private-runtime"),
+        assetDirs: {},
+        additionalSourceDirs: {},
+        additionalSourceFailures: [],
+        workspaceSyncSnapshot: null,
+        restoreWorkspace: async () => {},
+        disposeRuntime,
+      });
+      stage.mockResolvedValueOnce(staged(firstWorkspace, disposeFirst)).mockResolvedValueOnce(staged(secondWorkspace));
+      controlBridge.mockResolvedValue({ env: {}, stop: async () => {} });
+      processBridge.mockResolvedValue({ agentCommand: "/fixture/agent-proxy.cjs", stop: async () => {} });
+      const config = {
+        agent: "custom",
+        agentCommand: "fixture-acp-client",
+        stateDir,
+        cwd: localCwd,
+        env: { HOME: root },
+        managedAiConnection: { identity: "fixture-credential", sessionIdentity: "fixture-account" },
+        mode: "persistent",
+      };
+      const options = { authToken: "run-fixture", executionTarget, stagedRuntimes };
+      try {
+        const first = await runExecutor(config, options);
+        const saved = first.result.sessionParams;
+        expect(saved).toMatchObject({ cwd: firstWorkspace, acpSessionId: first.result.sessionId });
+        expect(stagedRuntimes.size).toBe(1);
+        expect(disposeFirst).not.toHaveBeenCalled();
+        const previous = { ...saved };
+        if (scenario === "different saved cwd") previous.cwd = workspaceForAttempt();
+        else stagedRuntimes.clear();
+
+        const second = await runExecutor(config, { ...options, runId: "run-2", runtime: { sessionParams: previous } });
+
+        expect(stage).toHaveBeenCalledTimes(2);
+        expect(secondWorkspace).not.toBe(firstWorkspace);
+        expect(second.sessionInputs[0]?.cwd).toBe(secondWorkspace);
+        expect(second.sessionInputs[0]?.resumeSessionId).toBeUndefined();
+        expect(processBridge.mock.calls.at(-1)?.[0].cwd).toBe(secondWorkspace);
+        expect(second.result.sessionParams).toMatchObject({
+          cwd: secondWorkspace,
+          configFingerprint: saved?.configFingerprint,
+          sessionKey: saved?.sessionKey,
+        });
+        expect(disposeFirst).toHaveBeenCalledTimes(scenario === "different saved cwd" ? 1 : 0);
+      } finally {
+        stage.mockReset().mockImplementation(actual.prepareAdapterExecutionTargetRuntime);
+        controlBridge.mockReset().mockImplementation(actual.startAdapterExecutionTargetProprioBridge);
+        processBridge.mockReset().mockImplementation(actual.startAdapterExecutionTargetProcessSessionBridge);
+      }
+    },
+  );
+
   it("test_remote_seam_receives_adapter_agnostic_context", async () => {
     const { stateDir, localCwd, remoteCwd, executionTarget } = await setupRemoteSandbox();
     let captured: Record<string, unknown> | null = null;
