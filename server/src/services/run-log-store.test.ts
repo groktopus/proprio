@@ -606,6 +606,135 @@ describe("in-flight mirror", () => {
     }
   });
 
+  it.each(["new run", "existing run", "pending file append"] as const)(
+    "drains a %s admitted while a different shutdown mirror is held",
+    async kind => {
+      const { provider, objects } = createMemoryProvider();
+      const store = createDurableRunLogStore({
+        basePath: baseDir,
+        s3: { provider, keyPrefix: "run-logs", inflightMirrorMs: 60_000 },
+      });
+      const first = await store.begin(begin);
+      const another = { ...begin, runId: "another-run" };
+      const existing = kind === "new run" ? undefined : await store.begin(another);
+      if (existing) await store.append(existing, { stream: "stdout", chunk: "initial B", ts: "t1" });
+      await store.append(first, { stream: "stdout", chunk: "initial A", ts: "t1" });
+      let enterPut!: () => void, releasePut!: () => void, finishPut!: () => void;
+      const started = new Promise<void>(resolve => { enterPut = resolve; });
+      const held = new Promise<void>(resolve => { releasePut = resolve; });
+      const finished = new Promise<void>(resolve => { finishPut = resolve; });
+      const realPut = provider.putObject.bind(provider);
+      provider.putObject = async input => {
+        if (!input.objectKey.endsWith(first.logRef)) return realPut(input);
+        enterPut();
+        await held;
+        await realPut(input);
+        finishPut();
+      };
+      let releaseWrite!: () => void;
+      const fileGate = new Promise<void>(resolve => { releaseWrite = resolve; });
+      const output = { stream: "stdout" as const, chunk: "acknowledged during shutdown", ts: "t2" };
+      const key = (handle: { logRef: string }) => `run-logs/${handle.logRef}`;
+      let pending: Promise<number> | undefined;
+      let restoreAppend: (() => void) | undefined;
+      if (kind === "pending file append") {
+        const realAppend = fs.appendFile.bind(fs);
+        const fsAppend = vi.spyOn(fs, "appendFile").mockImplementationOnce(async (...args) => {
+          await fileGate;
+          return realAppend(...args);
+        });
+        restoreAppend = () => fsAppend.mockRestore();
+        pending = store.append(existing!, output);
+      }
+      const controller = new AbortController();
+      let done = false;
+      const flushing = store.flushInflightMirrors!(controller.signal).finally(() => { done = true; });
+      try {
+        await started;
+        const handle = existing ?? await store.begin(another);
+        if (kind === "existing run") await vi.waitFor(() => expect(objects.has(key(handle))).toBe(true));
+        if (!pending) expect(await store.append(handle, output)).toBeGreaterThan(0);
+        releasePut();
+        await finished;
+        if (pending) {
+          await new Promise<void>(resolve => setImmediate(resolve));
+          expect(done).toBe(false);
+          releaseWrite();
+          expect(await pending).toBeGreaterThan(0);
+        }
+        await flushing;
+        const localPath = path.join(baseDir, handle.logRef);
+        const mirroredBytes = await fs.readFile(localPath);
+        expect(objects.get(key(handle))).toEqual(mirroredBytes);
+        await expect(store.append(handle, { ...output, chunk: "after shutdown drain" }))
+          .rejects.toThrow("Run log mirror admission closed for shutdown");
+        expect(await fs.readFile(localPath)).toEqual(mirroredBytes);
+      } finally {
+        releasePut();
+        releaseWrite();
+        await pending;
+        await flushing;
+        restoreAppend?.();
+      }
+    },
+  );
+
+  it("accepts and mirrors later appends after an ordinary checkpoint without a shutdown signal", async () => {
+    const { provider, objects } = createMemoryProvider();
+    const store = createDurableRunLogStore({
+      basePath: baseDir,
+      s3: { provider, keyPrefix: "run-logs", inflightMirrorMs: 60_000 },
+    });
+    const handle = await store.begin(begin);
+    await store.append(handle, { stream: "stdout", chunk: "first checkpoint", ts: "t1" });
+    await store.flushInflightMirrors!();
+    expect(await store.append(handle, { stream: "stdout", chunk: "after checkpoint", ts: "t2" })).toBeGreaterThan(0);
+    await store.flushInflightMirrors!();
+    expect(objects.get(`run-logs/${handle.logRef}`)).toEqual(await fs.readFile(path.join(baseDir, handle.logRef)));
+  });
+
+  it("waits for a retiring log before its final PUT and reports that PUT failing without retrying", async () => {
+    const { provider, objects } = createMemoryProvider();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const put = vi.spyOn(provider, "putObject").mockRejectedValue(new Error("provider unavailable"));
+    const store = createDurableRunLogStore({
+      basePath: baseDir,
+      s3: { provider, keyPrefix: "run-logs", inflightMirrorMs: 60_000 },
+    });
+    const handle = await store.begin(begin);
+    await store.append(handle, { stream: "stdout", chunk: "acked before finalize", ts: "t1" });
+    let enter!: () => void, release!: () => void;
+    const started = new Promise<void>(resolve => { enter = resolve; });
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const realStat = fs.stat.bind(fs);
+    const stat = vi.spyOn(fs, "stat").mockImplementationOnce(async (...args) => {
+      enter();
+      await held;
+      return realStat(...args);
+    });
+    const finalizing = store.finalize(handle);
+    await started;
+    let done = false;
+    const controller = new AbortController();
+    const flushing = store.flushInflightMirrors!(controller.signal).catch(error => error).finally(() => { done = true; });
+    try {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(done).toBe(false);
+      release();
+      expect(await flushing).toMatchObject({ message: "Run log finalization left an unresolved mirror" });
+      expect((await finalizing).bytes).toBeGreaterThan(0);
+      expect(put).toHaveBeenCalledOnce();
+      expect(objects.size).toBe(0);
+      expect(await fs.readFile(path.join(baseDir, handle.logRef), "utf8")).toContain("acked before finalize");
+    } finally {
+      release();
+      await Promise.all([finalizing, flushing]);
+      stat.mockRestore();
+      put.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
   it("aborts a mirror retired by concurrent finalization without starting a replacement PUT", async () => {
     const { provider, objects } = createMemoryProvider();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
