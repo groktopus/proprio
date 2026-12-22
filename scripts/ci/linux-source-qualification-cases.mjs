@@ -25,6 +25,15 @@ export const requiredCases = {
     'server/src/__tests__/case-handoff-native.integration.test.ts': [
       "yields through A→B→A, resumes each agent's own session, then closes only after accepted task completion",
     ],
+    'server/src/__tests__/legacy-review-stage-handoff.integration.test.ts': [
+      'saves the first reviewer wake during cleanup and admits it once after restart and lease release',
+      'admits one reviewer without a retained lease',
+      'cannot promote the former stage when the same reviewer is still assigned',
+      'does not bypass a genuine execution-reconciliation hold after cleanup',
+    ],
+    'server/src/services/native-runtime/native-execution-policy-review-stage.test.ts': [
+      'starts a configured agent review stage and wakes that reviewer',
+    ],
   },
   integration: {
     'server/src/services/native-runtime/proprio-runner-real-server.integration.test.ts': [

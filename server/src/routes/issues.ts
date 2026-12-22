@@ -1474,6 +1474,7 @@ const ISSUE_WAKE_DIAGNOSTIC_KNOWN_REASONS = new Set([
   "process_lost_retry",
   "run_liveness_continuation",
   "execution_reconciliation_required",
+  "execution_review_requested",
   "heartbeat.disabled",
   "heartbeat.timer.no_actionable_work",
   "heartbeat.wakeOnDemand.disabled",
@@ -2946,6 +2947,7 @@ function diffExecutionParticipants(
 
 function buildExecutionStageWakeup(input: {
   issueId: string;
+  statusVersion: number;
   previousState: ParsedExecutionState | null;
   nextState: ParsedExecutionState | null;
   interruptedRunId: string | null;
@@ -3000,6 +3002,7 @@ function buildExecutionStageWakeup(input: {
           wakeReason: reason,
           source: "issue.execution_stage",
           executionStage,
+          ...(reason === "execution_review_requested" ? { issueReviewWakeVersion: input.statusVersion } : {}),
           ...(interruptedRunId ? { interruptedRunId } : {}),
         },
       },
@@ -16718,6 +16721,7 @@ export function issueRoutes(
       const nextExecutionState = parseIssueExecutionState(issue.executionState);
       const executionStageWakeup = buildExecutionStageWakeup({
         issueId: issue.id,
+        statusVersion: issue.statusVersion,
         previousState: previousExecutionState,
         nextState: nextExecutionState,
         interruptedRunId,
@@ -20010,6 +20014,7 @@ export function issueRoutes(
         }
         commentDecisionStageWakeup = buildExecutionStageWakeup({
           issueId: currentIssue.id,
+          statusVersion: currentIssue.statusVersion,
           previousState: currentExecutionState,
           nextState: parseIssueExecutionState(currentIssue.executionState),
           interruptedRunId,

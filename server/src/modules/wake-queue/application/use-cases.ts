@@ -2,6 +2,7 @@ import { readWakeChatConversationId } from "../../run-dispatch/index.js";
 import { DEFERRED_WAKE_CONTEXT_KEY } from "../../../lib/queued-comment-context.js";
 import { enrichPromotedWakeContext, wakeMustNotJoinActiveRun, withMergedWakeReasons } from "../domain/context.js";
 import { QUEUED_MESSAGES_DELIVERED_REASON } from "../domain/policy.js";
+import { isCurrentIssueReviewWake, isIssueReviewWake } from "../domain/issue-review-wake.js";
 import {
   decideQueuedCommentAction,
   decideReleaseRecovery,
@@ -169,6 +170,15 @@ async function runReleaseDrain(
       );
     }
     processedWakeIds.add(candidate.id);
+
+    if (isIssueReviewWake(candidate.deferredContextSeed) &&
+        !isCurrentIssueReviewWake(issue, candidate.agentId, candidate.deferredContextSeed)) {
+      await ports.transaction.cancelDeferredWake({
+        companyId: run.companyId, wakeId: candidate.id, agentId: candidate.agentId,
+        reason: "The requested review stage is no longer current", now: input.now,
+      });
+      continue;
+    }
 
     if (locked.handoffAssigneeAgentId && candidate.agentId !== locked.handoffAssigneeAgentId) {
       preservedWakeIds.push(candidate.id);

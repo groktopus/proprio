@@ -36,6 +36,7 @@ const ISSUE: IssueSnapshot = {
   companyId: "company-1",
   identifier: "ISSUE-1",
   status: "in_progress",
+  statusVersion: 0,
   assigneeAgentId: "finishing-agent",
   assigneeUserId: null,
   hiddenAt: null,
