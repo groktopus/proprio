@@ -108,7 +108,7 @@ export interface SandboxRunSiteOptions {
   readonly now: () => number;
   /** The staged-idle bound, in milliseconds. `0` or less disables the sweep. */
   readonly idleMs: number;
-  /** The in-sandbox workspace dir the session binds to (a fingerprint input). */
+  /** The configured workspace path used to plan the session. */
   readonly sessionCwd: string;
   /** The host spawn cwd for the relay proxy on the remote process-session lane. */
   readonly spawnCwd: string;
@@ -120,10 +120,12 @@ export interface SandboxRunSiteOptions {
    */
   readonly env: Record<string, string>;
   /**
-   * True when the supplied session params resume THIS staged session. Only a
-   * compatible resume may reuse the already-staged runtime.
+   * True when the supplied session params match the configured session identity.
+   * Copied SSH workspaces also require a matching staged path.
    */
   readonly isCompatibleResume: boolean;
+  /** Saved workspace path when the staging attempt owns the session cwd. */
+  readonly previousWorkspaceCwd?: string;
   /** Run-scoped cancellation for the initial stage/lease acquisition only. */
   readonly signal?: AbortSignal;
   /** Process configuration compatibility; deliberately separate from conversation identity. */
@@ -250,7 +252,9 @@ export function createSandboxRunSite(options: SandboxRunSiteOptions): SandboxRun
       const sessionKey = context.sessionKey;
       const lease = await withStagingLease(options.stagingLocks, sessionKey, async (): Promise<StagedWorkspace> => {
         const cached = options.isCompatibleResume ? store.borrow(sessionKey) : undefined;
-        if (cached && cached.observabilityCompatibilityKey === options.observabilityCompatibilityKey) {
+        if (cached && cached.observabilityCompatibilityKey === options.observabilityCompatibilityKey
+          && (options.previousWorkspaceCwd === undefined
+            || options.previousWorkspaceCwd === cached.stagedRuntime.workspaceRemoteDir)) {
           // Reuse the already-staged in-sandbox workspace and managed home.
           // Re-apply the env keys the seam repointed and reuse the per-run
           // copy-back so the copy-back cadence stays exactly per run.

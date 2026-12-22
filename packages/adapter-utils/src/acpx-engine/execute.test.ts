@@ -1,5 +1,5 @@
 import fs from "node:fs/promises";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { summarizeStartupReuse } from "../startup-reuse.js";
 import os from "node:os";
 import path from "node:path";
@@ -4753,7 +4753,7 @@ describe("ACPX engine remote managed-home seam (PR 2: per-adapter home seed)", (
       return home;
     }));
     const home = path.join(homes[0]!, "provider");
-    const workspace = inPlace ? remoteCwd : path.posix.join(remoteCwd, ".proprio-runtime/runs/run-1/workspace");
+    const stagedWorkspaces: string[] = [];
     const runtimeRootDir = path.join(root, "private-runtime");
     const executionTarget = { kind: "remote", transport: "ssh", remoteCwd, spec: { useHostAuth: false, host: "ssh.example.test", port: 22, username: "agent", remoteCwd, remoteWorkspacePath: remoteCwd, privateKey: null, knownHosts: null, strictHostKeyChecking: true } };
     if (inPlace) Object.assign(executionTarget, { workspaceRealization: { mode: "in_place", authoritativeRoot: remoteCwd, pathAliases: [], outboundRestorePaths: [] } });
@@ -4771,8 +4771,13 @@ describe("ACPX engine remote managed-home seam (PR 2: per-adapter home seed)", (
       return { stagedRuntime, rebindRun: async ({ env }: { env: Readonly<Record<string, string>> }) => { copybackHome = env.CODEX_HOME!; } };
     });
     const actual = await vi.importActual<typeof import("@groktopus/adapter-utils/execution-target")>("@groktopus/adapter-utils/execution-target");
-    vi.mocked(prepareAdapterExecutionTargetRuntime).mockResolvedValue({ target: executionTarget as never, workspaceRemoteDir: workspace, runtimeRootDir,
-      assetDirs: { home: path.posix.join(runtimeRootDir, "home") }, additionalSourceDirs: {}, additionalSourceFailures: [], workspaceSyncSnapshot: null, restoreWorkspace: restore, disposeRuntime: dispose });
+    vi.mocked(prepareAdapterExecutionTargetRuntime).mockImplementation(async () => {
+      const workspace = inPlace ? remoteCwd : path.posix.join(remoteCwd, ".proprio-runtime", "runs", randomUUID(), "workspace");
+      if (!inPlace) await fs.mkdir(workspace, { recursive: true });
+      stagedWorkspaces.push(workspace);
+      return { target: executionTarget as never, workspaceRemoteDir: workspace, runtimeRootDir,
+        assetDirs: { home: path.posix.join(runtimeRootDir, "home") }, additionalSourceDirs: {}, additionalSourceFailures: [], workspaceSyncSnapshot: null, restoreWorkspace: restore, disposeRuntime: dispose };
+    });
     vi.mocked(startAdapterExecutionTargetProprioBridge).mockResolvedValue({ env: { PROPRIO_API_URL: "http://127.0.0.1:3210", PROPRIO_API_KEY: "bridge-fixture" }, stop: stopControl });
     vi.mocked(startAdapterExecutionTargetProcessSessionBridge).mockResolvedValue({ agentCommand: "/fixture/agent-proxy.cjs", stop: stopProcess });
     try {
@@ -4831,8 +4836,11 @@ describe("ACPX engine remote managed-home seam (PR 2: per-adapter home seed)", (
         });
       }
       expect(prepareAdapterExecutionTargetRuntime).toHaveBeenCalledWith(expect.objectContaining({ assets: [{ key: "home", localDir: home }] }));
-      if (!inPlace) expect(result.sessionInputs[0]?.cwd).toMatch(new RegExp(`${remoteCwd}/\\.proprio-runtime/runs/[a-f0-9]+/workspace$`));
+      const workspace = stagedWorkspaces[0]!;
       const bridgeInput = vi.mocked(startAdapterExecutionTargetProcessSessionBridge).mock.calls[0]![0];
+      expect(result.sessionInputs[0]?.cwd).toBe(workspace);
+      expect(savedParams?.cwd).toBe(workspace);
+      expect(bridgeInput.cwd).toBe(workspace);
       const env = typeof bridgeInput.env === "function" ? await bridgeInput.env() : bridgeInput.env;
       expect(env.CODEX_HOME).toBe(path.posix.join(runtimeRootDir, "home"));
       expect(env.HOME).toBe(runtimeRootDir);
@@ -4844,7 +4852,7 @@ describe("ACPX engine remote managed-home seam (PR 2: per-adapter home seed)", (
       const { execFile } = await import("node:child_process");
       const { promisify } = await import("node:util");
       const launched = await promisify(execFile)(shell, bridgeInput.args!, {
-        cwd: root, env: { ...env, PATH: `${bin}:/usr/bin:/bin` },
+        cwd: inPlace ? root : bridgeInput.cwd, env: { ...env, PATH: `${bin}:/usr/bin:/bin` },
       });
       expect(launched.stdout).toBe(runtimeRootDir);
       expect(restore).toHaveBeenCalledOnce();
@@ -4853,9 +4861,11 @@ describe("ACPX engine remote managed-home seam (PR 2: per-adapter home seed)", (
       expect(dispose).not.toHaveBeenCalled();
       await fs.rm(homes[0]!, { recursive: true, force: true });
       const resumed = await runExecutor(configForTurn(1), { ...options, runId: "run-2", runtime: { sessionParams: savedParams } });
-      expect(resumed.sessionInputs[0]?.cwd).toBe(result.sessionInputs[0]?.cwd);
+      expect(resumed.sessionInputs[0]?.cwd).toBe(workspace);
+      expect(resumed.result.sessionParams?.cwd).toBe(workspace);
       expect(resumed.sessionInputs[0]?.resumeSessionId).toBe(result.result.sessionId);
       const resumeBridge = vi.mocked(startAdapterExecutionTargetProcessSessionBridge).mock.calls.at(-1)![0];
+      expect(resumeBridge.cwd).toBe(workspace);
       const resumedEnv = typeof resumeBridge.env === "function" ? await resumeBridge.env() : resumeBridge.env;
       expect(resumedEnv.OPENAI_API_KEY).toBe("fixture-token-1");
       expect(seam).toHaveBeenCalledOnce();
@@ -4884,8 +4894,11 @@ describe("ACPX engine remote managed-home seam (PR 2: per-adapter home seed)", (
       else changed.env.USER_OPTION = "changed";
       const reset = await runExecutor(changed, { ...options, runId: "run-4", expectedExitCode: 1,
         runtime: { sessionParams: resumed.result.sessionParams } });
-      if (inPlace) expect(reset.sessionInputs[0]?.cwd).toBe(remoteCwd);
-      else expect(reset.sessionInputs[0]?.cwd).not.toBe(result.sessionInputs[0]?.cwd);
+      const resetWorkspace = stagedWorkspaces[1]!;
+      expect(reset.sessionInputs[0]?.cwd).toBe(resetWorkspace);
+      expect(vi.mocked(startAdapterExecutionTargetProcessSessionBridge).mock.calls.at(-1)![0].cwd).toBe(resetWorkspace);
+      if (inPlace) expect(resetWorkspace).toBe(remoteCwd);
+      else expect(resetWorkspace).not.toBe(workspace);
       expect(reset.sessionInputs[0]?.resumeSessionId).not.toBe(result.result.sessionId);
       expect(seam).toHaveBeenCalledTimes(2);
       expect(restore).toHaveBeenCalledTimes(4);

@@ -88,9 +88,14 @@ local commit author separately. Repeat for the second project.
 ## Candidate matrix
 
 Expand each row into one result per available adapter, backend and execution
-target on the candidate. Record unavailable combinations and why. An
-unqualified shell path remains a release gap. Include custom providers that
-own a workspace. Check `gh --version` in the actual task shell. The
+target on the candidate. Include custom providers that own a workspace.
+[Issue #451](https://github.com/groktopus/proprio/issues/451) requires live
+checks for existing `codex_local` agents and native Codex on Proprio Runner,
+including supported remote execution. Record other providers as unverified
+when no live result exists. They require no new connection or subscription.
+All adapters must still enforce the same access restrictions.
+
+Check `gh --version` in the actual task shell. The
 heartbeat preflight covers managed shell runs with an active device grant
 and uses the selected target. The starting inventory comes from
 `server/src/adapters/registry.ts` and `server/src/services/github-shell-adapters.ts`.
@@ -106,14 +111,35 @@ and uses the selected target. The starting inventory comes from
 | `acpx_local` | Retired adapter, execution returns `acpx_local_retired` | Excluded |
 | Cursor Cloud, Hermes gateway, OpenClaw gateway and plugins | Determine who owns shell execution and qualify each supported path | Pending |
 
-For every row check read-only, contents write and PR write separately.
+For each live run check read-only, contents write and PR write separately.
 With read-only access require private read and denied push. With contents
 write alone require push and denied PR creation. With both writes require
 the full journey. Test issue reads and writes only where advertised and
 record the exact permission set. GitHub rulesets still apply. A successful
 feature branch push proves nothing about restrictions on other branches.
 
+### SSH workspace check
+
+Use a separate worker with a pinned SSH host key and managed credentials.
+Keep the controller data directory, App key and Docker socket off the worker.
+For native Runner, configure the [Runner WebSocket URL and CA bundle](../docs/deploy/environment-variables.md).
+Verify the selected worker from the run record.
+
+For a synchronized Codex workspace, verify the shell starts in the directory
+that received the checkout. Verify that a warm turn reuses the same directory.
+After a new staging attempt, check that the session uses the new directory.
+For an in-place workspace, confirm the configured root remains unchanged.
+
 ## Prior baseline evidence
+
+- On production image revision `399a4cc9`, existing Codex Local and native
+  Codex each read both private repositories, pushed an empty commit to each,
+  recovered from a rejected PR base and verified the resulting PR. The observer
+  matched all four remote refs, commit IDs and App actors. All four PRs closed
+  without merge and their temporary branches were removed. These local runs
+  used test-specific AppArmor and seccomp profiles for nested Bubblewrap.
+  The SSH Codex Local run failed before the shell started with `spawn sh ENOENT`.
+  The initial native SSH run lacked a Runner WebSocket URL.
 
 - On isolated Compose source revision `a31cdc8e`, an existing `codex_local`
   agent read, pushed, created a PR with `gh`, and viewed the PR in each of
