@@ -2,6 +2,24 @@
 
 How a server restart or deploy keeps runs and the UI alive, and how to recover a blocked deploy.
 
+## Server shutdown deadlines
+
+The shipped Docker Compose profile gives Proprio 90 seconds to stop. On
+`SIGTERM` or `SIGINT`, the server aims to finish within 85 seconds of accepting
+the signal, leaving five seconds for process exit. HTTP and run drain keep their
+order. The run drain hands off to final cleanup by 70 seconds. Final cleanup
+shares at most 20 seconds and still ends by the 85-second deadline.
+
+If cleanup stalls, look for `shutdown step timed out` with the step name and its
+time limit. A step that never starts because the deadline has passed logs
+`started: false`. A timeout does not confirm a release or delivery. Unfinished
+controller-owned work keeps its lease for expiry and normal restart recovery.
+Saved delivery receipts and finalized logs are not rolled back. A legacy run's
+local log can still contain a tail that did not reach its object mirror; on an
+ephemeral disk that unmirrored tail may be lost.
+
+## Browser behavior during restart
+
 During a restart, the UI's connectivity store (`ui/src/lib/connectivity.ts`)
 confirms an outage with a `/api/health` probe, then polls health with backoff
 (1s, 2s, 5s, 10s, then every 15s; a longer `Retry-After` wins). While the server

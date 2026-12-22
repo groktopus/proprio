@@ -571,6 +571,41 @@ describe("in-flight mirror", () => {
     expect(calls.put).toBeGreaterThanOrEqual(2);
   });
 
+  it("aborts a stalled mirror on shutdown without removing the local tail or retrying the upload", async () => {
+    const { provider, objects } = createMemoryProvider();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const put = vi.spyOn(provider, "putObject").mockImplementation(async ({ body, signal }) => {
+      await new Promise<void>((_resolve, reject) => {
+        signal!.addEventListener("abort", () => reject(signal!.reason), { once: true });
+        if (typeof body === "object" && "on" in body) body.on("error", reject);
+      });
+      throw new Error("unreachable");
+    });
+    try {
+      const store = createDurableRunLogStore({
+        basePath: baseDir,
+        s3: { provider, keyPrefix: "run-logs", inflightMirrorMs: 10 },
+      });
+      const handle = await store.begin(begin);
+      await store.append(handle, { stream: "stdout", chunk: "first-line", ts: "t1" });
+      await vi.waitFor(() => expect(put).toHaveBeenCalledOnce());
+      await store.append(handle, { stream: "stdout", chunk: "unmirrored-tail", ts: "t2" });
+      const controller = new AbortController();
+      const flushing = store.flushInflightMirrors!(controller.signal);
+      const aborted = expect(flushing).rejects.toThrow("test shutdown deadline");
+      controller.abort(new Error("test shutdown deadline"));
+      await aborted;
+      expect(put.mock.calls[0]![0].signal?.aborted).toBe(true);
+      expect(objects.size).toBe(0);
+      await new Promise(resolve => setTimeout(resolve, 30));
+      expect(put).toHaveBeenCalledOnce();
+      expect(await fs.readFile(path.join(baseDir, handle.logRef), "utf8")).toContain("unmirrored-tail");
+    } finally {
+      warn.mockRestore();
+      put.mockRestore();
+    }
+  });
+
   it("bounds the in-flight upload to the stat'ed size when appends race the stream", async () => {
     const { provider, objects } = createMemoryProvider();
     const store = createDurableRunLogStore({

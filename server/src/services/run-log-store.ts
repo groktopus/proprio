@@ -89,7 +89,7 @@ export interface RunLogStore {
   // Optional so existing fakes/fixtures keep compiling: uploads every dirty
   // in-flight mirror immediately (graceful-shutdown path). No-op when the
   // in-flight mirror is not enabled.
-  flushInflightMirrors?(): Promise<void>;
+  flushInflightMirrors?(signal?: AbortSignal): Promise<void>;
 }
 
 function safeSegments(...segments: string[]) {
@@ -172,14 +172,20 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
     lastMirrorAt: number;
     timer: NodeJS.Timeout | null;
     upload: Promise<boolean> | null;
+    controller?: AbortController;
   }
   const inflightMirrors = new Map<string, InflightMirrorEntry>();
+  let shutdownFlush = false;
 
   function mirrorInflightNow(logRef: string, entry: InflightMirrorEntry): Promise<boolean> {
+    const controller = new AbortController();
+    const { signal } = controller;
+    entry.controller = controller;
     entry.dirty = false;
     const upload = (async () => {
       const absPath = resolveWithin(basePath, logRef);
       const stat = await fs.stat(absPath);
+      signal.throwIfAborted();
       if (stat.size === 0) return true;
       await s3!.provider.putObject({
         objectKey: s3Key(logRef),
@@ -187,9 +193,10 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
         // and an unbounded stream that grows past stat.size would violate
         // the declared contentLength and fail (or truncate) the upload.
         // Bytes appended after the stat stay dirty and ride the next mirror.
-        body: createReadStream(absPath, { start: 0, end: stat.size - 1 }),
+        body: createReadStream(absPath, { start: 0, end: stat.size - 1, signal }),
         contentType: "application/x-ndjson",
         contentLength: stat.size,
+        signal,
       });
       return true;
     })().catch((err) => {
@@ -208,6 +215,7 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
       // to one attempt per interval instead of hot-looping.
       entry.lastMirrorAt = Date.now();
       entry.upload = null;
+      entry.controller = undefined;
       if (entry.dirty) scheduleInflightMirror(logRef, entry);
     });
     entry.upload = upload;
@@ -215,7 +223,7 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
   }
 
   function scheduleInflightMirror(logRef: string, entry: InflightMirrorEntry): void {
-    if (inflightMirrors.get(logRef) !== entry) return;
+    if (shutdownFlush || inflightMirrors.get(logRef) !== entry) return;
     if (entry.timer || entry.upload) return;
     const delay = Math.max(0, inflightMirrorMs - (Date.now() - entry.lastMirrorAt));
     entry.timer = setTimeout(() => {
@@ -503,8 +511,9 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
       if (s3) await s3.provider.deleteObject({ objectKey: s3Key(handle.logRef), signal });
     },
 
-    async flushInflightMirrors() {
+    async flushInflightMirrors(signal) {
       if (!s3 || inflightMirrorMs <= 0) return;
+      if (signal) shutdownFlush = true;
       const flushEntry = async (logRef: string, entry: InflightMirrorEntry) => {
         // Loop until the entry is clean: an append that lands while an
         // upload is on the wire re-dirties the entry, and its follow-up
@@ -518,8 +527,12 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
             clearTimeout(entry.timer);
             entry.timer = null;
           }
+          signal?.throwIfAborted();
           if (entry.upload) {
-            await entry.upload;
+            if (!await entry.upload && signal) {
+              signal.throwIfAborted();
+              throw new Error("In-flight run log mirror failed during shutdown");
+            }
             continue;
           }
           if (!entry.dirty) return;
@@ -529,11 +542,26 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
               clearTimeout(entry.timer);
               entry.timer = null;
             }
+            if (signal) {
+              signal.throwIfAborted();
+              throw new Error("In-flight run log mirror failed during shutdown");
+            }
             return;
           }
         }
       };
-      await Promise.all([...inflightMirrors].map(([logRef, entry]) => flushEntry(logRef, entry)));
+      const entries = [...inflightMirrors];
+      const abortUploads = () => {
+        for (const [, entry] of entries) entry.controller?.abort(signal?.reason);
+      };
+      signal?.addEventListener("abort", abortUploads, { once: true });
+      try {
+        const results = await Promise.allSettled(entries.map(([logRef, entry]) => flushEntry(logRef, entry)));
+        const failure = results.find(result => result.status === "rejected");
+        if (failure) throw failure.reason;
+      } finally {
+        signal?.removeEventListener("abort", abortUploads);
+      }
     },
   };
 }
@@ -616,7 +644,11 @@ export function composeRunLogStore(local: RunLogStore, external: RunLogStore | n
       }
       await local.remove({ store: "local_file", logRef: `${base}.ndjson` }, signal);
     },
-    flushInflightMirrors: async () => { await Promise.all([local.flushInflightMirrors?.(), external?.flushInflightMirrors?.()]); },
+    flushInflightMirrors: async signal => {
+      const results = await Promise.allSettled([local.flushInflightMirrors?.(signal), external?.flushInflightMirrors?.(signal)]);
+      const failure = results.find(result => result.status === "rejected");
+      if (failure) throw failure.reason;
+    },
   };
 }
 
@@ -642,8 +674,8 @@ export function getRunLogStore() {
 // the process exits, so an orderly restart (deploy, SIGTERM) loses nothing
 // even for runs that never reach finalize. No-op when the store was never
 // created or in-flight mirroring is off.
-export async function flushInFlightRunLogMirrors(): Promise<void> {
-  await cachedStore?.flushInflightMirrors?.();
+export async function flushInFlightRunLogMirrors(signal?: AbortSignal): Promise<void> {
+  await cachedStore?.flushInflightMirrors?.(signal);
 }
 
 

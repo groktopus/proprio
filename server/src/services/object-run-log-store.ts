@@ -84,27 +84,29 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
       void flush(state).catch(() => undefined);
     }, flushMs);
   }
-  async function flush(state: WriterState): Promise<void> {
+  async function flush(state: WriterState, shutdownSignal?: AbortSignal): Promise<void> {
     if (state.timer) {
       clearTimeout(state.timer);
       state.timer = undefined;
     }
+    shutdownSignal?.throwIfAborted();
     if (state.flushing) {
       await state.flushing;
-      return flush(state);
+      return flush(state, shutdownSignal);
     }
     if (state.failure) throw state.failure;
     if (!state.pending.length) return;
     const batch = state.pending.splice(0);
     const bytes = Buffer.concat(batch.map((p) => p.bytes));
+    const signal = shutdownSignal && state.signal ? AbortSignal.any([shutdownSignal, state.signal]) : shutdownSignal ?? state.signal;
     state.flushing = (async () => {
       let release: (() => void) | undefined;
       try {
-        release = await acquireObjectJournalUpload(state.signal);
+        release = await acquireObjectJournalUpload(signal);
         state.writer = await state.journal.append(
           state.writer,
           bytes,
-          state.signal,
+          signal,
           batch.reduce(
             (cursor, item) => Math.max(cursor, item.sequence),
             state.writer.head.sequence,
@@ -117,7 +119,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
         if (state.sourcePrefixVerified) {
           try {
             state.writer = await state.journal.recordVerifiedSourcePrefix(
-              state.writer, state.writer.head.sourceCursor, state.signal,
+              state.writer, state.writer.head.sourceCursor, signal,
             );
           } catch (error) {
             if (!(error instanceof ObjectJournalSourcePrefixProofUnavailableError)) throw error;
@@ -403,8 +405,8 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
       if (handle.store !== "s3_segments" && handle.store !== "s3_archive") throw new Error("Invalid object run log backend");
       await journal(handle.logRef, "background").remove(signal);
     },
-    async flushInflightMirrors() {
-      await Promise.all([...writers.values()].map(flush));
+    async flushInflightMirrors(signal) {
+      await Promise.all([...writers.values()].map(state => flush(state, signal)));
     },
   };
 }
