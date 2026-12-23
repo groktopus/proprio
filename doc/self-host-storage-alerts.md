@@ -130,6 +130,10 @@ service. The poll interval contributes up to one interval to detection after
 the source first reports the condition, plus probe and delivery latency. Slack
 in the backup schedule also affects when Proprio's age threshold is crossed.
 The monitor checks independent signals even if another signal cannot be read.
+Each storage sample has a five-second deadline. A mount helper that does not
+finish produces `storage_probe_unavailable` and does not hold the poll open.
+If Linux cannot end the helper until filesystem I/O returns, investigate the
+mount before repeated scheduled probes build up.
 
 ### Pause scheduled checks
 
@@ -165,6 +169,14 @@ events for the same signal and resource as updates to one incident. An outage
 entirely between polls can go undetected. Monitor the timer and receiver
 separately because the monitor cannot use a failed receiver to report its own
 delivery outage.
+
+If the state file cannot be read or is invalid, the monitor reports a failure
+in the journal. It keeps the file unchanged and still sends current problems,
+but does not send clears or try to deduplicate those events. Pause scheduled
+checks, preserve the file privately, and restore a readable, valid state file
+or move the unusable file out of the state directory. Compare open receiver
+incidents with current observations, then use the reconciliation command below
+only for incidents that remain open after the source has recovered.
 
 If both the pending and acknowledgment writes fail, the journal reports the
 failure. The monitor still attempts delivery for every resource. Once state

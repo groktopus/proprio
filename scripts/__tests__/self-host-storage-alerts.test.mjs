@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -82,6 +82,8 @@ fi
     monitor, config, ...(options.testReceiver ? ["--test-receiver"] : [dir]),
     ...(options.reconcile ? [`--reconcile=${options.reconcile}`] : []),
   ], {
+    timeout: options.timeout,
+    killSignal: "SIGKILL",
     env: {
       ...process.env,
       PATH: `${dir}:${process.env.PATH}`,
@@ -260,4 +262,141 @@ test("explicitly tests delivery without making healthy polls noisy or changing s
   await runTest();
   await poll();
   assert.deepEqual(received, [firing[0], testEvent]);
+});
+
+test("degrades without inventing clears or overwriting corrupt or unreadable state", async (t) => {
+  const { dir, poll, available, received, setWarnings, setHealthCode } = await startMonitorFixture(t);
+  const statePath = join(dir, "observations.json");
+  setWarnings(["database_backup_stale"]);
+  await writeFile(available, "1048576\n");
+  await poll();
+  const { receiverId } = JSON.parse(await readFile(statePath, "utf8"));
+  assert.deepEqual(received.splice(0), firing);
+  for (const damaged of ["not JSON\n", JSON.stringify({ receiverId, pending: {} }), null]) {
+    if (damaged === null) {
+      await rm(statePath);
+      await mkdir(statePath);
+    } else {
+      await writeFile(statePath, damaged);
+    }
+    await assert.rejects(poll(), (error) => error.code === 1);
+    assert.deepEqual(received.splice(0), firing);
+    setHealthCode(503);
+    await assert.rejects(poll(), (error) => error.code === 1);
+    assert.deepEqual(received.splice(0), [
+      { ...firing[0], status: "unknown", conditions: ["backup_probe_unavailable"] },
+      firing[1],
+    ]);
+    setHealthCode(200);
+    setWarnings([]);
+    await writeFile(available, "2097152\n");
+    await assert.rejects(poll(), (error) => error.code === 1 && error.stderr.includes("cannot read alert state"));
+    assert.deepEqual(received.splice(0), []);
+    await assert.rejects(poll({ reconcile: "backup:database" }), (error) => error.code === 1);
+    assert.deepEqual(received.splice(0), []);
+    if (damaged === null) assert.ok((await stat(statePath)).isDirectory());
+    else assert.equal(await readFile(statePath, "utf8"), damaged);
+    setWarnings(["database_backup_stale"]);
+    await writeFile(available, "1048576\n");
+  }
+});
+
+test("a storage child that ignores timeout signaling does not hold the poll open", async (t) => {
+  const { dir, poll, received, setWarnings } = await startMonitorFixture(t);
+  const helperPid = join(dir, "helper.pid");
+  const signalLog = join(dir, "signal.log");
+  const preload = join(dir, "stalled-child-fixture.mjs");
+  await writeFile(preload, `
+import childProcesses from "node:child_process";
+import { writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const spawn = childProcesses.spawn;
+childProcesses.spawn = (...args) => {
+  const child = spawn(...args);
+  if (args[0] === "df") child.kill = (signal) => {
+    writeFileSync(process.env.FAKE_SIGNAL_LOG, signal);
+    return true;
+  };
+  return child;
+};
+syncBuiltinESMExports();
+`);
+  await writeFile(join(dir, "df"), '#!/bin/sh\ntrap "" TERM\nprintf "%s\\n" "$$" >"$FAKE_PID"\nexec sleep 30\n');
+  setWarnings(["database_backup_stale"]);
+  try {
+    await poll({ timeout: 8_000, env: {
+      FAKE_PID: helperPid, FAKE_SIGNAL_LOG: signalLog, NODE_OPTIONS: `--import=${preload}`,
+    } });
+    assert.deepEqual(received, [
+      firing[0],
+      { ...firing[1], status: "unknown", conditions: ["storage_probe_unavailable"] },
+    ]);
+    const pid = Number(await readFile(helperPid, "utf8"));
+    assert.equal(await readFile(signalLog, "utf8"), "SIGKILL");
+    // The fixture ignored the kill request. The monitor must exit anyway.
+    assert.equal(process.kill(pid, 0), true);
+  } finally {
+    const pid = Number(await readFile(helperPid, "utf8").catch(() => "0"));
+    if (pid > 0) {
+      try { process.kill(pid, "SIGKILL"); } catch (error) { if (error.code !== "ESRCH") throw error; }
+    }
+  }
+});
+
+test("syncs the pending file and parent around atomic rename before sending", async (t) => {
+  const { dir, poll, received, setWarnings, setAfterReceive } = await startMonitorFixture(t);
+  const trace = join(dir, "sync-trace");
+  const preload = join(dir, "sync-fixture.mjs");
+  await writeFile(preload, `
+import { appendFileSync, promises as fs } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const { FAKE_STATE_DIR: dir, FAKE_TRACE: trace, FAKE_FAIL_SYNC: fail } = process.env;
+const mark = (event) => appendFileSync(trace, event + "\\n");
+const open = fs.open;
+fs.open = async (...args) => {
+  const handle = await open(...args);
+  const label = args[0] === dir ? "directory" : args[0] === dir + "/observations.json.tmp" ? "file" : "";
+  if (label) {
+    const sync = handle.sync.bind(handle);
+    handle.sync = async () => {
+      mark("sync-" + label);
+      if (fail === label) throw new Error("fixture sync failure");
+      await sync();
+    };
+  }
+  return handle;
+};
+const rename = fs.rename;
+fs.rename = async (...args) => {
+  if (args[1] === dir + "/observations.json") mark("rename");
+  return rename(...args);
+};
+syncBuiltinESMExports();
+`);
+  const env = { NODE_OPTIONS: `--import=${preload}`, FAKE_STATE_DIR: dir, FAKE_TRACE: trace };
+  const state = join(dir, "observations.json");
+  setWarnings(["database_backup_stale"]);
+  for (const fail of ["file", "directory", ""]) {
+    await rm(state, { force: true });
+    await writeFile(trace, "");
+    let beforeDelivery;
+    let pendingAtDelivery;
+    setAfterReceive(async () => {
+      beforeDelivery = (await readFile(trace, "utf8")).trim().split("\n");
+      pendingAtDelivery = await readFile(state, "utf8").then((value) => JSON.parse(value).pending, () => null);
+    });
+    const result = await poll({ env: { ...env, FAKE_FAIL_SYNC: fail } }).catch((error) => error);
+    assert.deepEqual(beforeDelivery, fail === "file" ? ["sync-file"] : ["sync-file", "rename", "sync-directory"]);
+    assert.deepEqual(pendingAtDelivery, fail === "file" ? null : { "backup:database": true });
+    assert.deepEqual(received.splice(0), [firing[0]]);
+    if (fail) {
+      assert.equal(result.code, 1);
+      assert.match(result.stderr, /cannot save acknowledgments/);
+      if (fail === "file") await assert.rejects(stat(state), { code: "ENOENT" });
+    } else {
+      assert.equal(result.stderr, "");
+      assert.deepEqual((await readFile(trace, "utf8")).trim().split("\n"),
+        ["sync-file", "rename", "sync-directory", "sync-file", "rename", "sync-directory"]);
+    }
+  }
 });

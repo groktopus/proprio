@@ -1,12 +1,11 @@
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFile, rename, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { open, readFile, rename } from "node:fs/promises";
 import * as http from "node:http";
 import * as https from "node:https";
 import { isAbsolute, join, resolve } from "node:path";
-import { promisify } from "node:util";
 
-const exec = promisify(execFile);
 const timeout = 5_000;
 const httpAgent = new http.Agent();
 const httpsAgent = new https.Agent();
@@ -16,6 +15,55 @@ const backupCodes = new Set([
   "database_backup_last_failure",
   "database_backup_check_failed",
 ]);
+const backupUnavailable = "backup_probe_unavailable";
+const storageUnavailable = "storage_probe_unavailable";
+
+function validState(value) {
+  const record = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+  const key = (name) => name === "backup:database" || /^storage:[a-z][a-z0-9-]{0,31}$/.test(name);
+  return record(value) && typeof value.receiverId === "string" && /^[a-f0-9]{64}$/.test(value.receiverId)
+    && record(value.accepted) && record(value.pending)
+    && Object.entries(value.accepted).every(([name, codes]) => key(name) && Array.isArray(codes)
+      && codes.every((code) => name === "backup:database"
+        ? backupCodes.has(code) || code === backupUnavailable
+        : code === "storage_low_space" || code === storageUnavailable))
+    && Object.entries(value.pending).every(([name, pending]) => key(name) && pending === true);
+}
+
+async function persistState(stateDir, statePath, state) {
+  const temp = `${statePath}.tmp`;
+  const flags = constants.O_NOFOLLOW | constants.O_NONBLOCK | constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC;
+  const file = await open(temp, flags, 0o600);
+  try {
+    if (!(await file.stat()).isFile()) throw new Error("temporary alert state is not a regular file");
+    await file.writeFile(JSON.stringify(state));
+    await file.sync();
+  } finally {
+    await file.close();
+  }
+  await rename(temp, statePath);
+  const directory = await open(stateDir, constants.O_RDONLY | constants.O_DIRECTORY);
+  try {
+    await directory.sync();
+  } finally {
+    await directory.close();
+  }
+}
+
+async function readState(path) {
+  const file = await open(path, constants.O_NOFOLLOW | constants.O_RDONLY | constants.O_NONBLOCK).catch((error) => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  if (!file) return undefined;
+  try {
+    if (!(await file.stat()).isFile()) throw new Error("alert state is not a regular file");
+    const state = JSON.parse(await file.readFile("utf8"));
+    if (!validState(state)) throw new Error("invalid alert state");
+    return state;
+  } finally {
+    await file.close();
+  }
+}
 
 function validate(config) {
   const { healthPort, receiver, storage } = config;
@@ -54,13 +102,13 @@ async function backupConditions(port) {
     const response = await directRequest(new URL(`http://127.0.0.1:${port}/api/health`));
     if (response.statusCode !== 200) {
       response.destroy();
-      return ["backup_probe_unavailable"];
+      return [backupUnavailable];
     }
     const chunks = [];
     let size = 0;
     for await (const chunk of response) {
       size += chunk.length;
-      if (size > 256 * 1024) return ["backup_probe_unavailable"];
+      if (size > 256 * 1024) return [backupUnavailable];
       chunks.push(chunk);
     }
     const { status, databaseBackup } = JSON.parse(Buffer.concat(chunks));
@@ -68,32 +116,66 @@ async function backupConditions(port) {
     if (status !== "ok" || databaseBackup?.enabled !== true || !Array.isArray(warnings)
       || warnings.some((warning) => !backupCodes.has(warning?.code))
       || databaseBackup.status !== (warnings.length ? "warning" : "ok")) {
-      return ["backup_probe_unavailable"];
+      return [backupUnavailable];
     }
     return [...new Set(warnings.map(({ code }) => code))].sort();
   } catch {
-    return ["backup_probe_unavailable"];
+    return [backupUnavailable];
   }
 }
 
+function storageCommand(name, args, signal) {
+  return new Promise((resolve, reject) => {
+    signal.throwIfAborted();
+    const child = spawn(name, args, {
+      stdio: ["ignore", "pipe", "ignore"],
+      env: { ...process.env, LC_ALL: "C" },
+    });
+    let stdout = "";
+    let settled = false;
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", abandon);
+      if (error) reject(error);
+      else resolve(stdout);
+    };
+    const abandon = () => {
+      // A helper blocked in kernel I/O may not exit on signal until I/O returns.
+      child.stdout.destroy();
+      child.unref();
+      child.kill("SIGKILL");
+      finish(new Error("storage probe did not complete"));
+    };
+    child.stdout.setEncoding("utf8").on("data", (chunk) => {
+      stdout += chunk;
+      if (stdout.length > 16_384) abandon();
+    });
+    child.on("error", finish);
+    child.on("close", (code) => finish(code === 0 ? null : new Error("storage command failed")));
+    signal.addEventListener("abort", abandon, { once: true });
+  });
+}
+
 async function storageConditions({ mount, minAvailableMiB }) {
-  const options = { timeout, env: { ...process.env, LC_ALL: "C" } };
+  const deadline = new AbortController();
+  const timer = setTimeout(() => deadline.abort(), timeout);
+  const exec = (name, args) => storageCommand(name, args, deadline.signal);
   const target = resolve(mount);
-  const mountId = async () => {
-    const { stdout } = await exec("findmnt", ["-n", "-o", "ID", "--mountpoint", target], options);
-    return stdout.trim();
-  };
+  const mountId = async () => (await exec("findmnt", ["-n", "-o", "ID", "--mountpoint", target])).trim();
   try {
     const before = await mountId();
-    if (!/^\d+$/.test(before)) return ["storage_probe_unavailable"];
-    const { stdout } = await exec("df", ["-B1", "--output=avail,target", "--", target], options);
+    if (!/^\d+$/.test(before)) return [storageUnavailable];
+    const stdout = await exec("df", ["-B1", "--output=avail,target", "--", target]);
     const sample = /^\s*(-?\d+)[ \t]+(.+)$/.exec(stdout.split("\n").at(-2) ?? "");
     // df can fall back to the parent during an unmount; also reject a replaced mount.
-    if (!sample || sample[2] !== target || await mountId() !== before) return ["storage_probe_unavailable"];
+    if (!sample || sample[2] !== target || await mountId() !== before) return [storageUnavailable];
     const available = sample[1];
     return BigInt(available) < BigInt(minAvailableMiB) * 1_048_576n ? ["storage_low_space"] : [];
   } catch {
-    return ["storage_probe_unavailable"];
+    return [storageUnavailable];
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -119,16 +201,20 @@ async function main(configPath, stateDirOrTest, reconcileOption) {
   }
   const statePath = join(stateDirOrTest, "observations.json");
   const receiverId = createHash("sha256").update(config.receiver.href).digest("hex");
-  const stored = await readFile(statePath, "utf8").then(JSON.parse, (error) => {
-    if (error.code === "ENOENT") return null;
-    throw error;
-  });
+  let stored;
+  let stateUnreadable = false;
+  try {
+    stored = await readState(statePath);
+  } catch {
+    stateUnreadable = true;
+    console.error("storage monitor: cannot read alert state; automatic clears and state writes disabled");
+    process.exitCode = 1;
+  }
   const state = stored?.receiverId === receiverId ? stored : { receiverId, accepted: {}, pending: {} };
   let writeFailed = false;
   async function saveState() {
     try {
-      await writeFile(`${statePath}.tmp`, JSON.stringify(state), { mode: 0o600 });
-      await rename(`${statePath}.tmp`, statePath);
+      await persistState(stateDirOrTest, statePath, state);
     } catch {
       if (!writeFailed) console.error("storage monitor: cannot save acknowledgments; check the state directory");
       writeFailed = true;
@@ -144,6 +230,7 @@ async function main(configPath, stateDirOrTest, reconcileOption) {
     })),
   ];
   const reconcile = reconcileOption?.startsWith("--reconcile=") ? reconcileOption.slice("--reconcile=".length) : null;
+  if (reconcile && stateUnreadable) return;
   const selected = reconcileOption === undefined ? probes
     : probes.filter(({ signal, resource }) => `${signal}:${resource}` === reconcile);
   if (!selected.length) throw new Error("unknown reconciliation resource");
@@ -153,6 +240,7 @@ async function main(configPath, stateDirOrTest, reconcileOption) {
   const events = [];
   for (const { signal, resource, current } of observations) {
     const key = `${signal}:${resource}`;
+    if (stateUnreadable && !current.length) continue;
     if (reconcile && current.length) {
       console.error(`storage monitor: ${key} is not confirmed healthy; no clear sent`);
       process.exitCode = 1;
@@ -166,7 +254,7 @@ async function main(configPath, stateDirOrTest, reconcileOption) {
   if (!events.length) return;
   // Persist intent before posting: a receiver may process a request whose response we never see.
   for (const { key } of events) state.pending[key] = true;
-  await saveState();
+  if (!stateUnreadable) await saveState();
   let acknowledged = false;
   for (const { key, event } of events) {
     try {
@@ -180,7 +268,7 @@ async function main(configPath, stateDirOrTest, reconcileOption) {
     delete state.pending[key];
     acknowledged = true;
   }
-  if (acknowledged) await saveState();
+  if (acknowledged && !stateUnreadable) await saveState();
 }
 
 main(...process.argv.slice(2)).catch(() => {
