@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -423,17 +423,36 @@ test("unverified storage pressure and legacy path-only incidents do not acquire 
   assert.deepEqual(received.splice(0), [{ ...firing[1], resource: "workspace-next" }]);
 });
 
+async function blockStateWritesWhenMarked(dir) {
+  const preload = join(dir, "write-outage.mjs");
+  const marker = join(dir, "write-outage");
+  await writeFile(preload, `
+import { existsSync, promises as fs } from "node:fs";
+import { basename } from "node:path";
+import { syncBuiltinESMExports } from "node:module";
+const open = fs.open;
+fs.open = (...args) => {
+  if (basename(args[0]).startsWith(".alert-state-") && existsSync(${JSON.stringify(marker)})) {
+    throw new Error("fixture temporary create failure");
+  }
+  return open(...args);
+};
+syncBuiltinESMExports();
+`);
+  return { preload, marker };
+}
+
 test("a failed write of an acknowledged backup alert does not suppress storage delivery", async (t) => {
   const { dir, poll, received, available, setWarnings, setAfterReceive } = await startMonitorFixture(t);
   setWarnings(["database_backup_stale"]);
   await writeFile(available, "1048576\n");
-  const writeBlock = join(dir, "observations.json.tmp");
-  setAfterReceive(() => mkdir(writeBlock, { recursive: true }));
-  await assert.rejects(poll(), (error) => error.code === 1 && error.stderr.includes("cannot save acknowledgments"));
+  const { preload, marker } = await blockStateWritesWhenMarked(dir);
+  setAfterReceive(() => writeFile(marker, ""));
+  await assert.rejects(poll({ preload }), (error) => error.code === 1 && error.stderr.includes("cannot save acknowledgments"));
   assert.deepEqual(received.splice(0), firing);
 
   setAfterReceive(undefined);
-  await rm(writeBlock, { recursive: true });
+  await rm(marker);
   setWarnings([]);
   await writeFile(available, "2097152\n");
   await poll();
@@ -445,11 +464,11 @@ test("backup can reconcile after a complete write outage, but storage needs its 
   const { dir, poll, received, available, setWarnings } = await startMonitorFixture(t);
   setWarnings(["database_backup_stale"]);
   await writeFile(available, "1048576\n");
-  const writeBlock = join(dir, "observations.json.tmp");
-  await mkdir(writeBlock);
-  await assert.rejects(poll(), (error) => error.code === 1 && error.stderr.includes("cannot save acknowledgments"));
+  const { preload, marker } = await blockStateWritesWhenMarked(dir);
+  await writeFile(marker, "");
+  await assert.rejects(poll({ preload }), (error) => error.code === 1 && error.stderr.includes("cannot save acknowledgments"));
   assert.deepEqual(received.splice(0), firing);
-  await rm(writeBlock, { recursive: true });
+  await rm(marker);
 
   await assert.rejects(poll({ reconcile: "backup:database" }), (error) => error.code === 1);
   assert.deepEqual(received, []);
@@ -473,6 +492,37 @@ test("clears a firing alert whose acknowledgment was lost before source recovery
   await poll();
   await poll();
   assert.deepEqual(received, [{ ...firing[0], status: "cleared", conditions: [] }]);
+});
+
+test("publishes private readable intent despite a stale write-only temp or restrictive umask", async (t) => {
+  for (const stale of [true, false]) {
+    const { dir, poll, received, setWarnings, setDropReply } = await startMonitorFixture(t);
+    const state = join(dir, "observations.json");
+    const oldTemp = `${state}.tmp`;
+    if (stale) {
+      await writeFile(oldTemp, "leftover", { mode: 0o200 });
+      if (process.getuid() !== 0) await assert.rejects(readFile(oldTemp), { code: "EACCES" });
+    }
+    const preload = join(dir, "umask-fixture.mjs");
+    await writeFile(preload, "process.umask(0o777);\n");
+    const options = stale ? {} : { preload };
+    assert.match((await poll({ checkState: true, ...options })).stdout, /state directory passed/);
+    assert.deepEqual(received, []);
+    await assert.rejects(stat(state), { code: "ENOENT" });
+    setWarnings(["database_backup_stale"]);
+    setDropReply(true);
+    await assert.rejects(poll(options), (error) => error.code === 1 && /notification failed/.test(error.stderr));
+    assert.deepEqual(received.splice(0), [firing[0]]);
+    assert.equal((await stat(state)).mode & 0o777, 0o600);
+    assert.deepEqual(JSON.parse(await readFile(state, "utf8")).pending, { "backup:database": true });
+    if (stale) assert.equal((await stat(oldTemp)).mode & 0o777, 0o200);
+    setDropReply(false);
+    setWarnings([]);
+    await poll(options);
+    assert.deepEqual(received, [{ ...firing[0], status: "cleared", conditions: [] }]);
+    assert.equal((await stat(state)).mode & 0o777, 0o600);
+    assert.ok((await readdir(dir)).every((name) => !name.startsWith(".alert-")));
+  }
 });
 
 test("does not inherit the previous receiver's acknowledgments after rotation", async (t) => {
@@ -639,8 +689,7 @@ const mark = (event) => appendFileSync(trace, event + "\\n");
 const open = fs.open;
 fs.open = async (...args) => {
   const handle = await open(...args);
-  const isTemp = args[0] === dir + "/observations.json.tmp"
-    || (args[0].startsWith(dir + "/.alert-preflight-") && args[0].endsWith(".tmp"));
+  const isTemp = args[0].startsWith(dir + "/.alert-state-") && args[0].endsWith(".tmp");
   const label = args[0] === dir ? "directory" : isTemp ? "file" : "";
   if (label) {
     const sync = handle.sync.bind(handle);
@@ -675,6 +724,7 @@ syncBuiltinESMExports();
     assert.deepEqual(beforeDelivery, fail === "file" ? ["sync-file"] : ["sync-file", "rename", "sync-directory"]);
     assert.deepEqual(pendingAtDelivery, fail === "file" ? null : { "backup:database": true });
     assert.deepEqual(received.splice(0), [firing[0]]);
+    assert.ok((await readdir(dir)).every((name) => !name.startsWith(".alert-state-")));
     if (fail) {
       assert.equal(result.code, 1);
       assert.match(result.stderr, /cannot save acknowledgments/);
@@ -692,7 +742,7 @@ syncBuiltinESMExports();
     assert.deepEqual((await readFile(trace, "utf8")).trim().split("\n"),
       fail === "file" ? ["sync-file"] : ["sync-file", "rename", "sync-directory"]);
     assert.deepEqual(await readFile(state), liveState);
-    assert.ok((await readdir(dir)).every((name) => !name.startsWith(".alert-preflight-")));
+    assert.ok((await readdir(dir)).every((name) => !name.startsWith(".alert-")));
     assert.deepEqual(received, []);
     if (fail) {
       assert.equal(result.code, 1);
@@ -795,7 +845,8 @@ test("preflights the intended state directory without sending or replacing live 
   assert.deepEqual(await readdir(dir), list);
   assert.deepEqual(received, []);
   await mkdir(`${statePath}.tmp`);
-  await assert.rejects(poll(options), (error) => error.code === 1);
+  await poll(options);
+  assert.ok((await stat(`${statePath}.tmp`)).isDirectory());
   assert.deepEqual(await readFile(statePath), before);
   assert.deepEqual(received, []);
 });
@@ -812,12 +863,13 @@ test("state preflight rejects a mounted file but accepts state inside a mounted 
   const tempBefore = await readFile(temp);
   const names = await readdir(directory);
   received.length = 0;
-  for (const mounted of [state, temp, "unavailable"]) {
+  for (const mounted of [state, "unavailable"]) {
     const result = await poll({ checkState: true, env: { FAKE_STATE_MOUNT: mounted } }).catch((error) => error);
     assert.equal(result.code, 1);
     assert.match(result.stderr, /state directory check failed/);
     assert.ok(!result.stderr.includes(directory));
   }
+  await poll({ checkState: true, env: { FAKE_STATE_MOUNT: temp } });
   await poll({ checkState: true, env: { FAKE_STATE_MOUNT: directory } });
   assert.deepEqual(await readFile(state), before);
   assert.deepEqual(await readFile(temp), tempBefore);
@@ -827,4 +879,62 @@ test("state preflight rejects a mounted file but accepts state inside a mounted 
   await poll({ stateDir: empty, checkState: true, env: { FAKE_STATE_MOUNT: empty } });
   assert.deepEqual(await readdir(empty), []);
   assert.deepEqual(received, []);
+});
+
+test("ignores obsolete temp links without changing the target, and rejects an unsafe live entry", async (t) => {
+  const { dir, poll, received, setWarnings } = await startMonitorFixture(t);
+  const state = join(dir, "observations.json");
+  const temp = `${state}.tmp`;
+  const target = join(dir, "unrelated");
+  await writeFile(target, "unchanged", { mode: 0o640 });
+  const original = await stat(target);
+  for (const makeLink of [symlink, link]) {
+    await makeLink(target, temp);
+    await poll({ checkState: true });
+    setWarnings(["database_backup_stale"]);
+    await poll();
+    assert.deepEqual(received.splice(0), [firing[0]]);
+    assert.equal(await readFile(target, "utf8"), "unchanged");
+    assert.equal((await stat(target)).mode, original.mode);
+    assert.equal((await stat(temp)).ino, original.ino);
+    await rm(temp);
+    await rm(state);
+  }
+  await symlink(target, state);
+  await assert.rejects(poll({ checkState: true }), { code: 1 });
+  assert.equal((await stat(state)).ino, original.ino);
+  await rm(state);
+  await mkdir(state);
+  await assert.rejects(poll({ checkState: true }), { code: 1 });
+  assert.ok((await stat(state)).isDirectory());
+  assert.deepEqual(received, []);
+});
+
+test("does not replace or clean up a collided temporary name", async (t) => {
+  const { dir, poll, received, setWarnings } = await startMonitorFixture(t);
+  const preload = join(dir, "temp-name.mjs");
+  await writeFile(preload, `
+import crypto from "node:crypto";
+import { syncBuiltinESMExports } from "node:module";
+crypto.randomUUID = () => "collision";
+syncBuiltinESMExports();
+`);
+  const target = join(dir, "unrelated");
+  const temp = join(dir, ".alert-state-collision.tmp");
+  await writeFile(target, "unchanged", { mode: 0o640 });
+  await link(target, temp);
+  const before = await stat(target);
+  setWarnings(["database_backup_stale"]);
+  await assert.rejects(poll({ preload }), (error) => error.code === 1 && /cannot save acknowledgments/.test(error.stderr));
+  assert.deepEqual(received, [firing[0]]);
+  assert.equal(await readFile(target, "utf8"), "unchanged");
+  assert.equal((await stat(target)).mode, before.mode);
+  assert.equal((await stat(temp)).ino, before.ino);
+  await assert.rejects(stat(join(dir, "observations.json")), { code: "ENOENT" });
+  const scratch = join(dir, ".alert-preflight-collision");
+  await link(target, scratch);
+  await assert.rejects(poll({ checkState: true, preload }), { code: 1 });
+  assert.equal((await stat(scratch)).ino, before.ino);
+  assert.equal(await readFile(target, "utf8"), "unchanged");
+  assert.deepEqual(received, [firing[0]]);
 });

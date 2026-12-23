@@ -43,19 +43,28 @@ const identity = (value) => createHash("sha256").update(value).digest("hex");
 const openIfPresent = (path, flags) => open(path, flags).catch((error) => {
   if (error.code !== "ENOENT") throw error;
 });
+const createPrivateFile = (path) => open(
+  path, constants.O_NOFOLLOW | constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600,
+);
 
 async function persistState(stateDir, statePath, state) {
-  const temp = `${statePath}.tmp`;
-  const flags = constants.O_NOFOLLOW | constants.O_NONBLOCK | constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC;
-  const file = await open(temp, flags, 0o600);
+  const temp = join(stateDir, `.alert-state-${randomUUID()}.tmp`);
+  const file = await createPrivateFile(temp);
+  let published = false;
   try {
-    if (!(await file.stat()).isFile()) throw new Error("temporary alert state is not a regular file");
-    await file.writeFile(JSON.stringify(state));
-    await file.sync();
+    try {
+      // An exclusive new file can be made readable by its owner even under a restrictive umask.
+      await file.chmod(0o600);
+      await file.writeFile(JSON.stringify(state));
+      await file.sync();
+    } finally {
+      await file.close();
+    }
+    await rename(temp, statePath);
+    published = true;
   } finally {
-    await file.close();
+    if (!published) await rm(temp, { force: true });
   }
-  await rename(temp, statePath);
   const directory = await open(stateDir, constants.O_RDONLY | constants.O_DIRECTORY);
   try {
     await directory.sync();
@@ -79,42 +88,30 @@ async function readState(path) {
 
 async function verifyStateDirectory(stateDir, statePath, receiverId) {
   const live = await readState(statePath);
-  const temp = await openIfPresent(`${statePath}.tmp`, constants.O_NOFOLLOW | constants.O_WRONLY | constants.O_NONBLOCK);
-  if (temp) {
-    try {
-      if (!(await temp.stat()).isFile()) throw new Error("temporary alert state is not a regular file");
-    } finally {
-      await temp.close();
+  if (live) {
+    const path = join(await realpath(stateDir), "observations.json");
+    const { filesystems } = JSON.parse(await storageCommand("findmnt", [
+      "--kernel", "--json", "--list", "--output", "TARGET", "--target", path,
+    ], AbortSignal.timeout(timeout)));
+    const target = filesystems?.[0]?.target;
+    if (filesystems?.length !== 1 || typeof target !== "string" || !isAbsolute(target)) {
+      throw new Error("cannot verify state entry mount");
+    }
+    // The directory may be mounted, but rename cannot replace a mount point.
+    const withinMount = relative(target, path);
+    if (!withinMount || withinMount === ".." || withinMount.startsWith("../") || isAbsolute(withinMount)) {
+      throw new Error("state entry is not replaceable within its containing mount");
     }
   }
-  const existing = [live && "observations.json", temp && "observations.json.tmp"].filter(Boolean);
-  if (existing.length) {
-    const directory = await realpath(stateDir);
-    const deadline = AbortSignal.timeout(timeout);
-    await Promise.all(existing.map(async (name) => {
-      const path = join(directory, name);
-      const { filesystems } = JSON.parse(await storageCommand("findmnt", [
-        "--kernel", "--json", "--list", "--output", "TARGET", "--target", path,
-      ], deadline));
-      const target = filesystems?.[0]?.target;
-      if (filesystems?.length !== 1 || typeof target !== "string" || !isAbsolute(target)) {
-        throw new Error("cannot verify state entry mount");
-      }
-      // The directory may be mounted, but rename cannot replace a mount point.
-      const withinMount = relative(target, path);
-      if (!withinMount || withinMount === ".." || withinMount.startsWith("../") || isAbsolute(withinMount)) {
-        throw new Error("state entry is not replaceable within its containing mount");
-      }
-    }));
-  }
   const scratch = join(stateDir, `.alert-preflight-${randomUUID()}`);
+  const reserved = await createPrivateFile(scratch);
   try {
+    await reserved.close();
     const sample = { receiverId, accepted: {}, pending: {}, mounts: {}, filesystems: {} };
     await persistState(stateDir, scratch, sample);
     const roundTrip = await readState(scratch);
     if (JSON.stringify(roundTrip) !== JSON.stringify(sample)) throw new Error("state check did not round-trip");
   } finally {
-    await rm(`${scratch}.tmp`, { force: true });
     await rm(scratch, { force: true });
   }
 }

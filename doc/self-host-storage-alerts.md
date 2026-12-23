@@ -90,10 +90,11 @@ node /opt/proprio/self-host-storage-alerts.mjs \
 ```
 
 This check writes, syncs, renames and reads back a scratch file in the intended
-writable directory. The directory itself may be a mount point, but do not
-mount `observations.json` or its `.tmp` sibling as individual files; the
-monitor must be able to replace those entries. Preflight rejects those file
-mounts without changing live observations or contacting the receiver. A healthy
+writable directory. The directory itself may be a mount point, but the monitor
+must be able to replace `observations.json`. Preflight rejects a file mount at
+that path without changing live observations or contacting the receiver. Each
+write uses a fresh private temporary file, so a leftover `observations.json.tmp`
+from an older version is ignored and left untouched. A healthy
 initial poll alone does not prove state can be saved. Run the normal poll as
 the service account after the check passes. After enabling the timer,
 [pause scheduled checks](#pause-scheduled-checks) before running a manual poll
@@ -278,16 +279,19 @@ normally. A healthy sample from the verified original filesystem can clear
 the incident; legacy pressure without verified identity and pressure recorded
 with no usable identifier require receiver-side handling.
 
-An older state file may contain a pending observation with no recorded
-filesystem, without saying whether it was only a visibility warning. The
-monitor also cannot trust a low-space record that claims to be visibility
-only. It quarantines just that alias: it logs the alias and exits nonzero
+Some older state files mark an observation as pending but explicitly mark
+the filesystem as visibility-only, without saying whether the pending event
+was only a visibility warning. The monitor also cannot trust a low-space
+record that claims to be visibility only. It quarantines just that alias:
+it logs the alias and exits nonzero
 without changing its record or sending an event for it. Backup and other
 aliases still report and clear normally. After draining the timer and
 service, restore known-good state if available, or verify the original
 incident independently and reconcile or retire it at the receiver. Use a
 fresh alias to resume coverage when the old binding cannot be verified;
-do not guess a binding or edit the quarantined record by hand.
+do not guess a binding or edit the quarantined record by hand. A path-only
+record with no filesystem field instead follows the `unknown` behavior above;
+acknowledging that update does not give the monitor an owner or enable a clear.
 
 Before moving or removing a mount, [pause scheduled checks](#pause-scheduled-checks)
 and review open incidents on the receiver. With the original configuration,
