@@ -21,6 +21,8 @@ import {
   QueryClient,
   onlineManager,
   type DefaultError,
+  type InvalidateOptions,
+  type InvalidateQueryFilters,
   type Mutation,
   type MutationOptions,
   type QueryClientConfig,
@@ -30,6 +32,7 @@ import {
 } from "@tanstack/react-query";
 import { classifyError, describeError, errorRetryAfterMs, isTransientError } from "@/api/errors";
 import { MAX_PROBE_DELAY_MS, PROBE_BACKOFF_MS, type ConnectivityStore } from "./connectivity";
+import { getTouchedInboxInvalidator } from "./touched-inbox-refresh";
 
 export interface AppMutationMeta extends Record<string, unknown> {
   /**
@@ -141,6 +144,17 @@ export function shouldToastMutationError(
 }
 
 class AppQueryClient extends QueryClient {
+  private readonly inboxInvalidator = getTouchedInboxInvalidator(
+    this, (filters, options) => super.invalidateQueries(filters, options),
+  );
+
+  override invalidateQueries<TTaggedQueryKey extends QueryKey = QueryKey>(
+    filters?: InvalidateQueryFilters<TTaggedQueryKey>,
+    options?: InvalidateOptions,
+  ): Promise<void> {
+    return this.inboxInvalidator.invalidateQueries(filters, options);
+  }
+
   override defaultMutationOptions<T extends MutationOptions<any, any, any, any>>(options?: T): T {
     const defaulted = super.defaultMutationOptions(options);
     if (options?._defaulted || defaulted.meta?.replay !== "idempotent") return defaulted;

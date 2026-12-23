@@ -1950,6 +1950,7 @@ export interface IssueFilters {
   offset?: number;
   sortField?: "updated" | "created" | "id";
   afterId?: string;
+  afterUpdated?: "start" | { lastActivityAt: string; updatedAt: string; id: string };
   sortDir?: "asc" | "desc";
   /** ISO 8601 timestamp — only return issues with updatedAt strictly after this value. */
   updatedSince?: string;
@@ -1983,6 +1984,7 @@ type IssueScheduledRetryRow = {
   errorCode?: string | null;
 };
 type IssueWithLabels = IssueRow & {
+  updatedPageCursor?: string;
   labels: IssueLabelRow[];
   labelIds: string[];
   watchdog?: IssueWatchdogSummary | null;
@@ -8620,6 +8622,14 @@ export function issueService(db: Db) {
         }
       }
       if (filters?.afterId) conditions.push(gt(issues.id, filters.afterId));
+      const afterUpdated = filters?.afterUpdated;
+      const pageActivity = afterUpdated === undefined ? undefined : issueCanonicalLastActivityAtExpr(companyId);
+      if (pageActivity && afterUpdated && afterUpdated !== "start") {
+        conditions.push(sql<boolean>`
+          (${pageActivity}, ${issues.updatedAt}, ${issues.id}) <
+          (${afterUpdated.lastActivityAt}::timestamptz, ${afterUpdated.updatedAt}::timestamptz, ${afterUpdated.id}::uuid)
+        `);
+      }
       if (filters?.readCondition) conditions.push(filters.readCondition);
       const creationCondition = creationVisibilityCondition(companyId, filters);
       if (creationCondition) conditions.push(creationCondition);
@@ -8783,6 +8793,11 @@ export function issueService(db: Db) {
         ...issueListSelect,
         description: sql<string | null>`NULL`,
         descriptionTruncated: sql<boolean>`false`,
+        // JavaScript Dates truncate the microseconds used by Postgres to order this page.
+        ...(pageActivity ? { updatedPageCursor: sql<string>`
+          concat(to_char(${pageActivity} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'), ',',
+            to_char(${issues.updatedAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'), ',', ${issues.id})
+        ` } : {}),
       } : issueListSelect;
       const orderBy = [
         ...(filters?.oneChildPerParent ? [asc(issues.parentId)] : []),

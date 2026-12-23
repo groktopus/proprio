@@ -6,10 +6,11 @@ export const externalObjectsApi = {
     api.get<ExternalObjectMentionGroup[]>(`/issues/${issueId}/external-objects`),
   getIssueSummary: (issueId: string) =>
     api.get<ExternalObjectSummary>(`/issues/${issueId}/external-object-summary`),
-  getIssueSummaries: (companyId: string, issueIds: string[]) =>
+  getIssueSummaries: (companyId: string, issueIds: string[], signal?: AbortSignal) =>
     api.post<{ summaries: Record<string, ExternalObjectSummary> }>(
       `/companies/${companyId}/issues/external-object-summaries`,
       { issueIds },
+      signal ? { signal } : undefined,
     ),
   refreshIssueObjects: (issueId: string, data?: { objectIds?: string[] }) =>
     api.post<{ refreshed: unknown[] }>(`/issues/${issueId}/external-objects/refresh`, data ?? {}),

@@ -11,11 +11,131 @@ vi.mock("../api/issues", () => ({
 }));
 
 import { describe, expect, it, vi } from "vitest";
-import { QueryClient, QueryObserver } from "@tanstack/react-query";
+import { InfiniteQueryObserver, QueryClient, QueryObserver } from "@tanstack/react-query";
 import { __liveUpdatesTestUtils } from "./LiveUpdatesProvider";
 import { queryKeys } from "../lib/queryKeys";
+import { createCoalescingQueryClient } from "../lib/query-invalidation-batcher";
+import { getTouchedInboxInvalidator, startTouchedInboxAppend } from "../lib/touched-inbox-refresh";
 
 describe("LiveUpdatesProvider issue invalidation", () => {
+  it("gives an explicit append a turn during repeated ordinary refreshes", async () => {
+    const client = new QueryClient();
+    const company = "company-1";
+    const batcher = __liveUpdatesTestUtils.createLiveInvalidationBatcher(client, company, 0);
+    const activityClient = createCoalescingQueryClient(client, batcher);
+    const key = [...queryKeys.issues.listTouchedByMe(company), "updated-pages", "user-1", "recent"];
+    const reads: Array<{ cursor: string; signal: AbortSignal }> = [];
+    let hold = false;
+    const releases: Array<() => void> = [];
+    const observer = new InfiniteQueryObserver(client, {
+      queryKey: key, initialPageParam: "start", retry: false, staleTime: Infinity,
+      queryFn: async ({ pageParam, signal }) => {
+        reads.push({ cursor: pageParam, signal });
+        if (hold) await new Promise<void>(resolve => releases.push(resolve));
+        return { items: [{ id: pageParam }], nextAfterUpdated: pageParam === "start" ? "older" : null };
+      },
+      getNextPageParam: page => page.nextAfterUpdated ?? undefined,
+    });
+    const event = (id: string) => __liveUpdatesTestUtils.invalidateActivityQueries(activityClient, company, {
+      action: "issue.updated", entityType: "issue", entityId: id,
+    }, { userId: "user-1", agentId: null });
+    const unsubscribe = observer.subscribe(() => undefined);
+    try {
+      await vi.waitFor(() => expect(observer.getCurrentResult().hasNextPage).toBe(true));
+      hold = true;
+      event("one");
+      const firstFlush = batcher.flush();
+      await vi.waitFor(() => expect(reads.map(read => read.cursor)).toEqual(["start", "start"]));
+      event("two");
+      const followup = batcher.flush();
+      startTouchedInboxAppend(client, key);
+      startTouchedInboxAppend(client, key);
+      await vi.waitFor(() => expect(reads.map(read => read.cursor)).toEqual(["start", "start", "older"]));
+      expect(reads[1]?.signal.aborted).toBe(true);
+      event("three");
+      await batcher.flush();
+      expect(reads[2]?.signal.aborted).toBe(false);
+      hold = false;
+      releases.splice(0).forEach(release => release());
+      await Promise.all([firstFlush, followup]);
+      await vi.waitFor(() => expect(observer.getCurrentResult().data?.pages).toHaveLength(2));
+      await vi.waitFor(() => expect(reads.map(read => read.cursor)).toEqual(["start", "start", "older", "start", "older"]));
+    } finally {
+      releases.splice(0).forEach(release => release());
+      unsubscribe();
+      batcher.dispose();
+      client.clear();
+    }
+  });
+
+  it.each(["success", "failure", "scope switch"] as const)("reconciles repeated live updates after an older page: %s", async (outcome) => {
+    const client = new QueryClient();
+    const company = "company-1";
+    const batcher = __liveUpdatesTestUtils.createLiveInvalidationBatcher(client, company, 0);
+    const activityClient = createCoalescingQueryClient(client, batcher);
+    const key = [...queryKeys.issues.listTouchedByMe(company), "updated-pages", "user-1", "recent"];
+    const requests: string[] = [];
+    const signals: AbortSignal[] = [];
+    let releaseOlder!: () => void;
+    const blockedOlder = new Promise<void>(resolve => { releaseOlder = resolve; });
+    let failOlder = outcome === "failure";
+    const observer = new InfiniteQueryObserver(client, {
+      queryKey: key,
+      initialPageParam: "start",
+      retry: false,
+      queryFn: async ({ pageParam, signal }) => {
+        requests.push(pageParam);
+        signals.push(signal);
+        if (pageParam === "older") {
+          await blockedOlder;
+          if (failOlder) throw new Error("Older request failed");
+        }
+        if (pageParam === "start") return { ids: [requests.length === 1 ? "original" : "updated"], nextAfterUpdated: "older" };
+        return { ids: ["old"], nextAfterUpdated: null };
+      },
+      getNextPageParam: (page) => page.nextAfterUpdated ?? undefined,
+    });
+    const unsubscribe = observer.subscribe(() => undefined);
+    try {
+      await vi.waitFor(() => expect(observer.getCurrentResult().data?.pages).toHaveLength(1));
+      const older = observer.fetchNextPage();
+      await vi.waitFor(() => expect(requests).toEqual(["start", "older"]));
+      for (let i = 0; i < 3; i++) {
+        __liveUpdatesTestUtils.invalidateActivityQueries(activityClient, company, {
+          action: "issue.updated", entityType: "issue", entityId: "updated",
+        }, { userId: "user-1", agentId: null });
+      }
+      await batcher.flush();
+      expect(signals[1]?.aborted).toBe(false);
+      expect(requests).toEqual(["start", "older"]);
+      if (outcome === "scope switch") {
+        unsubscribe();
+        releaseOlder();
+        await older;
+        expect(signals[1]?.aborted).toBe(true);
+        expect(requests).toEqual(["start", "older"]);
+        expect(client.getQueryState(key)?.isInvalidated).toBe(true);
+        return;
+      }
+      releaseOlder();
+      await older;
+      if (outcome === "failure") {
+        await vi.waitFor(() => expect(observer.getCurrentResult().data?.pages.map(page => page.ids)).toEqual([["updated"]]));
+        expect(requests).toEqual(["start", "older", "start"]);
+        expect(getTouchedInboxInvalidator(client).appendFailed(key)).toBe(true);
+        failOlder = false;
+        await observer.fetchNextPage();
+      }
+      await vi.waitFor(() => expect(observer.getCurrentResult().data?.pages.map(page => page.ids)).toEqual([["updated"], ["old"]]));
+      expect(requests).toEqual(["start", "older", "start", "older"]);
+    } finally {
+      releaseOlder();
+      unsubscribe();
+      batcher.dispose();
+      client.clear();
+    }
+  });
+
   it("discovers first proactive deliveries without invalidating another human's chat list", () => {
     const client = new QueryClient();
     const mine = queryKeys.agentChats.list("company-1", "user-1");
@@ -221,6 +341,21 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     expect(client.getQueryData(otherDetail)).toMatchObject({ name: "Other project" });
     expect(client.getQueryData(taskIndex)).toBeUndefined();
     expect(client.getQueryData(otherRootSearch)).toEqual([{ id: "other-root" }]);
+    client.clear();
+  });
+  it("clears loaded touched pages when their company's task audience changes", () => {
+    const client = new QueryClient();
+    const touched = [...queryKeys.issues.listTouchedByMe("company-1"), "updated-pages", "user-1", "recent"];
+    const unread = [...queryKeys.issues.listUnreadTouchedByMe("company-1"), "updated-pages", "user-1", "unread"];
+    const other = [...queryKeys.issues.listTouchedByMe("company-2"), "updated-pages", "user-1", "recent"];
+    const pages = { pages: [{ items: [{ id: "private" }], nextAfterUpdated: null }], pageParams: ["start"] };
+    for (const key of [touched, unread, other]) client.setQueryData(key, pages);
+    __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1", {
+      action: "issue_access_grant.revoked",
+    }, { userId: "user-1", agentId: null });
+    expect(client.getQueryData(touched)).toBeUndefined();
+    expect(client.getQueryData(unread)).toBeUndefined();
+    expect(client.getQueryData(other)).toEqual(pages);
     client.clear();
   });
   it.each([

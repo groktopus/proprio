@@ -14,6 +14,7 @@ import { useToastActions } from "@/context/ToastContext";
 import { useConnectivityStore } from "@/lib/connectivity";
 import { applyOptimisticIssueFieldUpdate, matchesIssueRef } from "@/lib/optimistic-issue-comments";
 import { queryKeys } from "@/lib/queryKeys";
+import { isTouchedInboxProtectedRead } from "@/lib/touched-inbox-refresh";
 
 export interface UpdateIssueVariables {
   /** Issue id or identifier. */
@@ -204,7 +205,10 @@ export function useUpdateIssueMutation(options: UseUpdateIssueMutationOptions): 
       // optimistic value; other issues' reads keep going.
       await Promise.all([
         ...[...refs].map((ref) => queryClient.cancelQueries({ queryKey: queryKeys.issues.detail(ref) })),
-        ...(companyId ? [queryClient.cancelQueries({ queryKey: queryKeys.issues.list(companyId) })] : []),
+        ...(companyId ? [queryClient.cancelQueries({
+          queryKey: queryKeys.issues.list(companyId),
+          predicate: (query) => !isTouchedInboxProtectedRead(query),
+        })] : []),
       ]);
       return { refs, rollback: data.status === "cancelled" ? [] : applyOptimisticIssueUpdate(queryClient, companyId, refs, data) };
     },

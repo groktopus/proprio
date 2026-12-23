@@ -3,6 +3,8 @@ import { resolveAgentAppearance, TASK_IDENTITY_CHANGED_FIELD, issueActivityChang
 import { isSupersededChatCompletion } from "../lib/run-status-presentation";
 import { getPageVisibility, usePageVisibility } from "../lib/page-visibility";
 import { createLiveQueryRecovery } from "../lib/live-query-recovery";
+import { getTouchedInboxInvalidator, reauthorizeTouchedInboxPages } from "../lib/touched-inbox-refresh";
+import { isTouchedInboxPages, resetInboxLinkedStatuses } from "../lib/touched-inbox-pages";
 import { isLiveReconciledQuery } from "../lib/live-reconcile";
 import { refreshPendingTaskBrowserReads, refreshTaskBrowsers } from "../lib/task-browsers-refresh";
 import { refreshRecentTaskSummaries } from "../lib/recent-task-summary-refresh";
@@ -1569,10 +1571,12 @@ function invalidateIssueDetailsEmbeddingRelation(queryClient: QueryClient, refs:
   invalidateDependencyDiagnoses(queryClient, changed, parentIds);
 }
 
-function resetCompanyTaskAudienceQueries(queryClient: QueryClient, companyId: string) {
-  for (const queryKey of [queryKeys.issues.list(companyId), queryKeys.budgets.overview(companyId)]) {
-    void queryClient.resetQueries({ queryKey });
-  }
+function resetCompanyTaskAudienceQueries(queryClient: QueryClient, companyId: string, preserveTouchedDepth = false) {
+  void queryClient.resetQueries({ queryKey: queryKeys.issues.list(companyId),
+    ...(preserveTouchedDepth ? { predicate: (query) => !isTouchedInboxPages(query) } : {}),
+  });
+  if (!preserveTouchedDepth) resetInboxLinkedStatuses(queryClient, companyId);
+  void queryClient.resetQueries({ queryKey: queryKeys.budgets.overview(companyId) });
   projectsApi.detachInflightList(companyId);
   void queryClient.resetQueries({ queryKey: queryKeys.projects.all(companyId) });
   void queryClient.resetQueries({
@@ -2358,9 +2362,10 @@ function createLiveInvalidationBatcher(
   companyId: string | null,
   ambientSpacingMs: number = AMBIENT_INVALIDATION_SPACING_MS,
 ): InvalidationBatcher {
+  const liveInvalidator = getTouchedInboxInvalidator(queryClient);
   return createLaneRoutingBatcher(
-    createInvalidationBatcher(queryClient),
-    createInvalidationBatcher(queryClient, undefined, { minSpacingMs: ambientSpacingMs }),
+    createInvalidationBatcher(liveInvalidator),
+    createInvalidationBatcher(liveInvalidator, undefined, { minSpacingMs: ambientSpacingMs }),
     (queryKey) => isAmbientCompanyQueryKey(companyId, queryKey),
   );
 }
@@ -2543,17 +2548,20 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
       return;
     }
     if (!canConnectSocket || !liveCompanyId) return;
+    const reconcileOtherQueries = (query: Parameters<typeof isLiveReconciledQuery>[0]) =>
+      !isTouchedInboxPages(query) && isLiveReconciledQuery(query);
     if (wasHidden.current) {
       wasHidden.current = false;
       // A revocation may have happened while the socket was closed.
       void queryClient.resetQueries({ queryKey: queryKeys.issues.executionReviewEvidenceFamily });
-      resetCompanyTaskAudienceQueries(queryClient, liveCompanyId);
+      resetCompanyTaskAudienceQueries(queryClient, liveCompanyId, true);
+      reauthorizeTouchedInboxPages(queryClient, liveCompanyId);
       // Recheck the session, board access and organizations through the live
       // reconcile below. A hard reset here drops the active board and the
       // socket scope. Its next open then repeats that reset and remounts the
       // page. Explicit membership changes and resync still retire stale access.
       // Reconcile events missed while hidden, including completed runs/issues.
-      void queryClient.invalidateQueries({ type: "active", predicate: isLiveReconciledQuery }, { cancelRefetch: false });
+      void queryClient.invalidateQueries({ type: "active", predicate: reconcileOtherQueries }, { cancelRefetch: false });
     }
 
     let closed = false;
@@ -2631,7 +2639,8 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
         // too. Reconcile that gap as well as reconnects: events are not replayed.
         const initialHealthyOpen = !hasOpenedSocket.current && !hasNeededSocketRecovery.current;
         hasOpenedSocket.current = true;
-        resetCompanyTaskAudienceQueries(queryClient, liveCompanyId);
+        resetCompanyTaskAudienceQueries(queryClient, liveCompanyId, true);
+        reauthorizeTouchedInboxPages(queryClient, liveCompanyId, { afterSubscription: true });
         // Browser lists stop polling on an empty result. A reconcile that joins
         // an older read needs one more read after it. Scan before reconciling,
         // so the reconcile's own reads are not followed up again.
@@ -2640,9 +2649,9 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
           type: "active",
           predicate: initialHealthyOpen ? (query) => {
             const key = JSON.stringify(query.queryKey);
-            return isLiveReconciledQuery(query)
+            return reconcileOtherQueries(query)
               && key !== JSON.stringify(queryKeys.auth.session) && key !== JSON.stringify(queryKeys.health);
-          } : isLiveReconciledQuery,
+          } : reconcileOtherQueries,
         }, { cancelRefetch: false });
         reconnectAttempt = 0;
       };

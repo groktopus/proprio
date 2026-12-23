@@ -41,6 +41,15 @@ Query parameters:
 
 Results sorted by priority.
 
+For updated-order touched tasks, a board caller with company list access uses
+`view=index&touchedByUserId=me&sortField=updated&sortDir=desc&limit=100&afterUpdated=start`.
+When `X-Proprio-Has-More` is `true`, repeat with the same filters and pass
+`X-Proprio-Next-After-Updated` unchanged as `afterUpdated`. Do not combine
+this mode with search, offset, `afterId`, attention, or child grouping.
+The cursor uses last activity, updated time, and task ID. It does not depend on
+the boundary task still existing or being readable. Refresh from `start`
+to pick up tasks that moved ahead of the last page boundary.
+
 Send `Cache-Control: no-cache` or `Cache-Control: no-store` for a fresh
 authorization-sensitive read. The server bypasses in-flight request coalescing
 and the compact response cache. The response carries `Cache-Control: private,

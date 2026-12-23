@@ -44,11 +44,14 @@ const meta = {
         },
         {
           path: "/api/companies/company-storybook/issues",
-          read: () => {
+          read: ({ url }) => {
             if (parameters.recoveryFixture && !recovered) {
               return Response.json({ error: "Fixture read unavailable" }, { status: 500 });
             }
-            return parameters.fixtureState === "empty" ? [] : storybookIssues;
+            const rows = parameters.fixtureState === "empty" ? [] : storybookIssues;
+            return url.searchParams.has("afterUpdated")
+              ? Response.json(rows, { headers: { "X-Proprio-Has-More": "false", "X-Proprio-Limit": "100" } })
+              : rows;
           },
         },
         {

@@ -1,5 +1,5 @@
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
-import type { Issue } from "@groktopus/shared";
+import type { CompactIssue, Issue } from "@groktopus/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   beginLocalInboxArchive,
@@ -14,9 +14,10 @@ import {
   snapshotInboxIssueCaches,
 } from "./inboxArchiveCache";
 import { queryKeys } from "./queryKeys";
+import type { TouchedInboxData } from "./touched-inbox-pages";
 
-function issue(id: string): Issue {
-  return { id } as Issue;
+function issue(id: string): Issue & CompactIssue {
+  return { id } as Issue & CompactIssue;
 }
 
 describe("inboxArchiveCache", () => {
@@ -58,6 +59,35 @@ describe("inboxArchiveCache", () => {
       "issue-b",
       "issue-c",
     ]);
+  });
+
+  it("restores a paged row without undoing another removal or repopulating a reset cache", async () => {
+    const companyId = "company-1";
+    const queryClient = new QueryClient();
+    const queryKey = [...queryKeys.issues.listTouchedByMe(companyId), "updated-pages", "viewer", "recent"];
+    const first = { items: [issue("newest")], nextAfterUpdated: "cursor", generation: "before-reset" };
+    const second = { items: [issue("a"), issue("b"), issue("c")], nextAfterUpdated: "final-cursor" };
+    const initial = { pages: [first, second], pageParams: ["start", "cursor"] };
+    queryClient.setQueryData(queryKey, initial);
+
+    const snapshot = snapshotInboxIssueCaches(queryClient, companyId);
+    removeIssueFromInboxCaches(queryClient, companyId, "b");
+    removeIssueFromInboxCaches(queryClient, companyId, "c");
+    const appended = { items: [issue("oldest")], nextAfterUpdated: null };
+    queryClient.setQueryData<TouchedInboxData>(queryKey, (current) => ({
+      pages: [...current!.pages, appended], pageParams: [...current!.pageParams, "final-cursor"],
+    }));
+    restoreIssueToInboxCaches(queryClient, snapshot, "b");
+    expect(queryClient.getQueryData(queryKey)).toEqual({
+      pageParams: ["start", "cursor", "final-cursor"],
+      pages: [first, { ...second, items: [issue("a"), issue("b")] }, appended],
+    });
+
+    await queryClient.resetQueries({ queryKey });
+    const authorized = { pages: [{ ...first, generation: "after-reset" }, { ...second, items: [issue("a")] }], pageParams: ["start", "cursor"] };
+    queryClient.setQueryData(queryKey, authorized);
+    restoreIssueToInboxCaches(queryClient, snapshot, "b");
+    expect(queryClient.getQueryData(queryKey)).toEqual(authorized);
   });
 
   it("filters locally archived issues until confirmed grace expires", () => {

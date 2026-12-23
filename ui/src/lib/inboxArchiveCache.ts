@@ -2,10 +2,18 @@ import { useSyncExternalStore } from "react";
 import type { QueryClient, QueryKey } from "@tanstack/react-query";
 import type { Issue } from "@groktopus/shared";
 import { queryKeys } from "./queryKeys";
+import type { TouchedInboxData } from "./touched-inbox-pages";
+import { getTouchedInboxInvalidator, isTouchedInboxProtectedRead } from "./touched-inbox-refresh";
 
 export const PERSONAL_ARCHIVE_QUERY_KEY = "personal-archive";
 
-export type InboxIssueCacheSnapshot = Array<readonly [QueryKey, Issue[] | undefined]>;
+type InboxIssueCacheData = Issue[] | TouchedInboxData;
+export type InboxIssueCacheSnapshot = Array<readonly [QueryKey, InboxIssueCacheData | undefined]>;
+
+function isPagedInboxData(data: unknown): data is TouchedInboxData {
+  return !!data && typeof data === "object" && "pages" in data && Array.isArray(data.pages)
+    && "pageParams" in data && Array.isArray(data.pageParams);
+}
 
 export const INBOX_ARCHIVE_CONFIRMATION_GRACE_MS = 5_000;
 const INBOX_ARCHIVE_MAX_GUARD_MS = 30_000;
@@ -171,7 +179,7 @@ function inboxIssueQueryPrefixes(companyId: string) {
   ] as const;
 }
 
-function resolveRestoreIndex(currentData: Issue[], previousData: Issue[], previousIndex: number) {
+function resolveRestoreIndex(currentData: readonly Pick<Issue, "id">[], previousData: readonly Pick<Issue, "id">[], previousIndex: number) {
   for (let index = previousIndex - 1; index >= 0; index -= 1) {
     const beforeIndex = currentData.findIndex((issue) => issue.id === previousData[index]?.id);
     if (beforeIndex >= 0) return beforeIndex + 1;
@@ -188,7 +196,7 @@ function resolveRestoreIndex(currentData: Issue[], previousData: Issue[], previo
 export async function cancelInboxIssueQueries(queryClient: QueryClient, companyId: string) {
   await Promise.all(
     inboxIssueQueryPrefixes(companyId).map((queryKey) =>
-      queryClient.cancelQueries({ queryKey }),
+      queryClient.cancelQueries({ queryKey, predicate: (query) => !isTouchedInboxProtectedRead(query) }),
     ),
   );
 }
@@ -198,7 +206,7 @@ export function snapshotInboxIssueCaches(
   companyId: string,
 ): InboxIssueCacheSnapshot {
   return inboxIssueQueryPrefixes(companyId).flatMap((queryKey) =>
-    queryClient.getQueriesData<Issue[]>({ queryKey }),
+    queryClient.getQueriesData<InboxIssueCacheData>({ queryKey }),
   );
 }
 
@@ -207,10 +215,16 @@ export function removeIssueFromInboxCaches(
   companyId: string,
   issueId: string,
 ) {
+  const continuation = getTouchedInboxInvalidator(queryClient);
+  const cache = queryClient.getQueryCache();
   for (const queryKey of inboxIssueQueryPrefixes(companyId)) {
-    queryClient.setQueriesData<Issue[]>(
+    for (const query of cache.findAll({ queryKey })) continuation.preserveArchiveRemoval(query, issueId);
+    queryClient.setQueriesData<InboxIssueCacheData>(
       { queryKey },
-      (cached) => cached?.filter((issue) => issue.id !== issueId),
+      (cached) => isPagedInboxData(cached)
+        ? { ...cached, pages: cached.pages.map((page) => page.items.some((issue) => issue.id === issueId)
+          ? { ...page, items: page.items.filter((issue) => issue.id !== issueId) } : page) }
+        : cached?.filter((issue) => issue.id !== issueId),
     );
   }
 }
@@ -220,8 +234,31 @@ export function restoreIssueToInboxCaches(
   snapshot: InboxIssueCacheSnapshot,
   issueId: string,
 ) {
-  for (const [queryKey, previousData] of snapshot) {
+  const continuation = getTouchedInboxInvalidator(queryClient);
+  for (const [queryKey, originalData] of snapshot) {
+    const query = queryClient.getQueryCache().find({ queryKey, exact: true });
+    const previousData = (query && continuation.allowArchiveRollback(query, issueId)) ?? originalData;
     if (!previousData) continue;
+    if (isPagedInboxData(previousData)) {
+      const index = previousData.pages.findIndex((page) => page.items.some((issue) => issue.id === issueId));
+      if (index < 0) continue;
+      const previousItems = previousData.pages[index]!.items;
+      const issueIndex = previousItems.findIndex((issue) => issue.id === issueId);
+      queryClient.setQueryData<InboxIssueCacheData>(queryKey, (current) => {
+        if (!isPagedInboxData(current) || current.authorizationPending
+          || current.pages[0]?.generation !== previousData.pages[0]?.generation
+          || current.pages.some((page) => page.items.some((issue) => issue.id === issueId))) return current;
+        const currentIndex = current.pageParams.indexOf(previousData.pageParams[index]!);
+        if (currentIndex < 0) return current;
+        const pages = [...current.pages];
+        const page = pages[currentIndex]!;
+        const items = [...page.items];
+        items.splice(resolveRestoreIndex(items, previousItems, issueIndex), 0, previousItems[issueIndex]!);
+        pages[currentIndex] = { ...page, items };
+        return { ...current, pages };
+      });
+      continue;
+    }
 
     const previousIndex = previousData.findIndex((issue) => issue.id === issueId);
     if (previousIndex < 0) continue;
@@ -238,9 +275,10 @@ export function restoreIssueToInboxCaches(
 }
 
 export function invalidateInboxIssueQueries(queryClient: QueryClient, companyId: string) {
+  const { invalidateQueries } = getTouchedInboxInvalidator(queryClient);
   return Promise.all([
     ...inboxIssueQueryPrefixes(companyId).map((queryKey) =>
-      queryClient.invalidateQueries({ queryKey }),
+      invalidateQueries({ queryKey }),
     ),
     queryClient.invalidateQueries({ queryKey: queryKeys.sidebarBadges(companyId) }),
     queryClient.invalidateQueries({ queryKey: queryKeys.issues.summaries(companyId) }),
@@ -267,10 +305,13 @@ export function getIssuePresenceInActiveInboxCaches(
       .filter((query) => query.getObserversCount() > 0),
   );
   if (activeQueries.length === 0) return "unknown";
+  // An append can still carry the prior page captured before optimistic removal.
+  if (activeQueries.some(isTouchedInboxProtectedRead)) return "unknown";
 
   const isPresent = activeQueries.some((query) => {
     const data = query.state.data;
-    return Array.isArray(data) && data.some((issue) => (issue as Issue).id === issueId);
+    return isPagedInboxData(data) ? data.pages.some((page) => page.items.some((issue) => issue.id === issueId))
+      : Array.isArray(data) && data.some((issue) => (issue as Issue).id === issueId);
   });
   return isPresent ? "present" : "absent";
 }

@@ -1,5 +1,5 @@
 import type { IssueInboxArchiveFilter, SetIssueTitle } from "@groktopus/shared";
-import { ISSUE_CHAT_BOOTSTRAP_MAX_IDS, ISSUE_SUMMARIES_MAX_IDS, type IssueChatBootstrap } from "@groktopus/shared";
+import { ISSUE_CHAT_BOOTSTRAP_MAX_IDS, ISSUE_LIST_NEXT_AFTER_UPDATED_HEADER, ISSUE_SUMMARIES_MAX_IDS, type CompactIssueUpdatedPage, type IssueChatBootstrap } from "@groktopus/shared";
 import type { RunForIssue } from "./activity";
 import type { ActiveRunForIssue, LiveRunForIssue } from "./heartbeats";
 import type { IssueSummary } from "@groktopus/shared";
@@ -52,7 +52,8 @@ import type {
   UpsertIssueWatchdog,
   UpsertIssueDocument,
 } from "@groktopus/shared";
-import { api, ApiError, detachInflightGet, type RequestOptions } from "./client";
+import { api, ApiError, detachInflightGet, requestResponse, type RequestOptions } from "./client";
+import { readApiJson } from "./response";
 import { CommentSubmissionUnknownError } from "../lib/comment-submit-result";
 import { classifySendFailure } from "../lib/pending-send";
 import { interactionResolutionErrorCode } from "../lib/interaction-resolution-error";
@@ -358,6 +359,23 @@ export const issuesApi = {
     return options
       ? api.get<CompactIssue[]>(path, options)
       : api.get<CompactIssue[]>(path);
+  },
+  listTouchedPage: async (
+    companyId: string,
+    filters: Pick<IssueListFilters, "inboxArchivedByUserId" | "status" | "includeRoutineExecutions" | "includeLiveDescendantSummary" | "limit">,
+    afterUpdated: string,
+    signal: AbortSignal,
+  ): Promise<CompactIssueUpdatedPage> => {
+    const params = issueListSearchParams({ ...filters, touchedByUserId: "me", sortField: "updated", sortDir: "desc" });
+    params.set("view", "index");
+    params.set("afterUpdated", afterUpdated);
+    const response = await requestResponse(`/companies/${companyId}/issues?${params}`, { signal, cache: "no-store" });
+    const nextAfterUpdated = response.headers.get(ISSUE_LIST_NEXT_AFTER_UPDATED_HEADER);
+    const hasMore = response.headers.get("X-Proprio-Has-More");
+    if (nextAfterUpdated === afterUpdated || (hasMore !== "true" && hasMore !== "false") || (hasMore === "true") !== Boolean(nextAfterUpdated)) {
+      throw new ApiError("Invalid touched task pagination response", 502, null);
+    }
+    return { items: await readApiJson<CompactIssue[]>(response), nextAfterUpdated };
   },
   count: (
     companyId: string,
