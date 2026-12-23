@@ -33,7 +33,9 @@ Map the application, instance data, workspace, and backup locations with
 `findmnt --target <actual-path>`. For containers, look up host-side bind mount
 and volume source paths first. Configure each distinct backing mount of those
 data paths, not just the application's installation filesystem. The script
-expects mount points, not subdirectories. Choose a free-space floor in MiB
+expects the exact mount point reported by `findmnt`, not a subdirectory or a
+symlink alias. Paths with a literal `..` component are rejected, even if that
+component appears to lead to a valid mount. Choose a free-space floor in MiB
 that leaves room for writes until someone can respond, including space needed
 to make the next backup. The sample numbers are not deployment defaults. This
 probe measures bytes, not quotas, inodes or remote storage capacity.
@@ -218,8 +220,9 @@ entirely between polls can go undetected. Monitor the timer and receiver
 separately because the monitor cannot use a failed receiver to report its own
 delivery outage.
 
-If the state file cannot be read or is invalid, the monitor reports a failure
-in the journal. It keeps the file unchanged and still sends current problems,
+If the state file cannot be read or is invalid, including contradictory
+pressure and filesystem records, the monitor reports a failure in the
+journal. It keeps the file unchanged and still sends current problems,
 but does not send clears or try to deduplicate those events.
 [Pause scheduled checks](#pause-scheduled-checks), preserve the file privately,
 and restore a readable, valid state file or move the unusable file out of the

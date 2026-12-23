@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -187,6 +187,95 @@ test("only clears pressure after sampling the expected and stable mount", async 
   assert.deepEqual(received.splice(0), []);
   await poll();
   assert.deepEqual(received.splice(0), [{ ...firing[1], status: "cleared", conditions: [] }]);
+});
+
+test("rejects a literal parent segment before it can probe a different symlink-relative mount", async (t) => {
+  const { dir, configure, poll, received, available, target } = await startMonitorFixture(t);
+  const logical = join(dir, "logical");
+  const actual = join(dir, "actual");
+  const logicalMount = join(logical, "backups..ready");
+  const actualMount = join(actual, "backups..ready");
+  await mkdir(logicalMount, { recursive: true });
+  await mkdir(actualMount, { recursive: true });
+  await mkdir(join(actual, "team"));
+  const link = join(logical, "private-link");
+  await symlink(join(actual, "team"), link);
+  const ambiguous = `${link}/../backups..ready`;
+  assert.equal(await realpath(ambiguous), await realpath(actualMount));
+  assert.notEqual(await realpath(ambiguous), await realpath(logicalMount));
+
+  await configure("/receive", { mount: ambiguous });
+  await writeFile(available, "1048576\n");
+  await writeFile(target, `${logicalMount}\n`);
+  const result = await poll().catch((error) => error);
+  assert.deepEqual(received, []);
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /parent segments.*exact mount point/i);
+  assert.ok(!result.stderr.includes("private-link"));
+  await assert.rejects(readFile(join(dir, "observations.json")), { code: "ENOENT" });
+
+  const alias = join(dir, "private-direct-alias");
+  await symlink(actualMount, alias);
+  await configure("/receive", { mount: alias, label: "symlink-alias" });
+  await writeFile(target, `${actualMount}\n`);
+  await poll();
+  assert.deepEqual(received.splice(0), [{
+    ...firing[1], resource: "symlink-alias", status: "unknown", conditions: ["storage_probe_unavailable"],
+  }]);
+  await configure("/receive", { mount: actualMount });
+  await poll();
+  assert.deepEqual(received.splice(0), [firing[1]]);
+});
+
+test("contradictory accepted and pending pressure state cannot clear on a healthy replacement", async (t) => {
+  const key = "storage:workspace";
+  for (const pending of [false, true]) {
+    await t.test(pending ? "pending" : "accepted", async (t) => {
+      const { dir, poll, received, available, filesystem, setWarnings, setDropReply } = await startMonitorFixture(t);
+      const statePath = join(dir, "observations.json");
+      await writeFile(available, "1048576\n");
+      setDropReply(pending);
+      if (pending) await assert.rejects(poll(), { code: 1 });
+      else await poll();
+      setDropReply(false);
+      assert.deepEqual(received.splice(0), [firing[1]]);
+      const bad = JSON.parse(await readFile(statePath, "utf8"));
+      bad.filesystems[key] = null;
+      const bytes = `${JSON.stringify(bad)}\n`;
+      await writeFile(statePath, bytes);
+      await writeFile(filesystem, "private-fixture-filesystem-b\n");
+      await writeFile(available, "4194304\n");
+      setWarnings(["database_backup_stale"]);
+      const result = await poll().catch((error) => error);
+      assert.deepEqual(received.splice(0), [firing[0]]);
+      assert.equal(result.code, 1);
+      assert.match(result.stderr, /cannot read alert state/);
+      assert.ok(!result.stderr.includes("private-fixture-filesystem"));
+      await assert.rejects(poll({ reconcile: key }), { code: 1 });
+      assert.deepEqual(received, []);
+      assert.equal(await readFile(statePath, "utf8"), bytes);
+    });
+  }
+});
+
+test("a genuine visibility-only incident recovers with or without an acknowledgment", async (t) => {
+  for (const pending of [false, true]) {
+    const { dir, poll, received, marker, setDropReply } = await startMonitorFixture(t);
+    await rm(marker);
+    setDropReply(pending);
+    if (pending) await assert.rejects(poll(), { code: 1 });
+    else await poll();
+    assert.deepEqual(received.splice(0), [{
+      ...firing[1], status: "unknown", conditions: ["storage_probe_unavailable"],
+    }]);
+    const state = JSON.parse(await readFile(join(dir, "observations.json"), "utf8"));
+    assert.equal(state.filesystems["storage:workspace"], null);
+    assert.equal(state.pending["storage:workspace"], pending ? "visibility" : undefined);
+    setDropReply(false);
+    await writeFile(marker, "456\n");
+    await poll();
+    assert.deepEqual(received.splice(0), [{ ...firing[1], status: "cleared", conditions: [] }]);
+  }
 });
 
 test("a stable replacement at the same path cannot clear the original filesystem incident", async (t) => {

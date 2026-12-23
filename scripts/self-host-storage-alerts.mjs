@@ -18,6 +18,7 @@ const backupCodes = new Set([
 const backupUnavailable = "backup_probe_unavailable";
 const storageUnavailable = "storage_probe_unavailable";
 const storageIdentityUnavailable = "storage_identity_unavailable";
+const invalidMountPath = "storage mount paths cannot contain parent segments (..); use the exact mount point reported by findmnt";
 
 function validState(value) {
   const record = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -30,11 +31,14 @@ function validState(value) {
       && codes.every((code) => name === "backup:database"
         ? backupCodes.has(code) || code === backupUnavailable
         : code === "storage_low_space" || code === storageUnavailable || code === storageIdentityUnavailable))
-    && Object.entries(value.pending).every(([name, pending]) => key(name) && pending === true)
     && (value.mounts === undefined || (record(value.mounts)
       && Object.entries(value.mounts).every(([name, id]) => storageKey(name) && digest(id))))
     && (value.filesystems === undefined || (record(value.filesystems)
-      && Object.entries(value.filesystems).every(([name, id]) => storageKey(name) && (id === null || id === false || digest(id)))));
+      && Object.entries(value.filesystems).every(([name, id]) => storageKey(name)
+        && (id === false || digest(id) || (id === null && !value.accepted[name]?.includes("storage_low_space"))))))
+    // A boolean pending write from older state does not prove it was visibility-only.
+    && Object.entries(value.pending).every(([name, pending]) => key(name)
+      && (value.filesystems?.[name] === null ? pending === "visibility" : pending === true));
 }
 
 const identity = (value) => createHash("sha256").update(value).digest("hex");
@@ -112,6 +116,7 @@ function validate(config) {
     || new Set(storage.map(({ label }) => label)).size !== storage.length) {
     throw new Error("invalid configuration");
   }
+  if (storage.some(({ mount }) => mount.split("/").includes(".."))) throw new Error(invalidMountPath);
   return { ...config, receiver: url };
 }
 
@@ -345,7 +350,7 @@ async function main(configPath, stateDirOrTest, reconcileOption) {
   if (!events.length) return;
   // Persist intent before posting: a receiver may process a request whose response we never see.
   for (const { key, mountBinding, filesystem } of events) {
-    state.pending[key] = true;
+    state.pending[key] = filesystem === null ? "visibility" : true;
     if (mountBinding) {
       state.mounts[key] = mountBinding;
       state.filesystems[key] = filesystem;
@@ -369,7 +374,7 @@ async function main(configPath, stateDirOrTest, reconcileOption) {
   if (acknowledged && !stateUnreadable) await saveState();
 }
 
-main(...process.argv.slice(2)).catch(() => {
-  console.error("storage monitor: cannot read configuration or keep state");
+main(...process.argv.slice(2)).catch((error) => {
+  console.error(`storage monitor: ${error.message === invalidMountPath ? invalidMountPath : "cannot read configuration or keep state"}`);
   process.exitCode = 1;
 });
