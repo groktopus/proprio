@@ -78,8 +78,9 @@ condition codes. For example:
 {"signal":"backup","resource":"database","status":"firing","conditions":["database_backup_stale"]}
 ```
 
-First run the same command the service will use, with its state directory
-already present:
+Before enabling the timer, run the same command the service will use as the
+service account, with its state directory already present. For a manual poll
+after enabling the timer, [pause scheduled checks](#pause-scheduled-checks) first.
 
 ```sh
 node /opt/proprio/self-host-storage-alerts.mjs \
@@ -130,6 +131,31 @@ the source first reports the condition, plus probe and delivery latency. Slack
 in the backup schedule also affects when Proprio's age threshold is crossed.
 The monitor checks independent signals even if another signal cannot be read.
 
+### Pause scheduled checks
+
+Before a manual poll, reconciliation, receiver rotation or other change to
+the monitor's state, stop the timer:
+
+```sh
+sudo systemctl stop proprio-storage-monitor.timer
+systemctl show -p ActiveState --value proprio-storage-monitor.service
+systemctl list-jobs --no-legend
+```
+
+Stopping the timer does not stop a running oneshot service. Wait for the
+service to show `inactive` or `failed` and for the job list to show no start
+job for `proprio-storage-monitor.service`. Recheck both before proceeding.
+Do not manually start another poll while the service is draining or run
+multiple maintenance commands against the same state directory.
+
+After the manual work is finished, restore the timer if it was running:
+
+```sh
+sudo systemctl start proprio-storage-monitor.timer
+```
+
+### Delivery failure and reconciliation
+
 An initial healthy result is quiet. Changed conditions produce a `firing` or
 `unknown` event; confirmed healthy after a reported condition produces
 `cleared`. The monitor records pending transitions before delivery. After a
@@ -143,9 +169,9 @@ delivery outage.
 If both the pending and acknowledgment writes fail, the journal reports the
 failure. The monitor still attempts delivery for every resource. Once state
 is writable again, check the receiver for incidents that might have lost their
-local record. For an incident that remains open despite recovery, stop the
-timer to avoid concurrent writes, and use the same service account,
-configuration and state directory to reconcile that resource:
+local record. For an incident that remains open despite recovery,
+[pause scheduled checks](#pause-scheduled-checks). Use the same service
+account, configuration and state directory to reconcile that resource:
 
 ```sh
 node /opt/proprio/self-host-storage-alerts.mjs \
@@ -157,8 +183,10 @@ For storage, use `--reconcile=storage:<label>`. It sends a clear only if it
 can confirm the current signal is healthy. Check the receiver closed the
 incident and restart the timer.
 
-To change the receiver, stop the timer, review and transfer any open incident
-ownership from the old route, and test the new route with `--test-receiver`.
+To change the receiver, [pause scheduled checks](#pause-scheduled-checks)
+before changing the configuration or state directory. Review and transfer any
+open incident ownership from the old route. Test the new route with
+`--test-receiver`.
 For a changed URL, the new route gets its own observations, not the old route's
 acknowledgments. If the receiver changes behind the same URL, use a fresh
 private state directory. Run a poll to report any active conditions to the
