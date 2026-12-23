@@ -90,7 +90,8 @@ This check writes, syncs, renames and reads back a scratch file in the intended
 directory. It does not alter live observations or contact the receiver. A
 healthy initial poll alone does not prove state can be saved. Run the normal
 poll as the service account after the check passes. After enabling the timer,
-[pause scheduled checks](#pause-scheduled-checks) before running a manual poll.
+[pause scheduled checks](#pause-scheduled-checks) before running a manual poll
+or another state preflight.
 
 ```sh
 node /opt/proprio/self-host-storage-alerts.mjs \
@@ -158,9 +159,10 @@ finish produces `storage_probe_unavailable` and does not hold the poll open.
 If the oneshot exceeds its start timeout, systemd reports a timeout and
 requests termination, escalating to a kill after the stop timeout if needed.
 The interrupted poll may not deliver all events. Linux may defer even a
-kill while a process is stuck in uninterruptible I/O. Investigate the
-filesystem rather than starting another poll; a stuck unit can prevent later
-timer activations from running.
+kill while a process is stuck in uninterruptible I/O. The service may show
+`failed` while processes are still alive. Investigate the filesystem rather
+than starting another poll; lingering processes can interfere with later runs.
+Follow the drain checks below before writing state manually.
 
 Monitor failed runs and the time since the last successful completion
 independently of the receiver. Healthy polls send no events, so receiver
@@ -175,22 +177,26 @@ journalctl -u proprio-storage-monitor.service
 
 ### Pause scheduled checks
 
-Before a manual poll, reconciliation, receiver rotation or other change to
-the monitor's state, stop the timer:
+Before a manual poll, state preflight, reconciliation, receiver rotation or any
+other change to the monitor's state, stop the timer:
 
 ```sh
 sudo systemctl stop proprio-storage-monitor.timer
-systemctl show -p ActiveState --value proprio-storage-monitor.service
+systemctl show -p ActiveState -p ControlGroup proprio-storage-monitor.service
 systemctl list-jobs --no-legend
+sudo systemd-cgls --all --no-pager --unit proprio-storage-monitor.service
 ```
 
 Stopping the timer does not stop a running oneshot service. Wait for the
 service to show `inactive` or `failed` and for the job list to show no start
-job for `proprio-storage-monitor.service`. Recheck both before proceeding.
-Do not manually start another poll while the service is draining or run
-multiple maintenance commands against the same state directory. If the
-service stays stuck starting or stopping, investigate and resolve the I/O
-problem before running any maintenance command against that state.
+job for `proprio-storage-monitor.service`. Also confirm that the service's
+cgroup and all its subgroups contain no processes, even if the unit shows
+`failed`. systemd may remove the cgroup after it empties; a confirmed removal
+also satisfies this check. Do not treat an inspection error or an empty
+`ControlGroup` value alone as proof. Recheck all three conditions immediately
+before proceeding. If you cannot confirm any of them, leave the timer stopped
+and resolve the issue before polling manually or writing state. Run only one
+maintenance command at a time against the state directory.
 
 After the manual work is finished, restore the timer if it was running:
 
@@ -212,9 +218,10 @@ delivery outage.
 
 If the state file cannot be read or is invalid, the monitor reports a failure
 in the journal. It keeps the file unchanged and still sends current problems,
-but does not send clears or try to deduplicate those events. Pause scheduled
-checks, preserve the file privately, and restore a readable, valid state file
-or move the unusable file out of the state directory. Compare open receiver
+but does not send clears or try to deduplicate those events.
+[Pause scheduled checks](#pause-scheduled-checks), preserve the file privately,
+and restore a readable, valid state file or move the unusable file out of the
+state directory. Compare open receiver
 incidents with current observations, then use the reconciliation command below
 only for incidents that remain open after the source has recovered.
 
