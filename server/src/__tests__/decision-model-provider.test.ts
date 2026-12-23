@@ -44,15 +44,28 @@ describe("decision provider contract", () => {
     [402, "Insufficient credits", "provider_insufficient_credits"],
     [413, "Request payload too large", "provider_payload_too_large"],
   ] as const)("classifies an uncharged OpenRouter HTTP %i rejection", async (status, message, errorCode) => {
-    const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ error: { code: status, message } }, { status }));
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ error: { code: status, message } },
+      { status, headers: { "x-request-id": "fixture-transport-id" } }));
     const result = await runDecisionProvider({ provider: "openrouter", model: DECISION_MODELS.openrouter.id, apiKey: "fixture-key",
       request: DECISION_TEST_REQUEST, signal: new AbortController().signal }, { fetch: transport });
     expect(transport).toHaveBeenCalledOnce();
     expect(result).toMatchObject({ errorCode, noProviderWork: true, receipt: {
-      costCents: "0.0000000", costStatus: "estimated", inputTokens: 0, outputTokens: 0,
+      costCents: "0.0000000", costStatus: "estimated", inputTokens: 0, outputTokens: 0, providerRequestId: "fixture-transport-id",
       pricingProvenance: { source: "unknown", evidence: `Provider rejected request before model work (HTTP ${status})` },
     } });
     expect(result.answers).toBeUndefined();
+  });
+  it.each([
+    [402, "gen-fixture"],
+    [413, "opaque-fixture"],
+  ] as const)("holds OpenRouter HTTP %i with an ID in the payload but no usage", async (status, id) => {
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ id, error: { code: status, message: "Rejected" } },
+      { status, headers: { "x-request-id": "fixture-transport-id" } }));
+    const result = await runDecisionProvider({ provider: "openrouter", model: DECISION_MODELS.openrouter.id, apiKey: "fixture-key",
+      request: DECISION_TEST_REQUEST, signal: new AbortController().signal }, { fetch: transport });
+    expect(transport).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({ errorCode: "provider_billing_unresolved", noProviderWork: false,
+      receipt: { providerRequestId: id, costStatus: "unpriced", costCents: null } });
   });
   it.each([
     [402, 0.000005166, "0.0005166"], [413, 0.000005166, "0.0005166"],
@@ -116,6 +129,18 @@ describe("decision provider contract", () => {
       request: DECISION_TEST_REQUEST, signal: controller.signal }, { fetch: transport });
     expect(transport).toHaveBeenCalledOnce();
     expect(result).toMatchObject({ errorCode: "timeout", noProviderWork: false, receipt: { costStatus: "unpriced", costCents: null } });
+  });
+  it.each([[0.000005166, "0.0005166"], [0, "0.0000000"]] as const)("keeps the timeout reason and reported cost of %s USD", async (cost, costCents) => {
+    const controller = new AbortController();
+    const transport = vi.fn<typeof fetch>().mockImplementation(async () => {
+      controller.abort(new DOMException("Fixture timed out", "TimeoutError"));
+      return Response.json({ id: "fixture-late-receipt", usage: { cost }, error: { code: 402, message: "Rejected" } }, { status: 402 });
+    });
+    const result = await runDecisionProvider({ provider: "openrouter", model: DECISION_MODELS.openrouter.id, apiKey: "fixture-key",
+      request: DECISION_TEST_REQUEST, signal: controller.signal }, { fetch: transport });
+    expect(transport).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({ errorCode: "timeout", noProviderWork: false,
+      receipt: { providerRequestId: "fixture-late-receipt", costStatus: "reported", costCents } });
   });
   it("preserves usage when answer validation fails", async () => {
     const response = openrouterResponse(); response.answers.team.choice = "invented";

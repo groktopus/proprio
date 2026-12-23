@@ -28,10 +28,11 @@ const failureMessages: Record<string, string> = {
 };
 function decisionTestFeedback(result: DecisionResult | null | undefined) {
   if (!result || result.status === "succeeded") return null;
-  if (result.status === "failed" && result.errorCode === "provider_failed" && result.usage.costStatus === "reported" && result.usage.costCents !== null) {
-    return Number(result.usage.costCents) === 0
-      ? "The decision could not be completed. The provider reported no charge. Review Costs for this test."
-      : "The decision could not be completed. The provider reported a charge. Review Costs for this test.";
+  if (result.status === "failed" && (result.errorCode === "provider_failed" || result.errorCode === "timeout")
+    && result.usage.costStatus === "reported" && result.usage.costCents !== null) {
+    const reason = result.errorCode === "timeout" ? "The provider did not respond in time." : "The decision could not be completed.";
+    const charge = Number(result.usage.costCents) === 0 ? "no charge" : "a charge";
+    return `${reason} The provider reported ${charge}. Review Costs for this test.`;
   }
   return failureMessages[result.status === "unavailable" ? result.reason : result.errorCode] ?? "The decision could not be completed. Review its entry in Costs.";
 }

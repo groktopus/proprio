@@ -18,6 +18,9 @@ it.each([
   ["provider_billing_unresolved", "Billing is unresolved. Review Costs", true, undefined],
   ["provider_failed", "The provider reported a charge. Review Costs", true, "0.0005166"],
   ["provider_failed", "The provider reported no charge. Review Costs", true, "0.0000000"],
+  ["timeout", "Billing is unresolved; review Costs", true, undefined],
+  ["timeout", "The provider reported a charge. Review Costs", true, "0.0005166"],
+  ["timeout", "The provider reported no charge. Review Costs", true, "0.0000000"],
 ] as const)("explains %s: %s in the setup test feedback", async (errorCode, nextStep, noRetry, reportedCents) => {
   const container = document.createElement("div");
   const root = createRoot(container);
@@ -32,6 +35,7 @@ it.each([
       onSave={vi.fn()} onTest={vi.fn()} onAdd={vi.fn()} /></MemoryRouter>));
     const alert = container.querySelector('[role="alert"]')?.textContent;
     expect(alert).toContain(nextStep);
+    if (errorCode === "timeout") expect(alert).toContain("The provider did not respond in time.");
     if (noRetry) expect(alert).not.toMatch(/insufficient credits|too large|try again|run the test again/i);
     if (reportedCents !== undefined) expect(alert).not.toContain("unresolved");
   } finally { act(() => root.unmount()); }

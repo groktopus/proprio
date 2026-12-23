@@ -583,8 +583,10 @@ describe("company decision service", () => {
     expect((await db.select().from(costEvents).where(eq(costEvents.companyId, f.companyId)))[0].costCents).toBe(0);
   });
   it.each([
-    { scenario: "HTTP 402", status: 402, errorCode: "provider_insufficient_credits", state: "released", costStatus: "estimated", costCents: 0 },
-    { scenario: "HTTP 413", status: 413, errorCode: "provider_payload_too_large", state: "released", costStatus: "estimated", costCents: 0 },
+    { scenario: "HTTP 402 with a correlation header only", status: 402, headerId: "fixture-correlation", errorCode: "provider_insufficient_credits", state: "released", costStatus: "estimated", costCents: 0 },
+    { scenario: "HTTP 413 with a correlation header only", status: 413, headerId: "fixture-correlation", errorCode: "provider_payload_too_large", state: "released", costStatus: "estimated", costCents: 0 },
+    { scenario: "HTTP 402 with a payload ID only", status: 402, payloadId: "gen-fixture", errorCode: "provider_billing_unresolved", state: "held", costStatus: "unpriced", costCents: 0 },
+    { scenario: "HTTP 413 with a payload ID only", status: 413, payloadId: "opaque-fixture", errorCode: "provider_billing_unresolved", state: "held", costStatus: "unpriced", costCents: 0 },
     { scenario: "HTTP 500", status: 500, errorCode: "provider_failed", state: "held", costStatus: "unpriced", costCents: 0 },
     { scenario: "transport failure", status: null, errorCode: "provider_failed", state: "held", costStatus: "unpriced", costCents: 0 },
     { scenario: "HTTP 402 with a charge", status: 402, errorCode: "provider_failed", state: "settled", costStatus: "reported", costCents: 0.0005166 },
@@ -596,7 +598,10 @@ describe("company decision service", () => {
     { scenario: "relayed HTTP 402 with a raw object", status: 402, relay: "object", errorCode: "provider_billing_unresolved", state: "held", costStatus: "unpriced", costCents: 0 },
     { scenario: "relayed HTTP 413 with a raw JSON string", status: 413, relay: "json", errorCode: "provider_billing_unresolved", state: "held", costStatus: "unpriced", costCents: 0 },
     { scenario: "relayed HTTP 413 with a top-level charge", status: 413, relay: "json", errorCode: "provider_failed", state: "settled", costStatus: "reported", costCents: 0.0005166 },
-  ])("accounts for OpenRouter $scenario in the manual setup route", async ({ status, rawBody, partialUsage, relay, errorCode, state, costStatus, costCents }) => {
+    { scenario: "timeout without a receipt", status: null, expires: true, errorCode: "timeout", state: "held", costStatus: "unpriced", costCents: 0 },
+    { scenario: "timeout with a late charge", status: 402, expires: true, errorCode: "timeout", state: "settled", costStatus: "reported", costCents: 0.0005166 },
+    { scenario: "timeout with a late reported zero", status: 413, expires: true, errorCode: "timeout", state: "settled", costStatus: "reported", costCents: 0 },
+  ])("accounts for OpenRouter $scenario in the manual setup route", async ({ status, rawBody, partialUsage, relay, payloadId, headerId, expires, errorCode, state, costStatus, costCents }) => {
     const f = await fixture("openrouter");
     const reported = costStatus === "reported";
     const admitsSecondRequest = state === "released" || (reported && costCents === 0);
@@ -611,14 +616,20 @@ describe("company decision service", () => {
       },
     }));
     const raw = { usage: { input_tokens: 456, output_tokens: 7, cost: 0.27 }, detail: "PRIVATE UPSTREAM CONTENT" };
-    if (status === null) transport.mockRejectedValueOnce(new TypeError("Simulated transport failure"));
-    else if (rawBody) transport.mockResolvedValueOnce(new Response(rawBody, { status }));
-    else transport.mockResolvedValueOnce(Response.json({
-      error: { code: status, message: status === 402 ? "Insufficient credits" : status === 413 ? "Request payload too large" : "Server error",
-        ...(relay ? { metadata: { provider_name: "Fixture upstream", raw: relay === "object" ? raw : JSON.stringify(raw) } } : {}) },
-      ...(reported ? { id: "first-setup-charge", usage: { input_tokens: 123, output_tokens: 0, cost: costCents === 0 ? 0 : 0.000005166 } }
-        : partialUsage ? { usage: { input_tokens: 123, output_tokens: 0 } } : {}),
-    }, { status }));
+    const deadline = expires ? new AbortController() : null;
+    const timeout = deadline ? vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal) : null;
+    transport.mockImplementationOnce(async () => {
+      deadline?.abort(new DOMException("Fixture timed out", "TimeoutError"));
+      if (status === null) throw deadline?.signal.reason ?? new TypeError("Simulated transport failure");
+      if (rawBody) return new Response(rawBody, { status });
+      return Response.json({
+        error: { code: status, message: status === 402 ? "Insufficient credits" : status === 413 ? "Request payload too large" : "Server error",
+          ...(relay ? { metadata: { provider_name: "Fixture upstream", raw: relay === "object" ? raw : JSON.stringify(raw) } } : {}) },
+        id: reported ? "first-setup-charge" : payloadId,
+        ...(reported ? { usage: { input_tokens: 123, output_tokens: 0, cost: costCents === 0 ? 0 : 0.000005166 } }
+          : partialUsage ? { usage: { input_tokens: 123, output_tokens: 0 } } : {}),
+      }, { status, headers: headerId ? { "x-request-id": headerId } : undefined });
+    });
     vi.stubGlobal("fetch", transport);
     try {
       const app = express();
@@ -647,9 +658,10 @@ describe("company decision service", () => {
         expect(event).toMatchObject({ providerRequestId: "first-setup-charge", inputTokens: 123, outputTokens: 0 });
       }
       if (partialUsage) expect(event).toMatchObject({ inputTokens: 123, outputTokens: 0 });
+      if (payloadId || headerId) expect(event.providerRequestId).toBe(payloadId ?? headerId);
       if (relay) expect(JSON.stringify({ result: first.body, invocation, event })).not.toMatch(/Fixture upstream|PRIVATE UPSTREAM CONTENT/);
       expect(reservation).toMatchObject({ amountCents: "1.0000000", state });
-    } finally { vi.unstubAllGlobals(); }
+    } finally { timeout?.mockRestore(); vi.unstubAllGlobals(); }
   });
   it("enforces manager-only configuration and tests, company isolation, and fixed sample execution", async () => {
     const f = await fixture(), other = await fixture();

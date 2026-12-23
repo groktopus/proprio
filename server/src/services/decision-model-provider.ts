@@ -90,9 +90,10 @@ export async function runDecisionProvider(input: {
     const directOpenRouterError = openRouterRejection !== undefined && !upstreamRelay && providerError.code === status
       && typeof providerError.message === "string";
     // Only the documented OpenRouter error envelope establishes these are
-    // pre-inference rejections. A bare HTTP status or an incomplete receipt does not.
+    // pre-inference rejections. A payload ID can identify work; unlike a
+    // transport correlation header, it makes an unpriced rejection ambiguous.
     const confirmedOpenRouterRejection = directOpenRouterError && !refused && receipt.costStatus === "unpriced"
-      && data.usage == null && data.answers == null;
+      && data.id == null && data.usage == null && data.answers == null;
     const openRouterErrorCode = openRouterRejection === undefined ? undefined : confirmedOpenRouterRejection ? openRouterRejection
       : receipt.costStatus === "unpriced" ? "provider_billing_unresolved" : "provider_failed";
     const errorCode = input.signal.aborted ? "timeout" : openRouterErrorCode
