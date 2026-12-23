@@ -9,6 +9,22 @@ import { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbe
 describeEmbeddedPostgres("updated-order touched task pages", () => {
   const ctx = useEmbeddedPostgres("proprio-touched-pages-");
 
+  it("rejects year zero in either cursor timestamp before querying PostgreSQL", async () => {
+    const { companyId, actor } = await seedCompanyWithBoardAccess(ctx.db, "Touched cursor validation");
+    const http = request(routeApp(ctx.db, actor, issueRoutes));
+    const valid = "2026-01-01T00:00:00.000000Z";
+    const yearZero = "0000-01-01T00:00:00.000000Z";
+    const id = "00000000-0000-4000-8000-000000000001";
+    const send = (activity: string, updated: string) => http.get(`/api/companies/${companyId}/issues`).query({
+      touchedByUserId: "me", view: "index", sortField: "updated", sortDir: "desc", afterUpdated: `${activity},${updated},${id}`,
+    });
+    await send(valid, valid).expect(200);
+    const bad = await Promise.all([send(yearZero, valid), send(valid, yearZero)]);
+    expect(bad.map(response => response.status)).toEqual([400, 400]);
+    expect(bad[0]!.body.error).toContain("afterUpdated requires a valid cursor");
+    expect(bad[1]!.body).toEqual(bad[0]!.body);
+  });
+
   it("traverses 205 tasks and keeps the boundary after it moves or becomes unreadable", async () => {
     const db = ctx.db;
     const { companyId, userId, actor } = await seedCompanyWithBoardAccess(db, "Touched pages");

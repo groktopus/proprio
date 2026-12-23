@@ -3,7 +3,8 @@ import type { CompactIssue } from "./types/issue.js";
 
 export const ISSUE_LIST_NEXT_AFTER_UPDATED_HEADER = "X-Proprio-Next-After-Updated";
 
-const timestamp = z.string().datetime({ precision: 6 });
+// Zod accepts ISO year zero, but PostgreSQL's timestamp cast does not.
+const timestamp = z.string().datetime({ precision: 6 }).refine(value => !value.startsWith("0000-"));
 const cursorTuple = z.tuple([timestamp, timestamp, z.string().uuid()]);
 
 export const issueAfterUpdatedSchema = z.union([
