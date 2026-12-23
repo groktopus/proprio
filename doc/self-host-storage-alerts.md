@@ -15,6 +15,7 @@ paths you configure.
 | `database_backup_last_failure` | An external backup wrapper recorded a failure. A recent local archive does not clear this alert. | Inspect the wrapper's local logs. Repair the failing step and confirm the full backup workflow succeeded before its owner removes the marker. Do not clear it just to silence the alert. |
 | `storage_low_space` | Available bytes on the named filesystem are below its floor. | Run `df -h -- <mount>` and `findmnt --mountpoint <mount>` on the host to confirm which filesystem is affected. Add capacity or identify safe, recoverable cleanup candidates before deleting anything. Do not delete active worktrees, database files, or the last recovery copy. Check that headroom stays above the floor and that agent work can write on the recovered filesystem. |
 | `database_backup_check_failed`, `backup_probe_unavailable` or `storage_probe_unavailable` | The monitor cannot verify the signal. A missing mount, failed health request, or disabled backup health is not a recovery. | Check the local app and monitor journal. Verify backup health is enabled and the configured volumes are mounted. Restore visibility before relying on a clear. |
+| `storage_identity_unavailable` | The current filesystem cannot be verified or does not match the owner of an open incident. Any accompanying low-space code describes the current sample, not the old incident's recovery. | Check the active mount and the original incident separately. Restore the original filesystem if appropriate, or follow the [resource cutover steps](#change-or-retire-a-monitored-resource). |
 
 Set `PROPRIO_DB_BACKUP_MAX_AGE_HOURS` on Proprio to match the acceptable age
 of your local recovery point, allowing for the scheduled interval and normal
@@ -39,7 +40,7 @@ probe measures bytes, not quotas, inodes or remote storage capacity.
 
 ## Run and schedule the example
 
-Use Node 24+, GNU `df`, and util-linux `findmnt`. Place
+Use Node 24+, GNU `df` and `stat`, and util-linux `findmnt`. Place
 [`self-host-storage-alerts.mjs`](../scripts/self-host-storage-alerts.mjs) on the
 host. Give a dedicated, unprivileged service account read access to the monitor
 configuration and write access to its private state directory. It needs neither
@@ -211,7 +212,8 @@ An initial healthy result is quiet. Changed conditions produce a `firing` or
 `cleared`. The monitor records pending transitions before delivery. After a
 failed delivery or acknowledgment write, it resends the current observation,
 including a clear if the source recovered. The receiver should treat repeated
-events for the same signal and resource as updates to one incident. An outage
+events for the same signal and resource as updates to one incident. Never
+resolve an incident on `unknown`; only `cleared` confirms recovery. An outage
 entirely between polls can go undetected. Monitor the timer and receiver
 separately because the monitor cannot use a failed receiver to report its own
 delivery outage.
@@ -238,20 +240,38 @@ node /opt/proprio/self-host-storage-alerts.mjs \
   --reconcile=backup:database
 ```
 
-For storage, use `--reconcile=storage:<label>`. It sends a clear only if it
-can confirm the current signal is healthy. Check the receiver closed the
-incident and restart the timer.
+For storage, use `--reconcile=storage:<label>`. It sends a clear only when
+there is a recorded incident and the monitor can confirm recovery, including
+any recorded filesystem identity. If a complete write outage left no storage
+record, or if the older record does not identify the original filesystem,
+verify the original source independently and reconcile or retire the incident
+at the receiver instead. Do not use the current mount's health as proof of
+recovery. Check the receiver and restore the timer when maintenance is done.
 
 ### Change or retire a monitored resource
 
 The receiver groups events by its route, signal and resource alias. An alias
 on one route names one monitored resource, not a position in the configuration.
 Do not reuse an alias for a different mount. The monitor stores a local
-fingerprint of the configured mount alongside its observations. It does not
-send the fingerprint or path to the receiver. If an alias has older state
-without a recorded mount, or the configured mount does not match that record,
-the monitor reports the alias in the journal and skips it. Other resources
-still report normally.
+fingerprint of the configured mount path and binds outstanding pressure to a
+separate filesystem fingerprint. It uses mount IDs only to catch a change
+during a single sample. Across polls, it prefers the filesystem UUID; when
+there is no UUID, it uses the filesystem type, source and a nonzero kernel
+filesystem ID. A routine remount does not block recovery if that fingerprint
+is unchanged. The fallback is not guaranteed to be stable on every filesystem,
+and cloned filesystems can share identifiers. Use a fresh alias when you know
+the underlying resource has changed, even if its identifiers match. Paths,
+sources, UUIDs, filesystem IDs and fingerprints stay local.
+
+If the configured path differs from the recorded path, or older state did not
+record a path, the monitor logs the alias and skips it. If the path still
+matches but the filesystem cannot be verified, it reports `unknown` with
+`storage_identity_unavailable`; it also includes `storage_low_space` when
+pressure is visible on that mount. The monitor exits nonzero without clearing
+or taking ownership of the previous incident. Other resources still report
+normally. A healthy sample from the verified original filesystem can clear
+the incident; legacy pressure without verified identity and pressure recorded
+with no usable identifier require receiver-side handling.
 
 Before moving or removing a mount, [pause scheduled checks](#pause-scheduled-checks)
 and review open incidents on the receiver. With the original configuration,

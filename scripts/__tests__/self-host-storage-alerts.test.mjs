@@ -18,8 +18,18 @@ async function startMonitorFixture(t) {
   const available = join(dir, "available");
   const target = join(dir, "target");
   const replacement = join(dir, "replacement");
+  const filesystem = join(dir, "filesystem");
+  const fsid = join(dir, "fsid");
   await writeFile(join(dir, "mountpoint"), '#!/bin/sh\ntest -f "$FAKE_MOUNT"\n', { mode: 0o700 });
-  await writeFile(join(dir, "findmnt"), '#!/bin/sh\ntest -f "$FAKE_MOUNT" && cat "$FAKE_MOUNT"\n', { mode: 0o700 });
+  await writeFile(join(dir, "findmnt"), `#!/bin/sh
+test -f "$FAKE_MOUNT" || exit 1
+if [ "$1" = "--json" ]; then
+  printf '{"filesystems":[{"id":%s,"uuid":"%s","fstype":"ext4","source":"/dev/fixture"}]}\\n' "$(cat "$FAKE_MOUNT")" "$(cat "$FAKE_FILESYSTEM")"
+else
+  cat "$FAKE_MOUNT"
+fi
+`, { mode: 0o700 });
+  await writeFile(join(dir, "stat"), '#!/bin/sh\ntest -f "$FAKE_FSID" && cat "$FAKE_FSID"\n', { mode: 0o700 });
   await writeFile(join(dir, "df"), `#!/bin/sh
 if [ "$2" = "--output=avail,target" ]; then
   printf 'Avail Mounted on\\n%s %s\\n' "$(cat "$FAKE_AVAILABLE")" "$(cat "$FAKE_TARGET")"
@@ -30,6 +40,7 @@ else
 fi
 `, { mode: 0o700 });
   await writeFile(marker, "123\n");
+  await writeFile(filesystem, "private-fixture-filesystem-a\n");
   await writeFile(available, "2097152\n");
   await writeFile(target, "/fake-mount\n");
   const fakePrivateDetail = "fixture-do-not-forward";
@@ -90,6 +101,8 @@ fi
       ...process.env,
       PATH: `${dir}:${process.env.PATH}`,
       FAKE_MOUNT: marker,
+      FAKE_FILESYSTEM: filesystem,
+      FAKE_FSID: fsid,
       FAKE_AVAILABLE: available,
       FAKE_TARGET: target,
       FAKE_REPLACEMENT: replacement,
@@ -97,7 +110,7 @@ fi
     },
   });
   return {
-    dir, marker, available, target, replacement, received, receiverPaths, poll, configure, fakePrivateDetail,
+    dir, marker, available, target, replacement, filesystem, fsid, received, receiverPaths, poll, configure, fakePrivateDetail,
     setWarnings: (value) => { warnings = value; },
     setHealthCode: (value) => { healthCode = value; },
     setReceiverCode: (value) => { receiverCode = value; },
@@ -110,6 +123,11 @@ const firing = [
   { signal: "backup", resource: "database", status: "firing", conditions: ["database_backup_stale"] },
   { signal: "storage", resource: "workspace", status: "firing", conditions: ["storage_low_space"] },
 ];
+const storageIdentityUnknown = (low = false) => ({
+  ...firing[1],
+  status: "unknown",
+  conditions: ["storage_identity_unavailable", ...(low ? ["storage_low_space"] : [])],
+});
 
 test("sends only changed observations, retries rejection, and does not clear an unknown signal", async (t) => {
   const { poll, received, available, marker, fakePrivateDetail, setWarnings, setHealthCode, setReceiverCode } =
@@ -171,6 +189,84 @@ test("only clears pressure after sampling the expected and stable mount", async 
   assert.deepEqual(received.splice(0), [{ ...firing[1], status: "cleared", conditions: [] }]);
 });
 
+test("a stable replacement at the same path cannot clear the original filesystem incident", async (t) => {
+  const { dir, poll, received, available, marker, filesystem, setWarnings, setDropReply } = await startMonitorFixture(t);
+  setDropReply(true);
+  await writeFile(available, "1048576\n");
+  await assert.rejects(poll(), { code: 1 });
+  assert.deepEqual(received.splice(0), [firing[1]]);
+  setDropReply(false);
+
+  await writeFile(marker, "456\n");
+  await writeFile(filesystem, "private-fixture-filesystem-b\n");
+  await writeFile(available, "4194304\n");
+  setWarnings(["database_backup_stale"]);
+  const blocked = (error) => error.code === 1 && error.stderr.includes("cannot verify filesystem identity")
+    && !error.stderr.includes("private-fixture-filesystem");
+  await assert.rejects(poll(), blocked);
+  assert.deepEqual(received.splice(0), [firing[0], storageIdentityUnknown()]);
+  await assert.rejects(poll({ reconcile: "storage:workspace" }), blocked);
+  assert.deepEqual(received, []);
+
+  await writeFile(available, "1048576\n");
+  await assert.rejects(poll(), blocked);
+  assert.deepEqual(received.splice(0), [storageIdentityUnknown(true)]);
+  await assert.rejects(poll(), blocked);
+  assert.deepEqual(received, []);
+  assert.ok(!(await readFile(join(dir, "observations.json"), "utf8")).includes("private-fixture-filesystem"));
+
+  await writeFile(filesystem, "private-fixture-filesystem-a\n");
+  await writeFile(marker, "789\n");
+  await writeFile(available, "4194304\n");
+  await poll({ reconcile: "storage:workspace" });
+  assert.deepEqual(received.splice(0), [{ ...firing[1], status: "cleared", conditions: [] }]);
+});
+
+test("a non-UUID filesystem uses its nonzero filesystem ID, not the transient mount ID", async (t) => {
+  const { poll, received, available, marker, filesystem, fsid } = await startMonitorFixture(t);
+  await writeFile(filesystem, "");
+  await writeFile(fsid, "a01234\n");
+  await writeFile(available, "1048576\n");
+  await poll();
+  assert.deepEqual(received.splice(0), [firing[1]]);
+  await writeFile(marker, "456\n");
+  await writeFile(available, "4194304\n");
+  await writeFile(fsid, "0\n");
+  await assert.rejects(poll(), { code: 1 });
+  assert.deepEqual(received.splice(0), [storageIdentityUnknown()]);
+  await writeFile(fsid, "abcdef\n");
+  await assert.rejects(poll(), { code: 1 });
+  assert.deepEqual(received, []);
+  await writeFile(fsid, "a01234\n");
+  await poll();
+  assert.deepEqual(received.splice(0), [{ ...firing[1], status: "cleared", conditions: [] }]);
+});
+
+test("unverified storage pressure and legacy path-only incidents do not acquire a new owner", async (t) => {
+  const { dir, configure, poll, received, available, filesystem } = await startMonitorFixture(t);
+  const statePath = join(dir, "observations.json");
+  await writeFile(available, "1048576\n");
+  await writeFile(filesystem, "");
+  await assert.rejects(poll(), { code: 1 });
+  assert.deepEqual(received.splice(0), [storageIdentityUnknown(true)]);
+  await writeFile(filesystem, "private-fixture-filesystem-a\n");
+  await writeFile(available, "4194304\n");
+  await assert.rejects(poll(), { code: 1 });
+  assert.deepEqual(received.splice(0), [storageIdentityUnknown()]);
+  const legacy = JSON.parse(await readFile(statePath, "utf8"));
+  delete legacy.filesystems;
+  legacy.accepted["storage:workspace"] = ["storage_low_space"];
+  await writeFile(statePath, JSON.stringify(legacy));
+  await assert.rejects(poll({ reconcile: "storage:workspace" }), { code: 1 });
+  assert.deepEqual(received, []);
+  await assert.rejects(poll(), { code: 1 });
+  assert.deepEqual(received.splice(0), [storageIdentityUnknown()]);
+  await configure("/receive", { label: "workspace-next" });
+  await writeFile(available, "1048576\n");
+  await poll();
+  assert.deepEqual(received.splice(0), [{ ...firing[1], resource: "workspace-next" }]);
+});
+
 test("a failed write of an acknowledged backup alert does not suppress storage delivery", async (t) => {
   const { dir, poll, received, available, setWarnings, setAfterReceive } = await startMonitorFixture(t);
   setWarnings(["database_backup_stale"]);
@@ -189,7 +285,7 @@ test("a failed write of an acknowledged backup alert does not suppress storage d
   assert.deepEqual(received, firing.map((event) => ({ ...event, status: "cleared", conditions: [] })));
 });
 
-test("can reconcile receiver incidents after a complete state write outage", async (t) => {
+test("backup can reconcile after a complete write outage, but storage needs its recorded identity", async (t) => {
   const { dir, poll, received, available, setWarnings } = await startMonitorFixture(t);
   setWarnings(["database_backup_stale"]);
   await writeFile(available, "1048576\n");
@@ -204,9 +300,10 @@ test("can reconcile receiver incidents after a complete state write outage", asy
   setWarnings([]);
   await writeFile(available, "2097152\n");
   await poll({ reconcile: "backup:database" });
-  await poll({ reconcile: "storage:workspace" });
+  await assert.rejects(poll({ reconcile: "storage:workspace" }), (error) => error.code === 1
+    && error.stderr.includes("no recorded storage incident"));
   await poll();
-  assert.deepEqual(received, firing.map((event) => ({ ...event, status: "cleared", conditions: [] })));
+  assert.deepEqual(received, [{ ...firing[0], status: "cleared", conditions: [] }]);
 });
 
 test("clears a firing alert whose acknowledgment was lost before source recovery", async (t) => {

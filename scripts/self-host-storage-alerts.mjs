@@ -17,6 +17,7 @@ const backupCodes = new Set([
 ]);
 const backupUnavailable = "backup_probe_unavailable";
 const storageUnavailable = "storage_probe_unavailable";
+const storageIdentityUnavailable = "storage_identity_unavailable";
 
 function validState(value) {
   const record = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -28,10 +29,12 @@ function validState(value) {
     && Object.entries(value.accepted).every(([name, codes]) => key(name) && Array.isArray(codes)
       && codes.every((code) => name === "backup:database"
         ? backupCodes.has(code) || code === backupUnavailable
-        : code === "storage_low_space" || code === storageUnavailable))
+        : code === "storage_low_space" || code === storageUnavailable || code === storageIdentityUnavailable))
     && Object.entries(value.pending).every(([name, pending]) => key(name) && pending === true)
     && (value.mounts === undefined || (record(value.mounts)
-      && Object.entries(value.mounts).every(([name, id]) => storageKey(name) && digest(id))));
+      && Object.entries(value.mounts).every(([name, id]) => storageKey(name) && digest(id))))
+    && (value.filesystems === undefined || (record(value.filesystems)
+      && Object.entries(value.filesystems).every(([name, id]) => storageKey(name) && (id === null || id === false || digest(id)))));
 }
 
 const identity = (value) => createHash("sha256").update(value).digest("hex");
@@ -84,7 +87,7 @@ async function verifyStateDirectory(stateDir, statePath, receiverId) {
   }
   const scratch = join(stateDir, `.alert-preflight-${randomUUID()}`);
   try {
-    const sample = { receiverId, accepted: {}, pending: {}, mounts: {} };
+    const sample = { receiverId, accepted: {}, pending: {}, mounts: {}, filesystems: {} };
     await persistState(stateDir, scratch, sample);
     const roundTrip = await readState(scratch);
     if (JSON.stringify(roundTrip) !== JSON.stringify(sample)) throw new Error("state check did not round-trip");
@@ -191,18 +194,33 @@ async function storageConditions({ mount, minAvailableMiB }) {
   const timer = setTimeout(() => deadline.abort(), timeout);
   const exec = (name, args) => storageCommand(name, args, deadline.signal);
   const target = resolve(mount);
-  const mountId = async () => (await exec("findmnt", ["-n", "-o", "ID", "--mountpoint", target])).trim();
+  const sampleMount = async () => {
+    const { filesystems } = JSON.parse(await exec("findmnt", [
+      "--json", "--list", "--output", "ID,UUID,FSTYPE,SOURCE", "--mountpoint", target,
+    ]));
+    if (filesystems?.length !== 1) throw new Error("ambiguous mount");
+    const { id, uuid, fstype, source } = filesystems[0];
+    if (!/^\d+$/.test(String(id)) || typeof fstype !== "string" || !fstype
+      || typeof source !== "string" || !source) throw new Error("invalid mount identity");
+    if (typeof uuid === "string" && uuid) return { id, filesystem: identity(JSON.stringify(["uuid", fstype, uuid])) };
+    const fsid = await exec("stat", ["-f", "--format=%i", "--", target]).then((result) => result.trim(), () => "");
+    return { id, filesystem: /^[0-9a-f]+$/i.test(fsid) && /[1-9a-f]/i.test(fsid)
+      ? identity(JSON.stringify(["fsid", fstype, source, fsid.toLowerCase()])) : null };
+  };
   try {
-    const before = await mountId();
-    if (!/^\d+$/.test(before)) return [storageUnavailable];
+    const before = await sampleMount();
     const stdout = await exec("df", ["-B1", "--output=avail,target", "--", target]);
     const sample = /^\s*(-?\d+)[ \t]+(.+)$/.exec(stdout.split("\n").at(-2) ?? "");
-    // df can fall back to the parent during an unmount; also reject a replaced mount.
-    if (!sample || sample[2] !== target || await mountId() !== before) return [storageUnavailable];
+    if (!sample || sample[2] !== target) return { conditions: [storageUnavailable] };
+    const after = await sampleMount();
+    if (after.id !== before.id || after.filesystem !== before.filesystem) return { conditions: [storageUnavailable] };
     const available = sample[1];
-    return BigInt(available) < BigInt(minAvailableMiB) * 1_048_576n ? ["storage_low_space"] : [];
+    return {
+      filesystem: before.filesystem,
+      conditions: BigInt(available) < BigInt(minAvailableMiB) * 1_048_576n ? ["storage_low_space"] : [],
+    };
   } catch {
-    return [storageUnavailable];
+    return { conditions: [storageUnavailable] };
   } finally {
     clearTimeout(timer);
   }
@@ -251,6 +269,7 @@ async function main(configPath, stateDirOrTest, reconcileOption) {
   }
   const state = stored?.receiverId === receiverId ? stored : { receiverId, accepted: {}, pending: {} };
   state.mounts ??= {};
+  state.filesystems ??= {};
   let writeFailed = false;
   async function saveState() {
     try {
@@ -262,7 +281,7 @@ async function main(configPath, stateDirOrTest, reconcileOption) {
     }
   }
   const probes = [
-    { signal: "backup", resource: "database", sample: () => backupConditions(config.healthPort) },
+    { signal: "backup", resource: "database", sample: async () => ({ conditions: await backupConditions(config.healthPort) }) },
     ...config.storage.map((entry) => ({
       signal: "storage",
       resource: entry.label,
@@ -289,8 +308,29 @@ async function main(configPath, stateDirOrTest, reconcileOption) {
     signal, resource, mountBinding, current: await sample(),
   })));
   const events = [];
-  for (const { signal, resource, mountBinding, current } of observations) {
+  for (const { signal, resource, mountBinding, current: sample } of observations) {
     const key = `${signal}:${resource}`;
+    let current = sample.conditions;
+    let filesystem;
+    if (mountBinding) {
+      const hadIncident = Boolean(state.pending[key] || state.accepted[key]?.length);
+      if (reconcile && !hadIncident) {
+        console.error(`storage monitor: no recorded storage incident for ${key}; verify and reconcile it at the receiver`);
+        process.exitCode = 1;
+        return;
+      }
+      const previous = hadIncident ? state.filesystems[key] : null;
+      // null is a visibility-only incident; false is pressure without a verifiable owner.
+      filesystem = previous ?? (sample.filesystem || (current.includes("storage_low_space") ? false : null));
+      const missingOwner = hadIncident && (previous === undefined || previous === false);
+      const mismatch = typeof previous === "string" && sample.filesystem !== undefined && sample.filesystem !== previous;
+      if (missingOwner || mismatch || sample.filesystem === null) {
+        filesystem = previous === undefined ? false : filesystem;
+        current = [storageIdentityUnavailable, ...current];
+        console.error(`storage monitor: cannot verify filesystem identity for ${key}; review the receiver incident before changing aliases`);
+        process.exitCode = 1;
+      }
+    }
     if (stateUnreadable && !current.length) continue;
     if (reconcile && current.length) {
       console.error(`storage monitor: ${key} is not confirmed healthy; no clear sent`);
@@ -300,13 +340,16 @@ async function main(configPath, stateDirOrTest, reconcileOption) {
     if (!reconcile && !state.pending[key] && JSON.stringify(current) === JSON.stringify(state.accepted[key] ?? [])) continue;
     const status = current.some((code) => code.endsWith("_unavailable") || code === "database_backup_check_failed")
       ? "unknown" : current.length ? "firing" : "cleared";
-    events.push({ key, mountBinding, event: { signal, resource, status, conditions: current } });
+    events.push({ key, mountBinding, filesystem, event: { signal, resource, status, conditions: current } });
   }
   if (!events.length) return;
   // Persist intent before posting: a receiver may process a request whose response we never see.
-  for (const { key, mountBinding } of events) {
+  for (const { key, mountBinding, filesystem } of events) {
     state.pending[key] = true;
-    if (mountBinding) state.mounts[key] = mountBinding;
+    if (mountBinding) {
+      state.mounts[key] = mountBinding;
+      state.filesystems[key] = filesystem;
+    }
   }
   if (!stateUnreadable) await saveState();
   let acknowledged = false;
@@ -319,6 +362,7 @@ async function main(configPath, stateDirOrTest, reconcileOption) {
       continue;
     }
     state.accepted[key] = event.conditions;
+    if (event.status === "cleared") delete state.filesystems[key];
     delete state.pending[key];
     acknowledged = true;
   }
