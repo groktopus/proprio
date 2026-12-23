@@ -12,7 +12,7 @@ const run = promisify(execFile);
 const monitor = fileURLToPath(new URL("../self-host-storage-alerts.mjs", import.meta.url));
 
 async function startMonitorFixture(t) {
-  const dir = await mkdtemp(join(tmpdir(), "proprio-storage-monitor-"));
+  const dir = await mkdtemp(join(tmpdir(), "proprio storage-monitor-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const marker = join(dir, "mounted");
   const available = join(dir, "available");
@@ -79,6 +79,7 @@ fi
   }));
   await configure();
   const poll = (options = {}) => run(process.execPath, [
+    ...(options.preload ? ["--import", options.preload] : []),
     monitor, config, ...(options.testReceiver ? ["--test-receiver"] : [options.stateDir ?? dir]),
     ...(options.checkState ? ["--check-state"] : []),
     ...(options.reconcile ? [`--reconcile=${options.reconcile}`] : []),
@@ -325,8 +326,8 @@ syncBuiltinESMExports();
   await writeFile(join(dir, "df"), '#!/bin/sh\ntrap "" TERM\nprintf "%s\\n" "$$" >"$FAKE_PID"\nexec sleep 30\n');
   setWarnings(["database_backup_stale"]);
   try {
-    await poll({ timeout: 8_000, env: {
-      FAKE_PID: helperPid, FAKE_SIGNAL_LOG: signalLog, NODE_OPTIONS: `--import=${preload}`,
+    await poll({ timeout: 8_000, preload, env: {
+      FAKE_PID: helperPid, FAKE_SIGNAL_LOG: signalLog,
     } });
     assert.deepEqual(received, [
       firing[0],
@@ -376,7 +377,7 @@ fs.rename = async (...args) => {
 };
 syncBuiltinESMExports();
 `);
-  const env = { NODE_OPTIONS: `--import=${preload}`, FAKE_STATE_DIR: dir, FAKE_TRACE: trace };
+  const env = { FAKE_STATE_DIR: dir, FAKE_TRACE: trace };
   const state = join(dir, "observations.json");
   setWarnings(["database_backup_stale"]);
   for (const fail of ["file", "directory", ""]) {
@@ -388,7 +389,7 @@ syncBuiltinESMExports();
       beforeDelivery = (await readFile(trace, "utf8")).trim().split("\n");
       pendingAtDelivery = await readFile(state, "utf8").then((value) => JSON.parse(value).pending, () => null);
     });
-    const result = await poll({ env: { ...env, FAKE_FAIL_SYNC: fail } }).catch((error) => error);
+    const result = await poll({ preload, env: { ...env, FAKE_FAIL_SYNC: fail } }).catch((error) => error);
     assert.deepEqual(beforeDelivery, fail === "file" ? ["sync-file"] : ["sync-file", "rename", "sync-directory"]);
     assert.deepEqual(pendingAtDelivery, fail === "file" ? null : { "backup:database": true });
     assert.deepEqual(received.splice(0), [firing[0]]);
@@ -405,7 +406,7 @@ syncBuiltinESMExports();
   const liveState = await readFile(state);
   for (const fail of ["file", "directory", ""]) {
     await writeFile(trace, "");
-    const result = await poll({ checkState: true, env: { ...env, FAKE_FAIL_SYNC: fail } }).catch((error) => error);
+    const result = await poll({ preload, checkState: true, env: { ...env, FAKE_FAIL_SYNC: fail } }).catch((error) => error);
     assert.deepEqual((await readFile(trace, "utf8")).trim().split("\n"),
       fail === "file" ? ["sync-file"] : ["sync-file", "rename", "sync-directory"]);
     assert.deepEqual(await readFile(state), liveState);

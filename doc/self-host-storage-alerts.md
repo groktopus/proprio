@@ -118,6 +118,8 @@ the script's state argument in sync.
 ```ini
 [Service]
 Type=oneshot
+TimeoutStartSec=30s
+TimeoutStopSec=5s
 User=proprio-monitor
 StateDirectory=proprio-storage-monitor
 StateDirectoryMode=0700
@@ -136,14 +138,40 @@ WantedBy=timers.target
 
 Start and check the service before enabling the timer. Schedule only one
 instance per state directory; systemd does not overlap runs of the same
-service. The poll interval contributes up to one interval to detection after
-the source first reports the condition, plus probe and delivery latency. Slack
-in the backup schedule also affects when Proprio's age threshold is crossed.
+service. For the two-mount example, the parallel backup and storage probes
+have a five-second budget. The three possible deliveries (one backup and two
+storage) are sequential, with up to five seconds per request. This leaves ten
+seconds of the 30-second start timeout for startup, state writes and other
+overhead when every signal changes. If you monitor more mounts, budget five
+seconds for concurrent probes plus five seconds per possible delivery (each
+mount and the backup), then add margin for startup and state I/O. Adjust the
+timeout and timer interval together so normal polls finish before the next tick.
+
+If polls start and finish on schedule, allow up to one poll interval plus
+timer and scheduling slack, probe time and delivery time after the condition
+is observable at the source. This is not a bound when polls fail or are
+missed. The backup schedule also affects when the age threshold is crossed.
 The monitor checks independent signals even if another signal cannot be read.
 Each storage sample has a five-second deadline. A mount helper that does not
 finish produces `storage_probe_unavailable` and does not hold the poll open.
-If Linux cannot end the helper until filesystem I/O returns, investigate the
-mount before repeated scheduled probes build up.
+
+If the oneshot exceeds its start timeout, systemd reports a timeout and
+requests termination, escalating to a kill after the stop timeout if needed.
+The interrupted poll may not deliver all events. Linux may defer even a
+kill while a process is stuck in uninterruptible I/O. Investigate the
+filesystem rather than starting another poll; a stuck unit can prevent later
+timer activations from running.
+
+Monitor failed runs and the time since the last successful completion
+independently of the receiver. Healthy polls send no events, so receiver
+silence does not prove polling still works. For a first check, inspect the
+timer and service status plus the unit journal:
+
+```sh
+systemctl list-timers --all proprio-storage-monitor.timer
+systemctl status proprio-storage-monitor.service
+journalctl -u proprio-storage-monitor.service
+```
 
 ### Pause scheduled checks
 
@@ -160,7 +188,9 @@ Stopping the timer does not stop a running oneshot service. Wait for the
 service to show `inactive` or `failed` and for the job list to show no start
 job for `proprio-storage-monitor.service`. Recheck both before proceeding.
 Do not manually start another poll while the service is draining or run
-multiple maintenance commands against the same state directory.
+multiple maintenance commands against the same state directory. If the
+service stays stuck starting or stopping, investigate and resolve the I/O
+problem before running any maintenance command against that state.
 
 After the manual work is finished, restore the timer if it was running:
 
