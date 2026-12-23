@@ -60,6 +60,28 @@ describe("inboxArchiveCache", () => {
     ]);
   });
 
+  it("restores a paged row without undoing another removal or repopulating a reset cache", async () => {
+    const companyId = "company-1";
+    const queryClient = new QueryClient();
+    const queryKey = [...queryKeys.issues.listTouchedByMe(companyId), "updated-pages", "viewer", "recent"];
+    const first = { items: [issue("newest")], nextAfterUpdated: "cursor" };
+    const second = { items: [issue("a"), issue("b"), issue("c")], nextAfterUpdated: null };
+    const initial = { pages: [first, second], pageParams: ["start", "cursor"] };
+    queryClient.setQueryData(queryKey, initial);
+
+    const snapshot = snapshotInboxIssueCaches(queryClient, companyId);
+    removeIssueFromInboxCaches(queryClient, companyId, "b");
+    removeIssueFromInboxCaches(queryClient, companyId, "c");
+    restoreIssueToInboxCaches(queryClient, snapshot, "b");
+    expect(queryClient.getQueryData(queryKey)).toEqual({ ...initial, pages: [first, { ...second, items: [issue("a"), issue("b")] }] });
+
+    await queryClient.resetQueries({ queryKey });
+    const authorized = { pages: [first, { ...second, items: [issue("a")] }], pageParams: ["start", "cursor"] };
+    queryClient.setQueryData(queryKey, authorized);
+    restoreIssueToInboxCaches(queryClient, snapshot, "b");
+    expect(queryClient.getQueryData(queryKey)).toEqual(authorized);
+  });
+
   it("filters locally archived issues until confirmed grace expires", () => {
     vi.useFakeTimers();
     const issues = [issue("issue-a"), issue("issue-b")];

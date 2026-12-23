@@ -4548,6 +4548,7 @@ registry.registerPath({
       sortField: z.enum(["updated", "created", "id"]).optional(),
       sortDir: z.enum(["asc", "desc"]).optional(),
       afterId: z.string().uuid().optional().describe("Cursor paging: return rows after this task UUID; requires sortField=id, sortDir=asc and no offset. Use X-Proprio-Next-After-Id (call_api: pagination.nextAfterId)."),
+      afterUpdated: z.string().optional().describe("Board touched-task pagination: send 'start', then pass X-Proprio-Next-After-Updated unchanged with the same filters while X-Proprio-Has-More is true. Requires view=index, touchedByUserId=me, sortField=updated, sortDir=desc and no offset, afterId, search, attention or oneChildPerParent."),
     }).passthrough(),
   },
   responses: {

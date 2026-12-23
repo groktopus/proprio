@@ -41939,6 +41939,14 @@
               "type": "string",
               "format": "uuid"
             }
+          },
+          {
+            "name": "afterUpdated",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "security": [

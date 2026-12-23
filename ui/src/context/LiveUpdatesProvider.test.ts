@@ -223,6 +223,21 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     expect(client.getQueryData(otherRootSearch)).toEqual([{ id: "other-root" }]);
     client.clear();
   });
+  it("clears loaded touched pages when their company's task audience changes", () => {
+    const client = new QueryClient();
+    const touched = [...queryKeys.issues.listTouchedByMe("company-1"), "updated-pages", "user-1", "recent"];
+    const unread = [...queryKeys.issues.listUnreadTouchedByMe("company-1"), "updated-pages", "user-1", "unread"];
+    const other = [...queryKeys.issues.listTouchedByMe("company-2"), "updated-pages", "user-1", "recent"];
+    const pages = { pages: [{ items: [{ id: "private" }], nextAfterUpdated: null }], pageParams: ["start"] };
+    for (const key of [touched, unread, other]) client.setQueryData(key, pages);
+    __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1", {
+      action: "issue_access_grant.revoked",
+    }, { userId: "user-1", agentId: null });
+    expect(client.getQueryData(touched)).toBeUndefined();
+    expect(client.getQueryData(unread)).toBeUndefined();
+    expect(client.getQueryData(other)).toEqual(pages);
+    client.clear();
+  });
   it.each([
     { action: "company_member.updated", entityType: "company_membership" },
     { action: "company_member.access_updated", entityType: "company_membership" },

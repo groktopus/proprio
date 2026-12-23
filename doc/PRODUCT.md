@@ -563,6 +563,10 @@ over. Unread, Recent, Blocked, and Everything are also task views. Organization
 views retain the task table and board. The table saves column selection and
 order per person and company. Old `/inbox/*` links redirect to their Tasks view.
 
+In the streamlined Inbox's touched-task views, **Load older tasks** extends the
+list one page at a time. A failed page keeps the tasks already shown and offers
+a retry from the same point.
+
 Archive is personal. Use it from Mine, Unread, or a task-table row to
 remove a task from your Mine and Unread views. All tasks and its status views
 still include archived tasks. Use Undo after archiving, or open **Archived**

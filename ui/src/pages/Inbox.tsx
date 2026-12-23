@@ -4,15 +4,17 @@ import { useCoordinatorPresentation } from "@/components/coordinator/Coordinator
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { bindAccount } from "@/lib/account-scope";
 import { useWarmTaskDetailCode } from "@/hooks/useWarmTaskDetailCode";
+import { useTouchedInboxPages } from "@/hooks/useTouchedInboxPages";
 import { topTaskRefs, usePreloadTaskChats } from "../hooks/usePreloadTaskChats";
 import { describeError } from "../api/errors";
 import { useIssueRowDetails } from "../hooks/useIssueRowDetails";
 import { IssueRowDetailsNotice } from "../components/IssueRowDetailsNotice";
+import { TouchedInboxPageControls } from "../components/TouchedInboxPageControls";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "@/lib/router";
 import { InboxViewNavigation } from "@/components/InboxViewNavigation";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { deriveOriginatingActor, INBOX_MINE_ISSUE_STATUS_FILTER, isHeartbeatRunVisibleInMine } from "@groktopus/shared";
+import { deriveOriginatingActor, isHeartbeatRunVisibleInMine } from "@groktopus/shared";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "@/hooks/useSharedPolling";
 import { approvalsApi } from "../api/approvals";
 import { accessApi } from "../api/access";
@@ -1096,37 +1098,16 @@ function StreamlinedInbox({
   // refresh that array while another tab retained stale parent/failure context.
   // Each tab uses the authenticated aggregate read; the server coalesces it.
 
-  const touchedIssuesQueryKey = [
-    ...(isTasksUnread ? queryKeys.issues.listUnreadTouchedByMe(selectedCompanyId!) : queryKeys.issues.listTouchedByMe(selectedCompanyId!)),
-    "index", "with-routine-executions", "live-descendant-summary", INBOX_ISSUE_LIST_LIMIT, currentUserId,
-  ] as const;
-  const touchedIssuesQuery = useQuery({
-    queryKey: touchedIssuesQueryKey,
-    queryFn: () =>
-      issuesApi.listCompact(selectedCompanyId!, {
-        touchedByUserId: "me",
-        inboxArchivedByUserId: isTasksUnread ? "me" : undefined,
-        status: INBOX_MINE_ISSUE_STATUS_FILTER,
-        projection: "index",
-        sortField: "updated",
-        sortDir: "desc",
-        includeRoutineExecutions: true,
-        includeLiveDescendantSummary: true,
-        limit: INBOX_ISSUE_LIST_LIMIT,
-      }).then((rows) => rows as Issue[]),
-    enabled: !!selectedCompanyId && (tab !== "mine" && tab !== "blocked" || normalizedSearchQuery.length > 0),
-    refetchOnWindowFocus: false,
+  const { query: touchedIssuesQuery, rows: touchedIssuesRaw, accessLost: touchedIssuesAccessLost } = useTouchedInboxPages({
+    companyId: selectedCompanyId,
+    userId: currentUserId,
+    tab,
+    excludeArchived: isTasksUnread,
+    enabled: tab !== "mine" && tab !== "blocked" || normalizedSearchQuery.length > 0,
     staleTime: INBOX_HOT_PATH_STALE_MS,
   });
-  const { data: touchedIssuesRaw = NO_ISSUES, isLoading: isTouchedIssuesLoading, error: touchedIssuesError, dataUpdatedAt: touchedIssuesUpdatedAt } = touchedIssuesQuery;
+  const { isLoading: isTouchedIssuesLoading, error: touchedIssuesError } = touchedIssuesQuery;
   const touchedIssuesView = useQueryView(touchedIssuesQuery);
-  const sharedTouchedIssues = useSharedPollingQuery<Issue[]>({
-    companyId: selectedCompanyId,
-    resourceKey: isTasksUnread ? "inbox:unread-touched-issues" : "inbox:touched-issues",
-    queryKey: touchedIssuesQueryKey,
-    enabled: !!selectedCompanyId && (tab !== "mine" && tab !== "blocked" || normalizedSearchQuery.length > 0),
-  });
-  usePublishSharedQueryData(sharedTouchedIssues, touchedIssuesRaw, touchedIssuesUpdatedAt);
 
   const { data: otherHeartbeatRuns, isLoading: isOtherRunsLoading, error: otherRunsError } = useQuery({
     queryKey: [...queryKeys.heartbeats(selectedCompanyId!), "inbox-failures", INBOX_HEARTBEAT_RUN_LIMIT],
@@ -1267,12 +1248,12 @@ function StreamlinedInbox({
     [locallyArchivedIssueIds, mineIssuesRaw],
   );
   const touchedIssues = useMemo(
-    () => getRecentTouchedIssues(touchedIssuesRaw).filter((issue) => !locallyArchivedIssueIds.has(issue.id)),
+    () => touchedIssuesRaw.filter((issue) => !locallyArchivedIssueIds.has(issue.id)),
     [locallyArchivedIssueIds, touchedIssuesRaw],
   );
   const sourceSearchIds = useMemo(() => [...new Set([...mineIssuesRaw, ...touchedIssuesRaw].map((issue) => issue.id))].sort(), [mineIssuesRaw, touchedIssuesRaw]);
   const sourceSearchQuery = useQuery<Issue[]>({
-    queryKey: [...queryKeys.issues.list(selectedCompanyId!), "inbox-source-search", normalizedSearchQuery, sourceSearchIds],
+    queryKey: [...queryKeys.issues.list(selectedCompanyId!), "inbox-source-search", currentUserId, tab, normalizedSearchQuery, sourceSearchIds],
     queryFn: async ({ signal }) => {
       const matches: Issue[] = [];
       for (let offset = 0; offset < sourceSearchIds.length; offset += 100) {
@@ -2704,11 +2685,13 @@ function StreamlinedInbox({
     && (!issueFilters.liveOnly || !isLiveRunsLoading)
     && (issueFilters.externalObjectStatuses.length === 0 || externalObjectSummariesReady || !!externalObjectSummariesError);
   const sourceView = tab === "mine" ? mineIssuesView : touchedIssuesView;
+  const hasTouchedPages = tab !== "mine" && tab !== "blocked" && !!touchedIssuesQuery.data && !touchedIssuesAccessLost;
+  const showTouchedPaging = hasTouchedPages && (tab !== "all" || showTouchedCategory);
   const listError = (sourceSearchView.kind === "error" ? sourceSearchError : null)
-    ?? (sourceView.kind === "error" ? sourceView.error : null)
+    ?? (sourceView.kind === "error" && !hasTouchedPages ? sourceView.error : null)
     ?? (issueFilters.externalObjectStatuses.length > 0 ? externalObjectSummariesError : null);
   const rawOptionalSourceError = dismissalsError ?? approvalsError ?? joinRequestsError ?? runsError ?? contextIssuesError
-    ?? (tab === "mine" ? mineIssuesError : touchedIssuesError);
+    ?? (tab === "mine" ? mineIssuesError : hasTouchedPages ? null : touchedIssuesError);
   // A query error means retries are over. Transient errors usually clear on their own, but a read
   // that keeps hitting the inbox timeout leaves items missing, so say so and offer a retry.
   const optionalReadTimeoutError = [approvalsError, joinRequestsError]
@@ -3093,7 +3076,9 @@ function StreamlinedInbox({
         <EmptyState
           icon={searchQuery.trim() ? Search : InboxIcon}
           message={
-            searchQuery.trim()
+            showTouchedPaging && touchedIssuesQuery.hasNextPage
+              ? "No matching items in the loaded tasks."
+              : searchQuery.trim()
               ? "No inbox items match your search."
               : tab === "mine"
               ? "Inbox zero."
@@ -3641,6 +3626,10 @@ function StreamlinedInbox({
             </div>
           </div>
         </>
+      )}
+
+      {showTouchedPaging && allLoaded && !listError && (
+        <TouchedInboxPageControls query={touchedIssuesQuery} />
       )}
 
       {allLoaded && !listError && showAlertsSection && (

@@ -38,6 +38,7 @@ const apiMocks = vi.hoisted(() => ({
   dashboardSummary: vi.fn(),
   executionWorkspaceSummaries: vi.fn(),
   issuesList: vi.fn(),
+  listTouchedPage: vi.fn(),
   inboxMine: vi.fn(),
   issuesCount: vi.fn(),
   issueLabels: vi.fn(),
@@ -85,6 +86,7 @@ vi.mock("../api/issues", () => ({
   issuesApi: {
     list: apiMocks.issuesList,
     listCompact: apiMocks.issuesList,
+    listTouchedPage: apiMocks.listTouchedPage,
     inboxMine: apiMocks.inboxMine,
     count: apiMocks.issuesCount,
     listLabels: apiMocks.issueLabels,
@@ -420,6 +422,10 @@ function resetInboxApiMocks() {
   });
   apiMocks.executionWorkspaceSummaries.mockResolvedValue([]);
   setIssueRows([]);
+  apiMocks.listTouchedPage.mockImplementation(async (company, filters, _cursor, signal) => ({
+    items: await apiMocks.issuesList(company, { ...filters, touchedByUserId: "me", projection: "index", sortField: "updated", sortDir: "desc" }, { signal }),
+    nextAfterUpdated: null,
+  }));
   apiMocks.issuesCount.mockResolvedValue({ count: 0 });
   apiMocks.issueLabels.mockResolvedValue([]);
   apiMocks.retryTask.mockReset().mockResolvedValue({ accepted: true, requestId: "retry-intent", presentation: null });
@@ -450,6 +456,87 @@ describe("Inbox toolbar", () => {
       clearLocalInboxArchive("company-1", issueId);
     }
     container.remove();
+  });
+
+  it("keeps touched rows mounted through continuation failure, retry and newest-first refresh", async () => {
+    routerMock.location.pathname = "/inbox/recent";
+    const rows = Array.from({ length: 205 }, (_, i) => createIssue({
+      id: `touched-${i}`, title: `Touched fixture ${i}`, listProjection: "index",
+      updatedAt: new Date(Date.UTC(2026, 0, 5) - i * 1_000),
+    }));
+    const newest = rows[0]!;
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    const root = createRoot(container);
+    let fail = true;
+    let refreshed = false;
+    const reads: string[] = [];
+    apiMocks.listTouchedPage.mockImplementation(async (_company, _filters, cursor) => {
+      reads.push(cursor);
+      if (cursor === "start") return {
+        items: refreshed ? [{ ...newest, isUnreadForMe: false }, ...rows.slice(1, 100)] : rows.slice(0, 100),
+        nextAfterUpdated: refreshed ? "refreshed-older" : "older",
+      };
+      if (cursor === "older" && fail) throw new ApiError("Page failed", 500, null);
+      if (cursor === "last") return { items: rows.slice(200), nextAfterUpdated: null };
+      // A repeated ID across a changed boundary is never rendered twice.
+      return { items: [newest, ...rows.slice(100, 200)], nextAfterUpdated: "last" };
+    });
+    const button = (label: string) => [...container.querySelectorAll("button")].find(node => node.textContent === label);
+    const oldRow = () => container.querySelector('[data-issue-id="touched-0"]');
+    try {
+      await act(() => root.render(<QueryClientProvider client={client}><Inbox /></QueryClientProvider>));
+      await vi.waitFor(() => expect(button("Load older tasks")).toBeDefined());
+      const original = oldRow();
+      expect(original).not.toBeNull();
+      expect(container.querySelector('[data-issue-id="touched-100"]')).toBeNull();
+      await act(() => button("Load older tasks")!.click());
+      await vi.waitFor(() => expect(button("Retry loading older tasks")).toBeDefined());
+      expect(oldRow()).toBe(original);
+      fail = false;
+      await act(() => button("Retry loading older tasks")!.click());
+      await vi.waitFor(() => expect(container.querySelector('[data-issue-id="touched-199"]')).not.toBeNull());
+      await act(() => button("Load older tasks")!.click());
+      await vi.waitFor(() => expect(container.querySelector('[data-issue-id="touched-204"]')).not.toBeNull());
+      expect(container.querySelectorAll("[data-issue-id]")).toHaveLength(205);
+      expect(reads).toEqual(["start", "older", "older", "last"]);
+      refreshed = true;
+      await act(async () => { await client.invalidateQueries({ queryKey: queryKeys.issues.listTouchedByMe("company-1") }); });
+      await vi.waitFor(() => expect(reads.slice(4)).toEqual(["start", "refreshed-older", "last"]));
+      expect(oldRow()).toBe(original);
+      expect(container.querySelectorAll("[data-issue-id]")).toHaveLength(205);
+    } finally { await act(() => root.unmount()); client.clear(); }
+  });
+
+  it("aborts an older-page request when the organization changes and does not render its result", async () => {
+    routerMock.location.pathname = "/inbox/recent";
+    const former = createIssue({ id: "former", title: "Former organization task" });
+    const late = createIssue({ id: "late", title: "Late response from former organization" });
+    const current = createIssue({ id: "current", title: "Current organization task" });
+    let release!: (value: { items: Issue[]; nextAfterUpdated: null }) => void;
+    let outgoingSignal: AbortSignal | undefined;
+    apiMocks.listTouchedPage.mockImplementation(async (company, _filters, cursor, signal) => {
+      if (company === "company-2") return { items: [current], nextAfterUpdated: null };
+      if (cursor === "start") return { items: [former], nextAfterUpdated: "older" };
+      outgoingSignal = signal;
+      return new Promise(resolve => { release = resolve; });
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const root = createRoot(container);
+    const render = () => root.render(<QueryClientProvider client={client}><Inbox /></QueryClientProvider>);
+    try {
+      await act(render);
+      const load = () => [...container.querySelectorAll("button")].find(node => node.textContent === "Load older tasks");
+      await vi.waitFor(() => expect(load()).toBeDefined());
+      await act(() => load()!.click());
+      await vi.waitFor(() => expect(outgoingSignal).toBeDefined());
+      companyState.selectedCompanyId = "company-2";
+      await act(render);
+      await vi.waitFor(() => expect(container.textContent).toContain(current.title));
+      expect(outgoingSignal?.aborted).toBe(true);
+      await act(() => release({ items: [late], nextAfterUpdated: null }));
+      expect(container.textContent).not.toContain(late.title);
+      expect(container.textContent).not.toContain(former.title);
+    } finally { await act(() => root.unmount()); client.clear(); }
   });
 
   it.each([
@@ -1540,7 +1627,7 @@ describe("Inbox toolbar", () => {
       await act(() => root.render(<QueryClientProvider client={client}><Inbox /></QueryClientProvider>));
       await vi.waitFor(() => expect(container.querySelector(`[title="${parent.title}"]`)?.textContent).toBe(parent.identifier));
       source = [{ ...parent, title: "Fresh indexed caption", identifier: "PAP-2001" }, child];
-      await act(() => { client.setQueriesData({ predicate: query => query.queryKey.includes("live-descendant-summary") }, source); });
+      await act(async () => { await client.invalidateQueries({ queryKey: queryKeys.issues.listTouchedByMe("company-1") }); });
       await vi.waitFor(() => expect(container.querySelector('[title="Fresh indexed caption"]')?.textContent).toBe("PAP-2001"));
       expect(container.querySelector(`[title="${parent.title}"]`)).toBeNull();
       expect(apiMocks.issuesList.mock.calls.filter(([, filters]) => filters.projection === "index" && filters.ids?.includes(parent.id))).toHaveLength(1);
@@ -1888,7 +1975,7 @@ describe("Inbox toolbar", () => {
     expect(apiMocks.issuesList).toHaveBeenCalledWith("company-1", expect.objectContaining({
       touchedByUserId: "me", projection: "index",
       includeLiveDescendantSummary: true, limit: 100, sortField: "updated", sortDir: "desc",
-    }));
+    }), expect.objectContaining({ signal: expect.any(AbortSignal) }));
 
     act(() => {
       root.unmount();
@@ -2502,7 +2589,7 @@ describe("Inbox toolbar", () => {
       });
       const archive = () => container.querySelector<HTMLButtonElement>('button[aria-label="Archive"]');
       await vi.waitFor(() => expect(archive()).not.toBeNull());
-      expect(apiMocks.issuesList).toHaveBeenCalledWith("company-1", expect.objectContaining({ inboxArchivedByUserId: "me" }));
+      expect(apiMocks.listTouchedPage).toHaveBeenCalledWith("company-1", expect.objectContaining({ inboxArchivedByUserId: "me" }), "start", expect.any(AbortSignal));
       await act(async () => archive()!.click());
 
       await vi.waitFor(() => {

@@ -14,7 +14,7 @@ import { notifyChatInboundWakeNotices } from "../services/chat-inbound-wake-noti
 import { completeIssueCommentReceipt } from "../services/issue-comment-receipt.js";
 import { readInboxMine } from "../services/inbox-mine-read.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
-import { INBOX_MINE_ISSUE_STATUS_FILTER, latestFailedRunsByAgent } from "@groktopus/shared";
+import { INBOX_MINE_ISSUE_STATUS_FILTER, ISSUE_LIST_NEXT_AFTER_UPDATED_HEADER, issueAfterUpdatedSchema, latestFailedRunsByAgent } from "@groktopus/shared";
 import { getHeartbeatRunReadDecisions, redactHeartbeatRunListRow } from "../services/heartbeat-run-privacy.js";
 import { taskInterruptionPresentation, taskInterruptionPresentations, taskRetryRefusal } from "../services/task-interruption-presentation.js";
 import { parseObject } from "../adapters/utils.js";
@@ -3234,6 +3234,7 @@ export type IssueListPagination = {
   hasMore: boolean;
   nextOffset: number | null;
   nextAfterId: string | null;
+  nextAfterUpdated?: string;
 };
 
 export const ISSUE_LIST_HAS_MORE_HEADER = "X-Proprio-Has-More";
@@ -3270,6 +3271,7 @@ function setIssueListPaginationHeaders(res: Response, pagination: IssueListPagin
   res.setHeader(ISSUE_LIST_LIMIT_HEADER, String(pagination.limit));
   if (pagination.nextOffset !== null) res.setHeader(ISSUE_LIST_NEXT_OFFSET_HEADER, String(pagination.nextOffset));
   if (pagination.nextAfterId !== null) res.setHeader(ISSUE_LIST_NEXT_AFTER_ID_HEADER, pagination.nextAfterId);
+  if (pagination.nextAfterUpdated) res.setHeader(ISSUE_LIST_NEXT_AFTER_UPDATED_HEADER, pagination.nextAfterUpdated);
 }
 
 type IssueListCacheStatus = "miss" | "hit" | "coalesced" | "stale" | "retry";
@@ -8662,6 +8664,9 @@ export function issueRoutes(
   ): Promise<IssueListPreparedResponse> {
     const compactView = view === "compact" || view === "index" || view === "rows";
     const canReadCompanyScope = await actorCanReadCompanyScope(req, companyId);
+    if (listFilters.afterUpdated !== undefined && !canReadCompanyScope) {
+      throw forbidden("Updated task pagination requires company list access");
+    }
     // Pagination describes the raw query page. An actor whose rows are filtered
     // after the query (for example a low-trust agent) gets no pagination: the
     // raw page's cursor and has-more state would reveal tasks it cannot read.
@@ -8685,8 +8690,11 @@ export function issueRoutes(
     const pagination: IssueListPagination | undefined = pageLimit === null ? undefined : {
       limit: pageLimit,
       hasMore,
-      nextOffset: hasMore && !listFilters.afterId ? (listFilters.offset ?? 0) + pageLimit : null,
+      nextOffset: hasMore && !listFilters.afterId && listFilters.afterUpdated === undefined ? (listFilters.offset ?? 0) + pageLimit : null,
       nextAfterId: hasMore && cursorOrder ? rawResult[rawResult.length - 1]?.id ?? null : null,
+      ...(hasMore && listFilters.afterUpdated !== undefined
+        ? { nextAfterUpdated: rawResult.at(-1)?.updatedPageCursor }
+        : {}),
     };
     const visibleRows = canReadCompanyScope
       ? rawResult
@@ -9076,6 +9084,14 @@ export function issueRoutes(
     }
     const uuidFilters = uuidQuery.values;
     const offset = parsedOffset ?? 0;
+    const afterUpdated = issueAfterUpdatedSchema.optional().safeParse(req.query.afterUpdated);
+    if (!afterUpdated.success || (afterUpdated.data !== undefined && (
+      view !== "index" || touchedByUserFilterRaw !== "me" || sortField !== "updated" || sortDir !== "desc" ||
+      attention || req.query.q !== undefined || req.query.afterId !== undefined || offset !== 0 || oneChildPerParent
+    ))) {
+      res.status(400).json({ error: "afterUpdated requires a valid cursor or 'start', view=index, touchedByUserId=me, descending updated order, and no search, alternate paging or child grouping" });
+      return;
+    }
 
     const listFilters: IssueFilters = {
       issueIds,
@@ -9130,6 +9146,7 @@ export function issueRoutes(
       offset,
       sortField: sortField === "updated" || sortField === "created" || sortField === "id" ? sortField : undefined,
       afterId: req.query.afterId as string | undefined,
+      afterUpdated: afterUpdated.data,
       sortDir: sortDir === "asc" || sortDir === "desc" ? sortDir : undefined,
       updatedSince: rawUpdatedSince,
     };

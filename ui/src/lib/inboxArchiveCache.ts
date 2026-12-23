@@ -1,11 +1,17 @@
 import { useSyncExternalStore } from "react";
-import type { QueryClient, QueryKey } from "@tanstack/react-query";
-import type { Issue } from "@groktopus/shared";
+import type { InfiniteData, QueryClient, QueryKey } from "@tanstack/react-query";
+import type { CompactIssueUpdatedPage, Issue } from "@groktopus/shared";
 import { queryKeys } from "./queryKeys";
 
 export const PERSONAL_ARCHIVE_QUERY_KEY = "personal-archive";
 
-export type InboxIssueCacheSnapshot = Array<readonly [QueryKey, Issue[] | undefined]>;
+type InboxIssueCacheData = Issue[] | InfiniteData<CompactIssueUpdatedPage, string>;
+export type InboxIssueCacheSnapshot = Array<readonly [QueryKey, InboxIssueCacheData | undefined]>;
+
+function isPagedInboxData(data: unknown): data is InfiniteData<CompactIssueUpdatedPage, string> {
+  return !!data && typeof data === "object" && "pages" in data && Array.isArray(data.pages)
+    && "pageParams" in data && Array.isArray(data.pageParams);
+}
 
 export const INBOX_ARCHIVE_CONFIRMATION_GRACE_MS = 5_000;
 const INBOX_ARCHIVE_MAX_GUARD_MS = 30_000;
@@ -171,7 +177,7 @@ function inboxIssueQueryPrefixes(companyId: string) {
   ] as const;
 }
 
-function resolveRestoreIndex(currentData: Issue[], previousData: Issue[], previousIndex: number) {
+function resolveRestoreIndex(currentData: readonly Pick<Issue, "id">[], previousData: readonly Pick<Issue, "id">[], previousIndex: number) {
   for (let index = previousIndex - 1; index >= 0; index -= 1) {
     const beforeIndex = currentData.findIndex((issue) => issue.id === previousData[index]?.id);
     if (beforeIndex >= 0) return beforeIndex + 1;
@@ -198,7 +204,7 @@ export function snapshotInboxIssueCaches(
   companyId: string,
 ): InboxIssueCacheSnapshot {
   return inboxIssueQueryPrefixes(companyId).flatMap((queryKey) =>
-    queryClient.getQueriesData<Issue[]>({ queryKey }),
+    queryClient.getQueriesData<InboxIssueCacheData>({ queryKey }),
   );
 }
 
@@ -208,9 +214,12 @@ export function removeIssueFromInboxCaches(
   issueId: string,
 ) {
   for (const queryKey of inboxIssueQueryPrefixes(companyId)) {
-    queryClient.setQueriesData<Issue[]>(
+    queryClient.setQueriesData<InboxIssueCacheData>(
       { queryKey },
-      (cached) => cached?.filter((issue) => issue.id !== issueId),
+      (cached) => isPagedInboxData(cached)
+        ? { ...cached, pages: cached.pages.map((page) => page.items.some((issue) => issue.id === issueId)
+          ? { ...page, items: page.items.filter((issue) => issue.id !== issueId) } : page) }
+        : cached?.filter((issue) => issue.id !== issueId),
     );
   }
 }
@@ -222,6 +231,24 @@ export function restoreIssueToInboxCaches(
 ) {
   for (const [queryKey, previousData] of snapshot) {
     if (!previousData) continue;
+    if (isPagedInboxData(previousData)) {
+      const index = previousData.pages.findIndex((page) => page.items.some((issue) => issue.id === issueId));
+      if (index < 0) continue;
+      const previousItems = previousData.pages[index]!.items;
+      const issueIndex = previousItems.findIndex((issue) => issue.id === issueId);
+      queryClient.setQueryData<InboxIssueCacheData>(queryKey, (current) => {
+        // An audience reset can replace the whole list, including a page with the same cursor.
+        if (!isPagedInboxData(current) || current.pageParams !== previousData.pageParams
+          || current.pages.some((page) => page.items.some((issue) => issue.id === issueId))) return current;
+        const pages = [...current.pages];
+        const page = pages[index]!;
+        const items = [...page.items];
+        items.splice(resolveRestoreIndex(items, previousItems, issueIndex), 0, previousItems[issueIndex]!);
+        pages[index] = { ...page, items };
+        return { ...current, pages };
+      });
+      continue;
+    }
 
     const previousIndex = previousData.findIndex((issue) => issue.id === issueId);
     if (previousIndex < 0) continue;
@@ -270,7 +297,8 @@ export function getIssuePresenceInActiveInboxCaches(
 
   const isPresent = activeQueries.some((query) => {
     const data = query.state.data;
-    return Array.isArray(data) && data.some((issue) => (issue as Issue).id === issueId);
+    return isPagedInboxData(data) ? data.pages.some((page) => page.items.some((issue) => issue.id === issueId))
+      : Array.isArray(data) && data.some((issue) => (issue as Issue).id === issueId);
   });
   return isPresent ? "present" : "absent";
 }

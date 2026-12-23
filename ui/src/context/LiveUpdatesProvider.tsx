@@ -1573,6 +1573,9 @@ function resetCompanyTaskAudienceQueries(queryClient: QueryClient, companyId: st
   for (const queryKey of [queryKeys.issues.list(companyId), queryKeys.budgets.overview(companyId)]) {
     void queryClient.resetQueries({ queryKey });
   }
+  for (const queryKey of [queryKeys.issues.listTouchedByMe(companyId), queryKeys.issues.listUnreadTouchedByMe(companyId)]) {
+    void queryClient.resetQueries({ queryKey, predicate: (query) => query.queryKey[3] === "updated-pages" });
+  }
   projectsApi.detachInflightList(companyId);
   void queryClient.resetQueries({ queryKey: queryKeys.projects.all(companyId) });
   void queryClient.resetQueries({
