@@ -37,7 +37,7 @@ probe measures bytes, not quotas, inodes or remote storage capacity.
 
 ## Run and schedule the example
 
-Use Node 24+, GNU `df`, and util-linux `mountpoint`. Place
+Use Node 24+, GNU `df`, and util-linux `findmnt`. Place
 [`self-host-storage-alerts.mjs`](../scripts/self-host-storage-alerts.mjs) on the
 host. Give a dedicated, unprivileged service account read access to the monitor
 configuration and write access to its private state directory. It needs neither
@@ -115,8 +115,9 @@ The monitor checks independent signals even if another signal cannot be read.
 An initial healthy result is quiet. Changed conditions produce a `firing` or
 `unknown` event; confirmed healthy after a reported condition produces
 `cleared`. A failed delivery is visible in the service journal and is retried
-if the condition persists next poll. The receiver may get a duplicate if it
-accepts a POST but the monitor cannot record the acknowledgment. No historical
+if the condition persists next poll. A failed state write is visible in the
+journal and does not stop delivery to the receiver. The receiver may get
+duplicates if the monitor cannot record acknowledgments. No historical
 outage is guaranteed to be delivered if it ends between successful polls.
 Monitor the timer and receiver separately, since this process cannot use a
 failed receiver to report its own delivery outage.

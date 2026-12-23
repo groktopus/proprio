@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { readFile, rename, writeFile } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 
 const exec = promisify(execFile);
@@ -55,12 +55,19 @@ async function backupConditions(port) {
 
 async function storageConditions({ mount, minAvailableMiB }) {
   const options = { timeout, env: { ...process.env, LC_ALL: "C" } };
+  const target = resolve(mount);
+  const mountId = async () => {
+    const { stdout } = await exec("findmnt", ["-n", "-o", "ID", "--mountpoint", target], options);
+    return stdout.trim();
+  };
   try {
-    // Do not report the underlying filesystem as healthy after an expected mount disappears.
-    await exec("mountpoint", ["-q", "--", mount], options);
-    const { stdout } = await exec("df", ["-B1", "--output=avail", "--", mount], options);
-    const available = stdout.split("\n").at(-2)?.trim();
-    if (!/^-?\d+$/.test(available ?? "")) return ["storage_probe_unavailable"];
+    const before = await mountId();
+    if (!/^\d+$/.test(before)) return ["storage_probe_unavailable"];
+    const { stdout } = await exec("df", ["-B1", "--output=avail,target", "--", target], options);
+    const sample = /^\s*(-?\d+)[ \t]+(.+)$/.exec(stdout.split("\n").at(-2) ?? "");
+    // df can fall back to the parent during an unmount; also reject a replaced mount.
+    if (!sample || sample[2] !== target || await mountId() !== before) return ["storage_probe_unavailable"];
+    const available = sample[1];
     return BigInt(available) < BigInt(minAvailableMiB) * 1_048_576n ? ["storage_low_space"] : [];
   } catch {
     return ["storage_probe_unavailable"];
@@ -94,6 +101,7 @@ async function main(configPath, stateDir) {
       conditions: storageConditions(entry),
     })),
   ];
+  let changed = false;
   for (const { signal, resource, conditions } of probes) {
     const current = await conditions;
     const key = `${signal}:${resource}`;
@@ -108,8 +116,16 @@ async function main(configPath, stateDir) {
       continue;
     }
     state[key] = current;
-    await writeFile(`${statePath}.tmp`, JSON.stringify(state), { mode: 0o600 });
-    await rename(`${statePath}.tmp`, statePath);
+    changed = true;
+  }
+  if (changed) {
+    try {
+      await writeFile(`${statePath}.tmp`, JSON.stringify(state), { mode: 0o600 });
+      await rename(`${statePath}.tmp`, statePath);
+    } catch {
+      console.error("storage monitor: cannot save acknowledgments; check the state directory");
+      process.exitCode = 1;
+    }
   }
 }
 
