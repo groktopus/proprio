@@ -3,8 +3,8 @@ import { resolveAgentAppearance, TASK_IDENTITY_CHANGED_FIELD, issueActivityChang
 import { isSupersededChatCompletion } from "../lib/run-status-presentation";
 import { getPageVisibility, usePageVisibility } from "../lib/page-visibility";
 import { createLiveQueryRecovery } from "../lib/live-query-recovery";
-import { getTouchedInboxInvalidator } from "../lib/touched-inbox-refresh";
-import { isTouchedInboxPages, reauthorizeTouchedInboxPages, resetInboxLinkedStatuses } from "../lib/touched-inbox-pages";
+import { getTouchedInboxInvalidator, reauthorizeTouchedInboxPages } from "../lib/touched-inbox-refresh";
+import { isTouchedInboxPages, resetInboxLinkedStatuses } from "../lib/touched-inbox-pages";
 import { isLiveReconciledQuery } from "../lib/live-reconcile";
 import { refreshPendingTaskBrowserReads, refreshTaskBrowsers } from "../lib/task-browsers-refresh";
 import { refreshRecentTaskSummaries } from "../lib/recent-task-summary-refresh";

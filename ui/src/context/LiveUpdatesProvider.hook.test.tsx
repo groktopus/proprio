@@ -328,6 +328,7 @@ describe("LiveUpdatesProvider socket run notification scope", () => {
       expect(predicate(cache.find({ queryKey: touchedKey })!)).toBe(false);
     };
     const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+    const refetch = vi.spyOn(queryClient, "refetchQueries");
     const visibility = vi.spyOn(document, "visibilityState", "get");
     await reactAct(async () => {
       visibility.mockReturnValue("hidden");
@@ -345,9 +346,10 @@ describe("LiveUpdatesProvider socket run notification scope", () => {
     expect(queryClient.getQueryData(touchedKey)).toMatchObject({ authorizationPending: true, pageParams: ["start"] });
 
     invalidate.mockClear();
+    refetch.mockClear();
     await reactAct(async () => sockets[1]!.onopen?.());
     selectedByGeneralReconcile();
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: touchedKey, exact: true }, { cancelRefetch: false });
+    expect(refetch).toHaveBeenCalledWith({ queryKey: touchedKey, exact: true, type: "active" }, { cancelRefetch: false });
   });
 
   it.each(["parent-agent", "child-agent"])("shows an unrelated retryable failure without issueId for %s", async (agentId) => {

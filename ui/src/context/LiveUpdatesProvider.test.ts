@@ -15,7 +15,7 @@ import { InfiniteQueryObserver, QueryClient, QueryObserver } from "@tanstack/rea
 import { __liveUpdatesTestUtils } from "./LiveUpdatesProvider";
 import { queryKeys } from "../lib/queryKeys";
 import { createCoalescingQueryClient } from "../lib/query-invalidation-batcher";
-import { startTouchedInboxAppend } from "../lib/touched-inbox-refresh";
+import { getTouchedInboxInvalidator, startTouchedInboxAppend } from "../lib/touched-inbox-refresh";
 
 describe("LiveUpdatesProvider issue invalidation", () => {
   it("gives an explicit append a turn during repeated ordinary refreshes", async () => {
@@ -48,8 +48,8 @@ describe("LiveUpdatesProvider issue invalidation", () => {
       await vi.waitFor(() => expect(reads.map(read => read.cursor)).toEqual(["start", "start"]));
       event("two");
       const followup = batcher.flush();
-      startTouchedInboxAppend(client, key, observer.fetchNextPage);
-      startTouchedInboxAppend(client, key, observer.fetchNextPage);
+      startTouchedInboxAppend(client, key);
+      startTouchedInboxAppend(client, key);
       await vi.waitFor(() => expect(reads.map(read => read.cursor)).toEqual(["start", "start", "older"]));
       expect(reads[1]?.signal.aborted).toBe(true);
       event("three");
@@ -90,10 +90,10 @@ describe("LiveUpdatesProvider issue invalidation", () => {
           await blockedOlder;
           if (failOlder) throw new Error("Older request failed");
         }
-        if (pageParam === "start") return { ids: [requests.length === 1 ? "original" : "updated"], next: "older" };
-        return { ids: ["old"], next: undefined };
+        if (pageParam === "start") return { ids: [requests.length === 1 ? "original" : "updated"], nextAfterUpdated: "older" };
+        return { ids: ["old"], nextAfterUpdated: null };
       },
-      getNextPageParam: (page) => page.next,
+      getNextPageParam: (page) => page.nextAfterUpdated ?? undefined,
     });
     const unsubscribe = observer.subscribe(() => undefined);
     try {
@@ -120,13 +120,14 @@ describe("LiveUpdatesProvider issue invalidation", () => {
       releaseOlder();
       await older;
       if (outcome === "failure") {
-        expect(observer.getCurrentResult().isFetchNextPageError).toBe(true);
-        expect(requests).toEqual(["start", "older"]);
+        await vi.waitFor(() => expect(observer.getCurrentResult().data?.pages.map(page => page.ids)).toEqual([["updated"]]));
+        expect(requests).toEqual(["start", "older", "start"]);
+        expect(getTouchedInboxInvalidator(client).appendFailed(key)).toBe(true);
         failOlder = false;
         await observer.fetchNextPage();
       }
       await vi.waitFor(() => expect(observer.getCurrentResult().data?.pages.map(page => page.ids)).toEqual([["updated"], ["old"]]));
-      expect(requests).toEqual(["start", "older", ...(outcome === "failure" ? ["older"] : []), "start", "older"]);
+      expect(requests).toEqual(["start", "older", "start", "older"]);
     } finally {
       releaseOlder();
       unsubscribe();

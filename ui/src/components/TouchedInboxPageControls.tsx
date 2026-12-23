@@ -2,8 +2,7 @@ import { useLayoutEffect, useRef } from "react";
 import { Button } from "@/components/ui/button";
 import type { useTouchedInboxPages } from "@/hooks/useTouchedInboxPages";
 
-export function TouchedInboxPageControls({ query, loadOlder }: Pick<ReturnType<typeof useTouchedInboxPages>, "query" | "loadOlder">) {
-  const loadFailed = query.isFetchNextPageError;
+export function TouchedInboxPageControls({ query, loadOlder, loadFailed }: Pick<ReturnType<typeof useTouchedInboxPages>, "query" | "loadOlder" | "loadFailed">) {
   const refreshFailed = query.isRefetchError && !loadFailed;
   const canContinue = query.hasNextPage || refreshFailed;
   const blocked = query.isFetchingNextPage || (refreshFailed && query.isFetching);

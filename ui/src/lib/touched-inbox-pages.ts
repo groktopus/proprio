@@ -40,26 +40,3 @@ export function resetInboxLinkedStatuses(client: QueryClient, companyId: string)
     predicate: ({ queryKey }) => queryKey[4] === "inbox",
   });
 }
-
-export function reauthorizeTouchedInboxPages(
-  client: QueryClient,
-  companyId: string,
-  { afterSubscription = false }: { afterSubscription?: boolean } = {},
-) {
-  const cache = client.getQueryCache();
-  let shouldResetLinkedStatuses = false;
-  for (const query of cache.findAll({ queryKey: queryKeys.issues.list(companyId), predicate: isTouchedInboxPages })) {
-    const data = query.state.data as TouchedInboxData | undefined;
-    if (!afterSubscription && data?.authorizationPending && query.state.fetchStatus !== "idle") continue;
-    const filters = { queryKey: query.queryKey, exact: true };
-    // The socket does not replay events, so a read that began before it opened
-    // cannot authorize the cached pages after subscription.
-    if (data || afterSubscription) void client.cancelQueries(filters);
-    if (data) {
-      shouldResetLinkedStatuses = true;
-      query.setState({ data: { ...data, authorizationPending: true } });
-    }
-    void client.invalidateQueries(filters, { cancelRefetch: false });
-  }
-  if (shouldResetLinkedStatuses) resetInboxLinkedStatuses(client, companyId);
-}

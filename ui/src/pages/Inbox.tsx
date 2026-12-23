@@ -1100,7 +1100,7 @@ function StreamlinedInbox({
   // refresh that array while another tab retained stale parent/failure context.
   // Each tab uses the authenticated aggregate read; the server coalesces it.
 
-  const { query: touchedIssuesQuery, rows: touchedIssuesRaw, accessLost: touchedIssuesAccessLost, loadOlder } = useTouchedInboxPages({
+  const { query: touchedIssuesQuery, rows: touchedIssuesRaw, accessLost: touchedIssuesAccessLost, loadOlder, loadFailed } = useTouchedInboxPages({
     companyId: selectedCompanyId,
     userId: currentUserId,
     tab,
@@ -3646,7 +3646,7 @@ function StreamlinedInbox({
       )}
 
       {showTouchedPaging && allLoaded && !listError && (
-        <TouchedInboxPageControls query={touchedIssuesQuery} loadOlder={loadOlder} />
+        <TouchedInboxPageControls query={touchedIssuesQuery} loadOlder={loadOlder} loadFailed={loadFailed} />
       )}
 
       {allLoaded && !listError && showAlertsSection && (

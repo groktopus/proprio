@@ -1,11 +1,11 @@
-import { useMemo } from "react";
+import { useMemo, useSyncExternalStore } from "react";
 import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
 import { INBOX_MINE_ISSUE_STATUS_FILTER, type Issue } from "@groktopus/shared";
 import { issuesApi } from "../api/issues";
 import { ApiError } from "../api/client";
 import { queryKeys } from "../lib/queryKeys";
 import { denyTouchedInboxPages, TOUCHED_INBOX_PAGES, type TouchedInboxData, type TouchedInboxPage } from "../lib/touched-inbox-pages";
-import { startTouchedInboxAppend } from "../lib/touched-inbox-refresh";
+import { getTouchedInboxInvalidator, startTouchedInboxAppend } from "../lib/touched-inbox-refresh";
 
 const PAGE_SIZE = 100;
 const NO_ISSUES: Issue[] = [];
@@ -29,6 +29,7 @@ export function useTouchedInboxPages({
     limit: PAGE_SIZE,
   };
   const client = useQueryClient();
+  const continuation = getTouchedInboxInvalidator(client);
   const queryKey = [
       ...(excludeArchived ? queryKeys.issues.listUnreadTouchedByMe(companyId!) : queryKeys.issues.listTouchedByMe(companyId!)),
       TOUCHED_INBOX_PAGES, userId, tab, filters,
@@ -50,8 +51,14 @@ export function useTouchedInboxPages({
     refetchOnWindowFocus: false,
     retry: false,
     staleTime,
+    structuralSharing: (previous, incoming) => continuation.sharePageData(queryKey, previous, incoming),
   });
   const accessLost = enabled && (query.data?.authorizationPending === true || isAccessDenial(query.error));
+  const loadFailed = useSyncExternalStore(
+    continuation.subscribeToAppendFailure,
+    () => continuation.appendFailed(queryKey),
+    () => false,
+  );
   const pages = !enabled || accessLost ? undefined : query.data?.pages;
   const rows = useMemo(() => {
     if (!pages) return NO_ISSUES;
@@ -64,9 +71,9 @@ export function useTouchedInboxPages({
     return [...byId.values()];
   }, [pages]);
   return {
-    query, rows, accessLost,
+    query, rows, accessLost, loadFailed,
     loadOlder: () => {
-      if (enabled && query.hasNextPage && !accessLost) startTouchedInboxAppend(client, queryKey, query.fetchNextPage);
+      if (enabled && query.hasNextPage && !accessLost) startTouchedInboxAppend(client, queryKey);
     },
   };
 }

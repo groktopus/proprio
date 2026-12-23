@@ -17,7 +17,7 @@ import {
   getLocalInboxArchiveIssueIds,
 } from "../lib/inboxArchiveCache";
 import { taskCollectionPreferencesStorageKey } from "../lib/task-collection-preferences";
-import { reauthorizeTouchedInboxPages } from "../lib/touched-inbox-pages";
+import { reauthorizeTouchedInboxPages } from "../lib/touched-inbox-refresh";
 
 const routerMock = vi.hoisted(() => ({
   location: { pathname: "/", search: "", hash: "" },
@@ -2769,7 +2769,7 @@ describe("Inbox toolbar", () => {
     }
   });
 
-  it("finishes an older page and reconciles once after local read and archive mutations", async () => {
+  it.each(["success", "failure"] as const)("reconciles local read and archive mutations after an older page: %s", async outcome => {
     const readable = createIssue({ id: "mark-while-loading", title: "Read this task", isUnreadForMe: true, listProjection: "index" });
     const archivable = createIssue({ id: "archive-while-loading", title: "Archive this task", isUnreadForMe: true, listProjection: "index" });
     const older = createIssue({ id: "continuation-row", title: "Older continuation", isUnreadForMe: true, listProjection: "index" });
@@ -2784,9 +2784,13 @@ describe("Inbox toolbar", () => {
       cursors.push(cursor);
       signals.push(signal);
       if (cursor === "start") {
-        return { items: [...(marked ? [] : [readable]), ...(archived ? [] : [archivable])], nextAfterUpdated: "older" };
+        return {
+          items: [...(marked ? [] : [readable]), ...(archived ? [] : [archivable])],
+          nextAfterUpdated: marked && outcome === "failure" ? "fresh-older" : "older",
+        };
       }
       await append.promise;
+      if (cursor === "older" && outcome === "failure") throw new Error("Could not load older tasks");
       return { items: [older], nextAfterUpdated: null };
     });
     apiMocks.markRead.mockImplementation(async () => { await read.promise; marked = true; });
@@ -2825,8 +2829,17 @@ describe("Inbox toolbar", () => {
       expect(signals[1]?.aborted).toBe(false);
       expect(cursors).toEqual(["start", "older"]);
       await act(() => append.resolve());
+      if (outcome === "failure") {
+        await vi.waitFor(() => {
+          expect(button("Retry loading older tasks")).toBeDefined();
+          expect(container.textContent).not.toContain(archivable.title);
+          expect(container.textContent).not.toContain(readable.title);
+        });
+        expect(cursors).toEqual(["start", "older", "start"]);
+        await act(() => button("Retry loading older tasks")!.click());
+      }
       await vi.waitFor(() => expect(container.textContent).toContain(older.title));
-      await vi.waitFor(() => expect(cursors).toEqual(["start", "older", "start", "older"]));
+      await vi.waitFor(() => expect(cursors).toEqual(["start", "older", "start", outcome === "failure" ? "fresh-older" : "older"]));
       expect(container.textContent).not.toContain(archivable.title);
       expect(container.textContent).not.toContain(readable.title);
     } finally {

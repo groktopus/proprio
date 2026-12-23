@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@/api/client";
 import { ApiUnavailableError } from "@/api/response";
 import { createConnectivityStore, type ConnectivityStore, type ProbeResult } from "./connectivity";
+import { getTouchedInboxInvalidator, reauthorizeTouchedInboxPages, startTouchedInboxAppend } from "./touched-inbox-refresh";
+import { cancelInboxIssueQueries, invalidateInboxIssueQueries, invalidateTaskArchiveQueries, removeIssueFromInboxCaches } from "./inboxArchiveCache";
 import {
   bindConnectivity,
   createAppQueryClient,
@@ -125,6 +127,166 @@ describe("createAppQueryClient", () => {
       release();
       unsubscribe();
     }
+  });
+
+  function touchedFixture(read: (cursor: string, signal: AbortSignal) => Promise<{ items: { id: string }[]; nextAfterUpdated: string | null }>) {
+    const key = ["issues", "company-1", "touched-by-me", "updated-pages", "viewer", "recent"];
+    const cursors: string[] = [];
+    const observer = new InfiniteQueryObserver(client, {
+      queryKey: key, initialPageParam: "start", retry: false,
+      queryFn: ({ pageParam, signal }) => {
+        cursors.push(pageParam);
+        return read(pageParam, signal);
+      },
+      getNextPageParam: page => page.nextAfterUpdated ?? undefined,
+      structuralSharing: (previous, incoming) => getTouchedInboxInvalidator(client).sharePageData(key, previous, incoming),
+    });
+    return { key, observer, cursors, close: observer.subscribe(() => undefined) };
+  }
+
+  it.each(["authorization", "read mutation"] as const)("rebuilds after a failed append when requested by %s", async reason => {
+    let fresh = false;
+    let failOlder!: (error: Error) => void;
+    const older = new Promise<never>((_resolve, reject) => { failOlder = reject; });
+    const { key, observer, cursors, close } = touchedFixture(async cursor => {
+      if (cursor === "start") return { items: [{ id: fresh ? "authorized" : "original-unread" }], nextAfterUpdated: fresh ? "fresh-older" : "older" };
+      if (cursor === "older") return older;
+      return { items: [{ id: cursor }], nextAfterUpdated: null };
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      startTouchedInboxAppend(client, key);
+      if (reason === "read mutation") await invalidateInboxIssueQueries(client, "company-1");
+      fresh = true;
+      failOlder(new Error("Continuation unavailable"));
+      await vi.advanceTimersByTimeAsync(0);
+      if (reason === "authorization") reauthorizeTouchedInboxPages(client, "company-1", { afterSubscription: true });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(cursors).toEqual(["start", "older", "start"]);
+      expect(observer.getCurrentResult().data).toMatchObject({ pages: [{ items: [{ id: "authorized" }] }] });
+      expect(getTouchedInboxInvalidator(client).appendFailed(key)).toBe(true);
+      startTouchedInboxAppend(client, key);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(cursors).toEqual(["start", "older", "start", "fresh-older"]);
+      expect(getTouchedInboxInvalidator(client).appendFailed(key)).toBe(false);
+    } finally { close(); }
+  });
+
+  it.each(["success", "temporary failure", "scope reset"] as const)("carries a held append across the socket checkpoint using the new cursor: %s", async outcome => {
+    let fresh = false;
+    let checkpointFailed = outcome === "temporary failure";
+    let originalSignal: AbortSignal | undefined;
+    const { key, observer, cursors, close } = touchedFixture(async (cursor, signal) => {
+      if (cursor === "start") {
+        if (fresh && checkpointFailed) throw new Error("Checkpoint unavailable");
+        return { items: [{ id: "newest" }], nextAfterUpdated: fresh ? "fresh-older" : "older" };
+      }
+      if (cursor === "older") {
+        originalSignal = signal;
+        await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+      }
+      return { items: [{ id: cursor }], nextAfterUpdated: null };
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      startTouchedInboxAppend(client, key);
+      fresh = true;
+      reauthorizeTouchedInboxPages(client, "company-1", { afterSubscription: true });
+      if (outcome === "scope reset") {
+        await client.resetQueries({ queryKey: key, exact: true });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(cursors).toEqual(["start", "older", "start", "start"]);
+        expect(observer.getCurrentResult().data?.pageParams).toEqual(["start"]);
+        return;
+      }
+      await vi.advanceTimersByTimeAsync(0);
+      expect(originalSignal?.aborted).toBe(true);
+      if (outcome === "temporary failure") {
+        expect(cursors).toEqual(["start", "older", "start"]);
+        expect(observer.getCurrentResult().data).toMatchObject({ authorizationPending: true });
+        checkpointFailed = false;
+        reauthorizeTouchedInboxPages(client, "company-1", { afterSubscription: true });
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      expect(cursors).toEqual(["start", "older", "start", ...(outcome === "temporary failure" ? ["start"] : []), "fresh-older"]);
+      expect(observer.getCurrentResult().data?.pageParams).toEqual(["start", "fresh-older"]);
+    } finally { close(); }
+  });
+
+  it("drains a queued refresh after optimistic mutation cancels the running read", async () => {
+    let hold = false;
+    const { observer, cursors, close } = touchedFixture(async (_cursor, signal) => {
+      if (hold) await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+      return { items: [{ id: "current" }], nextAfterUpdated: null };
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      hold = true;
+      void observer.refetch();
+      await invalidateInboxIssueQueries(client, "company-1");
+      hold = false;
+      await cancelInboxIssueQueries(client, "company-1");
+      await invalidateInboxIssueQueries(client, "company-1");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(cursors).toEqual(["start", "start", "start"]);
+      expect(observer.getCurrentResult().fetchStatus).toBe("idle");
+    } finally { close(); }
+  });
+
+  it("does not let optimistic archive cancellation interrupt an access checkpoint", async () => {
+    let authorizedRead: AbortSignal | undefined;
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    let reads = 0;
+    const { observer, close } = touchedFixture(async (_cursor, signal) => {
+      if (++reads > 1) {
+        authorizedRead = signal;
+        await hold;
+      }
+      return { items: [{ id: "archived" }, { id: "keep" }], nextAfterUpdated: null };
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      reauthorizeTouchedInboxPages(client, "company-1", { afterSubscription: true });
+      await cancelInboxIssueQueries(client, "company-1");
+      removeIssueFromInboxCaches(client, "company-1", "archived");
+      expect(authorizedRead?.aborted).toBe(false);
+      expect(observer.getCurrentResult().data).toMatchObject({ authorizationPending: true });
+      release();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(observer.getCurrentResult().data).not.toHaveProperty("authorizationPending");
+      expect(observer.getCurrentResult().data?.pages[0]?.items).toEqual([{ id: "keep" }]);
+    } finally { release(); close(); }
+  });
+
+  it("does not restore an acknowledged archive from a held append if the rebuild fails", async () => {
+    let archived = false;
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    let olderReads = 0;
+    const { key, observer, cursors, close } = touchedFixture(async cursor => {
+      if (cursor === "start") return { items: archived ? [] : [{ id: "archived" }, { id: "keep" }], nextAfterUpdated: "older" };
+      if (olderReads++ > 0) throw new Error("Rebuild failed on page two");
+      await pending;
+      return { items: [{ id: "older-task" }], nextAfterUpdated: null };
+    });
+    const painted: string[][] = [];
+    const stopRecording = observer.subscribe(result => {
+      painted.push(result.data?.pages.flatMap(page => page.items.map(issue => issue.id)) ?? []);
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      startTouchedInboxAppend(client, key);
+      await cancelInboxIssueQueries(client, "company-1");
+      removeIssueFromInboxCaches(client, "company-1", "archived");
+      archived = true;
+      await invalidateTaskArchiveQueries(client, "company-1");
+      release();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(cursors).toEqual(["start", "older", "start", "older"]);
+      expect(observer.getCurrentResult().data?.pages.flatMap(page => page.items.map(issue => issue.id))).toEqual(["keep", "older-task"]);
+      expect(painted.filter(rows => rows.includes("older-task"))).not.toContainEqual(["archived", "keep", "older-task"]);
+    } finally { release(); stopRecording(); close(); }
   });
 
   it("pauses a failing query during an outage and refreshes it on recovery", async () => {

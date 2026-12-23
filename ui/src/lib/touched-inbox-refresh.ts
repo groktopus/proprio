@@ -1,86 +1,216 @@
-import type { InvalidateOptions, InvalidateQueryFilters, Query, QueryClient, QueryKey } from "@tanstack/react-query";
+import { replaceEqualDeep, type InvalidateOptions, type InvalidateQueryFilters, type Query, type QueryClient, type QueryKey } from "@tanstack/react-query";
 import { getPageVisibility } from "./page-visibility";
-import { isTouchedInboxPages, type TouchedInboxData } from "./touched-inbox-pages";
+import { queryKeys } from "./queryKeys";
+import { isTouchedInboxPages, resetInboxLinkedStatuses, type TouchedInboxData } from "./touched-inbox-pages";
 
-const coordinators = new WeakMap<QueryClient, Pick<QueryClient, "invalidateQueries">>();
+type Work = {
+  resumeAppend?: true;
+  appendFailed?: true;
+  refresh?: true;
+  drainScheduled?: true;
+  removedDuringFetch?: Set<string>;
+};
+
+const coordinators = new WeakMap<QueryClient, ReturnType<typeof createCoordinator>>();
+
+function omitArchivedRows(data: TouchedInboxData, removed: ReadonlySet<string>) {
+  const pages = data.pages.map(page => page.items.some(issue => removed.has(issue.id))
+    ? { ...page, items: page.items.filter(issue => !removed.has(issue.id)) }
+    : page);
+  return pages.some((page, index) => page !== data.pages[index]) ? { ...data, pages } : data;
+}
 
 export function isTouchedInboxAppendInFlight(query: Query) {
   return isTouchedInboxPages(query) && query.state.fetchStatus !== "idle"
     && query.state.fetchMeta?.fetchMore?.direction === "forward";
 }
 
-export function startTouchedInboxAppend(
-  client: QueryClient,
-  queryKey: QueryKey,
-  fetchOlder: (options: { cancelRefetch: boolean }) => Promise<unknown>,
-) {
-  const query = client.getQueryCache().find({ queryKey, exact: true });
-  const data = query?.state.data as TouchedInboxData | undefined;
-  if (!query || !data || data.authorizationPending || isTouchedInboxAppendInFlight(query)) return;
-
-  // An explicit continuation gets a turn even during a stream of background
-  // updates. Reconcile the interrupted refresh after the append, not before it.
-  const interruptRefresh = query.state.fetchStatus !== "idle";
-  void fetchOlder({ cancelRefetch: interruptRefresh });
-  if (interruptRefresh) void getTouchedInboxInvalidator(client).invalidateQueries({ queryKey, exact: true });
+export function isTouchedInboxProtectedRead(query: Query) {
+  return isTouchedInboxPages(query) && query.state.fetchStatus !== "idle"
+    && (isTouchedInboxAppendInFlight(query) || (query.state.data as TouchedInboxData | undefined)?.authorizationPending === true);
 }
 
-export function getTouchedInboxInvalidator(
+export function startTouchedInboxAppend(client: QueryClient, queryKey: QueryKey) {
+  getTouchedInboxInvalidator(client).append(queryKey);
+}
+
+export function reauthorizeTouchedInboxPages(client: QueryClient, companyId: string, options?: { afterSubscription?: boolean }) {
+  getTouchedInboxInvalidator(client).reauthorize(companyId, options?.afterSubscription === true);
+}
+
+export function getTouchedInboxInvalidator(client: QueryClient, invalidate?: QueryClient["invalidateQueries"]) {
+  const existing = coordinators.get(client);
+  if (existing) return existing;
+  const coordinator = createCoordinator(client, invalidate);
+  coordinators.set(client, coordinator);
+  return coordinator;
+}
+
+function createCoordinator(
   client: QueryClient,
   invalidate: QueryClient["invalidateQueries"] = (filters, options) => options === undefined
     ? client.invalidateQueries(filters)
     : client.invalidateQueries(filters, options),
-): Pick<QueryClient, "invalidateQueries"> {
-  const existing = coordinators.get(client);
-  if (existing) return existing;
+) {
   const cache = client.getQueryCache();
-  const pending = new WeakMap<Query, { refetch: boolean }>();
+  const work = new WeakMap<Query, Work>();
+  const retryListeners = new Set<() => void>();
+  const lookup = (queryKey: QueryKey) => cache.find({ queryKey, exact: true });
+  const dataOf = (query: Query) => query.state.data as TouchedInboxData | undefined;
+  const canAppend = (query: Query) => !!dataOf(query)?.pages.at(-1)?.nextAfterUpdated;
+  const notifyRetry = () => retryListeners.forEach(listener => listener());
 
-  const coordinator: Pick<QueryClient, "invalidateQueries"> = {
+  const workFor = (query: Query) => {
+    let state = work.get(query);
+    if (!state) work.set(query, state = {});
+    return state;
+  };
+  const startAppend = (query: Query, state: Work) => {
+    if (!query.isActive() || dataOf(query)?.authorizationPending || !canAppend(query) || isTouchedInboxAppendInFlight(query)) return;
+    const interruptRefresh = query.state.fetchStatus !== "idle";
+    if (interruptRefresh) state.refresh = true;
+    // Bind the continuation to this cache entry, not to a mounted observer
+    // that can change its query key while authorization is in flight.
+    void query.fetch(undefined, { cancelRefetch: interruptRefresh, meta: { fetchMore: { direction: "forward" } } })
+      .catch(() => undefined);
+  };
+
+  const drain = (query: Query, state: Work) => {
+    if (state.drainScheduled || (!state.resumeAppend && !state.refresh)) return;
+    state.drainScheduled = true;
+    queueMicrotask(() => {
+      delete state.drainScheduled;
+      if (work.get(query) !== state || !query.isActive() || query.state.fetchStatus !== "idle") return;
+      if (state.resumeAppend && !dataOf(query)?.authorizationPending && getPageVisibility().visible) {
+        delete state.resumeAppend;
+        if (canAppend(query)) {
+          startAppend(query, state);
+          return;
+        }
+      }
+      if (state.refresh) {
+        delete state.refresh;
+        query.invalidate();
+        if (getPageVisibility().visible) {
+          void client.refetchQueries({ queryKey: query.queryKey, exact: true, type: "active" }, { cancelRefetch: false });
+        }
+      }
+    });
+  };
+
+  cache.subscribe(event => {
+    const { query } = event;
+    if (!isTouchedInboxPages(query)) return;
+    if (event.type === "removed" || (event.type === "observerRemoved" && !query.isActive())) {
+      const refresh = work.get(query)?.refresh;
+      if (work.delete(query)) notifyRetry();
+      if (event.type === "observerRemoved" && refresh) query.invalidate();
+      return;
+    }
+    if (event.type !== "updated") return;
+    const { action } = event;
+    if (action.type === "setState" && !dataOf(query)?.pages.length) {
+      if (work.delete(query)) notifyRetry();
+      return;
+    }
+    if (query.state.fetchStatus !== "idle") return;
+    const forward = query.state.fetchMeta?.fetchMore?.direction === "forward";
+    const state = work.get(query);
+    if (!state) return;
+    if (action.type === "success" && !action.manual) {
+      if (forward || !canAppend(query)) {
+        delete state.appendFailed;
+        notifyRetry();
+      }
+    }
+    if (action.type === "error" && forward && canAppend(query)) {
+      state.appendFailed = true;
+      notifyRetry();
+    }
+    if (action.type === "error" || action.type === "setState" || (action.type === "success" && !action.manual)) {
+      const removed = state.removedDuringFetch;
+      delete state.removedDuringFetch;
+      const data = dataOf(query);
+      if (removed && data && action.type === "setState" && action.state.fetchStatus === "idle") {
+        const cleaned = omitArchivedRows(data, removed);
+        if (cleaned !== data) query.setState({ data: cleaned });
+      }
+      // Cancellation restores the previous state, including its stale bit.
+      // The mutation that cancelled it will invalidate again when it settles.
+      if (action.type === "setState" && action.state.fetchStatus === "idle" && state.refresh) {
+        delete state.refresh;
+        query.invalidate();
+      }
+      drain(query, state);
+    }
+  });
+
+  return {
+    append(queryKey: QueryKey) {
+      const query = lookup(queryKey);
+      if (query) startAppend(query, workFor(query));
+    },
+    appendFailed(queryKey: QueryKey) {
+      const query = lookup(queryKey);
+      return !!query && canAppend(query) && work.get(query)?.appendFailed === true;
+    },
+    subscribeToAppendFailure(listener: () => void) {
+      retryListeners.add(listener);
+      return () => { retryListeners.delete(listener); };
+    },
+    sharePageData(queryKey: QueryKey, previous: unknown, incoming: unknown) {
+      const query = lookup(queryKey);
+      const removed = query && work.get(query)?.removedDuringFetch;
+      // TanStack's append carries forward the pages captured at fetch start,
+      // not the cache after an optimistic archive.
+      const data = removed && query && isTouchedInboxProtectedRead(query)
+        ? omitArchivedRows(incoming as TouchedInboxData, removed)
+        : incoming;
+      return replaceEqualDeep(previous, data);
+    },
+    preserveArchiveRemoval(query: Query, issueId: string) {
+      if (isTouchedInboxProtectedRead(query)) (workFor(query).removedDuringFetch ??= new Set()).add(issueId);
+    },
+    allowArchiveRollback(query: Query, issueId: string) {
+      work.get(query)?.removedDuringFetch?.delete(issueId);
+    },
+    reauthorize(companyId: string, afterSubscription: boolean) {
+      let hasCachedPages = false;
+      for (const query of cache.findAll({ queryKey: queryKeys.issues.list(companyId), predicate: isTouchedInboxPages })) {
+        const data = dataOf(query);
+        if (!afterSubscription && data?.authorizationPending && query.state.fetchStatus !== "idle") continue;
+        const state = workFor(query);
+        const removed = state.removedDuringFetch;
+        if (isTouchedInboxAppendInFlight(query)) state.resumeAppend = true;
+        delete state.refresh;
+        const filters = { queryKey: query.queryKey, exact: true };
+        // No pre-subscription read can authorize the cached range.
+        if (data || afterSubscription) void client.cancelQueries(filters);
+        if (data) {
+          hasCachedPages = true;
+          query.setState({ data: { ...data, authorizationPending: true } });
+        }
+        if (removed) state.removedDuringFetch = removed;
+        query.invalidate();
+        void client.refetchQueries({ ...filters, type: "active" }, { cancelRefetch: false });
+      }
+      if (hasCachedPages) resetInboxLinkedStatuses(client, companyId);
+    },
     invalidateQueries(filters: InvalidateQueryFilters = {}, options?: InvalidateOptions) {
       if (filters.queryKey?.length && filters.queryKey[0] !== "issues") return invalidate(filters, options);
       const deferred = new Set<Query>();
-      const refetch = (filters.refetchType ?? filters.type ?? "active") !== "none";
+      const refetchType = filters.refetchType ?? filters.type ?? "active";
+      const refetchActive = refetchType === "active" || refetchType === "all";
       for (const query of cache.findAll(filters)) {
         if (!isTouchedInboxPages(query)) continue;
-        const queued = pending.get(query);
-        const olderPageFailed = query.state.status === "error" && query.state.fetchMeta?.fetchMore?.direction === "forward";
-        if (!queued && query.state.fetchStatus === "idle" && !olderPageFailed) continue;
-
-        deferred.add(query);
-        query.invalidate();
-        if (queued) {
-          queued.refetch ||= refetch;
+        if (query.state.fetchStatus === "idle") {
+          const state = work.get(query);
+          if (state && refetchActive && query.isActive()) delete state.refresh;
           continue;
         }
-        if (!query.isActive()) continue;
-
-        const intent = { refetch };
-        pending.set(query, intent);
-        const unsubscribe = cache.subscribe(event => {
-          if (event.query !== query) return;
-          const stop = () => { pending.delete(query); unsubscribe(); };
-          if (event.type === "removed") stop();
-          if (event.type === "observerRemoved" && !query.isActive()) {
-            stop();
-            query.invalidate();
-          }
-          if (event.type !== "updated") return;
-          if (event.action.type === "setState" && (!query.state.data
-            || (query.state.data as TouchedInboxData).authorizationPending) && query.state.fetchStatus === "idle") stop();
-          if (event.action.type === "error" && query.state.fetchMeta?.fetchMore?.direction !== "forward") stop();
-          if (event.action.type !== "success" || event.action.manual) return;
-          // Reconcile from the first page only after the append has committed.
-          // A failed append keeps its cursor and retry button until it succeeds.
-          queueMicrotask(() => {
-            if (pending.get(query) !== intent) return;
-            stop();
-            void invalidate({
-              queryKey: query.queryKey, exact: true,
-              refetchType: intent.refetch && getPageVisibility().visible ? "active" : "none",
-            }, { cancelRefetch: false });
-          });
-        });
+        deferred.add(query);
+        query.invalidate();
+        if (refetchActive && query.isActive()) workFor(query).refresh = true;
       }
       if (!deferred.size) return invalidate(filters, options);
       return invalidate({
@@ -89,6 +219,4 @@ export function getTouchedInboxInvalidator(
       }, options);
     },
   };
-  coordinators.set(client, coordinator);
-  return coordinator;
 }

@@ -3,7 +3,7 @@ import type { QueryClient, QueryKey } from "@tanstack/react-query";
 import type { Issue } from "@groktopus/shared";
 import { queryKeys } from "./queryKeys";
 import type { TouchedInboxData } from "./touched-inbox-pages";
-import { getTouchedInboxInvalidator, isTouchedInboxAppendInFlight } from "./touched-inbox-refresh";
+import { getTouchedInboxInvalidator, isTouchedInboxProtectedRead } from "./touched-inbox-refresh";
 
 export const PERSONAL_ARCHIVE_QUERY_KEY = "personal-archive";
 
@@ -196,7 +196,7 @@ function resolveRestoreIndex(currentData: readonly Pick<Issue, "id">[], previous
 export async function cancelInboxIssueQueries(queryClient: QueryClient, companyId: string) {
   await Promise.all(
     inboxIssueQueryPrefixes(companyId).map((queryKey) =>
-      queryClient.cancelQueries({ queryKey, predicate: (query) => !isTouchedInboxAppendInFlight(query) }),
+      queryClient.cancelQueries({ queryKey, predicate: (query) => !isTouchedInboxProtectedRead(query) }),
     ),
   );
 }
@@ -215,7 +215,10 @@ export function removeIssueFromInboxCaches(
   companyId: string,
   issueId: string,
 ) {
+  const continuation = getTouchedInboxInvalidator(queryClient);
+  const cache = queryClient.getQueryCache();
   for (const queryKey of inboxIssueQueryPrefixes(companyId)) {
+    for (const query of cache.findAll({ queryKey })) continuation.preserveArchiveRemoval(query, issueId);
     queryClient.setQueriesData<InboxIssueCacheData>(
       { queryKey },
       (cached) => isPagedInboxData(cached)
@@ -231,7 +234,10 @@ export function restoreIssueToInboxCaches(
   snapshot: InboxIssueCacheSnapshot,
   issueId: string,
 ) {
+  const continuation = getTouchedInboxInvalidator(queryClient);
   for (const [queryKey, previousData] of snapshot) {
+    const query = queryClient.getQueryCache().find({ queryKey, exact: true });
+    if (query) continuation.allowArchiveRollback(query, issueId);
     if (!previousData) continue;
     if (isPagedInboxData(previousData)) {
       const index = previousData.pages.findIndex((page) => page.items.some((issue) => issue.id === issueId));
@@ -300,7 +306,7 @@ export function getIssuePresenceInActiveInboxCaches(
   );
   if (activeQueries.length === 0) return "unknown";
   // An append can still carry the prior page captured before optimistic removal.
-  if (activeQueries.some(isTouchedInboxAppendInFlight)) return "unknown";
+  if (activeQueries.some(isTouchedInboxProtectedRead)) return "unknown";
 
   const isPresent = activeQueries.some((query) => {
     const data = query.state.data;
