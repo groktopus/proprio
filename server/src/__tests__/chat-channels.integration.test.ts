@@ -77650,21 +77650,98 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         }
         expect(comments).toMatchObject([{ body: answer, issueId: context.issue.id }]);
         const [publication] = await readChatPublicationsByCommentId(comments[0].id);
-        publicationWork = restarted.service.processPendingPublications();
+        const assertPreSendContention = (row: typeof chatPublications.$inferSelect, attempt: number) => {
+          expect(row).toMatchObject({
+            id: publication.id, state: "retry", attempts: attempt, providerMessageId: null,
+            nextAttemptAt: expect.any(Date),
+            redactedError: "Chat response authorization is temporarily busy; no provider delivery was attempted",
+          });
+          expect(recipient.posts).toEqual([]);
+        };
+        const dispatchPublication = () => {
+          publicationWork = restarted.service.processPendingPublications(25, { scope: {
+            companyId: context.fixture.companyId,
+            endpointId: context.endpoint.id,
+            conversationId: context.conversation.id,
+          } });
+          void publicationWork.catch(() => undefined);
+        };
+        if (order === "failure first") {
+          // Hold a row that authorization reads NOWAIT so the first drain cannot reach Discord.
+          const locked = Promise.withResolvers<void>();
+          const release = Promise.withResolvers<void>();
+          const holder = db.transaction(async tx => {
+            await tx.select({ id: nativeRunResults.id }).from(nativeRunResults)
+              .where(eq(nativeRunResults.id, context.accepted.resultId)).for("update");
+            locked.resolve();
+            await release.promise;
+          });
+          void holder.catch(locked.reject);
+          try {
+            await locked.promise;
+            dispatchPublication();
+            await vi.waitFor(async () => {
+              const [current] = await readChatPublicationsById(publication.id);
+              assertPreSendContention(current, 1);
+            }, workWait);
+            await publicationWork;
+          } finally {
+            release.resolve();
+            await holder;
+          }
+        } else {
+          dispatchPublication();
+        }
+        const expectedPost = { threadId: context.thread.thread.id, text: answer };
+        const deadline = Date.now() + workWait.timeout;
+        const remaining = () => ({ timeout: Math.max(1, deadline - Date.now()) });
+        const waitForDelivery = async () => {
+          for (let attempt = 1; ; attempt++) {
+            const current = await vi.waitFor(async () => {
+              const [row] = await readChatPublicationsById(publication.id);
+              expect(row).toBeDefined();
+              const previousRetry = row.state === "retry" && attempt > 1 &&
+                row.attempts === attempt - 1 && recipient.posts.length === 0;
+              if (row.state === "pending" || previousRetry ||
+                (row.state === "streaming" && (acknowledgement !== "lost" || recipient.posts.length === 0))) {
+                throw new Error(`Waiting for Discord publication attempt ${attempt}; state: ${row.state}`);
+              }
+              return row;
+            }, remaining());
+            if (current.state !== "retry") {
+              expect(current).toMatchObject({
+                state: acknowledgement === "lost" ? "streaming" : "published",
+                attempts: attempt,
+                providerMessageId: acknowledgement === "lost" ? null : expect.any(String),
+              });
+              expect(recipient.posts).toEqual([expectedPost]);
+              return current;
+            }
+            // A manual drain tries a row once. Only an evidenced no-send can permit a new drain.
+            assertPreSendContention(current, attempt);
+            expect(attempt, "Discord pre-send contention exhausted the publication attempt budget").toBeLessThan(5);
+            await publicationWork;
+            await vi.waitFor(() => expect(current.nextAttemptAt!.getTime()).toBeLessThanOrEqual(Date.now()), remaining());
+            const [due] = await readChatPublicationsById(publication.id);
+            assertPreSendContention(due, attempt);
+            expect(due.nextAttemptAt!.getTime()).toBeLessThanOrEqual(Date.now());
+            expect(Date.now(), "Discord pre-send contention exceeded the delivery deadline").toBeLessThan(deadline);
+            dispatchPublication();
+          }
+        };
+        const deliveryAttempt = (await waitForDelivery()).attempts;
         if (acknowledgement === "lost") {
-          await vi.waitFor(() => expect(recipient.posts).toEqual([{ threadId: context.thread.thread.id, text: answer }]), workWait);
-          await expect(readChatPublicationsByCommentId(comments[0].id)).resolves.toMatchObject([{
-            state: "streaming", attempts: 1, providerMessageId: null,
-          }]);
           // Simulate the stopped process losing its exact lease before any receipt is saved.
-          await db.update(chatEndpointLeases).set({ expiresAt: new Date(0) })
+          const expired = await db.update(chatEndpointLeases).set({ expiresAt: new Date(0) })
             .where(and(eq(chatEndpointLeases.endpointId, context.endpoint.id),
-              eq(chatEndpointLeases.leaseKey, `publication:${publication.id}:1`)));
+              eq(chatEndpointLeases.leaseKey, `publication:${publication.id}:${deliveryAttempt}`)))
+            .returning({ leaseKey: chatEndpointLeases.leaseKey });
+          expect(expired).toHaveLength(1);
           finishSend.resolve();
           await publicationWork;
           await restarted.service.shutdown();
           await expect(readChatPublicationsByCommentId(comments[0].id)).resolves.toMatchObject([{
-            state: "streaming", attempts: 1, providerMessageId: null,
+            state: "streaming", attempts: deliveryAttempt, providerMessageId: null,
           }]);
           await db.update(chatPublications).set({ updatedAt: new Date(Date.now() - 61_000) })
             .where(eq(chatPublications.id, publication.id));
@@ -77678,11 +77755,11 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         }
         await expect(readChatPublicationsByCommentId(comments[0].id)).resolves.toMatchObject([{
           state: acknowledgement === "lost" ? "delivery_unknown" : "published",
-          attempts: 1,
+          attempts: deliveryAttempt,
           conversationId: context.conversation.id,
           providerMessageId: acknowledgement === "lost" ? null : expect.any(String),
         }]);
-        expect(recipient.posts).toEqual([{ threadId: context.thread.thread.id, text: answer }]);
+        expect(recipient.posts).toEqual([expectedPost]);
         const activityPath = `/api/chat-endpoints/${context.endpoint.id}/activity?limit=25`;
         const activityApp = routesApp(db, context.fixture.companyId, replacements.at(-1)!.service);
         const activity = await request(activityApp).get(activityPath).expect(200);
@@ -77704,9 +77781,9 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
             .post(`/api/chat-endpoints/${context.endpoint.id}/publications/${publication.id}/resolve`)
             .send({ action: "mark_delivered" }).expect(204);
           await expect(readChatPublicationsByCommentId(comments[0].id)).resolves.toMatchObject([{
-            id: publication.id, state: "published", attempts: 1, providerMessageId: null,
+            id: publication.id, state: "published", attempts: deliveryAttempt, providerMessageId: null,
           }]);
-          expect(recipient.posts).toEqual([{ threadId: context.thread.thread.id, text: answer }]);
+          expect(recipient.posts).toEqual([expectedPost]);
           expect(replacements.at(-1)!.runtime.endpoints.get(context.endpoint.id)?.posts).toEqual([]);
         }
       } finally {
