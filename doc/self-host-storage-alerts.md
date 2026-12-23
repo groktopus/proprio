@@ -11,7 +11,7 @@ paths you configure.
 
 | Signal | What it means | First action for the on-call operator |
 | --- | --- | --- |
-| `database_backup_stale` or `database_backup_missing` | The latest local published archive exceeds `PROPRIO_DB_BACKUP_MAX_AGE_HOURS`, or there is no published archive. Staging files do not count. | Check the last successful backup and scheduler logs on the host or in authorized operator health. Check the backup destination and fix the reported cause, then run a backup using the same configuration. Verify a new archive was published and received wherever you keep recovery copies. |
+| `database_backup_stale` or `database_backup_missing` | The latest local published archive exceeds `PROPRIO_DB_BACKUP_MAX_AGE_HOURS`, or there is no published archive. Staging files do not count. | Check the last successful backup and scheduler logs on the host or in authorized operator health. Fix the reported cause. Run `proprio db:backup --dir /path/to/monitored-backups` with the right instance configuration. Verify a new archive was published and received wherever you keep recovery copies. |
 | `database_backup_last_failure` | An external backup wrapper recorded a failure. A recent local archive does not clear this alert. | Inspect the wrapper's local logs. Repair the failing step and confirm the full backup workflow succeeded before its owner removes the marker. Do not clear it just to silence the alert. |
 | `storage_low_space` | Available bytes on the named filesystem are below its floor. | Run `df -h -- <mount>` and `findmnt --mountpoint <mount>` on the host to confirm which filesystem is affected. Add capacity or identify safe, recoverable cleanup candidates before deleting anything. Do not delete active worktrees, database files, or the last recovery copy. Check that headroom stays above the floor and that agent work can write on the recovered filesystem. |
 | `database_backup_check_failed`, `backup_probe_unavailable` or `storage_probe_unavailable` | The monitor cannot verify the signal. A missing mount, failed health request, or disabled backup health is not a recovery. | Check the local app and monitor journal. Verify backup health is enabled and the configured volumes are mounted. Restore visibility before relying on a clear. |
@@ -25,6 +25,8 @@ have it write a private failure marker on failure (for example, a generic
 message without backup output) and remove it only after a confirmed success.
 Point `PROPRIO_DB_BACKUP_ALERT_FILE` at that marker. Keep backup health enabled.
 See [automatic backups](database-backups.md) for the existing settings and CLI.
+Pass `--dir` explicitly when recovering from the CLI. The CLI does not read
+the server's `PROPRIO_DB_BACKUP_DIR` override.
 
 Map the application, instance data, workspace, and backup locations with
 `findmnt --target <actual-path>`. For containers, look up host-side bind mount
@@ -58,10 +60,11 @@ Example `/etc/proprio/storage-alerts.json` (adjust ports, mounts and values):
 ```
 
 `receiver` accepts JSON via HTTP POST and acknowledges delivery with a 2xx.
-Use an operator-owned loopback relay or an HTTPS receiver. The example sends
-no credentials; let a local relay own any provider credentials. Neither
-endpoint follows redirects. Use non-sensitive resource labels and a separate
-receiver route per instance if the recipient needs to distinguish hosts.
+Use an operator-owned loopback relay or an HTTPS receiver. Do not put credentials
+in the URL. Let the relay own any provider credentials. Both connections go
+directly to their destination without environment proxies or redirects.
+Use non-sensitive resource labels and a separate receiver route per instance
+if the recipient needs to distinguish hosts.
 
 The health request is always directly to `127.0.0.1:<healthPort>/api/health`.
 Authenticated deployments return the redacted backup warning codes to anonymous
@@ -83,8 +86,23 @@ node /opt/proprio/self-host-storage-alerts.mjs \
   /etc/proprio/storage-alerts.json /var/lib/proprio-storage-monitor
 ```
 
+Also test delivery as the service account, even if every source is healthy:
+
+```sh
+node /opt/proprio/self-host-storage-alerts.mjs \
+  /etc/proprio/storage-alerts.json --test-receiver
+```
+
+Confirm the test event appeared in the intended receiver. Treat
+`{"signal":"monitor","resource":"receiver","status":"test","conditions":[]}`
+as a delivery test, not an incident. This command does not check sources,
+change state or open an alert. Verify the receiver's routing will not page for
+test events before sending one.
+
 For systemd, create a service (`proprio-storage-monitor.service`) and matching
-timer. The service account in this example must already exist.
+timer. The service account in this example must already exist. Use an absolute
+path to a Node 24+ binary that the account can run. Keep `StateDirectory` and
+the script's state argument in sync.
 
 ```ini
 [Service]
@@ -114,13 +132,37 @@ The monitor checks independent signals even if another signal cannot be read.
 
 An initial healthy result is quiet. Changed conditions produce a `firing` or
 `unknown` event; confirmed healthy after a reported condition produces
-`cleared`. A failed delivery is visible in the service journal and is retried
-if the condition persists next poll. A failed state write is visible in the
-journal and does not stop delivery to the receiver. The receiver may get
-duplicates if the monitor cannot record acknowledgments. No historical
-outage is guaranteed to be delivered if it ends between successful polls.
-Monitor the timer and receiver separately, since this process cannot use a
-failed receiver to report its own delivery outage.
+`cleared`. The monitor records pending transitions before delivery. After a
+failed delivery or acknowledgment write, it resends the current observation,
+including a clear if the source recovered. The receiver should treat repeated
+events for the same signal and resource as updates to one incident. An outage
+entirely between polls can go undetected. Monitor the timer and receiver
+separately because the monitor cannot use a failed receiver to report its own
+delivery outage.
+
+If both the pending and acknowledgment writes fail, the journal reports the
+failure. The monitor still attempts delivery for every resource. Once state
+is writable again, check the receiver for incidents that might have lost their
+local record. For an incident that remains open despite recovery, stop the
+timer to avoid concurrent writes, and use the same service account,
+configuration and state directory to reconcile that resource:
+
+```sh
+node /opt/proprio/self-host-storage-alerts.mjs \
+  /etc/proprio/storage-alerts.json /var/lib/proprio-storage-monitor \
+  --reconcile=backup:database
+```
+
+For storage, use `--reconcile=storage:<label>`. It sends a clear only if it
+can confirm the current signal is healthy. Check the receiver closed the
+incident and restart the timer.
+
+To change the receiver, stop the timer, review and transfer any open incident
+ownership from the old route, and test the new route with `--test-receiver`.
+For a changed URL, the new route gets its own observations, not the old route's
+acknowledgments. If the receiver changes behind the same URL, use a fresh
+private state directory. Run a poll to report any active conditions to the
+new receiver before retiring the old route, then restart the timer.
 
 ## Confirm recovery
 
