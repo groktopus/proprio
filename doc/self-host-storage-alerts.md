@@ -78,9 +78,19 @@ condition codes. For example:
 {"signal":"backup","resource":"database","status":"firing","conditions":["database_backup_stale"]}
 ```
 
-Before enabling the timer, run the same command the service will use as the
-service account, with its state directory already present. For a manual poll
-after enabling the timer, [pause scheduled checks](#pause-scheduled-checks) first.
+Before enabling the timer, create the private state directory and test it as
+the service account:
+
+```sh
+node /opt/proprio/self-host-storage-alerts.mjs \
+  /etc/proprio/storage-alerts.json /var/lib/proprio-storage-monitor --check-state
+```
+
+This check writes, syncs, renames and reads back a scratch file in the intended
+directory. It does not alter live observations or contact the receiver. A
+healthy initial poll alone does not prove state can be saved. Run the normal
+poll as the service account after the check passes. After enabling the timer,
+[pause scheduled checks](#pause-scheduled-checks) before running a manual poll.
 
 ```sh
 node /opt/proprio/self-host-storage-alerts.mjs \
@@ -195,13 +205,37 @@ For storage, use `--reconcile=storage:<label>`. It sends a clear only if it
 can confirm the current signal is healthy. Check the receiver closed the
 incident and restart the timer.
 
+### Change or retire a monitored resource
+
+The receiver groups events by its route, signal and resource alias. An alias
+on one route names one monitored resource, not a position in the configuration.
+Do not reuse an alias for a different mount. The monitor stores a local
+fingerprint of the configured mount alongside its observations. It does not
+send the fingerprint or path to the receiver. If an alias has older state
+without a recorded mount, or the configured mount does not match that record,
+the monitor reports the alias in the journal and skips it. Other resources
+still report normally.
+
+Before moving or removing a mount, [pause scheduled checks](#pause-scheduled-checks)
+and review open incidents on the receiver. With the original configuration,
+reconcile the old resource if its source is confirmed healthy. If it is
+unhealthy, unavailable, or has legacy state without a verified binding,
+transfer incident ownership at the receiver. Close an old incident there
+only after independently confirming recovery or formally retiring that source.
+Do not use the new mount's health to close the old incident. Use a fresh alias
+for the replacement, poll manually to verify its observation, and restore the
+timer. Changing the free-space floor for the same mount does not require a new
+alias. If you replace a volume at the same mount path, also use a fresh alias.
+
 To change the receiver, [pause scheduled checks](#pause-scheduled-checks)
 before changing the configuration or state directory. Review and transfer any
 open incident ownership from the old route. Test the new route with
 `--test-receiver`.
 For a changed URL, the new route gets its own observations, not the old route's
 acknowledgments. If the receiver changes behind the same URL, use a fresh
-private state directory. Run a poll to report any active conditions to the
+private state directory. Run `--check-state` against that directory first.
+Use a distinct route and state directory when repointing the profile at a
+different Proprio instance. Run a poll to report any active conditions to the
 new receiver before retiring the old route, then restart the timer.
 
 ## Confirm recovery

@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { open, readFile, rename } from "node:fs/promises";
+import { open, readFile, rename, rm } from "node:fs/promises";
 import * as http from "node:http";
 import * as https from "node:https";
 import { isAbsolute, join, resolve } from "node:path";
@@ -20,15 +20,24 @@ const storageUnavailable = "storage_probe_unavailable";
 
 function validState(value) {
   const record = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
-  const key = (name) => name === "backup:database" || /^storage:[a-z][a-z0-9-]{0,31}$/.test(name);
-  return record(value) && typeof value.receiverId === "string" && /^[a-f0-9]{64}$/.test(value.receiverId)
+  const storageKey = (name) => /^storage:[a-z][a-z0-9-]{0,31}$/.test(name);
+  const key = (name) => name === "backup:database" || storageKey(name);
+  const digest = (v) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
+  return record(value) && digest(value.receiverId)
     && record(value.accepted) && record(value.pending)
     && Object.entries(value.accepted).every(([name, codes]) => key(name) && Array.isArray(codes)
       && codes.every((code) => name === "backup:database"
         ? backupCodes.has(code) || code === backupUnavailable
         : code === "storage_low_space" || code === storageUnavailable))
-    && Object.entries(value.pending).every(([name, pending]) => key(name) && pending === true);
+    && Object.entries(value.pending).every(([name, pending]) => key(name) && pending === true)
+    && (value.mounts === undefined || (record(value.mounts)
+      && Object.entries(value.mounts).every(([name, id]) => storageKey(name) && digest(id))));
 }
+
+const identity = (value) => createHash("sha256").update(value).digest("hex");
+const openIfPresent = (path, flags) => open(path, flags).catch((error) => {
+  if (error.code !== "ENOENT") throw error;
+});
 
 async function persistState(stateDir, statePath, state) {
   const temp = `${statePath}.tmp`;
@@ -51,9 +60,7 @@ async function persistState(stateDir, statePath, state) {
 }
 
 async function readState(path) {
-  const file = await open(path, constants.O_NOFOLLOW | constants.O_RDONLY | constants.O_NONBLOCK).catch((error) => {
-    if (error.code !== "ENOENT") throw error;
-  });
+  const file = await openIfPresent(path, constants.O_NOFOLLOW | constants.O_RDONLY | constants.O_NONBLOCK);
   if (!file) return undefined;
   try {
     if (!(await file.stat()).isFile()) throw new Error("alert state is not a regular file");
@@ -62,6 +69,28 @@ async function readState(path) {
     return state;
   } finally {
     await file.close();
+  }
+}
+
+async function verifyStateDirectory(stateDir, statePath, receiverId) {
+  await readState(statePath);
+  const temp = await openIfPresent(`${statePath}.tmp`, constants.O_NOFOLLOW | constants.O_WRONLY | constants.O_NONBLOCK);
+  if (temp) {
+    try {
+      if (!(await temp.stat()).isFile()) throw new Error("temporary alert state is not a regular file");
+    } finally {
+      await temp.close();
+    }
+  }
+  const scratch = join(stateDir, `.alert-preflight-${randomUUID()}`);
+  try {
+    const sample = { receiverId, accepted: {}, pending: {}, mounts: {} };
+    await persistState(stateDir, scratch, sample);
+    const roundTrip = await readState(scratch);
+    if (JSON.stringify(roundTrip) !== JSON.stringify(sample)) throw new Error("state check did not round-trip");
+  } finally {
+    await rm(`${scratch}.tmp`, { force: true });
+    await rm(scratch, { force: true });
   }
 }
 
@@ -200,7 +229,17 @@ async function main(configPath, stateDirOrTest, reconcileOption) {
     return;
   }
   const statePath = join(stateDirOrTest, "observations.json");
-  const receiverId = createHash("sha256").update(config.receiver.href).digest("hex");
+  const receiverId = identity(config.receiver.href);
+  if (reconcileOption === "--check-state") {
+    try {
+      await verifyStateDirectory(stateDirOrTest, statePath, receiverId);
+      console.log("storage monitor: state directory passed write and sync check");
+    } catch {
+      console.error("storage monitor: state directory check failed");
+      process.exitCode = 1;
+    }
+    return;
+  }
   let stored;
   let stateUnreadable = false;
   try {
@@ -211,6 +250,7 @@ async function main(configPath, stateDirOrTest, reconcileOption) {
     process.exitCode = 1;
   }
   const state = stored?.receiverId === receiverId ? stored : { receiverId, accepted: {}, pending: {} };
+  state.mounts ??= {};
   let writeFailed = false;
   async function saveState() {
     try {
@@ -226,19 +266,30 @@ async function main(configPath, stateDirOrTest, reconcileOption) {
     ...config.storage.map((entry) => ({
       signal: "storage",
       resource: entry.label,
+      mountBinding: identity(resolve(entry.mount)),
       sample: () => storageConditions(entry),
     })),
   ];
   const reconcile = reconcileOption?.startsWith("--reconcile=") ? reconcileOption.slice("--reconcile=".length) : null;
   if (reconcile && stateUnreadable) return;
-  const selected = reconcileOption === undefined ? probes
+  const requested = reconcileOption === undefined ? probes
     : probes.filter(({ signal, resource }) => `${signal}:${resource}` === reconcile);
-  if (!selected.length) throw new Error("unknown reconciliation resource");
-  const observations = await Promise.all(selected.map(async ({ signal, resource, sample }) => ({
-    signal, resource, current: await sample(),
+  if (!requested.length) throw new Error("unknown reconciliation resource");
+  const selected = requested.filter(({ signal, resource, mountBinding }) => {
+    if (!mountBinding || stateUnreadable) return true;
+    const key = `${signal}:${resource}`;
+    const previous = state.mounts[key];
+    if (previous === mountBinding || (!previous && !Object.hasOwn(state.accepted, key) && !state.pending[key])) return true;
+    // The receiver uses the alias, so reusing it could also settle the old mount's open incident.
+    console.error(`storage monitor: storage alias ${resource} does not match a recorded mount; review receiver incidents before changing aliases`);
+    process.exitCode = 1;
+    return false;
+  });
+  const observations = await Promise.all(selected.map(async ({ signal, resource, mountBinding, sample }) => ({
+    signal, resource, mountBinding, current: await sample(),
   })));
   const events = [];
-  for (const { signal, resource, current } of observations) {
+  for (const { signal, resource, mountBinding, current } of observations) {
     const key = `${signal}:${resource}`;
     if (stateUnreadable && !current.length) continue;
     if (reconcile && current.length) {
@@ -249,11 +300,14 @@ async function main(configPath, stateDirOrTest, reconcileOption) {
     if (!reconcile && !state.pending[key] && JSON.stringify(current) === JSON.stringify(state.accepted[key] ?? [])) continue;
     const status = current.some((code) => code.endsWith("_unavailable") || code === "database_backup_check_failed")
       ? "unknown" : current.length ? "firing" : "cleared";
-    events.push({ key, event: { signal, resource, status, conditions: current } });
+    events.push({ key, mountBinding, event: { signal, resource, status, conditions: current } });
   }
   if (!events.length) return;
   // Persist intent before posting: a receiver may process a request whose response we never see.
-  for (const { key } of events) state.pending[key] = true;
+  for (const { key, mountBinding } of events) {
+    state.pending[key] = true;
+    if (mountBinding) state.mounts[key] = mountBinding;
+  }
   if (!stateUnreadable) await saveState();
   let acknowledged = false;
   for (const { key, event } of events) {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -72,14 +72,15 @@ fi
   t.after(() => new Promise((resolve) => server.close(resolve)));
   const { port } = server.address();
   const config = join(dir, "config.json");
-  const configure = (receiverPath = "/receive") => writeFile(config, JSON.stringify({
+  const configure = (receiverPath = "/receive", storage = {}) => writeFile(config, JSON.stringify({
     healthPort: port,
     receiver: `http://127.0.0.1:${port}${receiverPath}`,
-    storage: [{ label: "workspace", mount: "/fake-mount", minAvailableMiB: 2 }],
+    storage: [{ label: "workspace", mount: "/fake-mount", minAvailableMiB: 2, ...storage }],
   }));
   await configure();
   const poll = (options = {}) => run(process.execPath, [
-    monitor, config, ...(options.testReceiver ? ["--test-receiver"] : [dir]),
+    monitor, config, ...(options.testReceiver ? ["--test-receiver"] : [options.stateDir ?? dir]),
+    ...(options.checkState ? ["--check-state"] : []),
     ...(options.reconcile ? [`--reconcile=${options.reconcile}`] : []),
   ], {
     timeout: options.timeout,
@@ -355,7 +356,9 @@ const mark = (event) => appendFileSync(trace, event + "\\n");
 const open = fs.open;
 fs.open = async (...args) => {
   const handle = await open(...args);
-  const label = args[0] === dir ? "directory" : args[0] === dir + "/observations.json.tmp" ? "file" : "";
+  const isTemp = args[0] === dir + "/observations.json.tmp"
+    || (args[0].startsWith(dir + "/.alert-preflight-") && args[0].endsWith(".tmp"));
+  const label = args[0] === dir ? "directory" : isTemp ? "file" : "";
   if (label) {
     const sync = handle.sync.bind(handle);
     handle.sync = async () => {
@@ -368,7 +371,7 @@ fs.open = async (...args) => {
 };
 const rename = fs.rename;
 fs.rename = async (...args) => {
-  if (args[1] === dir + "/observations.json") mark("rename");
+  if (args[1] === dir + "/observations.json" || args[1].startsWith(dir + "/.alert-preflight-")) mark("rename");
   return rename(...args);
 };
 syncBuiltinESMExports();
@@ -399,4 +402,117 @@ syncBuiltinESMExports();
         ["sync-file", "rename", "sync-directory", "sync-file", "rename", "sync-directory"]);
     }
   }
+  const liveState = await readFile(state);
+  for (const fail of ["file", "directory", ""]) {
+    await writeFile(trace, "");
+    const result = await poll({ checkState: true, env: { ...env, FAKE_FAIL_SYNC: fail } }).catch((error) => error);
+    assert.deepEqual((await readFile(trace, "utf8")).trim().split("\n"),
+      fail === "file" ? ["sync-file"] : ["sync-file", "rename", "sync-directory"]);
+    assert.deepEqual(await readFile(state), liveState);
+    assert.ok((await readdir(dir)).every((name) => !name.startsWith(".alert-preflight-")));
+    assert.deepEqual(received, []);
+    if (fail) {
+      assert.equal(result.code, 1);
+      assert.match(result.stderr, /state directory check failed/);
+    } else {
+      assert.match(result.stdout, /state directory passed/);
+    }
+  }
+});
+
+test("rejects mount reuse under an existing receiver alias and separates a new alias", async (t) => {
+  const { dir, poll, configure, received, available, target, setWarnings } = await startMonitorFixture(t);
+  const open = new Set();
+  const consume = () => {
+    for (const { signal, resource, status } of received.splice(0)) {
+      const key = `${signal}:${resource}`;
+      if (status === "cleared") open.delete(key);
+      if (status === "firing") open.add(key);
+    }
+    return [...open].sort();
+  };
+  await writeFile(available, "1048576\n");
+  await poll();
+  assert.deepEqual(consume(), ["storage:workspace"]);
+
+  await configure("/receive", { mount: "/second-private-mount" });
+  await writeFile(target, "/second-private-mount\n");
+  await writeFile(available, "2097152\n");
+  setWarnings(["database_backup_stale"]);
+  const rejected = (error) => error.code === 1 && error.stderr.includes("storage alias workspace")
+    && !error.stderr.includes("/second-private-mount");
+  await assert.rejects(poll(), rejected);
+  assert.deepEqual(consume(), ["backup:database", "storage:workspace"]);
+  await assert.rejects(poll({ reconcile: "storage:workspace" }), rejected);
+  assert.deepEqual(received, []);
+
+  await writeFile(available, "1048576\n");
+  await assert.rejects(poll(), rejected);
+  assert.deepEqual(received, []);
+  await configure("/receive", { mount: "/second-private-mount", label: "workspace-next" });
+  await poll();
+  assert.deepEqual(consume(), ["backup:database", "storage:workspace", "storage:workspace-next"]);
+  assert.ok(!(await readFile(join(dir, "observations.json"), "utf8")).includes("private-mount"));
+  await poll();
+  assert.deepEqual(received, []);
+
+  await configure("/receive", { mount: "/second-private-mount/", label: "workspace-next", minAvailableMiB: 1 });
+  await poll();
+  assert.deepEqual(consume(), ["backup:database", "storage:workspace"]);
+});
+
+test("does not infer a mount identity for prior legacy alert state", async (t) => {
+  const { dir, poll, configure, received, available, setWarnings } = await startMonitorFixture(t);
+  setWarnings(["database_backup_stale"]);
+  await writeFile(available, "1048576\n");
+  await poll();
+  assert.deepEqual(received.splice(0), firing);
+  const path = join(dir, "observations.json");
+  const old = JSON.parse(await readFile(path, "utf8"));
+  delete old.mounts;
+  delete old.accepted["storage:workspace"];
+  old.pending["storage:workspace"] = true;
+  await writeFile(path, JSON.stringify(old));
+  await writeFile(available, "2097152\n");
+  setWarnings([]);
+  await assert.rejects(poll(), (error) => error.code === 1 && error.stderr.includes("storage alias workspace"));
+  assert.deepEqual(received.splice(0), [{ ...firing[0], status: "cleared", conditions: [] }]);
+  await configure("/receive", { label: "workspace-new" });
+  await poll();
+  assert.deepEqual(received, []);
+});
+
+test("preflights the intended state directory without sending or replacing live state", async (t) => {
+  const { dir, poll, received, setWarnings } = await startMonitorFixture(t);
+  const options = { checkState: true };
+  const missing = join(dir, "does-not-exist");
+  const blocked = join(dir, "not-a-directory");
+  await writeFile(blocked, "");
+  await assert.rejects(poll({ ...options, stateDir: missing }), (error) => error.code === 1);
+  await assert.rejects(stat(missing), { code: "ENOENT" });
+  await assert.rejects(poll({ ...options, stateDir: blocked }), (error) => error.code === 1);
+  assert.deepEqual(received, []);
+
+  await poll();
+  const statePath = join(dir, "observations.json");
+  await assert.rejects(stat(statePath), { code: "ENOENT" });
+  let list = await readdir(dir);
+  let check = await poll(options);
+  assert.match(check.stdout, /state directory passed/);
+  assert.deepEqual(await readdir(dir), list);
+  assert.deepEqual(received, []);
+
+  setWarnings(["database_backup_stale"]);
+  await poll();
+  assert.deepEqual(received.splice(0), [firing[0]]);
+  const before = await readFile(statePath);
+  list = await readdir(dir);
+  await poll(options);
+  assert.deepEqual(await readFile(statePath), before);
+  assert.deepEqual(await readdir(dir), list);
+  assert.deepEqual(received, []);
+  await mkdir(`${statePath}.tmp`);
+  await assert.rejects(poll(options), (error) => error.code === 1);
+  assert.deepEqual(await readFile(statePath), before);
+  assert.deepEqual(received, []);
 });
