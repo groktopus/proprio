@@ -20,6 +20,10 @@ import { LiveUpdatesProvider, useHasCompanyLiveConnection, useTaskRunLiveUpdates
 import { CONNECTED_ACTIVE_RUN_REFETCH_MS, liveRunRefetchInterval } from "../lib/live-runs-cache";
 import { taskBrowsersQueryKey } from "../lib/task-browsers-refresh";
 import { taskBrowsersRefetchInterval } from "../hooks/useTaskBrowsers";
+import { useTouchedInboxPages } from "../hooks/useTouchedInboxPages";
+import { issuesApi } from "../api/issues";
+import { ApiError } from "../api/client";
+import type { CompactIssue } from "@groktopus/shared";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -184,6 +188,107 @@ describe("LiveUpdatesProvider connection recovery", () => {
     await act(async () => suspendedAccessReads.splice(0).forEach(resolve => resolve()));
     expect(Socket.instances).toHaveLength(2);
     expect(container.querySelector("textarea")).toBe(draft);
+  });
+
+  it.each([false, true])("reauthorizes two touched pages after a delayed subscription (foreground read pending=%s)", async pending => {
+    vi.stubGlobal("WebSocket", Socket);
+    const newest = { id: "newest" } as CompactIssue;
+    const older = { id: "older-readable" } as CompactIssue;
+    const revoked = { id: "revoked" } as CompactIssue;
+    let canReadRevoked = true;
+    let holdForeground = false;
+    let releaseForeground: (() => void) | undefined;
+    let foregroundSignal: AbortSignal | undefined;
+    const cursors: string[] = [];
+    vi.spyOn(issuesApi, "listTouchedPage").mockImplementation(async (_company, _filters, cursor, signal) => {
+      cursors.push(cursor);
+      const items = cursor === "start" ? [newest] : canReadRevoked ? [older, revoked] : [older];
+      if (holdForeground && cursor === "older") {
+        foregroundSignal = signal;
+        await new Promise<void>(resolve => { releaseForeground = resolve; });
+      }
+      return { items, nextAfterUpdated: cursor === "start" ? "older" : null };
+    });
+    function Inbox() {
+      const { query, rows } = useTouchedInboxPages({
+        companyId: "company-1", userId: "viewer", tab: "recent", excludeArchived: false, enabled: true, staleTime: Infinity,
+      });
+      return <><button onClick={() => { void query.fetchNextPage(); }}>Older</button><output>{rows.map(row => row.id).join(",")}</output></>;
+    }
+    const tick = async () => act(async () => vi.advanceTimersByTimeAsync(1));
+    const setVisibility = async (visibility: DocumentVisibilityState) => act(async () => {
+      vi.spyOn(document, "visibilityState", "get").mockReturnValue(visibility);
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    const displayed = () => container.querySelector("output")?.textContent;
+    await act(async () => root.render(
+      <QueryClientProvider client={client}><LiveUpdatesProvider><Inbox /></LiveUpdatesProvider></QueryClientProvider>,
+    ));
+    await tick();
+    await act(async () => Socket.instances[0]!.onopen?.());
+    await act(async () => container.querySelector("button")!.click());
+    await tick();
+    expect(displayed()).toBe("newest,older-readable,revoked");
+
+    await setVisibility("hidden");
+    cursors.length = 0;
+    holdForeground = pending;
+    await setVisibility("visible");
+    await tick();
+    expect(Socket.instances).toHaveLength(2);
+    expect(cursors).toEqual(["start", "older"]);
+    expect(displayed()).toBe(pending ? "" : "newest,older-readable,revoked");
+
+    // The missed access change occurs before the next socket can deliver events.
+    canReadRevoked = false;
+    holdForeground = false;
+    await act(async () => Socket.instances[1]!.onopen?.());
+    await act(async () => releaseForeground?.());
+    await tick();
+    expect(displayed()).toBe("newest,older-readable");
+    expect(cursors).toEqual(["start", "older", "start", "older"]);
+    if (pending) expect(foregroundSignal?.aborted).toBe(true);
+  });
+
+  it("keeps pre-subscription pages hidden after the first socket opens and the checkpoint fails", async () => {
+    vi.stubGlobal("WebSocket", Socket);
+    const newest = { id: "newest" } as CompactIssue;
+    const older = { id: "older-readable" } as CompactIssue;
+    const revoked = { id: "revoked-before-first-open" } as CompactIssue;
+    let phase: "before" | "offline" | "after" = "before";
+    const reads: string[] = [];
+    vi.spyOn(issuesApi, "listTouchedPage").mockImplementation(async (_company, _filters, cursor) => {
+      reads.push(cursor);
+      if (phase === "offline") throw new ApiError("Read unavailable", 503, null);
+      return cursor === "start" ? { items: [newest], nextAfterUpdated: "older" }
+        : { items: phase === "before" ? [older, revoked] : [older], nextAfterUpdated: null };
+    });
+    function Inbox() {
+      const { query, rows, loadOlder } = useTouchedInboxPages({
+        companyId: "company-1", userId: "viewer", tab: "recent", excludeArchived: false, enabled: true, staleTime: Infinity,
+      });
+      return <><button onClick={loadOlder}>Older</button><button onClick={() => query.refetch()}>Retry</button><output>{rows.map(row => row.id).join(",")}</output></>;
+    }
+    const tick = async () => act(async () => vi.advanceTimersByTimeAsync(1));
+    const displayed = () => container.querySelector("output")?.textContent;
+    await act(async () => root.render(
+      <QueryClientProvider client={client}><LiveUpdatesProvider><Inbox /></LiveUpdatesProvider></QueryClientProvider>,
+    ));
+    await tick();
+    await act(async () => container.querySelector("button")!.click());
+    await tick();
+    expect(displayed()).toBe("newest,older-readable,revoked-before-first-open");
+
+    phase = "offline";
+    await act(async () => Socket.instances[0]!.onopen?.());
+    await tick();
+    expect(displayed()).toBe("");
+    expect(reads).toEqual(["start", "older", "start"]);
+    phase = "after";
+    await act(async () => container.querySelectorAll("button")[1]!.click());
+    await tick();
+    expect(displayed()).toBe("newest,older-readable");
+    expect(reads).toEqual(["start", "older", "start", "start", "older"]);
   });
 
   it("retires stale budget, task, project and board access data after a subscription gap", async () => {

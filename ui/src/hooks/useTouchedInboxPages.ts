@@ -5,6 +5,7 @@ import { issuesApi } from "../api/issues";
 import { ApiError } from "../api/client";
 import { queryKeys } from "../lib/queryKeys";
 import { denyTouchedInboxPages, TOUCHED_INBOX_PAGES, type TouchedInboxData, type TouchedInboxPage } from "../lib/touched-inbox-pages";
+import { startTouchedInboxAppend } from "../lib/touched-inbox-refresh";
 
 const PAGE_SIZE = 100;
 const NO_ISSUES: Issue[] = [];
@@ -50,8 +51,8 @@ export function useTouchedInboxPages({
     retry: false,
     staleTime,
   });
-  const accessLost = query.data?.authorizationPending === true || isAccessDenial(query.error);
-  const pages = accessLost ? undefined : query.data?.pages;
+  const accessLost = enabled && (query.data?.authorizationPending === true || isAccessDenial(query.error));
+  const pages = !enabled || accessLost ? undefined : query.data?.pages;
   const rows = useMemo(() => {
     if (!pages) return NO_ISSUES;
     // Prefer the copy from the earlier page (the newer position) when a task
@@ -62,7 +63,12 @@ export function useTouchedInboxPages({
     }
     return [...byId.values()];
   }, [pages]);
-  return { query, rows, accessLost };
+  return {
+    query, rows, accessLost,
+    loadOlder: () => {
+      if (enabled && query.hasNextPage && !accessLost) startTouchedInboxAppend(client, queryKey, query.fetchNextPage);
+    },
+  };
 }
 
 function isAccessDenial(error: unknown) {

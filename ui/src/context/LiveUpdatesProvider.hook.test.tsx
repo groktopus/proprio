@@ -7,7 +7,6 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { LiveEvent } from "@groktopus/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { queryKeys } from "../lib/queryKeys";
-import { isLiveReconciledQuery } from "../lib/live-reconcile";
 
 const { pushToast, companySelection } = vi.hoisted(() => ({
   pushToast: vi.fn(() => "toast-id"),
@@ -133,7 +132,7 @@ describe("LiveUpdatesProvider socket run notification scope", () => {
   let queryClient: QueryClient;
   let container: HTMLDivElement;
   let root: Root | null;
-  let sockets: Array<{ onmessage: ((event: MessageEvent) => void) | null }>;
+  let sockets: Array<{ onmessage: ((event: MessageEvent) => void) | null; onopen: (() => void) | null }>;
 
   beforeEach(() => {
     pushToast.mockClear();
@@ -155,11 +154,12 @@ describe("LiveUpdatesProvider socket run notification scope", () => {
     vi.stubGlobal("WebSocket", class {
       readyState = 1;
       onmessage: ((event: MessageEvent) => void) | null = null;
-      onopen = null;
+      onopen: (() => void) | null = null;
       onclose = null;
       onerror = null;
       constructor() { sockets.push(this); }
       close() { this.readyState = 3; }
+      send() {}
     });
     container = document.createElement("div");
     document.body.appendChild(container);
@@ -309,10 +309,24 @@ describe("LiveUpdatesProvider socket run notification scope", () => {
     expect(pushToast).toHaveBeenCalledTimes(1);
   });
 
-  it("disconnects while hidden and reconciles active queries once on return", async () => {
+  it("disconnects while hidden and keeps the touched-page check separate from general reconcile", async () => {
     await receiveStatus({ runId: "child-run", agentId: "child-agent", status: "running" });
     const evidenceKey = queryKeys.issues.executionReviewEvidence("private-task");
     queryClient.setQueryData(evidenceKey, { submittedSignoff: { label: "Private proof" } });
+    const ordinaryKey = queryKeys.liveRuns("company-1");
+    const preferencesKey = queryKeys.workspacePreferences.mine("viewer");
+    const touchedKey = [...queryKeys.issues.listTouchedByMe("company-1"), "updated-pages", "viewer", "recent"];
+    queryClient.setQueryData(preferencesKey, {});
+    queryClient.setQueryData(touchedKey, { pages: [{ items: [], nextAfterUpdated: null }], pageParams: ["start"] });
+    const cache = queryClient.getQueryCache();
+    const selectedByGeneralReconcile = () => {
+      const calls = invalidate.mock.calls.filter(([filters]) => filters?.type === "active" && !filters.queryKey);
+      expect(calls).toHaveLength(1);
+      const predicate = calls[0]![0]!.predicate!;
+      expect(predicate(cache.find({ queryKey: ordinaryKey })!)).toBe(true);
+      expect(predicate(cache.find({ queryKey: preferencesKey })!)).toBe(false);
+      expect(predicate(cache.find({ queryKey: touchedKey })!)).toBe(false);
+    };
     const invalidate = vi.spyOn(queryClient, "invalidateQueries");
     const visibility = vi.spyOn(document, "visibilityState", "get");
     await reactAct(async () => {
@@ -326,8 +340,14 @@ describe("LiveUpdatesProvider socket run notification scope", () => {
       document.dispatchEvent(new Event("visibilitychange"));
     });
     await vi.waitFor(() => expect(sockets).toHaveLength(2));
-    expect(invalidate).toHaveBeenCalledExactlyOnceWith({ type: "active", predicate: isLiveReconciledQuery }, { cancelRefetch: false });
+    selectedByGeneralReconcile();
     expect(queryClient.getQueryData(evidenceKey)).toBeUndefined();
+    expect(queryClient.getQueryData(touchedKey)).toMatchObject({ authorizationPending: true, pageParams: ["start"] });
+
+    invalidate.mockClear();
+    await reactAct(async () => sockets[1]!.onopen?.());
+    selectedByGeneralReconcile();
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: touchedKey, exact: true }, { cancelRefetch: false });
   });
 
   it.each(["parent-agent", "child-agent"])("shows an unrelated retryable failure without issueId for %s", async (agentId) => {

@@ -3,6 +3,7 @@ import type { QueryClient, QueryKey } from "@tanstack/react-query";
 import type { Issue } from "@groktopus/shared";
 import { queryKeys } from "./queryKeys";
 import type { TouchedInboxData } from "./touched-inbox-pages";
+import { getTouchedInboxInvalidator, isTouchedInboxAppendInFlight } from "./touched-inbox-refresh";
 
 export const PERSONAL_ARCHIVE_QUERY_KEY = "personal-archive";
 
@@ -195,7 +196,7 @@ function resolveRestoreIndex(currentData: readonly Pick<Issue, "id">[], previous
 export async function cancelInboxIssueQueries(queryClient: QueryClient, companyId: string) {
   await Promise.all(
     inboxIssueQueryPrefixes(companyId).map((queryKey) =>
-      queryClient.cancelQueries({ queryKey }),
+      queryClient.cancelQueries({ queryKey, predicate: (query) => !isTouchedInboxAppendInFlight(query) }),
     ),
   );
 }
@@ -268,9 +269,10 @@ export function restoreIssueToInboxCaches(
 }
 
 export function invalidateInboxIssueQueries(queryClient: QueryClient, companyId: string) {
+  const { invalidateQueries } = getTouchedInboxInvalidator(queryClient);
   return Promise.all([
     ...inboxIssueQueryPrefixes(companyId).map((queryKey) =>
-      queryClient.invalidateQueries({ queryKey }),
+      invalidateQueries({ queryKey }),
     ),
     queryClient.invalidateQueries({ queryKey: queryKeys.sidebarBadges(companyId) }),
     queryClient.invalidateQueries({ queryKey: queryKeys.issues.summaries(companyId) }),
@@ -297,6 +299,8 @@ export function getIssuePresenceInActiveInboxCaches(
       .filter((query) => query.getObserversCount() > 0),
   );
   if (activeQueries.length === 0) return "unknown";
+  // An append can still carry the prior page captured before optimistic removal.
+  if (activeQueries.some(isTouchedInboxAppendInFlight)) return "unknown";
 
   const isPresent = activeQueries.some((query) => {
     const data = query.state.data;

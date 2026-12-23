@@ -1,4 +1,4 @@
-import { onlineManager, QueryObserver, MutationObserver, type QueryClient } from "@tanstack/react-query";
+import { InfiniteQueryObserver, onlineManager, QueryObserver, MutationObserver, type QueryClient } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@/api/client";
 import { ApiUnavailableError } from "@/api/response";
@@ -93,6 +93,38 @@ describe("createAppQueryClient", () => {
     client.clear();
     onlineManager.setOnline(true);
     vi.useRealTimers();
+  });
+
+  it("coordinates broad issue invalidations with an active touched append", async () => {
+    const key = ["issues", "company-1", "touched-by-me", "updated-pages", "viewer", "recent"];
+    const reads: Array<{ cursor: string; signal: AbortSignal }> = [];
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const observer = new InfiniteQueryObserver(client, {
+      queryKey: key, initialPageParam: "start", retry: false,
+      queryFn: async ({ pageParam, signal }) => {
+        reads.push({ cursor: pageParam, signal });
+        if (pageParam === "older") await held;
+        return { items: [{ id: pageParam }], nextAfterUpdated: pageParam === "start" ? "older" : null };
+      },
+      getNextPageParam: page => page.nextAfterUpdated ?? undefined,
+    });
+    const unsubscribe = observer.subscribe(() => undefined);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const append = observer.fetchNextPage();
+      await client.invalidateQueries({ queryKey: ["issues", "company-1"] });
+      expect(reads.map(read => read.cursor)).toEqual(["start", "older"]);
+      expect(reads[1]?.signal.aborted).toBe(false);
+      release();
+      await append;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reads.map(read => read.cursor)).toEqual(["start", "older", "start", "older"]);
+      expect(observer.getCurrentResult().data?.pages).toHaveLength(2);
+    } finally {
+      release();
+      unsubscribe();
+    }
   });
 
   it("pauses a failing query during an outage and refreshes it on recovery", async () => {

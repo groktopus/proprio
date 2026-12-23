@@ -44,6 +44,7 @@ const apiMocks = vi.hoisted(() => ({
   issuesCount: vi.fn(),
   issueLabels: vi.fn(),
   retryTask: vi.fn(),
+  markRead: vi.fn(),
   archiveFromInbox: vi.fn(),
   unarchiveFromInbox: vi.fn(),
   agentsList: vi.fn(),
@@ -92,7 +93,7 @@ vi.mock("../api/issues", () => ({
     count: apiMocks.issuesCount,
     listLabels: apiMocks.issueLabels,
     retryTask: apiMocks.retryTask,
-    markRead: vi.fn(),
+    markRead: apiMocks.markRead,
     markUnread: vi.fn(),
     archiveFromInbox: apiMocks.archiveFromInbox,
     unarchiveFromInbox: apiMocks.unarchiveFromInbox,
@@ -176,7 +177,11 @@ vi.mock("../hooks/useIssueExternalObjects", () => {
     error: externalObjectMocks.error,
     refetch: externalObjectMocks.retry,
   });
-  return { useInboxExternalObjectSummaries: summaries, useIssueExternalObjectSummaries: summaries };
+  return {
+    useInboxExternalObjectSummaries: (_company: string, _user: string, _tab: string, _ids: string[], authorized: boolean) =>
+      authorized ? summaries() : { ...summaries(), summaries: new Map(), error: null, isReady: true },
+    useIssueExternalObjectSummaries: summaries,
+  };
 });
 
 import {
@@ -589,13 +594,20 @@ describe("Inbox toolbar", () => {
     routerMock.location.pathname = "/inbox/recent";
     const secret = createIssue({ id: "denied-row", title: "Private fixture result", listProjection: "index" });
     const fresh = createIssue({ id: "authorized-row", title: "Fresh authorized result", listProjection: "index" });
+    const heldSupplement = createDeferred<Issue[]>();
+    let supplementSignal: AbortSignal | undefined;
     let status = 200;
     apiMocks.listTouchedPage.mockImplementation(async (company) => {
       if (company === "company-2") return { items: [], nextAfterUpdated: null };
       if (status >= 400) throw new ApiError("Fixture access check", status, null);
       return { items: [status === 201 ? fresh : secret], nextAfterUpdated: null };
     });
-    apiMocks.issuesList.mockImplementation(async (_company, filters) => filters.q ? [secret] : []);
+    apiMocks.issuesList.mockImplementation(async (company, filters, options) => {
+      if (company !== "company-1" || !filters.q) return [];
+      if (filters.ids) return [secret];
+      supplementSignal = options.signal;
+      return heldSupplement.promise;
+    });
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const root = createRoot(container);
     const render = () => root.render(<QueryClientProvider client={client}><Inbox /></QueryClientProvider>);
@@ -609,11 +621,14 @@ describe("Inbox toolbar", () => {
         input.dispatchEvent(new Event("input", { bubbles: true }));
       });
       await vi.waitFor(() => expect(apiMocks.issuesList).toHaveBeenCalledWith("company-1", expect.objectContaining({ q: "fixture", ids: [secret.id] }), expect.anything()));
+      await vi.waitFor(() => expect(supplementSignal).toBeDefined());
       status = 403;
       await act(async () => { await client.invalidateQueries({ queryKey: queryKeys.issues.listTouchedByMe("company-1") }); });
       await vi.waitFor(() => expect(retry()).toBeDefined());
       expect(container.textContent).not.toContain(secret.title);
-      expect(client.getQueriesData({ predicate: ({ queryKey }) => queryKey.includes("inbox-source-search") || queryKey.includes("inbox-supplement") }).every(([, data]) => data === undefined)).toBe(true);
+      expect(supplementSignal?.aborted).toBe(true);
+      expect(client.getQueriesData({ predicate: ({ queryKey }) => queryKey.includes("inbox-source-search") || queryKey.includes("inbox-supplement") })
+        .filter(([, data]) => data !== undefined).map(([key]) => key)).toEqual([]);
       status = 503;
       await act(() => retry()!.click());
       await vi.waitFor(() => expect(client.getQueryCache().find({ queryKey: queryKeys.issues.listTouchedByMe("company-1"), exact: false, type: "active" })?.state.error).toMatchObject({ status: 503 }));
@@ -624,12 +639,20 @@ describe("Inbox toolbar", () => {
       await act(render);
       expect(container.textContent).not.toContain(secret.title);
       status = 201;
-      apiMocks.issuesList.mockImplementation(async (_company, filters) => filters.q ? [fresh] : []);
+      apiMocks.issuesList.mockImplementation(async (_company, filters, options) => {
+        if (!filters.q) return [];
+        if (options?.fresh && options.cache === "no-store") return [fresh];
+        return heldSupplement.promise;
+      });
       await vi.waitFor(() => expect(retry()).toBeDefined());
       await act(() => retry()!.click());
       await vi.waitFor(() => expect(container.textContent).toContain(fresh.title));
+      await vi.waitFor(() => expect(apiMocks.issuesList).toHaveBeenCalledWith("company-1",
+        expect.objectContaining({ q: "fixture", limit: 25 }),
+        expect.objectContaining({ fresh: true, cache: "no-store", signal: expect.any(AbortSignal) })));
+      await act(() => heldSupplement.resolve([secret]));
       expect(container.textContent).not.toContain(secret.title);
-    } finally { await act(() => root.unmount()); client.clear(); }
+    } finally { heldSupplement.resolve([secret]); await act(() => root.unmount()); client.clear(); }
   });
 
   it("reauthorizes the loaded range from newest without showing the old rows mid-refresh", async () => {
@@ -2068,6 +2091,50 @@ describe("Inbox toolbar", () => {
     } finally { await act(() => root.unmount()); client.clear(); vi.useRealTimers(); }
   });
 
+  it.each(["failed", "none"] as const)("keeps Mine's %s linked-status filter when a cleared search leaves touched reads disabled", async (filter) => {
+    routerMock.location.pathname = "/inbox/mine";
+    localStorage.setItem(taskCollectionPreferencesStorageKey({ companyId: "company-1", collectionKey: "inbox" }), JSON.stringify({
+      version: 1, companyId: "company-1", collectionKey: "inbox", columns: [],
+      viewState: { issueFilters: { externalObjectStatuses: [filter] } },
+    }));
+    apiMocks.experimentalSettings.mockResolvedValue({ enableStreamlinedUi: true, enableExternalObjects: true });
+    const linked = createIssue({ id: "mine-linked", title: "Scope specimen with failed link" });
+    const unlinked = createIssue({ id: "mine-unlinked", title: "Scope specimen without a link" });
+    setIssueRows([linked, unlinked]);
+    externalObjectMocks.summaries.set(linked.id, { total: 1, byStatusCategory: { failed: 1 }, objects: [] });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const root = createRoot(container);
+    const visible = filter === "failed" ? linked : unlinked;
+    const hidden = filter === "failed" ? unlinked : linked;
+    const setSearch = (value: string) => {
+      const input = container.querySelector<HTMLInputElement>('input[type="search"]')!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    try {
+      await act(() => root.render(<QueryClientProvider client={client}><Inbox /></QueryClientProvider>));
+      await vi.waitFor(() => expect(container.textContent).toContain(visible.title));
+      expect(container.textContent).not.toContain(hidden.title);
+      await act(() => setSearch("scope specimen"));
+      const touched = () => client.getQueryCache().findAll({ queryKey: queryKeys.issues.listTouchedByMe("company-1") })
+        .find(query => query.queryKey.includes("updated-pages") && query.queryKey[4] === "local-board");
+      await vi.waitFor(() => expect(touched()?.state.data).toBeDefined());
+      await act(() => setSearch(""));
+      await vi.waitFor(() => expect(touched()?.isActive()).toBe(false));
+      const touchedReads = apiMocks.listTouchedPage.mock.calls.length;
+      await act(() => reauthorizeTouchedInboxPages(client, "company-1"));
+      expect(touched()?.state.data).toMatchObject({ authorizationPending: true });
+      await vi.waitFor(() => {
+        expect(container.textContent).toContain(visible.title);
+        expect(container.textContent).not.toContain(hidden.title);
+      });
+      expect(apiMocks.listTouchedPage).toHaveBeenCalledTimes(touchedReads);
+    } finally {
+      await act(() => root.unmount());
+      client.clear();
+    }
+  });
+
   it("shows an error and retry instead of an endless skeleton when a required external status filter fails", async () => {
     routerMock.location.pathname = "/inbox/mine";
     localStorage.setItem(taskCollectionPreferencesStorageKey({ companyId: "company-1", collectionKey: "inbox" }), JSON.stringify({
@@ -2699,6 +2766,75 @@ describe("Inbox toolbar", () => {
       act(() => {
         root.unmount();
       });
+    }
+  });
+
+  it("finishes an older page and reconciles once after local read and archive mutations", async () => {
+    const readable = createIssue({ id: "mark-while-loading", title: "Read this task", isUnreadForMe: true, listProjection: "index" });
+    const archivable = createIssue({ id: "archive-while-loading", title: "Archive this task", isUnreadForMe: true, listProjection: "index" });
+    const older = createIssue({ id: "continuation-row", title: "Older continuation", isUnreadForMe: true, listProjection: "index" });
+    const append = createDeferred<void>();
+    const read = createDeferred<void>();
+    const archive = createDeferred<{ id: string; archivedAt: Date }>();
+    const cursors: string[] = [];
+    const signals: AbortSignal[] = [];
+    let archived = false;
+    let marked = false;
+    apiMocks.listTouchedPage.mockImplementation(async (_company, _filters, cursor, signal) => {
+      cursors.push(cursor);
+      signals.push(signal);
+      if (cursor === "start") {
+        return { items: [...(marked ? [] : [readable]), ...(archived ? [] : [archivable])], nextAfterUpdated: "older" };
+      }
+      await append.promise;
+      return { items: [older], nextAfterUpdated: null };
+    });
+    apiMocks.markRead.mockImplementation(async () => { await read.promise; marked = true; });
+    apiMocks.archiveFromInbox.mockImplementation(async () => {
+      const result = await archive.promise;
+      archived = true;
+      return result;
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const root = createRoot(container);
+    const button = (label: string) => [...container.querySelectorAll("button")].find(node => node.textContent === label);
+    const row = (id: string) => container.querySelector(`[data-issue-id="${id}"]`)?.closest("[data-inbox-item]");
+    setIssueRows([readable, archivable]);
+    try {
+      await act(() => root.render(<QueryClientProvider client={client}><Inbox tab="unread" surfaceLabel="Tasks" /></QueryClientProvider>));
+      await vi.waitFor(() => expect(button("Load older tasks")).toBeDefined());
+      await act(() => button("Load older tasks")!.click());
+      await vi.waitFor(() => expect(cursors).toEqual(["start", "older"]));
+      await act(() => button("Mark all as read")!.click());
+      const confirm = document.querySelector('[role="dialog"]');
+      await act(() => {
+        [...confirm!.querySelectorAll("button")].find(node => node.textContent === "Mark all as read")!.click();
+      });
+      await act(() => {
+        row(archivable.id)!.querySelector<HTMLButtonElement>('button[aria-label="Archive"]')!.click();
+      });
+      await vi.waitFor(() => {
+        expect(apiMocks.markRead).toHaveBeenCalledWith(readable.id);
+        expect(apiMocks.archiveFromInbox).toHaveBeenCalledWith(archivable.id);
+      });
+      await act(() => {
+        read.resolve();
+        archive.resolve({ id: archivable.id, archivedAt: new Date() });
+      });
+      await vi.waitFor(() => expect(marked && archived).toBe(true));
+      expect(signals[1]?.aborted).toBe(false);
+      expect(cursors).toEqual(["start", "older"]);
+      await act(() => append.resolve());
+      await vi.waitFor(() => expect(container.textContent).toContain(older.title));
+      await vi.waitFor(() => expect(cursors).toEqual(["start", "older", "start", "older"]));
+      expect(container.textContent).not.toContain(archivable.title);
+      expect(container.textContent).not.toContain(readable.title);
+    } finally {
+      read.resolve();
+      append.resolve();
+      archive.resolve({ id: archivable.id, archivedAt: new Date() });
+      await act(() => root.unmount());
+      client.clear();
     }
   });
 

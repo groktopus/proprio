@@ -2,10 +2,11 @@ import { useLayoutEffect, useRef } from "react";
 import { Button } from "@/components/ui/button";
 import type { useTouchedInboxPages } from "@/hooks/useTouchedInboxPages";
 
-export function TouchedInboxPageControls({ query }: { query: ReturnType<typeof useTouchedInboxPages>["query"] }) {
+export function TouchedInboxPageControls({ query, loadOlder }: Pick<ReturnType<typeof useTouchedInboxPages>, "query" | "loadOlder">) {
   const loadFailed = query.isFetchNextPageError;
   const refreshFailed = query.isRefetchError && !loadFailed;
   const canContinue = query.hasNextPage || refreshFailed;
+  const blocked = query.isFetchingNextPage || (refreshFailed && query.isFetching);
   const statusRef = useRef<HTMLSpanElement>(null);
   const buttonHadFocus = useRef(false);
   useLayoutEffect(() => {
@@ -26,13 +27,13 @@ export function TouchedInboxPageControls({ query }: { query: ReturnType<typeof u
         <Button
           variant="outline"
           size="sm"
-          aria-disabled={query.isFetching}
+          aria-disabled={blocked}
           onFocus={() => { buttonHadFocus.current = true; }}
           onBlur={() => { buttonHadFocus.current = false; }}
           onClick={() => {
-            if (query.isFetching) return;
+            if (blocked) return;
             if (refreshFailed) void query.refetch({ cancelRefetch: false });
-            else void query.fetchNextPage({ cancelRefetch: false });
+            else loadOlder();
           }}
         >
           {loadFailed ? "Retry loading older tasks" : refreshFailed ? "Retry refresh" : "Load older tasks"}

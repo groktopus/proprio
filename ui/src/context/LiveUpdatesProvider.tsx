@@ -3,7 +3,7 @@ import { resolveAgentAppearance, TASK_IDENTITY_CHANGED_FIELD, issueActivityChang
 import { isSupersededChatCompletion } from "../lib/run-status-presentation";
 import { getPageVisibility, usePageVisibility } from "../lib/page-visibility";
 import { createLiveQueryRecovery } from "../lib/live-query-recovery";
-import { createTouchedInboxLiveInvalidator } from "../lib/touched-inbox-live-refresh";
+import { getTouchedInboxInvalidator } from "../lib/touched-inbox-refresh";
 import { isTouchedInboxPages, reauthorizeTouchedInboxPages, resetInboxLinkedStatuses } from "../lib/touched-inbox-pages";
 import { isLiveReconciledQuery } from "../lib/live-reconcile";
 import { refreshPendingTaskBrowserReads, refreshTaskBrowsers } from "../lib/task-browsers-refresh";
@@ -2362,7 +2362,7 @@ function createLiveInvalidationBatcher(
   companyId: string | null,
   ambientSpacingMs: number = AMBIENT_INVALIDATION_SPACING_MS,
 ): InvalidationBatcher {
-  const liveInvalidator = createTouchedInboxLiveInvalidator(queryClient);
+  const liveInvalidator = getTouchedInboxInvalidator(queryClient);
   return createLaneRoutingBatcher(
     createInvalidationBatcher(liveInvalidator),
     createInvalidationBatcher(liveInvalidator, undefined, { minSpacingMs: ambientSpacingMs }),
@@ -2548,7 +2548,6 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
       return;
     }
     if (!canConnectSocket || !liveCompanyId) return;
-    let reauthorizedWhenShown = false;
     const reconcileOtherQueries = (query: Parameters<typeof isLiveReconciledQuery>[0]) =>
       !isTouchedInboxPages(query) && isLiveReconciledQuery(query);
     if (wasHidden.current) {
@@ -2557,7 +2556,6 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
       void queryClient.resetQueries({ queryKey: queryKeys.issues.executionReviewEvidenceFamily });
       resetCompanyTaskAudienceQueries(queryClient, liveCompanyId, true);
       reauthorizeTouchedInboxPages(queryClient, liveCompanyId);
-      reauthorizedWhenShown = true;
       // Recheck the session, board access and organizations through the live
       // reconcile below. A hard reset here drops the active board and the
       // socket scope. Its next open then repeats that reset and remounts the
@@ -2642,11 +2640,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
         const initialHealthyOpen = !hasOpenedSocket.current && !hasNeededSocketRecovery.current;
         hasOpenedSocket.current = true;
         resetCompanyTaskAudienceQueries(queryClient, liveCompanyId, true);
-        if (!reauthorizedWhenShown && !initialHealthyOpen) reauthorizeTouchedInboxPages(queryClient, liveCompanyId);
-        if (initialHealthyOpen) {
-          void coalescingClient.invalidateQueries({ type: "active", predicate: isTouchedInboxPages });
-        }
-        reauthorizedWhenShown = false;
+        reauthorizeTouchedInboxPages(queryClient, liveCompanyId, { afterSubscription: true });
         // Browser lists stop polling on an empty result. A reconcile that joins
         // an older read needs one more read after it. Scan before reconciling,
         // so the reconcile's own reads are not followed up again.

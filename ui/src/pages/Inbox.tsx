@@ -6,6 +6,7 @@ import { bindAccount } from "@/lib/account-scope";
 import { useWarmTaskDetailCode } from "@/hooks/useWarmTaskDetailCode";
 import { useTouchedInboxPages } from "@/hooks/useTouchedInboxPages";
 import { useInboxMembershipBatches } from "@/hooks/useInboxMembershipBatches";
+import { runInboxSearchRead } from "@/lib/inbox-search-requests";
 import { topTaskRefs, usePreloadTaskChats } from "../hooks/usePreloadTaskChats";
 import { describeError } from "../api/errors";
 import { useIssueRowDetails } from "../hooks/useIssueRowDetails";
@@ -1099,7 +1100,7 @@ function StreamlinedInbox({
   // refresh that array while another tab retained stale parent/failure context.
   // Each tab uses the authenticated aggregate read; the server coalesces it.
 
-  const { query: touchedIssuesQuery, rows: touchedIssuesRaw, accessLost: touchedIssuesAccessLost } = useTouchedInboxPages({
+  const { query: touchedIssuesQuery, rows: touchedIssuesRaw, accessLost: touchedIssuesAccessLost, loadOlder } = useTouchedInboxPages({
     companyId: selectedCompanyId,
     userId: currentUserId,
     tab,
@@ -1260,9 +1261,9 @@ function StreamlinedInbox({
     ids: sourceSearchIds, size: 100,
     enabled: !!selectedCompanyId && !!currentUserId && !touchedIssuesAccessLost && normalizedSearchQuery.length > 0,
     queryKey: ids => [...queryKeys.issues.list(selectedCompanyId!), "inbox-source-search", currentUserId, tab, normalizedSearchQuery, ids],
-    read: (ids, signal) => issuesApi.listCompact(selectedCompanyId!, {
+    read: (ids, signal) => runInboxSearchRead(signal, () => issuesApi.listCompact(selectedCompanyId!, {
       ids, q: normalizedSearchQuery, projection: "index", includeRoutineExecutions: true, limit: 100,
-    }, { signal }),
+    }, { signal, fresh: true, cache: "no-store" })),
   });
   const sourceSearchMatchIds = new Set(sourceSearch.settled.flatMap(({ data, ids }) => {
     const active = new Set(ids);
@@ -1282,14 +1283,14 @@ function StreamlinedInbox({
       "live-descendant-summary",
     ],
     queryFn: ({ signal }) =>
-      issuesApi.listCompact(selectedCompanyId!, {
+      runInboxSearchRead(signal, () => issuesApi.listCompact(selectedCompanyId!, {
         q: normalizedSearchQuery,
         limit: 25,
         includeAgentCreatedTasks: issueFilters.showAgentCreatedTasks,
         includeParticipatedTasks: true,
         includeRoutineExecutions: true,
         includeLiveDescendantSummary: true,
-      }, { signal }).then((rows) => rows as Issue[]),
+      }, { signal, fresh: true, cache: "no-store" })).then((rows) => rows as Issue[]),
     enabled: shouldUseIssueSearchSupplement,
   });
   const remoteIssueSearchResults = shouldUseIssueSearchSupplement ? searchSupplement ?? NO_ISSUES : NO_ISSUES;
@@ -3645,7 +3646,7 @@ function StreamlinedInbox({
       )}
 
       {showTouchedPaging && allLoaded && !listError && (
-        <TouchedInboxPageControls query={touchedIssuesQuery} />
+        <TouchedInboxPageControls query={touchedIssuesQuery} loadOlder={loadOlder} />
       )}
 
       {allLoaded && !listError && showAlertsSection && (
