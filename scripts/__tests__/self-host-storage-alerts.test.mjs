@@ -134,10 +134,16 @@ const firing = [
   { signal: "backup", resource: "database", status: "firing", conditions: ["database_backup_stale"] },
   { signal: "storage", resource: "workspace", status: "firing", conditions: ["storage_low_space"] },
 ];
-const storageIdentityUnknown = (low = false) => ({
+const storageIdentityUnknown = () => ({
   ...firing[1],
   status: "unknown",
-  conditions: ["storage_identity_unavailable", ...(low ? ["storage_low_space"] : [])],
+  conditions: ["storage_identity_unavailable"],
+});
+const manualPressure = (identityUnavailable = false, resource = "workspace") => ({
+  ...firing[1],
+  signal: "storage_manual",
+  resource,
+  conditions: [...(identityUnavailable ? ["storage_identity_unavailable"] : []), "storage_low_space"],
 });
 
 test("sends only changed observations, retries rejection, and does not clear an unknown signal", async (t) => {
@@ -366,9 +372,9 @@ test("a stable replacement at the same path cannot clear the original filesystem
 
   await writeFile(available, "1048576\n");
   await assert.rejects(poll(), blocked);
-  assert.deepEqual(received.splice(0), [storageIdentityUnknown(true)]);
+  assert.deepEqual(received.splice(0), [manualPressure(true)]);
   await assert.rejects(poll(), blocked);
-  assert.deepEqual(received, []);
+  assert.deepEqual(received.splice(0), [manualPressure(true)]);
   assert.ok(!(await readFile(join(dir, "observations.json"), "utf8")).includes("private-fixture-filesystem"));
 
   await writeFile(filesystem, "private-fixture-filesystem-a\n");
@@ -404,15 +410,19 @@ test("unverified storage pressure and legacy path-only incidents do not acquire 
   await writeFile(available, "1048576\n");
   await writeFile(filesystem, "");
   await assert.rejects(poll(), { code: 1 });
-  assert.deepEqual(received.splice(0), [storageIdentityUnknown(true)]);
+  assert.deepEqual(received.splice(0), [manualPressure(true)]);
+  await assert.rejects(stat(statePath), { code: "ENOENT" });
   await writeFile(filesystem, "private-fixture-filesystem-a\n");
   await writeFile(available, "4194304\n");
-  await assert.rejects(poll(), { code: 1 });
-  assert.deepEqual(received.splice(0), [storageIdentityUnknown()]);
+  await poll();
+  assert.deepEqual(received, []);
+  await writeFile(available, "1048576\n");
+  await poll();
+  assert.deepEqual(received.splice(0), [firing[1]]);
   const legacy = JSON.parse(await readFile(statePath, "utf8"));
   delete legacy.filesystems;
-  legacy.accepted["storage:workspace"] = ["storage_low_space"];
   await writeFile(statePath, JSON.stringify(legacy));
+  await writeFile(available, "4194304\n");
   await assert.rejects(poll({ reconcile: "storage:workspace" }), { code: 1 });
   assert.deepEqual(received, []);
   await assert.rejects(poll(), { code: 1 });
@@ -423,16 +433,17 @@ test("unverified storage pressure and legacy path-only incidents do not acquire 
   assert.deepEqual(received.splice(0), [{ ...firing[1], resource: "workspace-next" }]);
 });
 
-async function blockStateWritesWhenMarked(dir) {
+async function blockStateWritesWhenMarked(dir, once = false) {
   const preload = join(dir, "write-outage.mjs");
   const marker = join(dir, "write-outage");
   await writeFile(preload, `
-import { existsSync, promises as fs } from "node:fs";
+import { existsSync, promises as fs, unlinkSync } from "node:fs";
 import { basename } from "node:path";
 import { syncBuiltinESMExports } from "node:module";
 const open = fs.open;
 fs.open = (...args) => {
   if (basename(args[0]).startsWith(".alert-state-") && existsSync(${JSON.stringify(marker)})) {
+    if (${once}) unlinkSync(${JSON.stringify(marker)});
     throw new Error("fixture temporary create failure");
   }
   return open(...args);
@@ -467,7 +478,7 @@ test("backup can reconcile after a complete write outage, but storage needs its 
   const { preload, marker } = await blockStateWritesWhenMarked(dir);
   await writeFile(marker, "");
   await assert.rejects(poll({ preload }), (error) => error.code === 1 && error.stderr.includes("cannot save acknowledgments"));
-  assert.deepEqual(received.splice(0), firing);
+  assert.deepEqual(received.splice(0), [firing[0], manualPressure()]);
   await rm(marker);
 
   await assert.rejects(poll({ reconcile: "backup:database" }), (error) => error.code === 1);
@@ -479,6 +490,187 @@ test("backup can reconcile after a complete write outage, but storage needs its 
     && error.stderr.includes("no recorded storage incident"));
   await poll();
   assert.deepEqual(received, [{ ...firing[0], status: "cleared", conditions: [] }]);
+});
+
+function receiverLedger(fixture) {
+  const incidents = new Map();
+  let reject = false;
+  fixture.setAfterReceive(() => {
+    if (reject) return;
+    const event = fixture.received.at(-1);
+    const key = `${fixture.receiverPaths.at(-1)}:${event.signal}:${event.resource}`;
+    if (event.status === "cleared") incidents.delete(key);
+    else if (event.conditions.includes("storage_low_space")) incidents.set(key, "pressure");
+    else if (event.status !== "test" && !incidents.has(key)) incidents.set(key, event.status);
+  });
+  return { incidents, reject: (value) => { reject = value; } };
+}
+
+test("unfenced pressure cannot replace visibility on the managed receiver key", async (t) => {
+  for (const scenario of ["total outage", "intent only", "identity unavailable"]) {
+    await t.test(scenario, async (t) => {
+      const f = await startMonitorFixture(t);
+      const { incidents } = receiverLedger(f);
+      const key = "storage:workspace";
+      const managed = `/receive:${key}`;
+      const manual = "/receive:storage_manual:workspace";
+      const state = join(f.dir, "observations.json");
+      const readState = async () => JSON.parse(await readFile(state, "utf8"));
+      await f.configure("/receive", [{}, { label: "peer" }]);
+      await rm(f.marker);
+      await f.poll();
+      assert.equal(incidents.get(managed), "unknown");
+      const before = await readFile(state);
+      await writeFile(f.marker, "123\n");
+      const identityUnavailable = scenario === "identity unavailable";
+      if (identityUnavailable) await writeFile(f.filesystem, "");
+      await writeFile(f.available, "1048576\n");
+      f.setWarnings(["database_backup_stale"]);
+      const { preload, marker } = await blockStateWritesWhenMarked(f.dir, scenario === "intent only");
+      await writeFile(marker, "");
+      if (scenario === "total outage") f.setDropReply(true);
+      f.received.length = 0;
+      await assert.rejects(f.poll({ preload }), (error) => error.code === 1 && /cannot fence pressure/.test(error.stderr));
+      assert.deepEqual(f.received, [firing[0], manualPressure(identityUnavailable), manualPressure(identityUnavailable, "peer")]);
+      assert.equal(incidents.get(managed), "unknown");
+      assert.equal(incidents.get(manual), "pressure");
+      assert.equal(incidents.get("/receive:storage_manual:peer"), "pressure");
+      if (scenario === "intent only") {
+        const saved = await readState();
+        assert.deepEqual(saved.accepted["backup:database"], firing[0].conditions);
+        const old = JSON.parse(before);
+        for (const alias of [key, "storage:peer"]) {
+          for (const field of ["pending", "accepted", "filesystems", "mounts"]) {
+            assert.deepEqual(saved[field][alias], old[field][alias]);
+          }
+        }
+      } else {
+        assert.deepEqual(await readFile(state), before);
+      }
+      if (scenario === "total outage") {
+        f.received.length = 0;
+        await assert.rejects(f.poll({ preload }), { code: 1 });
+        assert.deepEqual(f.received, [firing[0], manualPressure(), manualPressure(false, "peer")]);
+        assert.equal([...incidents.keys()].filter((k) => k === manual).length, 1);
+      }
+      f.setDropReply(false);
+      f.setWarnings([]);
+      await writeFile(f.marker, "456\n");
+      await writeFile(f.filesystem, "private-fixture-filesystem-b\n");
+      await writeFile(f.available, "4194304\n");
+      f.received.length = 0;
+      await f.poll();
+      assert.deepEqual(f.received.filter((e) => e.signal === "storage").map((e) => e.status), ["cleared", "cleared"]);
+      assert.equal(incidents.has(managed), false);
+      assert.equal(incidents.get(manual), "pressure");
+      await assert.rejects(f.poll({ reconcile: "storage_manual:workspace" }), { code: 1 });
+      f.received.length = 0;
+      await writeFile(f.available, "1048576\n");
+      await f.poll();
+      await f.poll();
+      assert.deepEqual(f.received, [firing[1], { ...firing[1], resource: "peer" }]);
+      assert.equal(incidents.get(managed), "pressure");
+      assert.equal(incidents.get(manual), "pressure");
+      await writeFile(f.available, "4194304\n");
+      await f.poll();
+      assert.equal(incidents.has(managed), false);
+      assert.equal(incidents.get(manual), "pressure");
+    });
+  }
+});
+
+test("visibility clear retries stay unbound while a managed pressure clear keeps its owner until acknowledgment", async (t) => {
+  for (const scenario of ["visibility rejected", "visibility reply lost", "pressure rejected", "pressure reply lost"]) {
+    await t.test(scenario, async (t) => {
+      const f = await startMonitorFixture(t);
+      const { incidents, reject } = receiverLedger(f);
+      const state = join(f.dir, "observations.json");
+      const key = "storage:workspace";
+      const ledgerKey = `/receive:${key}`;
+      const readState = async () => JSON.parse(await readFile(state, "utf8"));
+      const visibility = scenario.startsWith("visibility");
+      const dropped = scenario.endsWith("lost");
+      if (visibility) await rm(f.marker);
+      else await writeFile(f.available, "1048576\n");
+      await f.poll();
+      const owner = (await readState()).filesystems[key];
+      if (visibility) assert.equal(owner, null);
+      else assert.match(owner, /^[a-f0-9]{64}$/);
+      assert.equal(incidents.get(ledgerKey), visibility ? "unknown" : "pressure");
+      await writeFile(f.marker, "123\n");
+      await writeFile(f.available, "4194304\n");
+      f.setReceiverCode(dropped ? 204 : 503);
+      f.setDropReply(dropped);
+      reject(!dropped);
+      f.received.length = 0;
+      const clear = { ...firing[1], status: "cleared", conditions: [] };
+      await assert.rejects(f.poll(), (error) => error.code === 1 && /notification failed/.test(error.stderr));
+      assert.deepEqual(f.received, [clear]);
+      const pending = await readState();
+      assert.equal(pending.pending[key], visibility ? "visibility" : true);
+      assert.equal(pending.filesystems[key], owner);
+      assert.equal(incidents.has(ledgerKey), !dropped);
+      f.setReceiverCode(204);
+      f.setDropReply(false);
+      reject(false);
+      await writeFile(f.marker, "456\n");
+      await writeFile(f.filesystem, "private-fixture-filesystem-b\n");
+      f.received.length = 0;
+      if (!visibility) {
+        await assert.rejects(f.poll(), { code: 1 });
+        assert.deepEqual(f.received.splice(0), [storageIdentityUnknown()]);
+        assert.equal((await readState()).filesystems[key], owner);
+        await writeFile(f.filesystem, "private-fixture-filesystem-a\n");
+      }
+      await f.poll();
+      await f.poll();
+      assert.deepEqual(f.received, [clear]);
+      const recovered = await readState();
+      assert.equal(Object.hasOwn(recovered.filesystems, key), false);
+      assert.equal(Object.hasOwn(recovered.pending, key), false);
+      assert.equal(incidents.has(ledgerKey), false);
+    });
+  }
+});
+
+test("quiet receiver reset survives rotation back without overwriting malformed state", async (t) => {
+  const f = await startMonitorFixture(t);
+  const { incidents } = receiverLedger(f);
+  const a = "/receive:storage:workspace";
+  const state = join(f.dir, "observations.json");
+  await writeFile(f.available, "1048576\n");
+  await f.poll();
+  assert.equal(incidents.get(a), "pressure");
+  const old = await readFile(state);
+  await writeFile(f.available, "4194304\n");
+  assert.equal(incidents.delete(a), true);
+  await f.configure("/rotated");
+  const { preload, marker } = await blockStateWritesWhenMarked(f.dir);
+  await writeFile(marker, "");
+  f.received.length = 0;
+  await assert.rejects(f.poll({ preload }), (error) => error.code === 1 && /cannot save receiver change/.test(error.stderr));
+  assert.deepEqual(await readFile(state), old);
+  assert.deepEqual(f.received, []);
+  await f.poll();
+  const reset = JSON.parse(await readFile(state, "utf8"));
+  assert.notEqual(reset.receiverId, JSON.parse(old).receiverId);
+  assert.deepEqual(reset, { receiverId: reset.receiverId, accepted: {}, pending: {}, mounts: {}, filesystems: {} });
+  await f.poll();
+  assert.deepEqual(f.received, []);
+  await f.configure("/receive");
+  await writeFile(f.available, "1048576\n");
+  await f.poll();
+  await f.poll();
+  assert.deepEqual(f.received, [firing[1]]);
+  assert.equal(incidents.get(a), "pressure");
+
+  await writeFile(state, "malformed");
+  await f.configure("/rotated");
+  await writeFile(f.available, "4194304\n");
+  f.received.length = 0;
+  await assert.rejects(f.poll(), (error) => error.code === 1 && /cannot read alert state/.test(error.stderr));
+  assert.equal(await readFile(state, "utf8"), "malformed");
+  assert.deepEqual(f.received, []);
 });
 
 test("clears a firing alert whose acknowledgment was lost before source recovery", async (t) => {
@@ -614,12 +806,12 @@ test("degrades without inventing clears or overwriting corrupt or unreadable sta
       await writeFile(statePath, damaged);
     }
     await assert.rejects(poll(), (error) => error.code === 1);
-    assert.deepEqual(received.splice(0), firing);
+    assert.deepEqual(received.splice(0), [firing[0], manualPressure()]);
     setHealthCode(503);
     await assert.rejects(poll(), (error) => error.code === 1);
     assert.deepEqual(received.splice(0), [
       { ...firing[0], status: "unknown", conditions: ["backup_probe_unavailable"] },
-      firing[1],
+      manualPressure(),
     ]);
     setHealthCode(200);
     setWarnings([]);

@@ -18,6 +18,7 @@ const backupCodes = new Set([
 const backupUnavailable = "backup_probe_unavailable";
 const storageUnavailable = "storage_probe_unavailable";
 const storageIdentityUnavailable = "storage_identity_unavailable";
+const storageLow = "storage_low_space";
 const invalidMountPath = "storage mount paths cannot contain parent segments (..); use the exact mount point reported by findmnt";
 
 function validState(value) {
@@ -30,7 +31,7 @@ function validState(value) {
     && Object.entries(value.accepted).every(([name, codes]) => key(name) && Array.isArray(codes)
       && codes.every((code) => name === "backup:database"
         ? backupCodes.has(code) || code === backupUnavailable
-        : code === "storage_low_space" || code === storageUnavailable || code === storageIdentityUnavailable))
+        : code === storageLow || code === storageUnavailable || code === storageIdentityUnavailable))
     && (value.mounts === undefined || (record(value.mounts)
       && Object.entries(value.mounts).every(([name, id]) => storageKey(name) && digest(id))))
     && (value.filesystems === undefined || (record(value.filesystems)
@@ -237,7 +238,7 @@ async function storageConditions({ mount, minAvailableMiB }) {
     const available = sample[1];
     return {
       filesystem: before.filesystem,
-      conditions: BigInt(available) < BigInt(minAvailableMiB) * 1_048_576n ? ["storage_low_space"] : [],
+      conditions: BigInt(available) < BigInt(minAvailableMiB) * 1_048_576n ? [storageLow] : [],
     };
   } catch {
     return { conditions: [storageUnavailable] };
@@ -251,6 +252,14 @@ async function deliver(receiver, event) {
   response.destroy();
   if (response.statusCode < 200 || response.statusCode >= 300) {
     throw new Error("receiver did not acknowledge alert");
+  }
+}
+
+function recordIntent(state, { key, mountBinding, filesystem }) {
+  state.pending[key] = filesystem === null ? "visibility" : true;
+  if (mountBinding) {
+    state.mounts[key] = mountBinding;
+    state.filesystems[key] = filesystem;
   }
 }
 
@@ -287,17 +296,20 @@ async function main(configPath, stateDirOrTest, reconcileOption) {
     console.error("storage monitor: cannot read alert state; automatic clears and state writes disabled");
     process.exitCode = 1;
   }
-  const state = stored?.receiverId === receiverId ? stored : { receiverId, accepted: {}, pending: {} };
+  const receiverChanged = stored !== undefined && stored.receiverId !== receiverId;
+  let state = stored?.receiverId === receiverId ? stored : { receiverId, accepted: {}, pending: {} };
   state.mounts ??= {};
   state.filesystems ??= {};
   let writeFailed = false;
-  async function saveState() {
+  async function saveState(next, what = "acknowledgments") {
     try {
-      await persistState(stateDirOrTest, statePath, state);
+      await persistState(stateDirOrTest, statePath, next);
+      return true;
     } catch {
-      if (!writeFailed) console.error("storage monitor: cannot save acknowledgments; check the state directory");
+      if (!writeFailed) console.error(`storage monitor: cannot save ${what}; check the state directory`);
       writeFailed = true;
       process.exitCode = 1;
+      return false;
     }
   }
   const probes = [
@@ -319,7 +331,7 @@ async function main(configPath, stateDirOrTest, reconcileOption) {
     const key = `${signal}:${resource}`;
     // Legacy boolean intent does not distinguish a lost visibility reply from missing pressure ownership.
     if (state.filesystems[key] === null
-      && (state.pending[key] === true || state.accepted[key]?.includes("storage_low_space"))) {
+      && (state.pending[key] === true || state.accepted[key]?.includes(storageLow))) {
       console.error(`storage monitor: quarantined ambiguous storage state for ${key}; verify and reconcile it at the receiver`);
       process.exitCode = 1;
       return false;
@@ -338,6 +350,7 @@ async function main(configPath, stateDirOrTest, reconcileOption) {
   for (const { signal, resource, mountBinding, current: sample } of observations) {
     const key = `${signal}:${resource}`;
     let current = sample.conditions;
+    const pressure = current.includes(storageLow);
     let filesystem;
     if (mountBinding) {
       const hadIncident = Boolean(state.pending[key] || state.accepted[key]?.length);
@@ -348,11 +361,11 @@ async function main(configPath, stateDirOrTest, reconcileOption) {
       }
       const previous = hadIncident ? state.filesystems[key] : null;
       // null is a visibility-only incident; false is pressure without a verifiable owner.
-      filesystem = previous ?? (sample.filesystem || (current.includes("storage_low_space") ? false : null));
       const missingOwner = hadIncident && (previous === undefined || previous === false);
       const mismatch = typeof previous === "string" && sample.filesystem !== undefined && sample.filesystem !== previous;
+      filesystem = previous === undefined ? false : previous;
+      if (previous === null && pressure && typeof sample.filesystem === "string") filesystem = sample.filesystem;
       if (missingOwner || mismatch || sample.filesystem === null) {
-        filesystem = previous === undefined ? false : filesystem;
         current = [storageIdentityUnavailable, ...current];
         console.error(`storage monitor: cannot verify filesystem identity for ${key}; review the receiver incident before changing aliases`);
         process.exitCode = 1;
@@ -364,36 +377,45 @@ async function main(configPath, stateDirOrTest, reconcileOption) {
       process.exitCode = 1;
       return;
     }
-    if (!reconcile && !state.pending[key] && JSON.stringify(current) === JSON.stringify(state.accepted[key] ?? [])) continue;
+    const manual = pressure && (stateUnreadable || typeof filesystem !== "string" || filesystem !== sample.filesystem);
+    if (!manual && !reconcile && !state.pending[key] && JSON.stringify(current) === JSON.stringify(state.accepted[key] ?? [])) continue;
     const status = current.some((code) => code.endsWith("_unavailable") || code === "database_backup_check_failed")
       ? "unknown" : current.length ? "firing" : "cleared";
-    events.push({ key, mountBinding, filesystem, event: { signal, resource, status, conditions: current } });
+    events.push({ key, mountBinding, filesystem, pressure, manual, event: { signal, resource, status, conditions: current } });
   }
-  if (!events.length) return;
-  // Persist intent before posting: a receiver may process a request whose response we never see.
-  for (const { key, mountBinding, filesystem } of events) {
-    state.pending[key] = filesystem === null ? "visibility" : true;
-    if (mountBinding) {
-      state.mounts[key] = mountBinding;
-      state.filesystems[key] = filesystem;
-    }
+  const managed = events.filter(({ manual }) => !manual);
+  let intentSaved = false;
+  if (!stateUnreadable && (managed.length || receiverChanged)) {
+    const next = { ...state, pending: { ...state.pending }, mounts: { ...state.mounts }, filesystems: { ...state.filesystems } };
+    for (const entry of managed) recordIntent(next, entry);
+    intentSaved = await saveState(next, receiverChanged ? "receiver change" : "acknowledgments");
+    if (intentSaved) state = next;
   }
-  if (!stateUnreadable) await saveState();
+  // Failed pressure intents must not leak into a later acknowledgment write for a different resource.
+  if (!intentSaved) for (const entry of managed) if (!entry.pressure) recordIntent(state, entry);
   let acknowledged = false;
-  for (const { key, event } of events) {
+  for (const { key, pressure, manual, event } of events) {
+    const manualDelivery = manual || (pressure && !intentSaved);
+    const outgoing = manualDelivery ? { ...event, signal: "storage_manual", status: "firing" } : event;
+    const deliveryKey = `${outgoing.signal}:${outgoing.resource}`;
+    if (manualDelivery) {
+      console.error(`storage monitor: cannot fence pressure for ${key}; route ${deliveryKey} for manual closure`);
+      process.exitCode = 1;
+    }
     try {
-      await deliver(config.receiver, event);
+      await deliver(config.receiver, outgoing);
     } catch {
-      console.error(`storage monitor: notification failed for ${key}; will recheck on the next run`);
+      console.error(`storage monitor: notification failed for ${deliveryKey}; will recheck on the next run`);
       process.exitCode = 1;
       continue;
     }
+    if (manualDelivery) continue;
     state.accepted[key] = event.conditions;
     if (event.status === "cleared") delete state.filesystems[key];
     delete state.pending[key];
     acknowledged = true;
   }
-  if (acknowledged && !stateUnreadable) await saveState();
+  if (acknowledged && !stateUnreadable) await saveState(state);
 }
 
 main(...process.argv.slice(2)).catch((error) => {

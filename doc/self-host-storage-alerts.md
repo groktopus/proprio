@@ -15,7 +15,7 @@ paths you configure.
 | `database_backup_last_failure` | An external backup wrapper recorded a failure. A recent local archive does not clear this alert. | Inspect the wrapper's local logs. Repair the failing step and confirm the full backup workflow succeeded before its owner removes the marker. Do not clear it just to silence the alert. |
 | `storage_low_space` | Available bytes on the named filesystem are below its floor. | Run `df -h -- <mount>` and `findmnt --mountpoint <mount>` on the host to confirm which filesystem is affected. Add capacity or identify safe, recoverable cleanup candidates before deleting anything. Do not delete active worktrees, database files, or the last recovery copy. Check that headroom stays above the floor and that agent work can write on the recovered filesystem. |
 | `database_backup_check_failed`, `backup_probe_unavailable` or `storage_probe_unavailable` | The monitor cannot verify the signal. A missing mount, failed health request, or disabled backup health is not a recovery. | Check the local app and monitor journal. Verify backup health is enabled and the configured volumes are mounted. Restore visibility before relying on a clear. |
-| `storage_identity_unavailable` | The current filesystem cannot be verified or does not match the owner of an open incident. Any accompanying low-space code describes the current sample, not the old incident's recovery. | Check the active mount and the original incident separately. Restore the original filesystem if appropriate, or follow the [resource cutover steps](#change-or-retire-a-monitored-resource). |
+| `storage_identity_unavailable` | The current filesystem cannot be verified or does not match the owner of an open incident. | Check the active mount and the original incident separately. Restore the original filesystem if appropriate, or follow the [resource cutover steps](#change-or-retire-a-monitored-resource). |
 
 Set `PROPRIO_DB_BACKUP_MAX_AGE_HOURS` on Proprio to match the acceptable age
 of your local recovery point, allowing for the scheduled interval and normal
@@ -68,6 +68,10 @@ in the URL. Let the relay own any provider credentials. Both connections go
 directly to their destination without environment proxies or redirects.
 Use non-sensitive resource labels and a separate receiver route per instance
 if the recipient needs to distinguish hosts.
+Group events by route, signal and resource. The signals `storage` and
+`storage_manual` for the same alias are **different incidents**. Configure the
+receiver to accept both, never merge them, and deduplicate repeated manual
+notices as updates to the same manual incident.
 
 The health request is always directly to `127.0.0.1:<healthPort>/api/health`.
 Authenticated deployments return the redacted backup warning codes to anonymous
@@ -233,10 +237,20 @@ state directory. Compare open receiver
 incidents with current observations, then use the reconciliation command below
 only for incidents that remain open after the source has recovered.
 
-If both the pending and acknowledgment writes fail, the journal reports the
-failure. The monitor still attempts delivery for every resource. Once state
-is writable again, check the receiver for incidents that might have lost their
-local record. For an incident that remains open despite recovery,
+If the monitor cannot both verify a pressure event's filesystem owner and
+durably save the pending intent, it exits nonzero and routes that pressure to
+`storage_manual:<label>` instead of updating `storage:<label>`. This includes
+known low space on a replacement or unverified filesystem. It leaves the
+managed incident's record alone and still attempts delivery for backup and
+other mounts. A manual event always includes `storage_low_space`; it can also
+include `storage_identity_unavailable`. The monitor can resend the manual
+notice on every affected poll, including after a lost reply. It never sends
+a clear for the manual key. Assign an operator to verify the original affected
+filesystem and confirm closure at the receiver. If normal managed reporting
+resumes, continue tracking the manual incident independently until closure.
+
+Once state is writable again, check the receiver for incidents that might
+have lost their local record. For a managed incident still open after recovery,
 [pause scheduled checks](#pause-scheduled-checks). Use the same service
 account, configuration and state directory to reconcile that resource:
 
@@ -272,9 +286,9 @@ sources, UUIDs, filesystem IDs and fingerprints stay local.
 If the configured path differs from the recorded path, or older state did not
 record a path, the monitor logs the alias and skips it. If the path still
 matches but the filesystem cannot be verified, it reports `unknown` with
-`storage_identity_unavailable`; it also includes `storage_low_space` when
-pressure is visible on that mount. The monitor exits nonzero without clearing
-or taking ownership of the previous incident. Other resources still report
+`storage_identity_unavailable` or sends a separate `storage_manual` event if
+it detects pressure. The monitor exits nonzero without clearing or taking
+ownership of the previous incident. Other resources still report
 normally. A healthy sample from the verified original filesystem can clear
 the incident; legacy pressure without verified identity and pressure recorded
 with no usable identifier require receiver-side handling.
@@ -317,11 +331,14 @@ wait for the receiver to confirm closure of all overlapping incidents before
 starting the new monitor. A different URL alone does not guarantee isolation.
 
 A changed URL starts new observations without copying old acknowledgments.
+The first ordinary poll saves the changed receiver even if it has no events.
 If the receiver changes behind the same URL, use a fresh private state
 directory. Use a distinct route and state directory when repointing the
 profile at a different Proprio instance. Run `--check-state` and
-`--test-receiver`, then run one manual poll and restore the timer. That poll
-reports active conditions only; a healthy result can be quiet. The new monitor
+`--test-receiver`, then run one manual poll. Do not restore the timer until
+that poll succeeds. If the receiver change cannot be saved, repair the state
+directory and repeat the poll, or use a fresh private state directory. A
+successful healthy poll reports no events. The new monitor
 does not inherit or guarantee closure of pre-cutover incidents, and storage
 reconciliation cannot clear an incident without its recorded identity. Keep
 access to manually owned incidents until the receiver confirms closure.
