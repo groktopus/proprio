@@ -2851,6 +2851,54 @@ describe("Inbox toolbar", () => {
     }
   });
 
+  it("restores the checkpoint's authorized row when archive and reconciliation both fail", async () => {
+    const row = createIssue({ id: "archive-race", title: "Before checkpoint", isUnreadForMe: true, listProjection: "index" });
+    const fresh = { ...row, title: "Authorized at checkpoint" };
+    const older = createIssue({ id: "archive-race-older", title: "Older task after checkpoint", listProjection: "index" });
+    const archive = createDeferred<{ id: string; archivedAt: Date }>();
+    const cursors: string[] = [];
+    const archiveError = new ApiError("Archive temporarily unavailable", 400, {});
+    let startReads = 0;
+    setIssueRows([row]);
+    apiMocks.archiveFromInbox.mockReturnValue(archive.promise);
+    apiMocks.listTouchedPage.mockImplementation(async (_company, _filters, cursor, signal) => {
+      cursors.push(cursor);
+      if (cursor === "before") {
+        await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+        return { items: [], nextAfterUpdated: null };
+      }
+      if (cursor === "after") return { items: [older], nextAfterUpdated: null };
+      if (++startReads === 1) return { items: [row], nextAfterUpdated: "before" };
+      if (startReads === 2) return { items: [fresh], nextAfterUpdated: "after" };
+      throw new Error("Reconciliation unavailable");
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const root = createRoot(container);
+    try {
+      await act(() => root.render(<QueryClientProvider client={client}><Inbox tab="unread" surfaceLabel="Tasks" /></QueryClientProvider>));
+      const load = () => [...container.querySelectorAll("button")].find(node => node.textContent === "Load older tasks");
+      await vi.waitFor(() => expect(load()).toBeDefined());
+      await act(() => load()!.click());
+      await vi.waitFor(() => expect(cursors).toEqual(["start", "before"]));
+      await act(() => container.querySelector<HTMLButtonElement>('button[aria-label="Archive"]')!.click());
+      await vi.waitFor(() => expect(apiMocks.archiveFromInbox).toHaveBeenCalledWith(row.id));
+      await act(() => reauthorizeTouchedInboxPages(client, "company-1", { afterSubscription: true }));
+      await vi.waitFor(() => expect(cursors).toEqual(["start", "before", "start", "after"]));
+      expect(container.textContent).not.toContain(fresh.title);
+
+      await act(() => archive.reject(archiveError));
+      await vi.waitFor(() => {
+        expect(container.textContent).toContain(fresh.title);
+        expect(container.textContent).not.toContain(row.title);
+        expect(cursors).toEqual(["start", "before", "start", "after", "start"]);
+      });
+    } finally {
+      archive.resolve({ id: row.id, archivedAt: new Date() });
+      await act(() => root.unmount());
+      client.clear();
+    }
+  });
+
   it("archives an unread task from Tasks and restores it with Undo", async () => {
     const issue = createIssue({ id: "unread-task", title: "Unread task to archive", isUnreadForMe: true });
     setIssueRows([issue]);

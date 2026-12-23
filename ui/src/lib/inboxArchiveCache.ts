@@ -235,9 +235,9 @@ export function restoreIssueToInboxCaches(
   issueId: string,
 ) {
   const continuation = getTouchedInboxInvalidator(queryClient);
-  for (const [queryKey, previousData] of snapshot) {
+  for (const [queryKey, originalData] of snapshot) {
     const query = queryClient.getQueryCache().find({ queryKey, exact: true });
-    if (query) continuation.allowArchiveRollback(query, issueId);
+    const previousData = (query && continuation.allowArchiveRollback(query, issueId)) ?? originalData;
     if (!previousData) continue;
     if (isPagedInboxData(previousData)) {
       const index = previousData.pages.findIndex((page) => page.items.some((issue) => issue.id === issueId));

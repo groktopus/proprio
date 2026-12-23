@@ -9,6 +9,7 @@ type Work = {
   refresh?: true;
   drainScheduled?: true;
   removedDuringFetch?: Set<string>;
+  authorizedArchiveRollback?: Map<string, TouchedInboxData>;
 };
 
 const coordinators = new WeakMap<QueryClient, ReturnType<typeof createCoordinator>>();
@@ -118,6 +119,12 @@ function createCoordinator(
     const state = work.get(query);
     if (!state) return;
     if (action.type === "success" && !action.manual) {
+      if (!forward && state.authorizedArchiveRollback) {
+        const generation = dataOf(query)?.pages[0]?.generation;
+        for (const [issueId, data] of state.authorizedArchiveRollback) {
+          if (data.pages[0]?.generation !== generation) state.authorizedArchiveRollback.delete(issueId);
+        }
+      }
       if (forward || !canAppend(query)) {
         delete state.appendFailed;
         notifyRetry();
@@ -160,19 +167,42 @@ function createCoordinator(
     },
     sharePageData(queryKey: QueryKey, previous: unknown, incoming: unknown) {
       const query = lookup(queryKey);
-      const removed = query && work.get(query)?.removedDuringFetch;
-      // TanStack's append carries forward the pages captured at fetch start,
-      // not the cache after an optimistic archive.
-      const data = removed && query && isTouchedInboxProtectedRead(query)
-        ? omitArchivedRows(incoming as TouchedInboxData, removed)
-        : incoming;
+      if (!query || !isTouchedInboxProtectedRead(query)) return replaceEqualDeep(previous, incoming);
+      const state = work.get(query);
+      const removed = state?.removedDuringFetch;
+      const prior = previous as TouchedInboxData | undefined;
+      let data = incoming as TouchedInboxData;
+      const forward = isTouchedInboxAppendInFlight(query);
+      if (forward && prior && data.pages.length > prior.pages.length
+        && prior.pages[0]?.generation === data.pages[0]?.generation
+        && prior.pageParams.every((cursor, i) => cursor === data.pageParams[i])) {
+        // TanStack appends to the pages captured at fetch start, not to the
+        // cache after an optimistic archive or rollback.
+        data = { ...data, pages: [...prior.pages, ...data.pages.slice(prior.pages.length)] };
+      }
+      const generation = data.pages[0]?.generation;
+      if (state && removed && !forward && prior?.authorizationPending && !data.authorizationPending
+        && generation && generation !== prior.pages[0]?.generation) {
+        // Only a row returned by this completed access check can be restored
+        // in its new generation. A missing row is not evidence of access.
+        const rollback = new Map<string, TouchedInboxData>();
+        for (const page of data.pages) {
+          for (const { id } of page.items) if (removed.has(id)) rollback.set(id, data);
+        }
+        state.authorizedArchiveRollback = rollback;
+      }
+      if (removed) data = omitArchivedRows(data, removed);
       return replaceEqualDeep(previous, data);
     },
     preserveArchiveRemoval(query: Query, issueId: string) {
       if (isTouchedInboxProtectedRead(query)) (workFor(query).removedDuringFetch ??= new Set()).add(issueId);
     },
     allowArchiveRollback(query: Query, issueId: string) {
-      work.get(query)?.removedDuringFetch?.delete(issueId);
+      const state = work.get(query);
+      state?.removedDuringFetch?.delete(issueId);
+      const fresh = state?.authorizedArchiveRollback?.get(issueId);
+      state?.authorizedArchiveRollback?.delete(issueId);
+      return fresh;
     },
     reauthorize(companyId: string, afterSubscription: boolean) {
       let hasCachedPages = false;

@@ -4,7 +4,7 @@ import { ApiError } from "@/api/client";
 import { ApiUnavailableError } from "@/api/response";
 import { createConnectivityStore, type ConnectivityStore, type ProbeResult } from "./connectivity";
 import { getTouchedInboxInvalidator, reauthorizeTouchedInboxPages, startTouchedInboxAppend } from "./touched-inbox-refresh";
-import { cancelInboxIssueQueries, invalidateInboxIssueQueries, invalidateTaskArchiveQueries, removeIssueFromInboxCaches } from "./inboxArchiveCache";
+import { cancelInboxIssueQueries, invalidateInboxIssueQueries, invalidateTaskArchiveQueries, removeIssueFromInboxCaches, restoreIssueToInboxCaches, snapshotInboxIssueCaches } from "./inboxArchiveCache";
 import {
   bindConnectivity,
   createAppQueryClient,
@@ -129,7 +129,7 @@ describe("createAppQueryClient", () => {
     }
   });
 
-  function touchedFixture(read: (cursor: string, signal: AbortSignal) => Promise<{ items: { id: string }[]; nextAfterUpdated: string | null }>) {
+  function touchedFixture(read: (cursor: string, signal: AbortSignal) => Promise<{ items: { id: string; title?: string }[]; nextAfterUpdated: string | null; generation?: string }>) {
     const key = ["issues", "company-1", "touched-by-me", "updated-pages", "viewer", "recent"];
     const cursors: string[] = [];
     const observer = new InfiniteQueryObserver(client, {
@@ -288,6 +288,62 @@ describe("createAppQueryClient", () => {
       expect(painted.filter(rows => rows.includes("older-task"))).not.toContainEqual(["archived", "keep", "older-task"]);
     } finally { release(); stopRecording(); close(); }
   });
+
+  it.each(["authorized", "revoked", "authorized with resumed append pending"] as const)(
+    "rolls back a failed archive using only the fresh authorized range: %s",
+    async outcome => {
+      let initial = true;
+      let checkpoint = true;
+      let release!: () => void;
+      const resumed = new Promise<void>(resolve => { release = resolve; });
+      const { key, observer, cursors, close } = touchedFixture(async (cursor, signal) => {
+        if (cursor === "older") {
+          await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+          return { items: [], nextAfterUpdated: null };
+        }
+        if (cursor === "fresh-older") {
+          await resumed;
+          return { items: [{ id: "old-task" }], nextAfterUpdated: null };
+        }
+        if (initial) {
+          initial = false;
+          return { items: [{ id: "task", title: "Before authorization" }, { id: "other" }], nextAfterUpdated: "older", generation: "1" };
+        }
+        if (checkpoint) {
+          checkpoint = false;
+          return {
+            items: [...(outcome === "revoked" ? [] : [{ id: "task", title: "Fresh authorized title" }]), { id: "other" }],
+            nextAfterUpdated: "fresh-older",
+            generation: "2",
+          };
+        }
+        throw new Error("Reconciliation unavailable");
+      });
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        startTouchedInboxAppend(client, key);
+        await cancelInboxIssueQueries(client, "company-1");
+        const snapshot = snapshotInboxIssueCaches(client, "company-1");
+        removeIssueFromInboxCaches(client, "company-1", "task");
+        reauthorizeTouchedInboxPages(client, "company-1", { afterSubscription: true });
+        if (outcome !== "authorized with resumed append pending") release();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(cursors).toEqual(["start", "older", "start", "fresh-older"]);
+        expect(observer.getCurrentResult().data?.pages[0]?.items).toEqual([{ id: "other" }]);
+
+        restoreIssueToInboxCaches(client, snapshot, "task");
+        const reconciliation = invalidateInboxIssueQueries(client, "company-1");
+        release();
+        await reconciliation;
+        await vi.advanceTimersByTimeAsync(0);
+        expect(cursors).toEqual(["start", "older", "start", "fresh-older", "start"]);
+        expect(observer.getCurrentResult().data?.pages.flatMap(page => page.items)).toEqual([
+          ...(outcome === "revoked" ? [] : [{ id: "task", title: "Fresh authorized title" }]),
+          { id: "other" }, { id: "old-task" },
+        ]);
+      } finally { release(); close(); }
+    },
+  );
 
   it("pauses a failing query during an outage and refreshes it on recovery", async () => {
     let down = true;
