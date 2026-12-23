@@ -12,6 +12,27 @@ import { choices, configured, result } from "../../../storybook/support/decision
 vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ selectedCompanyId: "company-storybook" }) }));
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
+it.each([
+  ["provider_insufficient_credits", "Add credits or raise the key’s spending limit", false],
+  ["provider_payload_too_large", "Choose another supported decision connection", false],
+  ["provider_billing_unresolved", "Billing is unresolved. Review Costs", true],
+] as const)("explains %s in the setup test feedback", async (errorCode, nextStep, unresolved) => {
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const settings = { ...configured, provider: "openrouter" as const, connectionId: choices[1]!.id,
+    grantId: choices[1]!.grantId, model: choices[1]!.decisionModel };
+  try {
+    await act(async () => root.render(<MemoryRouter><DecisionModelSettingsView settings={settings} choices={choices}
+      result={{ status: "failed", invocationId: "decision-fixture", errorCode,
+        usage: unresolved ? { inputTokens: null, outputTokens: null, costCents: null, costStatus: "unpriced" }
+          : { inputTokens: 0, outputTokens: 0, costCents: "0.0000000", costStatus: "estimated" } }}
+      onSave={vi.fn()} onTest={vi.fn()} onAdd={vi.fn()} /></MemoryRouter>));
+    const alert = container.querySelector('[role="alert"]')?.textContent;
+    expect(alert).toContain(nextStep);
+    if (unresolved) expect(alert).not.toMatch(/insufficient credits|too large|try again|run the test again/i);
+  } finally { act(() => root.unmount()); }
+});
+
 it("consumes an added connection once and preserves a later choice across refetches", async () => {
   const container = document.createElement("div"); document.body.appendChild(container);
   const root = createRoot(container), onSave = vi.fn();

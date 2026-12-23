@@ -30,4 +30,14 @@ export const Revoked: Story = { args: { choices: [] } };
 export const Testing: Story = { args: { testing: true } };
 export const Results: Story = { args: { result } };
 export const Failure: Story = { args: { result: { status: "failed", invocationId: "decision-failure", errorCode: "provider_auth_failed", usage: { inputTokens: 0, outputTokens: 0, costCents: "0", costStatus: "estimated" } } } };
+const openRouter = choices[1]!;
+const openRouterRejection = (errorCode: string, unresolved = false): Story => ({ args: {
+  settings: { ...configured, connectionId: openRouter.id, grantId: openRouter.grantId, provider: "openrouter", model: openRouter.decisionModel },
+  result: { status: "failed", invocationId: "decision-rejection", errorCode,
+    usage: unresolved ? { inputTokens: null, outputTokens: null, costCents: null, costStatus: "unpriced" }
+      : { inputTokens: 0, outputTokens: 0, costCents: "0", costStatus: "estimated" } },
+} });
+export const OpenRouterInsufficientCredits: Story = { ...openRouterRejection("provider_insufficient_credits") };
+export const OpenRouterPayloadTooLarge: Story = { ...openRouterRejection("provider_payload_too_large") };
+export const OpenRouterBillingUnresolved: Story = { ...openRouterRejection("provider_billing_unresolved", true) };
 export const Mobile: Story = { args: { result }, globals: { viewport: { value: "mobile1", isRotated: false } } };

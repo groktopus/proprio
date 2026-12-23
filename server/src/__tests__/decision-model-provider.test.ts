@@ -40,6 +40,80 @@ describe("decision provider contract", () => {
     const result = await runDecisionProvider({ provider: "openai", model: "gpt-6-luna", apiKey: "key", request: DECISION_TEST_REQUEST, signal: new AbortController().signal }, { fetch: transport });
     expect(transport).toHaveBeenCalledTimes(1); expect(result.receipt.costStatus).toBe(status === 500 ? "unpriced" : "estimated"); expect(result.noProviderWork).toBe(status !== 500); expect(JSON.stringify(result)).not.toContain("PRIVATE");
   });
+  it.each([
+    [402, "Insufficient credits", "provider_insufficient_credits"],
+    [413, "Request payload too large", "provider_payload_too_large"],
+  ] as const)("classifies an uncharged OpenRouter HTTP %i rejection", async (status, message, errorCode) => {
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ error: { code: status, message } }, { status }));
+    const result = await runDecisionProvider({ provider: "openrouter", model: DECISION_MODELS.openrouter.id, apiKey: "fixture-key",
+      request: DECISION_TEST_REQUEST, signal: new AbortController().signal }, { fetch: transport });
+    expect(transport).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({ errorCode, noProviderWork: true, receipt: {
+      costCents: "0.0000000", costStatus: "estimated", inputTokens: 0, outputTokens: 0,
+      pricingProvenance: { source: "unknown", evidence: `Provider rejected request before model work (HTTP ${status})` },
+    } });
+    expect(result.answers).toBeUndefined();
+  });
+  it("keeps the OpenRouter receipt when an HTTP 413 contains a charge", async () => {
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
+      id: "charged-fixture", error: { code: 413, message: "PRIVATE DATA" },
+      usage: { input_tokens: 123, output_tokens: 4, cost: 0.000005166 },
+    }, { status: 413 }));
+    const result = await runDecisionProvider({ provider: "openrouter", model: DECISION_MODELS.openrouter.id, apiKey: "fixture-key",
+      request: DECISION_TEST_REQUEST, signal: new AbortController().signal }, { fetch: transport });
+    expect(transport).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({ noProviderWork: false, receipt: {
+      providerRequestId: "charged-fixture", inputTokens: 123, outputTokens: 4, costStatus: "reported", costCents: "0.0005166",
+    } });
+    expect(JSON.stringify(result)).not.toContain("PRIVATE DATA");
+  });
+  it.each([
+    ["bare HTML", () => new Response("<html>Payment Required</html>", { status: 402 })],
+    ["malformed JSON", () => new Response('{"error":', { status: 413, headers: { "content-type": "application/json" } })],
+    ["a mismatched error code", () => Response.json({ error: { code: 500, message: "Unknown outcome" } }, { status: 402 })],
+    ["an incomplete receipt", () => Response.json({
+      error: { code: 413, message: "Request payload too large" }, usage: { input_tokens: 123, output_tokens: 4 },
+    }, { status: 413 })],
+  ] as const)("reports unresolved OpenRouter billing with %s", async (_scenario, response) => {
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(response());
+    const result = await runDecisionProvider({ provider: "openrouter", model: DECISION_MODELS.openrouter.id, apiKey: "fixture-key",
+      request: DECISION_TEST_REQUEST, signal: new AbortController().signal }, { fetch: transport });
+    expect(transport).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({ errorCode: "provider_billing_unresolved", noProviderWork: false,
+      receipt: { costStatus: "unpriced", costCents: null } });
+  });
+  it.each([
+    [402, "object", false],
+    [413, "JSON string", false],
+    [413, "JSON string with top-level charge", true],
+  ] as const)("does not infer zero cost from a relayed OpenRouter HTTP %i (%s)", async (status, shape, hasReceipt) => {
+    const raw = { usage: { input_tokens: 456, output_tokens: 7, cost: 0.27 }, detail: "PRIVATE UPSTREAM CONTENT" };
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
+      error: { code: status, message: "Provider returned error", metadata: {
+        provider_name: "Fixture upstream", raw: shape === "object" ? raw : JSON.stringify(raw),
+      } },
+      ...(hasReceipt ? { id: "top-level-receipt", usage: { input_tokens: 123, output_tokens: 4, cost: 0.000005166 } } : {}),
+    }, { status }));
+    const result = await runDecisionProvider({ provider: "openrouter", model: DECISION_MODELS.openrouter.id, apiKey: "fixture-key",
+      request: DECISION_TEST_REQUEST, signal: new AbortController().signal }, { fetch: transport });
+    expect(transport).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({ noProviderWork: false, errorCode: hasReceipt ? "provider_failed" : "provider_billing_unresolved",
+      receipt: hasReceipt
+        ? { costStatus: "reported", costCents: "0.0005166", inputTokens: 123, outputTokens: 4, providerRequestId: "top-level-receipt" }
+        : { costStatus: "unpriced", costCents: null, inputTokens: null, outputTokens: null } });
+    expect(JSON.stringify(result)).not.toMatch(/Fixture upstream|PRIVATE UPSTREAM CONTENT/);
+  });
+  it("keeps a timeout after dispatch unpriced rather than retrying", async () => {
+    const controller = new AbortController();
+    const transport = vi.fn<typeof fetch>().mockImplementation(async () => {
+      controller.abort(new DOMException("Fixture timed out", "TimeoutError"));
+      throw controller.signal.reason;
+    });
+    const result = await runDecisionProvider({ provider: "openrouter", model: DECISION_MODELS.openrouter.id, apiKey: "fixture-key",
+      request: DECISION_TEST_REQUEST, signal: controller.signal }, { fetch: transport });
+    expect(transport).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({ errorCode: "timeout", noProviderWork: false, receipt: { costStatus: "unpriced", costCents: null } });
+  });
   it("preserves usage when answer validation fails", async () => {
     const response = openrouterResponse(); response.answers.team.choice = "invented";
     const result = await runDecisionProvider({ provider: "openrouter", model: "typesafe/jev-1.13", apiKey: "key", request: DECISION_TEST_REQUEST, signal: new AbortController().signal }, { fetch: async () => Response.json(response) });

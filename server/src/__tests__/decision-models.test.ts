@@ -39,13 +39,13 @@ beforeAll(async () => {
 }, 90000);
 afterAll(async () => { await database?.cleanup(); vi.unstubAllEnvs(); if (home) await rm(home, { recursive: true, force: true }); });
 let sequence = 0;
-async function fixture() {
+async function fixture(connectionProvider: "openai" | "openrouter" = "openai") {
   const companyId = randomUUID(), agentId = randomUUID();
   await db.insert(companies).values({ id: companyId, name: "Decision tests", issuePrefix: `DC${++sequence}` });
   await db.insert(agents).values({ id: agentId, companyId, name: "Test agent", adapterType: "codex_local" });
   await db.insert(companyMemberships).values(["alice", "bob"].map(principalId => ({ companyId, principalId, principalType: "user", status: "active", membershipRole: "owner" })));
   const connections = aiConnectionService(db);
-  const binding = await connections.save(companyId, "alice", { provider: "openai", method: "api_key", name: "Decision key", ownership: "shared", apiKey: "fixture-key", agentIds: [], allAgents: true }, "fixture-key");
+  const binding = await connections.save(companyId, "alice", { provider: connectionProvider, method: "api_key", name: "Decision key", ownership: "shared", apiKey: "fixture-key", agentIds: [], allAgents: true }, "fixture-key");
   const provider = vi.fn().mockResolvedValue(structuredClone(outcome));
   const service = decisionModelService(db, { provider });
   const context: DecisionContext = { companyId, feature: settingsDecisionTest,
@@ -581,6 +581,67 @@ describe("company decision service", () => {
     expect((await f.service.decide(f.context, DECISION_TEST_REQUEST)).status).toBe("failed");
     expect((await db.select().from(budgetReservations).where(eq(budgetReservations.companyId, f.companyId)))[0].state).toBe("released");
     expect((await db.select().from(costEvents).where(eq(costEvents.companyId, f.companyId)))[0].costCents).toBe(0);
+  });
+  it.each([
+    { scenario: "HTTP 402", status: 402, errorCode: "provider_insufficient_credits", state: "released", costStatus: "estimated", costCents: 0 },
+    { scenario: "HTTP 413", status: 413, errorCode: "provider_payload_too_large", state: "released", costStatus: "estimated", costCents: 0 },
+    { scenario: "HTTP 500", status: 500, errorCode: "provider_failed", state: "held", costStatus: "unpriced", costCents: 0 },
+    { scenario: "transport failure", status: null, errorCode: "provider_failed", state: "held", costStatus: "unpriced", costCents: 0 },
+    { scenario: "HTTP 402 with a charge", status: 402, errorCode: "provider_insufficient_credits", state: "settled", costStatus: "reported", costCents: 0.0005166 },
+    { scenario: "HTML HTTP 402", status: 402, rawBody: "<html>Payment Required</html>", errorCode: "provider_billing_unresolved", state: "held", costStatus: "unpriced", costCents: 0 },
+    { scenario: "HTTP 413 with partial usage", status: 413, partialUsage: true, errorCode: "provider_billing_unresolved", state: "held", costStatus: "unpriced", costCents: 0 },
+    { scenario: "relayed HTTP 402 with a raw object", status: 402, relay: "object", errorCode: "provider_billing_unresolved", state: "held", costStatus: "unpriced", costCents: 0 },
+    { scenario: "relayed HTTP 413 with a raw JSON string", status: 413, relay: "json", errorCode: "provider_billing_unresolved", state: "held", costStatus: "unpriced", costCents: 0 },
+    { scenario: "relayed HTTP 413 with a top-level charge", status: 413, relay: "json", errorCode: "provider_failed", state: "settled", costStatus: "reported", costCents: 0.0005166 },
+  ])("accounts for OpenRouter $scenario in the manual setup route", async ({ status, rawBody, partialUsage, relay, errorCode, state, costStatus, costCents }) => {
+    const f = await fixture("openrouter");
+    await db.insert(budgetPolicies).values({ companyId: f.companyId, scopeType: "company", scopeId: f.companyId,
+      windowKind: "calendar_month_utc", amount: 1, reservationCents: "1", notifyEnabled: false });
+    const transport = vi.fn<typeof fetch>().mockImplementation(async () => Response.json({
+      id: "second-setup-attempt", model: "typesafe/jev-1.13", usage: { input_tokens: 123, output_tokens: 0, cost: 0.000005166 },
+      answers: {
+        billing: { type: "noul", noul: 0.99 },
+        team: { type: "choice", choice: "billing", confidence: 0.85, probabilities: { billing: 0.9, technical: 0.1 } },
+        severity: { type: "score", score: 0.1, probabilities: { "0": 0.9, "1": 0.1, "2": 0 } },
+      },
+    }));
+    const raw = { usage: { input_tokens: 456, output_tokens: 7, cost: 0.27 }, detail: "PRIVATE UPSTREAM CONTENT" };
+    if (status === null) transport.mockRejectedValueOnce(new TypeError("Simulated transport failure"));
+    else if (rawBody) transport.mockResolvedValueOnce(new Response(rawBody, { status }));
+    else transport.mockResolvedValueOnce(Response.json({
+      error: { code: status, message: status === 402 ? "Insufficient credits" : status === 413 ? "Request payload too large" : "Server error",
+        ...(relay ? { metadata: { provider_name: "Fixture upstream", raw: relay === "object" ? raw : JSON.stringify(raw) } } : {}) },
+      ...(costCents ? { id: "first-setup-charge", usage: { input_tokens: 123, output_tokens: 0, cost: 0.000005166 } }
+        : partialUsage ? { usage: { input_tokens: 123, output_tokens: 0 } } : {}),
+    }, { status }));
+    vi.stubGlobal("fetch", transport);
+    try {
+      const app = express();
+      app.use((req, _res, next) => { req.actor = f.context.actor as typeof req.actor; next(); });
+      app.use("/api", decisionModelRoutes(db)); app.use(errorHandler);
+      const url = `/api/companies/${f.companyId}/decision-model/test`;
+      const first = await request(app).post(url);
+      expect(first.status).toBe(200);
+      expect(transport).toHaveBeenCalledOnce();
+      expect(String(transport.mock.calls[0][0])).toBe("https://openrouter.ai/api/alpha/decisions");
+      expect(JSON.parse(String(transport.mock.calls[0][1]?.body)).state).toBe(DECISION_TEST_REQUEST.state);
+      const [event] = await db.select().from(costEvents).where(eq(costEvents.companyId, f.companyId));
+      const [invocation] = await db.select().from(decisionInvocations).where(eq(decisionInvocations.companyId, f.companyId));
+      const [reservation] = await db.select().from(budgetReservations).where(eq(budgetReservations.decisionInvocationId, invocation.id));
+      const second = await request(app).post(url);
+      expect(second.status).toBe(200);
+      expect(second.body).toMatchObject(state === "released"
+        ? { status: "succeeded", usage: { costStatus: "reported", costCents: "0.0005166" } }
+        : { status: "unavailable", reason: "budget_blocked" });
+      expect(transport).toHaveBeenCalledTimes(state === "released" ? 2 : 1);
+      expect(first.body).toMatchObject({ status: "failed", errorCode, invocationId: invocation.id, usage: { costStatus } });
+      expect(invocation).toMatchObject({ errorCode, status: state === "held" ? "unknown" : "failed", costEventId: event.id });
+      expect(event).toMatchObject({ usageKind: "decision", costCents, costStatus });
+      if (costCents) expect(event).toMatchObject({ providerRequestId: "first-setup-charge", inputTokens: 123, outputTokens: 0 });
+      if (partialUsage) expect(event).toMatchObject({ inputTokens: 123, outputTokens: 0 });
+      if (relay) expect(JSON.stringify({ result: first.body, invocation, event })).not.toMatch(/Fixture upstream|PRIVATE UPSTREAM CONTENT/);
+      expect(reservation).toMatchObject({ amountCents: "1.0000000", state });
+    } finally { vi.unstubAllGlobals(); }
   });
   it("enforces manager-only configuration and tests, company isolation, and fixed sample execution", async () => {
     const f = await fixture(), other = await fixture();
