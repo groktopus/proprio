@@ -22,6 +22,16 @@ async function startMonitorFixture(t) {
   const fsid = join(dir, "fsid");
   await writeFile(join(dir, "mountpoint"), '#!/bin/sh\ntest -f "$FAKE_MOUNT"\n', { mode: 0o700 });
   await writeFile(join(dir, "findmnt"), `#!/bin/sh
+if [ "$1" = "--kernel" ]; then
+  if [ "$FAKE_STATE_MOUNT" = "unavailable" ]; then exit 1; fi
+  for requested do :; done
+  case "$requested" in
+    "$FAKE_STATE_MOUNT"|"$FAKE_STATE_MOUNT"/*) containing="\${FAKE_STATE_MOUNT:-/}" ;;
+    *) containing=/ ;;
+  esac
+  printf '{"filesystems":[{"target":"%s"}]}\\n' "$containing"
+  exit
+fi
 test -f "$FAKE_MOUNT" || exit 1
 if [ "$1" = "--json" ]; then
   printf '{"filesystems":[{"id":%s,"uuid":"%s","fstype":"ext4","source":"/dev/fixture"}]}\\n' "$(cat "$FAKE_MOUNT")" "$(cat "$FAKE_FILESYSTEM")"
@@ -475,6 +485,28 @@ test("does not inherit the previous receiver's acknowledgments after rotation", 
   assert.deepEqual(receiverPaths, ["/receive", "/rotated"]);
 });
 
+test("a receiver ledger shared across routes still owns an open incident after quiet cutover", async (t) => {
+  const { configure, poll, received, available, setAfterReceive } = await startMonitorFixture(t);
+  const ledger = new Set();
+  setAfterReceive(() => {
+    const event = received.at(-1);
+    const key = `${event.signal}:${event.resource}`;
+    if (event.status === "firing") ledger.add(key);
+    if (event.status === "cleared") ledger.delete(key);
+  });
+  await writeFile(available, "1048576\n");
+  await poll();
+  assert.deepEqual(received.splice(0), [firing[1]]);
+  await configure("/rotated");
+  await writeFile(available, "4194304\n");
+  await poll();
+  const result = await poll({ reconcile: "storage:workspace" }).catch((error) => error);
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /no recorded storage incident/);
+  assert.deepEqual(received, []);
+  assert.deepEqual([...ledger], ["storage:workspace"]);
+});
+
 test("loopback health and receiver do not use an environment proxy", async (t) => {
   const { poll, received, setWarnings } = await startMonitorFixture(t);
   let interceptions = 0;
@@ -765,5 +797,34 @@ test("preflights the intended state directory without sending or replacing live 
   await mkdir(`${statePath}.tmp`);
   await assert.rejects(poll(options), (error) => error.code === 1);
   assert.deepEqual(await readFile(statePath), before);
+  assert.deepEqual(received, []);
+});
+
+test("state preflight rejects a mounted file but accepts state inside a mounted directory", async (t) => {
+  const { dir, poll, received, setWarnings } = await startMonitorFixture(t);
+  setWarnings(["database_backup_stale"]);
+  await poll();
+  const directory = await realpath(dir);
+  const state = join(directory, "observations.json");
+  const temp = `${state}.tmp`;
+  await writeFile(temp, "fixture temporary entry");
+  const before = await readFile(state);
+  const tempBefore = await readFile(temp);
+  const names = await readdir(directory);
+  received.length = 0;
+  for (const mounted of [state, temp, "unavailable"]) {
+    const result = await poll({ checkState: true, env: { FAKE_STATE_MOUNT: mounted } }).catch((error) => error);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /state directory check failed/);
+    assert.ok(!result.stderr.includes(directory));
+  }
+  await poll({ checkState: true, env: { FAKE_STATE_MOUNT: directory } });
+  assert.deepEqual(await readFile(state), before);
+  assert.deepEqual(await readFile(temp), tempBefore);
+  assert.deepEqual(await readdir(directory), names);
+  const empty = join(directory, "empty-state");
+  await mkdir(empty);
+  await poll({ stateDir: empty, checkState: true, env: { FAKE_STATE_MOUNT: empty } });
+  assert.deepEqual(await readdir(empty), []);
   assert.deepEqual(received, []);
 });

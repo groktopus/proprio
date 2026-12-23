@@ -1,10 +1,10 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { open, readFile, rename, rm } from "node:fs/promises";
+import { open, readFile, realpath, rename, rm } from "node:fs/promises";
 import * as http from "node:http";
 import * as https from "node:https";
-import { isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 
 const timeout = 5_000;
 const httpAgent = new http.Agent();
@@ -78,7 +78,7 @@ async function readState(path) {
 }
 
 async function verifyStateDirectory(stateDir, statePath, receiverId) {
-  await readState(statePath);
+  const live = await readState(statePath);
   const temp = await openIfPresent(`${statePath}.tmp`, constants.O_NOFOLLOW | constants.O_WRONLY | constants.O_NONBLOCK);
   if (temp) {
     try {
@@ -86,6 +86,26 @@ async function verifyStateDirectory(stateDir, statePath, receiverId) {
     } finally {
       await temp.close();
     }
+  }
+  const existing = [live && "observations.json", temp && "observations.json.tmp"].filter(Boolean);
+  if (existing.length) {
+    const directory = await realpath(stateDir);
+    const deadline = AbortSignal.timeout(timeout);
+    await Promise.all(existing.map(async (name) => {
+      const path = join(directory, name);
+      const { filesystems } = JSON.parse(await storageCommand("findmnt", [
+        "--kernel", "--json", "--list", "--output", "TARGET", "--target", path,
+      ], deadline));
+      const target = filesystems?.[0]?.target;
+      if (filesystems?.length !== 1 || typeof target !== "string" || !isAbsolute(target)) {
+        throw new Error("cannot verify state entry mount");
+      }
+      // The directory may be mounted, but rename cannot replace a mount point.
+      const withinMount = relative(target, path);
+      if (!withinMount || withinMount === ".." || withinMount.startsWith("../") || isAbsolute(withinMount)) {
+        throw new Error("state entry is not replaceable within its containing mount");
+      }
+    }));
   }
   const scratch = join(stateDir, `.alert-preflight-${randomUUID()}`);
   try {

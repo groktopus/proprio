@@ -90,9 +90,12 @@ node /opt/proprio/self-host-storage-alerts.mjs \
 ```
 
 This check writes, syncs, renames and reads back a scratch file in the intended
-directory. It does not alter live observations or contact the receiver. A
-healthy initial poll alone does not prove state can be saved. Run the normal
-poll as the service account after the check passes. After enabling the timer,
+writable directory. The directory itself may be a mount point, but do not
+mount `observations.json` or its `.tmp` sibling as individual files; the
+monitor must be able to replace those entries. Preflight rejects those file
+mounts without changing live observations or contacting the receiver. A healthy
+initial poll alone does not prove state can be saved. Run the normal poll as
+the service account after the check passes. After enabling the timer,
 [pause scheduled checks](#pause-scheduled-checks) before running a manual poll
 or another state preflight.
 
@@ -297,16 +300,27 @@ for the replacement, poll manually to verify its observation, and restore the
 timer. Changing the free-space floor for the same mount does not require a new
 alias. If you replace a volume at the same mount path, also use a fresh alias.
 
-To change the receiver, [pause scheduled checks](#pause-scheduled-checks)
-before changing the configuration or state directory. Review and transfer any
-open incident ownership from the old route. Test the new route with
-`--test-receiver`.
-For a changed URL, the new route gets its own observations, not the old route's
-acknowledgments. If the receiver changes behind the same URL, use a fresh
-private state directory. Run `--check-state` against that directory first.
-Use a distinct route and state directory when repointing the profile at a
-different Proprio instance. Run a poll to report any active conditions to the
-new receiver before retiring the old route, then restart the timer.
+### Change the receiver
+
+[Pause scheduled checks](#pause-scheduled-checks) before changing the receiver
+or state directory. List the open incidents on the old receiver. Give each
+one a named operator or receiver-side owner who can verify recovery of the
+original source and confirm the receiver has acknowledged closure. Keep that
+responsibility until closure, even if you transfer the incident. Do not
+transfer open incidents into keys the new monitor will manage. If the old and
+new routes share an incident store, isolate the new route's incident keys or
+wait for the receiver to confirm closure of all overlapping incidents before
+starting the new monitor. A different URL alone does not guarantee isolation.
+
+A changed URL starts new observations without copying old acknowledgments.
+If the receiver changes behind the same URL, use a fresh private state
+directory. Use a distinct route and state directory when repointing the
+profile at a different Proprio instance. Run `--check-state` and
+`--test-receiver`, then run one manual poll and restore the timer. That poll
+reports active conditions only; a healthy result can be quiet. The new monitor
+does not inherit or guarantee closure of pre-cutover incidents, and storage
+reconciliation cannot clear an incident without its recorded identity. Keep
+access to manually owned incidents until the receiver confirms closure.
 
 ## Confirm recovery
 
