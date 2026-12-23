@@ -1,8 +1,9 @@
 import { useShowAgentCreatedTasks } from "../hooks/useShowAgentCreatedTasks";
 import { configurationWarningMessages } from "../lib/configuration-warnings";
-import { useCallback, useEffect, useMemo, useState, useRef } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useState, useRef } from "react";
+import { classifyError } from "@/api/errors";
 import { Link, useParams, useNavigate, useLocation, Navigate } from "@/lib/router";
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useMutation, useIsMutating, useQueryClient } from "@tanstack/react-query";
 import { PROJECT_COLORS, PROJECT_ICON_NAMES, isUuidLike, type BudgetPolicySummary } from "@groktopus/shared";
 import { budgetsApi } from "../api/budgets";
 import { executionWorkspacesApi } from "../api/execution-workspaces";
@@ -327,6 +328,17 @@ function ProjectPluginOperationsList({
 
 /* ── Main project page ── */
 
+function archiveFailureMessage(error: unknown, archived: boolean, inline: boolean) {
+  switch (classifyError(error)) {
+    case "forbidden": return "You don’t have permission to change the project’s archive status.";
+    case "not_found": return "The project is no longer available.";
+    case "auth": return "Sign in again to change the project’s archive status.";
+    default: return inline
+      ? `Couldn’t ${archived ? "archive" : "unarchive"} the project. Try again.`
+      : "Return to the project’s Configuration page to try again.";
+  }
+}
+
 export function ProjectDetail() {
   const { companyPrefix, projectId, filter } = useParams<{
     companyPrefix?: string;
@@ -476,30 +488,66 @@ export function ProjectDetail() {
     },
   });
 
+  // Mutation callbacks can outlive the view. Always refresh their submitted cache keys, but only redirect from that view.
+  const archiveView = useMemo(() => Symbol(), [
+    activeTab, location.key, lookupCompanyId, project?.companyId, project?.id, routeProjectRef,
+  ]);
+  const mountedArchiveView = useRef<symbol | null>(null);
+  useLayoutEffect(() => {
+    mountedArchiveView.current = archiveView;
+    return () => { mountedArchiveView.current = null; };
+  }, [archiveView]);
+
+  const archiveMutationKey = ["project-archive", project?.companyId, project?.id] as const;
+  const archiveMutationFilter = { mutationKey: archiveMutationKey, exact: true };
+  const archivePending = useIsMutating(archiveMutationFilter) > 0;
   const archiveProject = useMutation({
-    mutationFn: (archived: boolean) =>
+    mutationKey: archiveMutationKey,
+    mutationFn: ({ archived, projectId, companyId }: {
+      archived: boolean;
+      projectId: string;
+      companyId: string;
+      detailRef: string;
+      detailCompanyId: string | null;
+      view: symbol;
+    }) =>
       projectsApi.update(
-        projectLookupRef,
+        projectId,
         { archivedAt: archived ? new Date().toISOString() : null },
-        resolvedCompanyId ?? lookupCompanyId,
+        companyId,
       ),
-    onSuccess: (updatedProject, archived) => {
-      invalidateProject();
-      const name = updatedProject?.name ?? project?.name ?? "Project";
-      if (archived) {
-        pushToast({ title: `"${name}" has been archived`, tone: "success" });
-        navigate("/dashboard");
-      } else {
-        pushToast({ title: `"${name}" has been unarchived`, tone: "success" });
+    onSuccess: async (updatedProject, { archived, projectId, companyId, detailRef, detailCompanyId, view }) => {
+      const refreshes = [
+        queryClient.invalidateQueries({ queryKey: queryKeys.projects.all(companyId) }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(projectId) }),
+      ];
+      if (detailRef !== projectId) {
+        refreshes.push(queryClient.invalidateQueries({ queryKey: [...queryKeys.projects.detail(detailRef), detailCompanyId] }));
       }
+      if (mountedArchiveView.current === view) {
+        const name = updatedProject.name;
+        if (archived) {
+          pushToast({ title: `"${name}" has been archived`, tone: "success" });
+          navigate("/dashboard");
+        } else {
+          pushToast({ title: `"${name}" has been unarchived`, tone: "success" });
+        }
+      }
+      await Promise.all(refreshes);
     },
-    onError: (_, archived) => {
+    onError: (error, { archived, view }) => {
+      if (mountedArchiveView.current === view) return;
       pushToast({
-        title: archived ? "Failed to archive project" : "Failed to unarchive project",
+        title: archived ? "Couldn’t archive project" : "Couldn’t unarchive project",
+        body: archiveFailureMessage(error, archived, false),
         tone: "error",
       });
     },
   });
+  const archiveForThisView = archiveProject.variables?.view === archiveView;
+  const archiveError = archiveForThisView && archiveProject.isError
+    ? archiveFailureMessage(archiveProject.error, archiveProject.variables.archived, true)
+    : undefined;
 
   const uploadImage = useMutation({
     mutationFn: async (file: File) => {
@@ -928,8 +976,19 @@ export function ProjectDetail() {
             onUpdate={(data) => updateProject.mutate(data)}
             onFieldUpdate={updateProjectField}
             getFieldSaveState={(field) => fieldSaveStates[field] ?? "idle"}
-            onArchive={(archived) => archiveProject.mutate(archived)}
-            archivePending={archiveProject.isPending}
+            onArchive={(archived) => {
+              if (queryClient.isMutating(archiveMutationFilter)) return;
+              archiveProject.mutate({
+                archived,
+                projectId: project.id,
+                companyId: project.companyId,
+                detailRef: routeProjectRef,
+                detailCompanyId: lookupCompanyId ?? null,
+                view: archiveView,
+              });
+            }}
+            archivePending={archivePending}
+            archiveError={archiveError}
           />
         </div>
       )}

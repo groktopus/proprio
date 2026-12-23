@@ -86,6 +86,18 @@ describe("isConnectivityError", () => {
 describe("describeError", () => {
   const rawCode = /\b[a-z]+(?:_[a-z]+)+\b|\b[A-Z]+_[A-Z]+\b/;
 
+  it("points to archive rather than retrying a project deletion blocked by financial history", () => {
+    const error = apiError(409, {
+      error: "This project cannot be deleted because it has financial history.",
+      details: { code: "project_financial_history" },
+    });
+    expect(describeError(error)).toEqual({
+      title: "Project can’t be deleted",
+      body: expect.stringMatching(/Archive.*Configuration.*financial reporting/),
+      retryable: false,
+    });
+  });
+
   it("never returns a raw code", () => {
     const errors = [
       apiError(503, { error: "tenant_app_unavailable" }),

@@ -830,6 +830,7 @@ export {
   type PluginApiRouteCheckoutPolicy,
   type PluginEventType,
   type PluginBridgeErrorCode,
+  PROJECT_FINANCIAL_HISTORY_CODE,
 } from "./constants.js";
 
 export {

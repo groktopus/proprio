@@ -33,7 +33,8 @@ const mockResourceMembershipsApi = vi.hoisted(() => ({
   updateProject: vi.fn(),
 }));
 const mockNavigate = vi.hoisted(() => vi.fn());
-const mockParams = vi.hoisted(() => ({ projectId: "project-1" }));
+const mockPushToast = vi.hoisted(() => vi.fn());
+const mockParams = vi.hoisted((): { projectId: string; companyPrefix?: string } => ({ projectId: "project-1" }));
 const mockSetBreadcrumbs = vi.hoisted(() => vi.fn());
 const mockIssuesList = vi.hoisted(() => vi.fn());
 const mockSummarySlotCard = vi.hoisted(() => vi.fn());
@@ -74,7 +75,7 @@ vi.mock("../context/CompanyContext", () => ({
   }),
 }));
 vi.mock("../context/PanelContext", () => ({ usePanel: () => ({ closePanel: vi.fn() }) }));
-vi.mock("../context/ToastContext", () => ({ useToastActions: () => ({ pushToast: vi.fn() }) }));
+vi.mock("../context/ToastContext", () => ({ useToastActions: () => ({ pushToast: mockPushToast }) }));
 vi.mock("../context/BreadcrumbContext", () => ({ useBreadcrumbs: () => ({ setBreadcrumbs: mockSetBreadcrumbs }) }));
 vi.mock("@/plugins/slots", () => ({
   PluginSlotMount: (props: unknown) => {
@@ -86,7 +87,17 @@ vi.mock("@/plugins/slots", () => ({
 }));
 vi.mock("@/plugins/launchers", () => ({ PluginLauncherOutlet: () => null }));
 vi.mock("../components/ProjectProperties", () => ({
-  ProjectProperties: ({ onFieldUpdate }: { onFieldUpdate: (field: string, data: Record<string, unknown>) => void }) => <div data-testid="project-properties"><input aria-label="Unsaved project field" /><button onClick={() => onFieldUpdate("visibility", { visibility: "open" })}>Open project through autosave</button></div>,
+  ProjectProperties: ({ onFieldUpdate, onArchive, archivePending, archiveError }: {
+    onFieldUpdate: (field: string, data: Record<string, unknown>) => void;
+    onArchive: (archived: boolean) => void;
+    archivePending: boolean;
+    archiveError?: string;
+  }) => <div data-testid="project-properties">
+    <input aria-label="Unsaved project field" />
+    <button onClick={() => onFieldUpdate("visibility", { visibility: "open" })}>Open project through autosave</button>
+    <button disabled={archivePending} onClick={() => onArchive(true)}>Archive fixture</button>
+    {archiveError && <p role="alert">{archiveError}</p>}
+  </div>,
 }));
 vi.mock("../components/BudgetPolicyCard", () => ({
   BudgetPolicyCard: () => <div data-testid="budget-policy-card" />,
@@ -180,6 +191,16 @@ function project(overrides: Partial<Project> = {}): Project {
   };
 }
 
+function deferredProjectUpdate() {
+  let resolve!: (result: Project) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<Project>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
+}
+
 describe("ProjectDetail", () => {
   let root: Root | null = null;
   let container: HTMLDivElement;
@@ -190,6 +211,7 @@ describe("ProjectDetail", () => {
     mockLocation.pathname = "/projects/project-1/plugin-operations";
     mockLocation.search = "";
     mockParams.projectId = "project-1";
+    mockParams.companyPrefix = undefined;
     mockCompanyContext.companies = [{ id: "company-1", issuePrefix: "PAP" }];
     mockCompanyContext.selectedCompanyId = "company-1";
     mockUsePluginSlots.mockReturnValue({ slots: [], isLoading: false });
@@ -263,6 +285,160 @@ describe("ProjectDetail", () => {
     expect(mockProjectsApi.update).toHaveBeenCalledWith("project-1", { visibility: "open" }, "company-1");
     expect(queryClient.getQueryState(key)?.isInvalidated).toBe(true);
     queryClient.clear();
+  });
+
+  function openArchiveFixture() {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+    const render = () => act(() => root!.render(<QueryClientProvider client={client}><ProjectDetail /></QueryClientProvider>));
+    const go = async (ref: string, prefix = "PAP") => {
+      mockLocation.pathname = `/${prefix}/projects/${ref}/configuration`;
+      mockParams.projectId = ref;
+      mockParams.companyPrefix = prefix;
+      await render();
+      await vi.waitFor(() => expect(container.querySelector('[data-testid="project-properties"]')).not.toBeNull());
+    };
+    const archive = async () => {
+      const button = [...container.querySelectorAll("button")].find(node => node.textContent === "Archive fixture");
+      expect(button?.disabled).toBe(false);
+      await act(() => button!.click());
+    };
+    root = createRoot(container);
+    mockCompanyContext.companies.push({ id: "company-2", issuePrefix: "TWO" });
+    const first = project({ urlKey: "first-project", name: "First" });
+    const second = project({ id: "project-2", companyId: "company-2", urlKey: "second-project", name: "Second" });
+    const third = project({ id: "project-3", urlKey: "third-project", name: "Third" });
+    mockProjectsApi.get.mockImplementation(async (ref) => ref === "second-project" ? second : ref === "third-project" ? third : first);
+    return { client, invalidate, go, archive, render, first };
+  }
+
+  it("blocks a second archive after remount only for the submitting project", async () => {
+    const { client, go, archive, first } = openArchiveFixture();
+    const update = deferredProjectUpdate();
+    mockProjectsApi.update.mockReturnValueOnce(update.promise);
+    await go("first-project");
+    await archive();
+    await vi.waitFor(() => expect(mockProjectsApi.update).toHaveBeenCalledTimes(1));
+    await act(() => root!.unmount());
+    root = createRoot(container);
+    const archiveButton = () => [...container.querySelectorAll("button")].find(node => node.textContent === "Archive fixture")!;
+    await go("first-project");
+    expect(archiveButton().disabled).toBe(true);
+    await act(() => archiveButton().click());
+    expect(mockProjectsApi.update).toHaveBeenCalledTimes(1);
+
+    await go("third-project");
+    expect(archiveButton().disabled).toBe(false);
+    await go("second-project", "TWO");
+    expect(archiveButton().disabled).toBe(false);
+    await go("first-project");
+    expect(archiveButton().disabled).toBe(true);
+    mockNavigate.mockClear();
+    await act(() => update.resolve({ ...first, archivedAt: new Date() }));
+    await vi.waitFor(() => expect(client.isMutating()).toBe(0));
+    expect(mockProjectsApi.update).toHaveBeenCalledTimes(1);
+    expect(mockNavigate).not.toHaveBeenCalledWith("/dashboard");
+    expect(mockPushToast).not.toHaveBeenCalled();
+    client.clear();
+  });
+
+  it("refreshes the archived project without navigating after the configuration unmounts", async () => {
+    const { client, invalidate, go, archive, first } = openArchiveFixture();
+    const update = deferredProjectUpdate();
+    mockProjectsApi.update.mockReturnValueOnce(update.promise);
+    await go("first-project");
+    await archive();
+    await vi.waitFor(() => expect(mockProjectsApi.update).toHaveBeenCalledTimes(1));
+    await act(() => root!.unmount());
+    root = null;
+    mockNavigate.mockClear();
+
+    await act(() => update.resolve({ ...first, archivedAt: new Date() }));
+    await vi.waitFor(() => expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.projects.all("company-1") }));
+    expect(mockNavigate).not.toHaveBeenCalled();
+    expect(mockPushToast).not.toHaveBeenCalled();
+    client.clear();
+  });
+
+  it("invalidates only the originating project and company when a different project is open on archive completion", async () => {
+    const { client, invalidate, go, archive, first } = openArchiveFixture();
+    const firstRouteKey = [...queryKeys.projects.detail("first-project"), "company-1"];
+    const secondRouteKey = [...queryKeys.projects.detail("second-project"), "company-2"];
+    const update = deferredProjectUpdate();
+    mockProjectsApi.update.mockReturnValueOnce(update.promise);
+    await go("first-project");
+    await archive();
+    await vi.waitFor(() => expect(mockProjectsApi.update).toHaveBeenCalledTimes(1));
+    await go("second-project", "TWO");
+    mockNavigate.mockClear();
+    invalidate.mockClear();
+
+    await act(() => update.resolve({ ...first, archivedAt: new Date() }));
+    await vi.waitFor(() => expect(invalidate).toHaveBeenCalled());
+    expect(invalidate.mock.calls.map(([filter]) => filter?.queryKey)).toEqual(expect.arrayContaining([
+      firstRouteKey, queryKeys.projects.detail(first.id), queryKeys.projects.all("company-1"),
+    ]));
+    expect(invalidate.mock.calls.map(([filter]) => filter?.queryKey)).not.toContainEqual(secondRouteKey);
+    expect(invalidate).not.toHaveBeenCalledWith({ queryKey: queryKeys.projects.detail("second-project") });
+    expect(invalidate).not.toHaveBeenCalledWith({ queryKey: queryKeys.projects.all("company-2") });
+    expect(mockNavigate).not.toHaveBeenCalled();
+    expect(mockPushToast).not.toHaveBeenCalled();
+    client.clear();
+  });
+
+  it("does not leak an older archive error after leaving and returning; a new failure can be retried", async () => {
+    const { client, go, archive, first } = openArchiveFixture();
+    const firstUpdate = deferredProjectUpdate();
+    mockProjectsApi.update.mockReturnValueOnce(firstUpdate.promise)
+      .mockRejectedValueOnce(new Error("Current request failed"))
+      .mockResolvedValueOnce({ ...first, archivedAt: new Date() });
+    await go("first-project");
+    await archive();
+    await vi.waitFor(() => expect(mockProjectsApi.update).toHaveBeenCalledTimes(1));
+    await go("second-project", "TWO");
+    await go("first-project");
+    await act(() => firstUpdate.reject(new Error("Old request failed")));
+    await vi.waitFor(() => expect(mockPushToast).toHaveBeenCalledTimes(1));
+    expect(mockPushToast).toHaveBeenCalledWith({
+      title: "Couldn’t archive project",
+      body: "Return to the project’s Configuration page to try again.",
+      tone: "error",
+    });
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    await go("first-project");
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+
+    await archive();
+    await vi.waitFor(() => expect(container.querySelector('[role="alert"]')?.textContent).toBe("Couldn’t archive the project. Try again."));
+    expect(mockPushToast).toHaveBeenCalledTimes(1);
+    await archive();
+    await vi.waitFor(() => expect(mockNavigate).toHaveBeenCalledWith("/dashboard"));
+    expect(mockProjectsApi.update.mock.calls.map(([id, , companyId]) => [id, companyId])).toEqual([
+      [first.id, first.companyId], [first.id, first.companyId], [first.id, first.companyId],
+    ]);
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    client.clear();
+  });
+
+  it.each([
+    [403, "You don’t have permission to change the project’s archive status."],
+    [404, "The project is no longer available."],
+  ])("shows a non-retryable %s archive failure when Configuration is closed", async (status, body) => {
+    const { client, go, archive, render } = openArchiveFixture();
+    const update = deferredProjectUpdate();
+    mockProjectsApi.update.mockReturnValueOnce(update.promise);
+    await go("first-project");
+    await archive();
+    await vi.waitFor(() => expect(mockProjectsApi.update).toHaveBeenCalledTimes(1));
+    mockLocation.pathname = "/PAP/projects/first-project/issues";
+    await render();
+    expect(container.querySelector('[data-testid="project-properties"]')).toBeNull();
+    await act(() => update.reject(new ApiError("Denied", status, null)));
+    await vi.waitFor(() => expect(mockPushToast).toHaveBeenCalledExactlyOnceWith({
+      title: "Couldn’t archive project", body, tone: "error",
+    }));
+    expect(mockNavigate).not.toHaveBeenCalledWith("/dashboard");
+    client.clear();
   });
 
   it.each(["issues", "plugin-operations"])("removes cached %s after a real task-list denial", async tab => {

@@ -51793,6 +51793,7 @@
           "projects"
         ],
         "summary": "Delete a project",
+        "description": "Retained task workspaces, unsettled execution admissions, or same-company cost or finance records linked directly to the project block deletion. Archive the project by setting archivedAt with PATCH to preserve financial reporting.",
         "responses": {
           "200": {
             "description": "Success",
@@ -51821,6 +51822,48 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Project deletion was blocked. A financial-history refusal returns details.code project_financial_history without changing the project or its history.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "code": {
+                      "type": "string"
+                    },
+                    "details": {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "code"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ]
                 }
               }
             }

@@ -13,6 +13,7 @@
  */
 
 import { CancelledError } from "@tanstack/react-query";
+import { PROJECT_FINANCIAL_HISTORY_CODE } from "@groktopus/shared";
 
 export type ErrorKind =
   | "transient"
@@ -65,6 +66,10 @@ const CONNECTIVITY_CODES = new Set(["tenant_app_unavailable", "tenant_app_starti
 const UNAVAILABLE_BODY = "Proprio is temporarily unavailable. Please try again in a moment.";
 
 const CODE_COPY: Record<string, { title: string; body: string }> = {
+  [PROJECT_FINANCIAL_HISTORY_CODE]: {
+    title: "Project can’t be deleted",
+    body: "This project has financial history. Archive it from Configuration to preserve financial reporting.",
+  },
   tenant_app_unavailable: {
     title: "Reconnecting to Proprio",
     body: "Proprio is restarting or updating. Please try again in a moment.",

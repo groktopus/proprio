@@ -1,5 +1,5 @@
 import { githubNativeManagedSetupSchema, githubNativeSetupSchema } from "@groktopus/shared";
-import { BUDGET_POLICY_EXISTS_ERROR_CODE, nativeCompletionHistorySchema } from "@groktopus/shared";
+import { BUDGET_POLICY_EXISTS_ERROR_CODE, nativeCompletionHistorySchema, PROJECT_FINANCIAL_HISTORY_CODE } from "@groktopus/shared";
 import { catalogTeamInstallSchema, catalogTeamPreviewSchema, updateWorkspacePreferenceSchema, issueDocumentBatchQuerySchema } from "@groktopus/shared";
 import { MUSE_ASSET_VERSION, museStopBoundarySchema, museDetectorCleanupAttestationSchema, createGrokInvitationSchema, configureGrokRoutineSchema, verifyGrokRoutineSchema, recoverGrokRoutineSchema, pairGrokBindingSchema, stopGrokWorkSchema, retryGrokDeliverySchema, updateFastResponseSchema } from "@groktopus/shared";
 import { slackTestMessageSchema, slackTestMessageResultSchema, slackManagerAuthorizationSchema, slackSetupOptionsSchema, slackManagedProvisionSchema, slackManagedResultSchema, slackRegistrationSchema, slackSetupActionSchema, slackInstallAuthorizationSchema, slackRegistrationStateSchema, slackAppConfigurationSchema, slackAvatarStateSchema, slackAccountStateSchema } from "@groktopus/shared";
@@ -5472,8 +5472,23 @@ registry.registerPath({
   path: "/api/projects/{id}",
   tags: ["projects"],
   summary: "Delete a project",
+  description: "Retained task workspaces, unsettled execution admissions, or same-company cost or finance records linked directly to the project block deletion. Archive the project by setting archivedAt with PATCH to preserve financial reporting.",
   request: { params: z.object({ id: z.string() }) },
-  responses: { 200: r.ok(), 401: r.unauthorized },
+  responses: {
+    200: r.ok(),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: {
+      description: "Project deletion was blocked. A financial-history refusal returns details.code "
+        + PROJECT_FINANCIAL_HISTORY_CODE + " without changing the project or its history.",
+      content: { "application/json": { schema: z.object({
+        error: z.string(),
+        code: z.string().optional(),
+        details: z.object({ code: z.string() }).optional(),
+      }) } },
+    },
+  },
 });
 
 registry.registerPath({
