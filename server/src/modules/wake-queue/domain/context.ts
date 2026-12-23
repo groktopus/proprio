@@ -6,6 +6,7 @@
 
 import { extractWakeCommentIds, WAKE_COMMENT_IDS_KEY, wakeChatConversationsConflict } from "../../run-dispatch/index.js";
 import { parseObject, readNonEmptyString } from "./values.js";
+import { isIssueReviewWake } from "./issue-review-wake.js";
 
 const PROPRIO_WAKE_PAYLOAD_KEY = "proprioWake";
 const PROPRIO_WAKE_COMMENT_KEY = "proprioWakeComment";
@@ -83,7 +84,8 @@ export function wakeMustNotJoinActiveRun(
 ): boolean {
   // A context compaction run does no task work, so ordinary wakes and
   // compactions never merge, in either arrival order.
-  return hasRetainedExternalChatRetry(activeRunContext) || interactionReceipt || Boolean(parseObject(activeRunContext).interactionId) ||
+  return isIssueReviewWake(parseObject(activeRunContext)) || isIssueReviewWake(wakeContext) ||
+    hasRetainedExternalChatRetry(activeRunContext) || interactionReceipt || Boolean(parseObject(activeRunContext).interactionId) ||
     Boolean(readNonEmptyString(parseObject(activeRunContext).contextCompactionRequestId)) ||
     Boolean(readNonEmptyString(wakeContext.contextCompactionRequestId)) ||
     wakeChatConversationsConflict(activeRunContext, wakeContext);

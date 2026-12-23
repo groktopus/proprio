@@ -263,6 +263,36 @@ because old files need maintenance.
 waiting-for-Retry and unresolved-source counts for protected diagnostics.
 Adoption alone is not proof that files were recovered.
 
+### Legacy reviewer handoffs
+
+When the task enters a configured agent review after a Legacy run, the task
+update saves the first reviewer wake in the same transaction. The outgoing run
+can still be cleaning up. Wake diagnostics
+(`GET /api/issues/:id/diagnostics/wakes`) show a deferred
+`execution_review_requested` wake. Do not send a second wake while that receipt
+is pending. Normal reconciliation admits it only after the old execution
+releases its resources, the same review stage still belongs to that reviewer,
+and no execution reconciliation hold remains. If the review changes after
+admission but before the run starts, the controller cancels the stale queued run
+and its wake receipt. A later task comment keeps its own wake and does not inherit
+review instructions. Turning off on-demand wakes prevents review admission and
+records a skipped `heartbeat.wakeOnDemand.disabled` receipt instead.
+
+An older `skipped` wake with `execution_reconciliation_required` is not a
+pending request. Do not change or bulk replay those receipts. The saved skip
+does not prove that its stage is still current or that no later wake ran.
+Before sending a new task-scoped wake to the current reviewer, verify that the
+review is still pending, no reviewer run or pending wake covers it, and the old
+owner and any execution hold have settled. Use the ordinary authenticated wake
+action with the task ID, not an exact retry of the implementer's cancelled run.
+
+Before rolling back, let eligible review wakes settle if possible. Preserve
+the PostgreSQL data and pending wake rows. If review wakes are still pending,
+keep the older controller stopped until you can restore the fix: it does not
+know when these wakes are current. After restoring the fixed version, let it
+reconcile the saved wakes and check diagnostics again. Do not delete the
+rows or change their status to force admission.
+
 ## Local diagnostics and presentation
 
 Recovery and its durable failure evidence stay inside the stack. Exhausted

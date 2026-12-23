@@ -4,6 +4,7 @@ import {
   withQueuedCommentIdsInWakePayload,
 } from "../../../lib/queued-comment-context.js";
 import { hasInteractionContinuationWakeContext } from "../domain/context.js";
+import { isIssueReviewWake } from "../domain/issue-review-wake.js";
 import { readNonEmptyString } from "../domain/values.js";
 import type { DurableWakeAdmissionReceipt, WakeReceiptSeed } from "./ports.js";
 
@@ -22,7 +23,7 @@ export function createWakeRecoveryDeferral<Publication>(
   store: WakeRecoveryDeferralStore<Publication>,
 ) {
   return async function defer({
-    request, existingRequestId, commentId, contextSnapshot, condition, nextAction, coalesce, publications,
+    request, existingRequestId, commentId, contextSnapshot, condition, nextAction, blockerCause, coalesce, publications,
   }: {
     request: ReceiptSeed;
     existingRequestId?: string;
@@ -30,6 +31,7 @@ export function createWakeRecoveryDeferral<Publication>(
     contextSnapshot: Record<string, unknown>;
     condition: DeferralCondition;
     nextAction: string;
+    blockerCause?: string;
     coalesce: boolean;
     publications: Publication[];
   }): Promise<{ kind: "deferred"; admitted?: true }> {
@@ -37,7 +39,8 @@ export function createWakeRecoveryDeferral<Publication>(
       const saved = await store.updateWait({ requestId: existingRequestId, agentId: request.agentId, condition, publications });
       return saved ? { kind: "deferred", admitted: true } : { kind: "deferred" };
     }
-    if (durableChat || commentId || hasInteractionContinuationWakeContext(contextSnapshot) ||
+    const waitForReviewHandoff = blockerCause === "execution_owner_active" && isIssueReviewWake(contextSnapshot);
+    if (waitForReviewHandoff || durableChat || commentId || hasInteractionContinuationWakeContext(contextSnapshot) ||
       readNonEmptyString(contextSnapshot.nativeStatusWakeIntentId)) {
       const commentIds = [...new Set([...queuedCommentIdsFromRunContext(contextSnapshot), ...(commentId ? [commentId] : [])])];
       await store.insertDeferred({
@@ -45,7 +48,7 @@ export function createWakeRecoveryDeferral<Publication>(
         payload: withQueuedCommentIdsInWakePayload({
           ...request.payload, issueId,
           [DEFERRED_WAKE_CONTEXT_KEY]: contextSnapshot,
-          executionWait: condition,
+          executionWait: waitForReviewHandoff ? { ...condition, message: nextAction } : condition,
         }, commentIds),
       });
     } else {

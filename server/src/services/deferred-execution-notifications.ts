@@ -15,6 +15,11 @@ const ASSIGNMENT_WAKE_REASON = "issue_assigned";
 export const assignmentWakePayloadSql =
   sql`${agentWakeupRequests.payload}#>>'{_proprioWakeContext,wakeReason}' = ${ASSIGNMENT_WAKE_REASON}`;
 
+export const issueReviewWakePayloadSql =
+  sql`jsonb_typeof(${agentWakeupRequests.payload}#>'{_proprioWakeContext,issueReviewWakeVersion}') = 'number'
+    and ${agentWakeupRequests.payload}#>>'{_proprioWakeContext,source}' = 'issue.execution_stage'
+    and ${agentWakeupRequests.payload}#>>'{_proprioWakeContext,wakeReason}' = 'execution_review_requested'`;
+
 export function isAssignmentWakePayload(payload: Record<string, unknown> | null | undefined): boolean {
   const context = payload?._proprioWakeContext;
   return context !== null && typeof context === "object" && !Array.isArray(context)

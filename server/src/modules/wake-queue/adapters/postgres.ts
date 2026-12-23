@@ -1,5 +1,7 @@
 import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-notifications.js";
-import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
+import { issueReviewWakePayloadSql, notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
+import { HEARTBEAT_WAKE_ON_DEMAND_DISABLED, isHeartbeatWakeOnDemandEnabled } from "../../../services/heartbeat-policy.js";
+import { isIssueReviewWake } from "../domain/issue-review-wake.js";
 import { writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
 import { recordExecutionWait } from "../../../services/execution-wait.js";
 import type { ActivityPublication } from "../../../services/activity-log.js";
@@ -183,6 +185,7 @@ function toIssueSnapshot(row: IssueRow): IssueSnapshot {
     companyId: row.companyId,
     identifier: row.identifier ?? "",
     status: row.status,
+    statusVersion: row.statusVersion,
     assigneeAgentId: row.assigneeAgentId,
     assigneeUserId: row.assigneeUserId,
     hiddenAt: row.hiddenAt,
@@ -300,6 +303,20 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           .then((rows) => rows[0] ?? null);
         if (!row) return null;
         const candidate = toDeferredWakeCandidate(row);
+        if (isIssueReviewWake(candidate.deferredContextSeed)) {
+          const [agent] = await tx.select({ runtimeConfig: agents.runtimeConfig }).from(agents).where(and(
+            eq(agents.companyId, companyId), eq(agents.id, row.agentId),
+          )).limit(1);
+          if (agent && !isHeartbeatWakeOnDemandEnabled(agent)) {
+            const now = new Date();
+            await tx.update(agentWakeupRequests).set({
+              status: "skipped", reason: HEARTBEAT_WAKE_ON_DEMAND_DISABLED, finishedAt: now, updatedAt: now,
+              payload: { ...candidate.payload, executionWait: { wakeOnDemand: false, requestedIdempotencyKey: row.idempotencyKey } },
+            }).where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, row.agentId),
+              eq(agentWakeupRequests.id, row.id), eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS)));
+            continue;
+          }
+        }
         // Upgrade repair: older code could merge two conversations into one
         // saved chat wake. Split it and read the queue again.
         const conversationId = readWakeChatConversationId(candidate.deferredContextSeed);
@@ -1056,6 +1073,7 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
             eq(agentWakeupRequests.agentId, agentId),
             eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
             sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
+            sql`not coalesce((${issueReviewWakePayloadSql}), false)`,
             // A saved card response (interaction receipt) never absorbs user
             // input. Skip it so a later message joins the existing message
             // wake instead of starting another one behind the receipt.
@@ -1305,6 +1323,7 @@ const issueAdmissionFields = {
   conversationState: issues.conversationState,
   status: issues.status,
   statusVersion: issues.statusVersion,
+  executionState: issues.executionState,
   projectId: issues.projectId,
   projectWorkspaceId: issues.projectWorkspaceId,
   executionWorkspaceId: issues.executionWorkspaceId,

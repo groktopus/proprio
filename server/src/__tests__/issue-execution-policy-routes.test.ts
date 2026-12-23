@@ -290,6 +290,7 @@ describe("issue execution policy routes", () => {
       } };
     });
     mockDbSelectWhere.mockImplementation(() => ({
+      orderBy: () => ({ limit: async () => [] }),
       for: () => ({
         then: (onFulfilled: (rows: unknown[]) => unknown, onRejected?: (reason: unknown) => unknown) =>
           Promise.resolve([{

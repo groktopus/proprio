@@ -4,6 +4,9 @@ import { listStalledDependencies } from "../services/recovery/blocker-stall-wake
 import { dependencyDiagnosisForViewer } from "./issue-dependency-diagnosis-view.js";
 import { confirmMcpAttachmentCleanup, recordMcpAttachmentCleanup, type McpAttachmentCleanup } from "../services/public-mcp/upload-cleanup.js";
 import { notifyDeferredExecutionWork } from "../services/deferred-execution-notifications.js";
+import { DEFERRED_WAKE_CONTEXT_KEY } from "../lib/queued-comment-context.js";
+import { HEARTBEAT_WAKE_ON_DEMAND_DISABLED, isHeartbeatWakeOnDemandEnabled } from "../services/heartbeat-policy.js";
+import { isWaitingConversation, type ConversationIdentity } from "../lib/conversation-wake-policy.js";
 import { notifyNativeRecoveryNotices } from "../services/native-recovery-notice-notifications.js";
 import { notifyNativeStatusReassessment } from "../services/native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../services/unsafe-workspace-export-notifications.js";
@@ -1474,6 +1477,7 @@ const ISSUE_WAKE_DIAGNOSTIC_KNOWN_REASONS = new Set([
   "process_lost_retry",
   "run_liveness_continuation",
   "execution_reconciliation_required",
+  "execution_review_requested",
   "heartbeat.disabled",
   "heartbeat.timer.no_actionable_work",
   "heartbeat.wakeOnDemand.disabled",
@@ -2946,6 +2950,7 @@ function diffExecutionParticipants(
 
 function buildExecutionStageWakeup(input: {
   issueId: string;
+  statusVersion: number;
   previousState: ParsedExecutionState | null;
   nextState: ParsedExecutionState | null;
   interruptedRunId: string | null;
@@ -3000,6 +3005,10 @@ function buildExecutionStageWakeup(input: {
           wakeReason: reason,
           source: "issue.execution_stage",
           executionStage,
+          ...(reason === "execution_review_requested" ? {
+            issueReviewWakeVersion: input.statusVersion,
+            issueReviewWakeDecisionId: nextState.lastDecisionId,
+          } : {}),
           ...(interruptedRunId ? { interruptedRunId } : {}),
         },
       },
@@ -3053,6 +3062,60 @@ function buildExecutionStageWakeup(input: {
   }
 
   return null;
+}
+
+async function saveLegacyStageReviewWake(
+  tx: Db,
+  issue: ConversationIdentity & {
+    id: string; companyId: string; identifier: string | null; externalConversationState?: unknown;
+    assigneeAgentId: string | null; status: string;
+  },
+  stageWake: ReturnType<typeof buildExecutionStageWakeup>,
+) {
+  if (!stageWake || stageWake.wakeup.reason !== "execution_review_requested" ||
+      issue.status !== "in_review" || issue.assigneeAgentId !== stageWake.agentId || isWaitingConversation(issue)) return null;
+  const { agentId, wakeup } = stageWake;
+  const sourceRunId = wakeup.payload.interruptedRunId;
+  const [predecessor] = await tx.select({ runtimeMode: heartbeatRuns.runtimeMode }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, issue.companyId),
+    sourceRunId ? eq(heartbeatRuns.id, sourceRunId) : undefined,
+    or(eq(heartbeatRuns.issueId, issue.id), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
+  )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+  if (predecessor?.runtimeMode !== "legacy") return null;
+  const key = `legacy-stage-review:${issue.id}:${wakeup.contextSnapshot.issueReviewWakeVersion}:${wakeup.payload.executionStage.stageId}:${agentId}:${wakeup.contextSnapshot.issueReviewWakeDecisionId ?? "initial"}`;
+  // Both REST transitions hold the issue lock across this lookup and insert.
+  const [prior] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.agentId, agentId),
+    eq(agentWakeupRequests.idempotencyKey, key),
+  )).limit(1);
+  if (prior) return { companyId: issue.companyId, requestId: prior.id };
+  const [reviewer] = await tx.select({ runtimeConfig: agents.runtimeConfig }).from(agents).where(and(
+    eq(agents.companyId, issue.companyId), eq(agents.id, agentId),
+  )).limit(1);
+  if (!reviewer) return null;
+  const disabled = !isHeartbeatWakeOnDemandEnabled(reviewer);
+  const blocker = disabled ? null : await getExecutionBlocker(tx, issue.companyId, issue.id);
+  const [receipt] = await tx.insert(agentWakeupRequests).values({
+    companyId: issue.companyId, agentId, source: wakeup.source, triggerDetail: wakeup.triggerDetail,
+    reason: disabled ? HEARTBEAT_WAKE_ON_DEMAND_DISABLED : wakeup.reason,
+    requestedByActorType: wakeup.requestedByActorType, requestedByActorId: wakeup.requestedByActorId,
+    status: disabled ? "skipped" : "deferred_issue_execution",
+    finishedAt: disabled ? new Date() : null,
+    idempotencyKey: key,
+    payload: {
+      ...wakeup.payload,
+      [DEFERRED_WAKE_CONTEXT_KEY]: {
+        ...wakeup.contextSnapshot,
+        ...(issue.externalConversationState && issue.identifier ? { taskKey: issue.identifier } : {}),
+      },
+      ...(disabled ? { executionWait: { wakeOnDemand: false, requestedIdempotencyKey: key } } : {}),
+      ...(blocker ? { executionWait: { reason: "execution_recovery", recoveryActionId: blocker.recoveryActionId,
+        message: blocker.nextAction } } : {}),
+    },
+  }).returning({ id: agentWakeupRequests.id });
+  const scope = { companyId: issue.companyId, requestId: receipt.id };
+  if (!disabled) await notifyDeferredExecutionWork(tx, scope);
+  return scope;
 }
 
 class AutoApprovalIssueMissingError extends Error {
@@ -15906,11 +15969,31 @@ export function issueRoutes(
       const transactionalCommentSourceTrust = commentAttachmentIds?.length || commentWithAdapterOverrides || agentCommentUpdate
         ? await sourceTrustForActorWrite(existing, actor)
         : undefined;
+      const buildUpdatedStageWake = (
+        updated: NonNullable<Awaited<ReturnType<typeof svc.update>>>,
+        previousState = parseIssueExecutionState(existing.executionState),
+      ) =>
+        buildExecutionStageWakeup({
+          issueId: updated.id, statusVersion: updated.statusVersion,
+          previousState,
+          nextState: parseIssueExecutionState(updated.executionState), interruptedRunId,
+          requestedByActorType: actor.actorType, requestedByActorId: actor.actorId,
+        });
+      const preparesReviewerWake = deferWakeForGoal !== true &&
+        parseIssueExecutionState(updateFields.executionState)?.currentStageType === "review";
+      const lockedWake = {
+        stage: undefined as ReturnType<typeof buildExecutionStageWakeup> | undefined,
+        saved: null as Awaited<ReturnType<typeof saveLegacyStageReviewWake>>,
+        previousAssignee: existing.assigneeAgentId,
+        previousUser: existing.assigneeUserId,
+        coveredAgentId: null as string | null,
+      };
       const shouldUseTransactionalIssueUpdate =
         Boolean(commentAttachmentIds?.length) ||
         agentCommentUpdate ||
         commentWithAdapterOverrides ||
         Boolean(decision) ||
+        preparesReviewerWake ||
         shouldRelayStop ||
         persistReviewActivityTransactionally ||
         reviewPolicySensitiveMutationRequested;
@@ -15926,6 +16009,9 @@ export function issueRoutes(
               !(await assertLockedReviewPolicyAllowsMutation(tx))
             )
               return null;
+            // The request snapshot can predate another request for the same stage.
+            const beforeReview = preparesReviewerWake ? await svc.getByIdForUpdate(id, tx) : null;
+            if (preparesReviewerWake && !beforeReview) return null;
             const updated = await updateIssue(tx);
             if (!updated) return null;
             if (commentAttachmentIds?.length || commentWithAdapterOverrides || agentCommentUpdate) {
@@ -15978,6 +16064,15 @@ export function issueRoutes(
             }
 
             await persistReviewTransitionActivity(tx, updated);
+            if (beforeReview) {
+              lockedWake.previousAssignee = beforeReview.assigneeAgentId;
+              lockedWake.previousUser = beforeReview.assigneeUserId;
+              lockedWake.stage = buildUpdatedStageWake(updated, parseIssueExecutionState(beforeReview.executionState));
+              lockedWake.saved = await saveLegacyStageReviewWake(tx as unknown as Db, updated, lockedWake.stage);
+              if (lockedWake.saved || (!lockedWake.stage && buildUpdatedStageWake(updated)?.wakeup.reason === "execution_review_requested")) {
+                lockedWake.coveredAgentId = updated.assigneeAgentId;
+              }
+            }
 
             return updated;
           });
@@ -16697,8 +16792,8 @@ export function issueRoutes(
         : false;
 
       const assigneeChanged =
-        issue.assigneeAgentId !== existing.assigneeAgentId ||
-        issue.assigneeUserId !== existing.assigneeUserId;
+        issue.assigneeAgentId !== lockedWake.previousAssignee ||
+        issue.assigneeUserId !== lockedWake.previousUser;
       const statusChangedFromBacklog =
         existing.status === "backlog" &&
         issue.status !== "backlog" &&
@@ -16712,18 +16807,7 @@ export function issueRoutes(
         existing.status === "in_review" &&
         issue.status === "todo" &&
         req.body.status !== undefined;
-      const previousExecutionState = parseIssueExecutionState(
-        existing.executionState,
-      );
-      const nextExecutionState = parseIssueExecutionState(issue.executionState);
-      const executionStageWakeup = buildExecutionStageWakeup({
-        issueId: issue.id,
-        previousState: previousExecutionState,
-        nextState: nextExecutionState,
-        interruptedRunId,
-        requestedByActorType: actor.actorType,
-        requestedByActorId: actor.actorId,
-      });
+      const executionStageWakeup = lockedWake.stage === undefined ? buildUpdatedStageWake(issue) : lockedWake.stage;
 
       // Merge all wakeups from this update into one enqueue per agent to avoid duplicate runs.
       void (async () => {
@@ -16745,6 +16829,7 @@ export function issueRoutes(
             typeof wakeup.payload.issueId === "string"
               ? wakeup.payload.issueId
               : issue.id;
+          if (wakeIssueId === issue.id && agentId === lockedWake.coveredAgentId) return;
           // Provider turns use the task identifier as their session key. Board
           // messages must resume that same session instead of creating a UUID-keyed fork.
           if (wakeIssueId === issue.id && issue.externalConversationState && issue.identifier) {
@@ -16805,7 +16890,11 @@ export function issueRoutes(
           });
         };
 
-        if (executionStageWakeup && deferWakeForGoal !== true) {
+        if (lockedWake.saved) {
+          void heartbeat.resumeDeferredExecutionReceipts(lockedWake.saved).catch(err => {
+            logger.warn({ err, issueId: issue.id }, "saved review wake could not resume");
+          });
+        } else if (executionStageWakeup && deferWakeForGoal !== true) {
           addWakeup(executionStageWakeup.agentId, executionStageWakeup.wakeup);
         } else if (
           assigneeChanged &&
@@ -19744,6 +19833,7 @@ export function issueRoutes(
       let commentDecisionStageWakeup: ReturnType<
         typeof buildExecutionStageWakeup
       > | null = null;
+      let commentDecisionCoveredAgentId: string | null = null;
       const commentReferenceSummaryBefore =
         await issueReferencesSvc.listIssueReferenceSummary(issue.id);
 
@@ -19922,11 +20012,16 @@ export function issueRoutes(
         let txResult: {
           comment: Awaited<ReturnType<typeof svc.addComment>>;
           issue: NonNullable<Awaited<ReturnType<typeof svc.update>>>;
+          stageWake: ReturnType<typeof buildExecutionStageWakeup>;
+          savedWake: Awaited<ReturnType<typeof saveLegacyStageReviewWake>>;
+          coveredAgentId: string | null;
         };
         const postCommitActivityPublications: ActivityPublication[] = [];
         const postCommitIssueActions: IssuePostCommitAction[] = [];
         try {
           txResult = await db.transaction(async (tx) => {
+            const beforeReview = await svc.getByIdForUpdate(id, tx);
+            if (!beforeReview) throw new AutoApprovalIssueMissingError();
             const insertedComment = await svc.addComment(
               id,
               req.body.body,
@@ -19973,7 +20068,19 @@ export function issueRoutes(
               });
             }
 
-            return { comment: insertedComment, issue: updated };
+            const stageWakeInput = {
+              issueId: updated.id, statusVersion: updated.statusVersion,
+              previousState: parseIssueExecutionState(beforeReview.executionState),
+              nextState: parseIssueExecutionState(updated.executionState), interruptedRunId,
+              requestedByActorType: actor.actorType, requestedByActorId: actor.actorId,
+            };
+            const stageWake = buildExecutionStageWakeup(stageWakeInput);
+            const savedWake = await saveLegacyStageReviewWake(tx as unknown as Db, updated, stageWake);
+            const duplicateReviewRequest = !stageWake && buildExecutionStageWakeup({
+              ...stageWakeInput, previousState: currentExecutionState,
+            })?.wakeup.reason === "execution_review_requested";
+            return { comment: insertedComment, issue: updated, stageWake, savedWake,
+              coveredAgentId: savedWake || duplicateReviewRequest ? updated.assigneeAgentId : null };
           });
         } catch (err) {
           if (err instanceof AutoApprovalIssueMissingError) {
@@ -20008,14 +20115,13 @@ export function issueRoutes(
             },
           });
         }
-        commentDecisionStageWakeup = buildExecutionStageWakeup({
-          issueId: currentIssue.id,
-          previousState: currentExecutionState,
-          nextState: parseIssueExecutionState(currentIssue.executionState),
-          interruptedRunId,
-          requestedByActorType: actor.actorType,
-          requestedByActorId: actor.actorId,
-        });
+        commentDecisionStageWakeup = txResult.savedWake ? null : txResult.stageWake;
+        commentDecisionCoveredAgentId = txResult.coveredAgentId;
+        if (txResult.savedWake) {
+          void heartbeat.resumeDeferredExecutionReceipts(txResult.savedWake).catch(err => {
+            logger.warn({ err, issueId: currentIssue.id }, "saved review wake could not resume");
+          });
+        }
       } else {
         const commentOptions = {
           authorType:
@@ -20212,6 +20318,7 @@ export function issueRoutes(
             typeof wakeup.payload.issueId === "string"
               ? wakeup.payload.issueId
               : currentIssue.id;
+          if (wakeIssueId === currentIssue.id && agentId === commentDecisionCoveredAgentId) return;
           const key = `${agentId}:${wakeIssueId}`;
           if (wakeups.has(key)) return;
           if (wakeIssueId === currentIssue.id && issue.externalConversationState && currentIssue.identifier) {
