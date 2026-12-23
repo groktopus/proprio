@@ -869,8 +869,7 @@ syncBuiltinESMExports();
   }
 });
 
-test("syncs the pending file and parent around atomic rename before sending", async (t) => {
-  const { dir, poll, received, setWarnings, setAfterReceive } = await startMonitorFixture(t);
+async function traceStateSync(dir) {
   const trace = join(dir, "sync-trace");
   const preload = join(dir, "sync-fixture.mjs");
   await writeFile(preload, `
@@ -900,7 +899,12 @@ fs.rename = async (...args) => {
 };
 syncBuiltinESMExports();
 `);
-  const env = { FAKE_STATE_DIR: dir, FAKE_TRACE: trace };
+  return { trace, preload, env: { FAKE_STATE_DIR: dir, FAKE_TRACE: trace } };
+}
+
+test("syncs the pending file and parent around atomic rename before sending", async (t) => {
+  const { dir, poll, received, setWarnings, setAfterReceive } = await startMonitorFixture(t);
+  const { trace, preload, env } = await traceStateSync(dir);
   const state = join(dir, "observations.json");
   setWarnings(["database_backup_stale"]);
   for (const fail of ["file", "directory", ""]) {
@@ -943,6 +947,98 @@ syncBuiltinESMExports();
       assert.match(result.stdout, /state directory passed/);
     }
   }
+});
+
+test("confirms a visible quiet receiver reset on retry without rewriting state", async (t) => {
+  const f = await startMonitorFixture(t);
+  const { incidents } = receiverLedger(f);
+  const { trace, preload, env } = await traceStateSync(f.dir);
+  const a = "/receive:storage:workspace";
+  const state = join(f.dir, "observations.json");
+  const readTrace = async () => (await readFile(trace, "utf8")).trim().split("\n");
+  const fail = (error) => error.code === 1 && /receiver change|confirm state durability/.test(error.stderr);
+  const unavailable = () => f.poll({ preload, env: { ...env, FAKE_FAIL_SYNC: "directory" } });
+  await writeFile(f.available, "1048576\n");
+  await f.poll();
+  const receiverA = JSON.parse(await readFile(state, "utf8")).receiverId;
+  assert.equal(incidents.get(a), "pressure");
+  await writeFile(f.available, "4194304\n");
+  assert.equal(incidents.delete(a), true);
+  f.received.length = 0;
+  await f.configure("/rotated");
+
+  await assert.rejects(unavailable(), fail);
+  assert.deepEqual(await readTrace(), ["sync-file", "rename", "sync-directory"]);
+  const visible = await readFile(state);
+  const ino = (await stat(state)).ino;
+  const reset = JSON.parse(visible);
+  assert.notEqual(reset.receiverId, receiverA);
+  assert.deepEqual(reset.accepted, {});
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await writeFile(trace, "");
+    await assert.rejects(unavailable(), fail);
+    assert.deepEqual(await readTrace(), ["sync-directory"]);
+  }
+  await writeFile(trace, "");
+  await f.poll({ preload, env });
+  assert.deepEqual(await readTrace(), ["sync-directory"]);
+  assert.equal((await stat(state)).ino, ino);
+  assert.deepEqual(await readFile(state), visible);
+  assert.deepEqual(f.received, []);
+
+  await f.configure("/receive");
+  await writeFile(f.available, "1048576\n");
+  await f.poll();
+  await f.poll();
+  assert.deepEqual(f.received, [firing[1]]);
+  assert.equal(incidents.get(a), "pressure");
+});
+
+test("a post-rename pressure sync failure stays manual and defers managed clears until durable", async (t) => {
+  const f = await startMonitorFixture(t);
+  const { incidents } = receiverLedger(f);
+  const { trace, preload, env } = await traceStateSync(f.dir);
+  const unavailable = () => f.poll({ preload, env: { ...env, FAKE_FAIL_SYNC: "directory" } });
+  const key = "storage:workspace";
+  const a = `/receive:${key}`;
+  const manual = "/receive:storage_manual:workspace";
+  const state = join(f.dir, "observations.json");
+  const readState = async () => JSON.parse(await readFile(state, "utf8"));
+  await rm(f.marker);
+  await f.poll();
+  assert.equal(incidents.get(a), "unknown");
+  assert.equal((await readState()).filesystems[key], null);
+  f.received.length = 0;
+
+  await writeFile(f.marker, "123\n");
+  await writeFile(f.available, "1048576\n");
+  await assert.rejects(unavailable(), (error) => error.code === 1 && /cannot fence pressure/.test(error.stderr));
+  assert.deepEqual((await readFile(trace, "utf8")).trim().split("\n"), ["sync-file", "rename", "sync-directory"]);
+  assert.deepEqual(f.received.splice(0), [manualPressure()]);
+  assert.equal(incidents.get(a), "unknown");
+  assert.equal(incidents.get(manual), "pressure");
+  const visible = await readState();
+  assert.equal(visible.pending[key], true);
+  assert.match(visible.filesystems[key], /^[a-f0-9]{64}$/);
+
+  await writeFile(f.available, "4194304\n");
+  await assert.rejects(unavailable(), (error) => error.code === 1 && /cannot save acknowledgments/.test(error.stderr));
+  assert.deepEqual(f.received, []);
+  assert.equal(incidents.get(a), "unknown");
+  assert.equal((await readState()).filesystems[key], visible.filesystems[key]);
+
+  await writeFile(f.marker, "456\n");
+  await writeFile(f.filesystem, "private-fixture-filesystem-b\n");
+  await assert.rejects(f.poll(), { code: 1 });
+  assert.deepEqual(f.received.splice(0), [storageIdentityUnknown()]);
+  assert.equal(incidents.get(a), "unknown");
+  assert.equal((await readState()).filesystems[key], visible.filesystems[key]);
+
+  await writeFile(f.filesystem, "private-fixture-filesystem-a\n");
+  await f.poll();
+  assert.deepEqual(f.received, [{ ...firing[1], status: "cleared", conditions: [] }]);
+  assert.equal(incidents.has(a), false);
+  assert.equal(incidents.get(manual), "pressure");
 });
 
 test("rejects mount reuse under an existing receiver alias and separates a new alias", async (t) => {

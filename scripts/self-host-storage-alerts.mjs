@@ -66,6 +66,10 @@ async function persistState(stateDir, statePath, state) {
   } finally {
     if (!published) await rm(temp, { force: true });
   }
+  await syncStateDirectory(stateDir);
+}
+
+async function syncStateDirectory(stateDir) {
   const directory = await open(stateDir, constants.O_RDONLY | constants.O_DIRECTORY);
   try {
     await directory.sync();
@@ -301,14 +305,17 @@ async function main(configPath, stateDirOrTest, reconcileOption) {
   state.mounts ??= {};
   state.filesystems ??= {};
   let writeFailed = false;
+  function reportStateFailure(what) {
+    if (!writeFailed) console.error(`storage monitor: cannot ${what}; check the state directory`);
+    writeFailed = true;
+    process.exitCode = 1;
+  }
   async function saveState(next, what = "acknowledgments") {
     try {
       await persistState(stateDirOrTest, statePath, next);
       return true;
     } catch {
-      if (!writeFailed) console.error(`storage monitor: cannot save ${what}; check the state directory`);
-      writeFailed = true;
-      process.exitCode = 1;
+      reportStateFailure(`save ${what}`);
       return false;
     }
   }
@@ -390,11 +397,22 @@ async function main(configPath, stateDirOrTest, reconcileOption) {
     for (const entry of managed) recordIntent(next, entry);
     intentSaved = await saveState(next, receiverChanged ? "receiver change" : "acknowledgments");
     if (intentSaved) state = next;
+  } else if (stored !== undefined) {
+    // A previous rename can be visible even though its directory sync failed.
+    try {
+      await syncStateDirectory(stateDirOrTest);
+    } catch {
+      reportStateFailure("confirm state durability");
+    }
   }
   // Failed pressure intents must not leak into a later acknowledgment write for a different resource.
   if (!intentSaved) for (const entry of managed) if (!entry.pressure) recordIntent(state, entry);
   let acknowledged = false;
   for (const { key, pressure, manual, event } of events) {
+    if (event.signal === "storage" && event.status === "cleared" && !intentSaved) {
+      console.error(`storage monitor: cannot confirm durable state for ${key}; no clear sent`);
+      continue;
+    }
     const manualDelivery = manual || (pressure && !intentSaved);
     const outgoing = manualDelivery ? { ...event, signal: "storage_manual", status: "firing" } : event;
     const deliveryKey = `${outgoing.signal}:${outgoing.resource}`;

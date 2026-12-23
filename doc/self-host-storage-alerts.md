@@ -240,9 +240,14 @@ only for incidents that remain open after the source has recovered.
 If the monitor cannot both verify a pressure event's filesystem owner and
 durably save the pending intent, it exits nonzero and routes that pressure to
 `storage_manual:<label>` instead of updating `storage:<label>`. This includes
-known low space on a replacement or unverified filesystem. It leaves the
-managed incident's record alone and still attempts delivery for backup and
-other mounts. A manual event always includes `storage_low_space`; it can also
+known low space on a replacement or unverified filesystem. It does not send
+pressure to the managed key and still attempts delivery for backup and other
+mounts. If the state rename succeeded but its directory sync failed, the new
+record may be visible without being durable. Do not assume it proves delivery.
+The monitor withholds managed storage clears while it cannot sync their
+pending state. A visible pending owner is still treated conservatively: a
+replacement mount cannot clear an incident attributed to the original.
+A manual event always includes `storage_low_space`; it can also
 include `storage_identity_unavailable`. The monitor can resend the manual
 notice on every affected poll, including after a lost reply. It never sends
 a clear for the manual key. Assign an operator to verify the original affected
@@ -332,6 +337,8 @@ starting the new monitor. A different URL alone does not guarantee isolation.
 
 A changed URL starts new observations without copying old acknowledgments.
 The first ordinary poll saves the changed receiver even if it has no events.
+On a quiet retry it confirms directory sync without rewriting the state.
+Seeing the new receiver ID on disk is not proof of a durable change.
 If the receiver changes behind the same URL, use a fresh private state
 directory. Use a distinct route and state directory when repointing the
 profile at a different Proprio instance. Run `--check-state` and
