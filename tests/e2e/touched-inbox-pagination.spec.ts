@@ -74,10 +74,15 @@ test("reaches older touched tasks after a retry without moving the viewport", as
     await expect(rows).toHaveCount(200);
     expect(reads).toEqual([reads[0], reads[0]]);
     expect((await rows.nth(99).boundingBox())?.y).toBeCloseTo(baseline!.y, 0);
+    await load.scrollIntoViewIfNeeded();
+    const beforeFinalAppend = await rows.nth(199).boundingBox();
     await load.press("Enter");
     await expect(rows).toHaveCount(205);
     await expect(older).toBeVisible();
-    await expect(page.getByText("No more older tasks.")).toBeVisible();
+    await expect(page.getByRole("status").filter({ hasText: "No more older tasks." })).toBeFocused();
+    expect((await rows.nth(199).boundingBox())?.y).toBeCloseTo(beforeFinalAppend!.y, 0);
+    await page.keyboard.press("Shift+Tab");
+    await expect(older).toBeFocused();
     expect(await rows.evaluateAll(elements => new Set(elements.map(element => element.getAttribute("data-issue-id"))).size)).toBe(205);
 
     const newest = rows.first();

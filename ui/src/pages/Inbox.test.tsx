@@ -17,6 +17,7 @@ import {
   getLocalInboxArchiveIssueIds,
 } from "../lib/inboxArchiveCache";
 import { taskCollectionPreferencesStorageKey } from "../lib/task-collection-preferences";
+import { reauthorizeTouchedInboxPages } from "../lib/touched-inbox-pages";
 
 const routerMock = vi.hoisted(() => ({
   location: { pathname: "/", search: "", hash: "" },
@@ -167,15 +168,16 @@ vi.mock("../hooks/useInboxBadge", () => {
   };
 });
 
-vi.mock("../hooks/useIssueExternalObjects", () => ({
-  useIssueExternalObjectSummaries: () => ({
+vi.mock("../hooks/useIssueExternalObjects", () => {
+  const summaries = () => ({
     summaries: externalObjectMocks.summaries,
     isLoading: false,
     isReady: !externalObjectMocks.error,
     error: externalObjectMocks.error,
     refetch: externalObjectMocks.retry,
-  }),
-}));
+  });
+  return { useInboxExternalObjectSummaries: summaries, useIssueExternalObjectSummaries: summaries };
+});
 
 import {
   FailedRunInboxRow,
@@ -537,6 +539,136 @@ describe("Inbox toolbar", () => {
       expect(container.textContent).not.toContain(late.title);
       expect(container.textContent).not.toContain(former.title);
     } finally { await act(() => root.unmount()); client.clear(); }
+  });
+
+  it("retains settled description matches and only retries the appended search batch", async () => {
+    routerMock.location.pathname = "/inbox/recent";
+    const first = createIssue({ id: "search-first", title: "First task", listProjection: "index" });
+    const second = createIssue({ id: "search-second", title: "Second task", listProjection: "index" });
+    apiMocks.listTouchedPage.mockImplementation(async (_company, _filters, cursor) => cursor === "start"
+      ? { items: [first], nextAfterUpdated: "older" }
+      : { items: [second], nextAfterUpdated: "last" });
+    const batches: string[][] = [];
+    let rejectSecond = true;
+    apiMocks.issuesList.mockImplementation(async (_company, filters) => {
+      if (!filters.q || !filters.ids) return [];
+      batches.push(filters.ids);
+      if (filters.ids.includes(second.id)) {
+        if (rejectSecond) throw new ApiError("Search unavailable", 503, null);
+        return [second];
+      }
+      return [first];
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const root = createRoot(container);
+    const button = (label: string) => [...container.querySelectorAll("button")].find(node => node.textContent === label);
+    try {
+      await act(() => root.render(<QueryClientProvider client={client}><Inbox /></QueryClientProvider>));
+      await vi.waitFor(() => expect(button("Load older tasks")).toBeDefined());
+      await act(() => {
+        const input = container.querySelector<HTMLInputElement>('input[type="search"]')!;
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "only-in-description");
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await vi.waitFor(() => expect(batches).toEqual([[first.id]]));
+      const row = () => container.querySelector('[data-issue-id="search-first"]');
+      await vi.waitFor(() => expect(row()).not.toBeNull());
+      const original = row();
+      await act(() => button("Load older tasks")!.click());
+      await vi.waitFor(() => expect(button("Retry task search")).toBeDefined());
+      expect(row()).toBe(original);
+      expect(button("Load older tasks")).toBeDefined();
+      rejectSecond = false;
+      await act(() => button("Retry task search")!.click());
+      await vi.waitFor(() => expect(container.querySelector('[data-issue-id="search-second"]')).not.toBeNull());
+      expect(batches).toEqual([[first.id], [second.id], [second.id]]);
+    } finally { await act(() => root.unmount()); client.clear(); }
+  });
+
+  it("keeps denied rows and cached search hidden after a transient retry and scope round trip", async () => {
+    routerMock.location.pathname = "/inbox/recent";
+    const secret = createIssue({ id: "denied-row", title: "Private fixture result", listProjection: "index" });
+    const fresh = createIssue({ id: "authorized-row", title: "Fresh authorized result", listProjection: "index" });
+    let status = 200;
+    apiMocks.listTouchedPage.mockImplementation(async (company) => {
+      if (company === "company-2") return { items: [], nextAfterUpdated: null };
+      if (status >= 400) throw new ApiError("Fixture access check", status, null);
+      return { items: [status === 201 ? fresh : secret], nextAfterUpdated: null };
+    });
+    apiMocks.issuesList.mockImplementation(async (_company, filters) => filters.q ? [secret] : []);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const root = createRoot(container);
+    const render = () => root.render(<QueryClientProvider client={client}><Inbox /></QueryClientProvider>);
+    const retry = () => [...container.querySelectorAll("button")].find(node => node.textContent === "Retry");
+    try {
+      await act(render);
+      await vi.waitFor(() => expect(container.textContent).toContain(secret.title));
+      await act(() => {
+        const input = container.querySelector<HTMLInputElement>('input[type="search"]')!;
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "fixture");
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await vi.waitFor(() => expect(apiMocks.issuesList).toHaveBeenCalledWith("company-1", expect.objectContaining({ q: "fixture", ids: [secret.id] }), expect.anything()));
+      status = 403;
+      await act(async () => { await client.invalidateQueries({ queryKey: queryKeys.issues.listTouchedByMe("company-1") }); });
+      await vi.waitFor(() => expect(retry()).toBeDefined());
+      expect(container.textContent).not.toContain(secret.title);
+      expect(client.getQueriesData({ predicate: ({ queryKey }) => queryKey.includes("inbox-source-search") || queryKey.includes("inbox-supplement") }).every(([, data]) => data === undefined)).toBe(true);
+      status = 503;
+      await act(() => retry()!.click());
+      await vi.waitFor(() => expect(client.getQueryCache().find({ queryKey: queryKeys.issues.listTouchedByMe("company-1"), exact: false, type: "active" })?.state.error).toMatchObject({ status: 503 }));
+      expect(container.textContent).not.toContain(secret.title);
+      companyState.selectedCompanyId = "company-2";
+      await act(render);
+      companyState.selectedCompanyId = "company-1";
+      await act(render);
+      expect(container.textContent).not.toContain(secret.title);
+      status = 201;
+      apiMocks.issuesList.mockImplementation(async (_company, filters) => filters.q ? [fresh] : []);
+      await vi.waitFor(() => expect(retry()).toBeDefined());
+      await act(() => retry()!.click());
+      await vi.waitFor(() => expect(container.textContent).toContain(fresh.title));
+      expect(container.textContent).not.toContain(secret.title);
+    } finally { await act(() => root.unmount()); client.clear(); }
+  });
+
+  it("reauthorizes the loaded range from newest without showing the old rows mid-refresh", async () => {
+    routerMock.location.pathname = "/inbox/recent";
+    const first = createIssue({ id: "reauth-first", title: "Latest fixture", listProjection: "index" });
+    const second = createIssue({ id: "reauth-second", title: "Older fixture", listProjection: "index" });
+    const reads: string[] = [];
+    let rechecking = false;
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    apiMocks.listTouchedPage.mockImplementation(async (_company, _filters, cursor) => {
+      reads.push(cursor);
+      if (rechecking && cursor === "start") await hold;
+      return cursor === "start"
+        ? { items: [first], nextAfterUpdated: rechecking ? "new-boundary" : "boundary" }
+        : { items: [second], nextAfterUpdated: null };
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const root = createRoot(container);
+    const load = () => [...container.querySelectorAll("button")].find(node => node.textContent === "Load older tasks");
+    try {
+      await act(() => root.render(<QueryClientProvider client={client}><Inbox /></QueryClientProvider>));
+      await vi.waitFor(() => expect(load()).toBeDefined());
+      await act(() => load()!.click());
+      await vi.waitFor(() => expect(container.textContent).toContain(second.title));
+      rechecking = true;
+      await act(() => {
+        reauthorizeTouchedInboxPages(client, "company-1");
+        reauthorizeTouchedInboxPages(client, "company-1");
+      });
+      expect(reads).toEqual(["start", "boundary", "start"]);
+      await vi.waitFor(() => {
+        expect(container.textContent).not.toContain(first.title);
+        expect(container.textContent).not.toContain(second.title);
+      });
+      await act(() => release());
+      await vi.waitFor(() => expect(container.textContent).toContain(second.title));
+      expect(reads).toEqual(["start", "boundary", "start", "new-boundary"]);
+    } finally { release(); await act(() => root.unmount()); client.clear(); }
   });
 
   it.each([

@@ -1,12 +1,14 @@
 import { useMemo } from "react";
-import { useInfiniteQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
 import { INBOX_MINE_ISSUE_STATUS_FILTER, type Issue } from "@groktopus/shared";
 import { issuesApi } from "../api/issues";
 import { ApiError } from "../api/client";
 import { queryKeys } from "../lib/queryKeys";
+import { denyTouchedInboxPages, TOUCHED_INBOX_PAGES, type TouchedInboxData, type TouchedInboxPage } from "../lib/touched-inbox-pages";
 
 const PAGE_SIZE = 100;
 const NO_ISSUES: Issue[] = [];
+let nextGeneration = 0;
 
 export function useTouchedInboxPages({
   companyId, userId, tab, excludeArchived, enabled, staleTime,
@@ -25,12 +27,22 @@ export function useTouchedInboxPages({
     includeLiveDescendantSummary: true,
     limit: PAGE_SIZE,
   };
-  const query = useInfiniteQuery({
-    queryKey: [
+  const client = useQueryClient();
+  const queryKey = [
       ...(excludeArchived ? queryKeys.issues.listUnreadTouchedByMe(companyId!) : queryKeys.issues.listTouchedByMe(companyId!)),
-      "updated-pages", userId, tab, filters,
-    ],
-    queryFn: ({ pageParam, signal }) => issuesApi.listTouchedPage(companyId!, filters, pageParam, signal),
+      TOUCHED_INBOX_PAGES, userId, tab, filters,
+  ] as const;
+  const query = useInfiniteQuery<TouchedInboxPage, Error, TouchedInboxData, typeof queryKey, string>({
+    queryKey,
+    queryFn: async ({ pageParam, signal }) => {
+      try {
+        const page = await issuesApi.listTouchedPage(companyId!, filters, pageParam, signal);
+        return pageParam === "start" ? { ...page, generation: String(++nextGeneration) } : page;
+      } catch (error) {
+        if (!signal.aborted && isAccessDenial(error)) denyTouchedInboxPages(client, companyId!, userId!, queryKey);
+        throw error;
+      }
+    },
     enabled: enabled && !!companyId && !!userId,
     initialPageParam: "start",
     getNextPageParam: (page) => page.nextAfterUpdated ?? undefined,
@@ -38,7 +50,7 @@ export function useTouchedInboxPages({
     retry: false,
     staleTime,
   });
-  const accessLost = query.error instanceof ApiError && [401, 403, 404].includes(query.error.status);
+  const accessLost = query.data?.authorizationPending === true || isAccessDenial(query.error);
   const pages = accessLost ? undefined : query.data?.pages;
   const rows = useMemo(() => {
     if (!pages) return NO_ISSUES;
@@ -51,4 +63,8 @@ export function useTouchedInboxPages({
     return [...byId.values()];
   }, [pages]);
   return { query, rows, accessLost };
+}
+
+function isAccessDenial(error: unknown) {
+  return error instanceof ApiError && [401, 403, 404].includes(error.status);
 }

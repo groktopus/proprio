@@ -13,6 +13,7 @@ export type IssueFilterWorkspaceContext = {
   defaultProjectWorkspaceIdByProjectId?: ReadonlyMap<string, string>;
   externalObjectSummaryByIssueId?: ReadonlyMap<string, ExternalObjectSummary>;
   externalObjectSummariesReady?: boolean;
+  externalObjectSummaryCoveredIds?: ReadonlySet<string>;
 };
 
 export type IssueFilterState = {
@@ -280,6 +281,7 @@ export function applyIssueFilters(
     const summaries = workspaceContext.externalObjectSummaryByIssueId;
     if (!summaries || workspaceContext.externalObjectSummariesReady !== true) return [];
     result = result.filter((issue) => {
+      if (workspaceContext.externalObjectSummaryCoveredIds && !workspaceContext.externalObjectSummaryCoveredIds.has(issue.id)) return false;
       const summary = summaries.get(issue.id) ?? null;
       return state.externalObjectStatuses.some((status) =>
         issueMatchesExternalObjectStatusFilter(summary, status),

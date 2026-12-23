@@ -11,11 +11,79 @@ vi.mock("../api/issues", () => ({
 }));
 
 import { describe, expect, it, vi } from "vitest";
-import { QueryClient, QueryObserver } from "@tanstack/react-query";
+import { InfiniteQueryObserver, QueryClient, QueryObserver } from "@tanstack/react-query";
 import { __liveUpdatesTestUtils } from "./LiveUpdatesProvider";
 import { queryKeys } from "../lib/queryKeys";
+import { createCoalescingQueryClient } from "../lib/query-invalidation-batcher";
 
 describe("LiveUpdatesProvider issue invalidation", () => {
+  it.each(["success", "failure", "scope switch"] as const)("reconciles repeated live updates after an older page: %s", async (outcome) => {
+    const client = new QueryClient();
+    const company = "company-1";
+    const batcher = __liveUpdatesTestUtils.createLiveInvalidationBatcher(client, company, 0);
+    const activityClient = createCoalescingQueryClient(client, batcher);
+    const key = [...queryKeys.issues.listTouchedByMe(company), "updated-pages", "user-1", "recent"];
+    const requests: string[] = [];
+    const signals: AbortSignal[] = [];
+    let releaseOlder!: () => void;
+    const blockedOlder = new Promise<void>(resolve => { releaseOlder = resolve; });
+    let failOlder = outcome === "failure";
+    const observer = new InfiniteQueryObserver(client, {
+      queryKey: key,
+      initialPageParam: "start",
+      retry: false,
+      queryFn: async ({ pageParam, signal }) => {
+        requests.push(pageParam);
+        signals.push(signal);
+        if (pageParam === "older") {
+          await blockedOlder;
+          if (failOlder) throw new Error("Older request failed");
+        }
+        if (pageParam === "start") return { ids: [requests.length === 1 ? "original" : "updated"], next: "older" };
+        return { ids: ["old"], next: undefined };
+      },
+      getNextPageParam: (page) => page.next,
+    });
+    const unsubscribe = observer.subscribe(() => undefined);
+    try {
+      await vi.waitFor(() => expect(observer.getCurrentResult().data?.pages).toHaveLength(1));
+      const older = observer.fetchNextPage();
+      await vi.waitFor(() => expect(requests).toEqual(["start", "older"]));
+      for (let i = 0; i < 3; i++) {
+        __liveUpdatesTestUtils.invalidateActivityQueries(activityClient, company, {
+          action: "issue.updated", entityType: "issue", entityId: "updated",
+        }, { userId: "user-1", agentId: null });
+      }
+      await batcher.flush();
+      expect(signals[1]?.aborted).toBe(false);
+      expect(requests).toEqual(["start", "older"]);
+      if (outcome === "scope switch") {
+        unsubscribe();
+        releaseOlder();
+        await older;
+        expect(signals[1]?.aborted).toBe(true);
+        expect(requests).toEqual(["start", "older"]);
+        expect(client.getQueryState(key)?.isInvalidated).toBe(true);
+        return;
+      }
+      releaseOlder();
+      await older;
+      if (outcome === "failure") {
+        expect(observer.getCurrentResult().isFetchNextPageError).toBe(true);
+        expect(requests).toEqual(["start", "older"]);
+        failOlder = false;
+        await observer.fetchNextPage();
+      }
+      await vi.waitFor(() => expect(observer.getCurrentResult().data?.pages.map(page => page.ids)).toEqual([["updated"], ["old"]]));
+      expect(requests).toEqual(["start", "older", ...(outcome === "failure" ? ["older"] : []), "start", "older"]);
+    } finally {
+      releaseOlder();
+      unsubscribe();
+      batcher.dispose();
+      client.clear();
+    }
+  });
+
   it("discovers first proactive deliveries without invalidating another human's chat list", () => {
     const client = new QueryClient();
     const mine = queryKeys.agentChats.list("company-1", "user-1");

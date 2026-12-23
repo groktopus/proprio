@@ -12,6 +12,7 @@ import { normalizeExternalObjectHref } from "../lib/external-object-href";
 import type { MarkdownExternalReferenceMap } from "../components/MarkdownBody";
 import type { ExternalObjectPillData } from "../components/ExternalObjectPill";
 import { instanceSettingsApi } from "../api/instanceSettings";
+import { useInboxMembershipBatches } from "./useInboxMembershipBatches";
 
 export const EXTERNAL_OBJECT_SUMMARY_BATCH_SIZE = 500;
 
@@ -79,6 +80,39 @@ function useExternalObjectsFeature() {
     isLoaded: query.data !== undefined,
     error: query.error,
     view,
+  };
+}
+
+export function useInboxExternalObjectSummaries(
+  companyId: string | null,
+  userId: string | null,
+  tab: string,
+  issueIds: readonly string[],
+  authorized: boolean,
+) {
+  const feature = useExternalObjectsFeature();
+  const enabled = feature.isEnabled && authorized && !!companyId && !!userId;
+  const batches = useInboxMembershipBatches({
+    scope: JSON.stringify([companyId, userId, tab, authorized]), ids: issueIds, enabled, size: EXTERNAL_OBJECT_SUMMARY_BATCH_SIZE,
+    queryKey: ids => [...queryKeys.externalObjects.issueSummaries(companyId!, ids), "inbox", userId, tab],
+    read: (ids, signal) => externalObjectsApi.getIssueSummaries(companyId!, ids, signal),
+    staleTime: 60_000,
+  });
+  const summaries = new Map<string, ExternalObjectSummary>();
+  const coveredIds = new Set<string>();
+  for (const batch of batches.settled) {
+    for (const id of batch.ids) {
+      coveredIds.add(id);
+      const summary = batch.data.summaries[id];
+      if (summary) summaries.set(id, summary);
+    }
+  }
+  return {
+    summaries,
+    coveredIds: enabled ? coveredIds : undefined,
+    isReady: feature.isLoaded && (!enabled || issueIds.length === 0 || batches.settled.length > 0),
+    error: feature.view.kind === "error" ? feature.error : batches.error,
+    refetch: feature.view.kind === "error" ? feature.view.retry : batches.retry,
   };
 }
 

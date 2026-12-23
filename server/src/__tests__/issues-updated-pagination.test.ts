@@ -51,11 +51,14 @@ describeEmbeddedPostgres("updated-order touched task pages", () => {
     expect(third.headers["x-proprio-has-more"]).toBe("false");
     expect(third.body[4]).toMatchObject({ originKind: "routine_execution", listProjection: "index", liveDescendantCount: 0 });
 
-    // Move a previously unseen task before the cursor and revoke access to the boundary itself.
+    // Move a previously unseen task before the cursor without offsetting that movement with a removal.
     await db.update(issues).set({ updatedAt: new Date("2026-03-03") }).where(eq(issues.id, idAt(105)));
-    await db.update(issues).set({ visibility: "private", createdByUserId: other.userId }).where(eq(issues.id, idAt(106)));
     const next = await getPage(cursor(first));
     expect(ids(next)).toEqual(expected.slice(101, 201));
+    // Revoke the old boundary's read access without removing the viewer's participation.
+    await db.insert(issueComments).values({ companyId, issueId: idAt(106), authorUserId: userId, body: "Prior participation", createdAt: fixtureDate });
+    await db.update(issues).set({ visibility: "private", createdByUserId: other.userId }).where(eq(issues.id, idAt(106)));
+    expect(ids(await getPage(cursor(first)))).toEqual(expected.slice(101, 201));
     const refreshed = await getPage();
     expect(ids(refreshed)[0]).toBe(idAt(105));
     expect(ids(refreshed)).not.toContain(idAt(106));

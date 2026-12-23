@@ -1,14 +1,15 @@
 import { useSyncExternalStore } from "react";
-import type { InfiniteData, QueryClient, QueryKey } from "@tanstack/react-query";
-import type { CompactIssueUpdatedPage, Issue } from "@groktopus/shared";
+import type { QueryClient, QueryKey } from "@tanstack/react-query";
+import type { Issue } from "@groktopus/shared";
 import { queryKeys } from "./queryKeys";
+import type { TouchedInboxData } from "./touched-inbox-pages";
 
 export const PERSONAL_ARCHIVE_QUERY_KEY = "personal-archive";
 
-type InboxIssueCacheData = Issue[] | InfiniteData<CompactIssueUpdatedPage, string>;
+type InboxIssueCacheData = Issue[] | TouchedInboxData;
 export type InboxIssueCacheSnapshot = Array<readonly [QueryKey, InboxIssueCacheData | undefined]>;
 
-function isPagedInboxData(data: unknown): data is InfiniteData<CompactIssueUpdatedPage, string> {
+function isPagedInboxData(data: unknown): data is TouchedInboxData {
   return !!data && typeof data === "object" && "pages" in data && Array.isArray(data.pages)
     && "pageParams" in data && Array.isArray(data.pageParams);
 }
@@ -237,14 +238,16 @@ export function restoreIssueToInboxCaches(
       const previousItems = previousData.pages[index]!.items;
       const issueIndex = previousItems.findIndex((issue) => issue.id === issueId);
       queryClient.setQueryData<InboxIssueCacheData>(queryKey, (current) => {
-        // An audience reset can replace the whole list, including a page with the same cursor.
-        if (!isPagedInboxData(current) || current.pageParams !== previousData.pageParams
+        if (!isPagedInboxData(current) || current.authorizationPending
+          || current.pages[0]?.generation !== previousData.pages[0]?.generation
           || current.pages.some((page) => page.items.some((issue) => issue.id === issueId))) return current;
+        const currentIndex = current.pageParams.indexOf(previousData.pageParams[index]!);
+        if (currentIndex < 0) return current;
         const pages = [...current.pages];
-        const page = pages[index]!;
+        const page = pages[currentIndex]!;
         const items = [...page.items];
         items.splice(resolveRestoreIndex(items, previousItems, issueIndex), 0, previousItems[issueIndex]!);
-        pages[index] = { ...page, items };
+        pages[currentIndex] = { ...page, items };
         return { ...current, pages };
       });
       continue;
