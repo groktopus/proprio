@@ -26,6 +26,15 @@ const failureMessages: Record<string, string> = {
   timeout: "The provider did not respond in time. Billing is unresolved; review Costs.",
   refused: "The model declined the test. Review the connection and try again.",
 };
+function decisionTestFeedback(result: DecisionResult | null | undefined) {
+  if (!result || result.status === "succeeded") return null;
+  if (result.status === "failed" && result.errorCode === "provider_failed" && result.usage.costStatus === "reported" && result.usage.costCents !== null) {
+    return Number(result.usage.costCents) === 0
+      ? "The decision could not be completed. The provider reported no charge. Review Costs for this test."
+      : "The decision could not be completed. The provider reported a charge. Review Costs for this test.";
+  }
+  return failureMessages[result.status === "unavailable" ? result.reason : result.errorCode] ?? "The decision could not be completed. Review its entry in Costs.";
+}
 export function DecisionModelSettingsView({ settings, choices, saving, testing, error, result, newlyConnectedId, onSave, onTest, onAdd }: {
   settings: DecisionModelSettings; choices: DecisionConnectionChoice[]; saving?: boolean; testing?: boolean;
   error?: string | null; result?: DecisionResult | null; newlyConnectedId?: string | null;
@@ -45,7 +54,7 @@ export function DecisionModelSettingsView({ settings, choices, saving, testing, 
   }, [newlyConnectedId, choices]);
   const selected = choices.find(row => row.grantId === draft.grantId);
   const dirty = draft.enabled !== settings.enabled || draft.allowBackground !== settings.allowBackground || draft.grantId !== settings.grantId;
-  const unavailable = result && result.status !== "succeeded" ? failureMessages[result.status === "unavailable" ? result.reason : result.errorCode] ?? "The decision could not be completed. Review its entry in Costs." : null;
+  const feedback = decisionTestFeedback(result);
   return <section aria-labelledby="decision-model-heading" className="max-w-2xl space-y-4">
     <div className="flex flex-wrap items-center justify-between gap-3">
       <h2 id="decision-model-heading" className="text-lg font-semibold">Decision model</h2>
@@ -72,7 +81,7 @@ export function DecisionModelSettingsView({ settings, choices, saving, testing, 
       </div>
     </fieldset>}
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-    {!dirty && unavailable && <p role="alert" className="text-sm text-destructive">{unavailable}</p>}
+    {!dirty && feedback && <p role="alert" className="text-sm text-destructive">{feedback}</p>}
     {!dirty && result?.status === "succeeded" && <div role="status" className="space-y-2 text-sm">
       <p className="font-medium">Decision model is working</p>
       <dl className="grid grid-cols-2 gap-2">{Object.entries(result.answers).map(([name, answer]) => <div key={name}>

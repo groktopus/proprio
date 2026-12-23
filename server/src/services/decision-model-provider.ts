@@ -91,11 +91,12 @@ export async function runDecisionProvider(input: {
       && typeof providerError.message === "string";
     // Only the documented OpenRouter error envelope establishes these are
     // pre-inference rejections. A bare HTTP status or an incomplete receipt does not.
-    const confirmedOpenRouterRejection = directOpenRouterError && !refused && data.usage == null && data.answers == null;
-    const unresolvedOpenRouterBilling = openRouterRejection !== undefined && !confirmedOpenRouterRejection && receipt.costStatus === "unpriced";
-    const errorCode = input.signal.aborted ? "timeout" : unresolvedOpenRouterBilling ? "provider_billing_unresolved" : refused ? "refused"
-      : (directOpenRouterError ? openRouterRejection : undefined)
-        ?? (status === 401 || status === 403 ? "provider_auth_failed" : status === 429 ? "provider_rate_limited" : "provider_failed");
+    const confirmedOpenRouterRejection = directOpenRouterError && !refused && receipt.costStatus === "unpriced"
+      && data.usage == null && data.answers == null;
+    const openRouterErrorCode = openRouterRejection === undefined ? undefined : confirmedOpenRouterRejection ? openRouterRejection
+      : receipt.costStatus === "unpriced" ? "provider_billing_unresolved" : "provider_failed";
+    const errorCode = input.signal.aborted ? "timeout" : openRouterErrorCode
+      ?? (refused ? "refused" : status === 401 || status === 403 ? "provider_auth_failed" : status === 429 ? "provider_rate_limited" : "provider_failed");
     const noProviderWork = !input.signal.aborted && receipt.costStatus === "unpriced"
       && (confirmedOpenRouterRejection || [400, 401, 403, 404, 422, 429].includes(Number(status)));
     if (noProviderWork) receipt = { ...receipt, inputTokens: 0, outputTokens: 0, costCents: "0.0000000", costStatus: "estimated",

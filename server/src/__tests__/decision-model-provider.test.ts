@@ -54,16 +54,19 @@ describe("decision provider contract", () => {
     } });
     expect(result.answers).toBeUndefined();
   });
-  it("keeps the OpenRouter receipt when an HTTP 413 contains a charge", async () => {
+  it.each([
+    [402, 0.000005166, "0.0005166"], [413, 0.000005166, "0.0005166"],
+    [402, 0, "0.0000000"], [413, 0, "0.0000000"],
+  ] as const)("keeps an OpenRouter HTTP %i reported receipt of %s USD without confirming an uncharged rejection", async (status, cost, costCents) => {
     const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
-      id: "charged-fixture", error: { code: 413, message: "PRIVATE DATA" },
-      usage: { input_tokens: 123, output_tokens: 4, cost: 0.000005166 },
-    }, { status: 413 }));
+      id: "charged-fixture", error: { code: status, message: "PRIVATE DATA" },
+      usage: { input_tokens: 123, output_tokens: 4, cost },
+    }, { status }));
     const result = await runDecisionProvider({ provider: "openrouter", model: DECISION_MODELS.openrouter.id, apiKey: "fixture-key",
       request: DECISION_TEST_REQUEST, signal: new AbortController().signal }, { fetch: transport });
     expect(transport).toHaveBeenCalledOnce();
-    expect(result).toMatchObject({ noProviderWork: false, receipt: {
-      providerRequestId: "charged-fixture", inputTokens: 123, outputTokens: 4, costStatus: "reported", costCents: "0.0005166",
+    expect(result).toMatchObject({ errorCode: "provider_failed", noProviderWork: false, receipt: {
+      providerRequestId: "charged-fixture", inputTokens: 123, outputTokens: 4, costStatus: "reported", costCents,
     } });
     expect(JSON.stringify(result)).not.toContain("PRIVATE DATA");
   });

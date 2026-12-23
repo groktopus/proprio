@@ -1,5 +1,6 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { fn } from "storybook/test";
+import type { DecisionUsage } from "@groktopus/shared";
 import { DecisionModelSettingsView } from "@/components/decision-models/DecisionModelSettings";
 import { choices, configured, result, unconfigured } from "../../../support/decision-models/fixtures";
 
@@ -31,13 +32,19 @@ export const Testing: Story = { args: { testing: true } };
 export const Results: Story = { args: { result } };
 export const Failure: Story = { args: { result: { status: "failed", invocationId: "decision-failure", errorCode: "provider_auth_failed", usage: { inputTokens: 0, outputTokens: 0, costCents: "0", costStatus: "estimated" } } } };
 const openRouter = choices[1]!;
-const openRouterRejection = (errorCode: string, unresolved = false): Story => ({ args: {
+const openRouterFailure = (errorCode: string, usage: DecisionUsage = { inputTokens: 0, outputTokens: 0, costCents: "0", costStatus: "estimated" }): Story => ({ args: {
   settings: { ...configured, connectionId: openRouter.id, grantId: openRouter.grantId, provider: "openrouter", model: openRouter.decisionModel },
-  result: { status: "failed", invocationId: "decision-rejection", errorCode,
-    usage: unresolved ? { inputTokens: null, outputTokens: null, costCents: null, costStatus: "unpriced" }
-      : { inputTokens: 0, outputTokens: 0, costCents: "0", costStatus: "estimated" } },
+  result: { status: "failed", invocationId: "decision-rejection", errorCode, usage },
 } });
-export const OpenRouterInsufficientCredits: Story = { ...openRouterRejection("provider_insufficient_credits") };
-export const OpenRouterPayloadTooLarge: Story = { ...openRouterRejection("provider_payload_too_large") };
-export const OpenRouterBillingUnresolved: Story = { ...openRouterRejection("provider_billing_unresolved", true) };
+export const OpenRouterInsufficientCredits: Story = { ...openRouterFailure("provider_insufficient_credits") };
+export const OpenRouterPayloadTooLarge: Story = { ...openRouterFailure("provider_payload_too_large") };
+export const OpenRouterBillingUnresolved: Story = { ...openRouterFailure("provider_billing_unresolved", {
+  inputTokens: null, outputTokens: null, costCents: null, costStatus: "unpriced",
+}) };
+export const OpenRouterChargeReported: Story = { ...openRouterFailure("provider_failed", {
+  inputTokens: 123, outputTokens: 4, costCents: "0.0005166", costStatus: "reported",
+}) };
+export const OpenRouterZeroReported: Story = { ...openRouterFailure("provider_failed", {
+  inputTokens: 123, outputTokens: 4, costCents: "0.0000000", costStatus: "reported",
+}) };
 export const Mobile: Story = { args: { result }, globals: { viewport: { value: "mobile1", isRotated: false } } };
