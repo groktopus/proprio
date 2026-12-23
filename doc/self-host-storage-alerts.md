@@ -220,10 +220,9 @@ entirely between polls can go undetected. Monitor the timer and receiver
 separately because the monitor cannot use a failed receiver to report its own
 delivery outage.
 
-If the state file cannot be read or is invalid, including contradictory
-pressure and filesystem records, the monitor reports a failure in the
-journal. It keeps the file unchanged and still sends current problems,
-but does not send clears or try to deduplicate those events.
+If the state file cannot be read or its format is invalid, the monitor
+reports a failure in the journal. It keeps the file unchanged and still sends
+current problems, but neither clears nor deduplicates those events.
 [Pause scheduled checks](#pause-scheduled-checks), preserve the file privately,
 and restore a readable, valid state file or move the unusable file out of the
 state directory. Compare open receiver
@@ -275,6 +274,17 @@ or taking ownership of the previous incident. Other resources still report
 normally. A healthy sample from the verified original filesystem can clear
 the incident; legacy pressure without verified identity and pressure recorded
 with no usable identifier require receiver-side handling.
+
+An older state file may contain a pending observation with no recorded
+filesystem, without saying whether it was only a visibility warning. The
+monitor also cannot trust a low-space record that claims to be visibility
+only. It quarantines just that alias: it logs the alias and exits nonzero
+without changing its record or sending an event for it. Backup and other
+aliases still report and clear normally. After draining the timer and
+service, restore known-good state if available, or verify the original
+incident independently and reconcile or retire it at the receiver. Use a
+fresh alias to resume coverage when the old binding cannot be verified;
+do not guess a binding or edit the quarantined record by hand.
 
 Before moving or removing a mount, [pause scheduled checks](#pause-scheduled-checks)
 and review open incidents on the receiver. With the original configuration,

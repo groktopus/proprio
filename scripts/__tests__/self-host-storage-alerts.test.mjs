@@ -86,7 +86,8 @@ fi
   const configure = (receiverPath = "/receive", storage = {}) => writeFile(config, JSON.stringify({
     healthPort: port,
     receiver: `http://127.0.0.1:${port}${receiverPath}`,
-    storage: [{ label: "workspace", mount: "/fake-mount", minAvailableMiB: 2, ...storage }],
+    storage: (Array.isArray(storage) ? storage : [storage])
+      .map((entry) => ({ label: "workspace", mount: "/fake-mount", minAvailableMiB: 2, ...entry })),
   }));
   await configure();
   const poll = (options = {}) => run(process.execPath, [
@@ -241,19 +242,24 @@ test("contradictory accepted and pending pressure state cannot clear on a health
       assert.deepEqual(received.splice(0), [firing[1]]);
       const bad = JSON.parse(await readFile(statePath, "utf8"));
       bad.filesystems[key] = null;
-      const bytes = `${JSON.stringify(bad)}\n`;
-      await writeFile(statePath, bytes);
+      await writeFile(statePath, JSON.stringify(bad));
       await writeFile(filesystem, "private-fixture-filesystem-b\n");
       await writeFile(available, "4194304\n");
       setWarnings(["database_backup_stale"]);
       const result = await poll().catch((error) => error);
       assert.deepEqual(received.splice(0), [firing[0]]);
       assert.equal(result.code, 1);
-      assert.match(result.stderr, /cannot read alert state/);
+      assert.match(result.stderr, /quarantined ambiguous storage state for storage:workspace/);
       assert.ok(!result.stderr.includes("private-fixture-filesystem"));
       await assert.rejects(poll({ reconcile: key }), { code: 1 });
       assert.deepEqual(received, []);
-      assert.equal(await readFile(statePath, "utf8"), bytes);
+      setWarnings([]);
+      await poll({ reconcile: "backup:database" });
+      assert.deepEqual(received.splice(0), [{ ...firing[0], status: "cleared", conditions: [] }]);
+      const preserved = JSON.parse(await readFile(statePath, "utf8"));
+      for (const field of ["accepted", "pending", "mounts", "filesystems"]) {
+        assert.deepEqual(preserved[field][key], bad[field][key]);
+      }
     });
   }
 });
@@ -276,6 +282,57 @@ test("a genuine visibility-only incident recovers with or without an acknowledgm
     await poll();
     assert.deepEqual(received.splice(0), [{ ...firing[1], status: "cleared", conditions: [] }]);
   }
+});
+
+test("legacy uncertain visibility does not strand acknowledged backup or another storage alias", async (t) => {
+  const key = "storage:workspace";
+  const peer = { ...firing[1], resource: "workspace-peer" };
+  const { dir, configure, poll, received, available, marker, setWarnings, setDropReply } = await startMonitorFixture(t);
+  const statePath = join(dir, "observations.json");
+  await configure("/receive", { label: peer.resource });
+  await writeFile(available, "1048576\n");
+  await poll();
+  assert.deepEqual(received.splice(0), [peer]);
+  await configure();
+  await writeFile(available, "4194304\n");
+  setWarnings(["database_backup_stale"]);
+  await poll();
+  assert.deepEqual(received.splice(0), [firing[0]]);
+  await rm(marker);
+  setDropReply(true);
+  await assert.rejects(poll(), { code: 1 });
+  assert.deepEqual(received.splice(0), [{
+    ...firing[1], status: "unknown", conditions: ["storage_probe_unavailable"],
+  }]);
+  setDropReply(false);
+  const legacy = JSON.parse(await readFile(statePath, "utf8"));
+  assert.equal(legacy.filesystems[key], null);
+  assert.equal(legacy.pending[key], "visibility");
+  legacy.pending[key] = true;
+  const legacyBytes = `${JSON.stringify(legacy)}\n`;
+  await writeFile(statePath, legacyBytes);
+  await writeFile(marker, "456\n");
+  setWarnings([]);
+  await configure("/receive", [{}, { label: peer.resource }]);
+
+  const cleared = (event) => ({ ...event, status: "cleared", conditions: [] });
+  const quarantined = (error) => error.code === 1
+    && /quarantined ambiguous storage state for storage:workspace/.test(error.stderr);
+  await poll({ reconcile: "backup:database" });
+  assert.deepEqual(received.splice(0), [cleared(firing[0])]);
+  await assert.rejects(poll({ reconcile: key }), quarantined);
+  assert.deepEqual(received, []);
+
+  // Replay the same upgrade using normal polling rather than an explicit backup clear.
+  await writeFile(statePath, legacyBytes);
+  await assert.rejects(poll(), quarantined);
+  assert.deepEqual(received.splice(0), [cleared(firing[0]), cleared(peer)]);
+  const recovered = JSON.parse(await readFile(statePath, "utf8"));
+  for (const field of ["accepted", "pending", "mounts", "filesystems"]) {
+    assert.deepEqual(recovered[field][key], legacy[field][key]);
+  }
+  await assert.rejects(poll(), quarantined);
+  assert.deepEqual(received, []);
 });
 
 test("a stable replacement at the same path cannot clear the original filesystem incident", async (t) => {
@@ -458,9 +515,16 @@ test("degrades without inventing clears or overwriting corrupt or unreadable sta
   setWarnings(["database_backup_stale"]);
   await writeFile(available, "1048576\n");
   await poll();
-  const { receiverId } = JSON.parse(await readFile(statePath, "utf8"));
+  const valid = JSON.parse(await readFile(statePath, "utf8"));
+  const { receiverId } = valid;
   assert.deepEqual(received.splice(0), firing);
-  for (const damaged of ["not JSON\n", JSON.stringify({ receiverId, pending: {} }), null]) {
+  for (const damaged of [
+    "not JSON\n",
+    JSON.stringify({ receiverId, pending: {} }),
+    JSON.stringify({ ...valid, pending: { "storage:workspace": "visibility" } }),
+    JSON.stringify({ ...valid, filesystems: { "storage:workspace": "not-an-identity" } }),
+    null,
+  ]) {
     if (damaged === null) {
       await rm(statePath);
       await mkdir(statePath);

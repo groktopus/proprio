@@ -34,11 +34,9 @@ function validState(value) {
     && (value.mounts === undefined || (record(value.mounts)
       && Object.entries(value.mounts).every(([name, id]) => storageKey(name) && digest(id))))
     && (value.filesystems === undefined || (record(value.filesystems)
-      && Object.entries(value.filesystems).every(([name, id]) => storageKey(name)
-        && (id === false || digest(id) || (id === null && !value.accepted[name]?.includes("storage_low_space"))))))
-    // A boolean pending write from older state does not prove it was visibility-only.
+      && Object.entries(value.filesystems).every(([name, id]) => storageKey(name) && (id === null || id === false || digest(id)))))
     && Object.entries(value.pending).every(([name, pending]) => key(name)
-      && (value.filesystems?.[name] === null ? pending === "visibility" : pending === true));
+      && (pending === true || (pending === "visibility" && value.filesystems?.[name] === null)));
 }
 
 const identity = (value) => createHash("sha256").update(value).digest("hex");
@@ -302,6 +300,13 @@ async function main(configPath, stateDirOrTest, reconcileOption) {
   const selected = requested.filter(({ signal, resource, mountBinding }) => {
     if (!mountBinding || stateUnreadable) return true;
     const key = `${signal}:${resource}`;
+    // Legacy boolean intent does not distinguish a lost visibility reply from missing pressure ownership.
+    if (state.filesystems[key] === null
+      && (state.pending[key] === true || state.accepted[key]?.includes("storage_low_space"))) {
+      console.error(`storage monitor: quarantined ambiguous storage state for ${key}; verify and reconcile it at the receiver`);
+      process.exitCode = 1;
+      return false;
+    }
     const previous = state.mounts[key];
     if (previous === mountBinding || (!previous && !Object.hasOwn(state.accepted, key) && !state.pending[key])) return true;
     // The receiver uses the alias, so reusing it could also settle the old mount's open incident.
