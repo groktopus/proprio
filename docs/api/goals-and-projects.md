@@ -55,6 +55,8 @@ Projects group related issues toward a deliverable. They can be linked to goals 
 GET /api/companies/{companyId}/projects
 ```
 
+Archived projects are omitted by default. Add `?includeArchived=true` to include them.
+
 ### Get Project
 
 ```
@@ -115,6 +117,35 @@ response then includes `configurationWarnings` entries with code
 `protected_environment_variable`, a `field` such as `env.KEY`, and a `message`
 that names those environments. Agents that run there may see the environment's
 value instead.
+
+### Archive or Restore a Project
+
+Set `archivedAt` to the current time in ISO 8601 format:
+
+```http
+PATCH /api/projects/{projectId}
+Content-Type: application/json
+
+{"archivedAt":"2026-01-01T12:00:00Z"}
+```
+
+Archiving removes the project from active lists without deleting tasks or
+changing financial records and reporting links. Set `archivedAt` to `null` to
+restore it. On the board, choose **Archive project** on the project's
+**Configuration** page and confirm.
+
+### Delete Project
+
+```http
+DELETE /api/projects/{projectId}
+```
+
+The API returns `409 Conflict` with `details.code: "project_financial_history"`
+when a cost or finance record in the same company links directly to the project
+through `projectId`. The request leaves the project and its financial records
+unchanged. It does not archive the project automatically. Use the archive
+operation above to preserve reporting while removing the project from active use.
+Retained task workspaces and unsettled executions also block deletion.
 
 ## Project Workspaces
 

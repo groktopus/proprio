@@ -10,6 +10,8 @@ import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import type { Db } from "@groktopus/db";
 import {
   projects,
+  costEvents,
+  financeEvents,
   executionWorkspaces,
   projectAccessMembers,
   projectGoals,
@@ -26,6 +28,7 @@ import {
   hasNonAsciiContent,
   isUuidLike,
   normalizeProjectUrlKey,
+  PROJECT_FINANCIAL_HISTORY_CODE,
   type BudgetWindowKind,
   type ProjectBudgetSummary,
   type ProjectDiscoverySummary,
@@ -1131,6 +1134,17 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
       if (await hasUnsettledProjectCharges(tx as unknown as Db, { companyId: project.companyId, projectId: id })) {
         throw conflict("Task executions admitted to this project have not finished saving. Wait for them to settle before deleting the project.", {
           code: "project_execution_admission_pending",
+        });
+      }
+      // The parent FOR UPDATE lock conflicts with the ledger FKs' key-share locks.
+      // Any writer that got there first has committed or rolled back before these reads.
+      const [cost] = await tx.select({ id: costEvents.id }).from(costEvents)
+        .where(and(eq(costEvents.companyId, project.companyId), eq(costEvents.projectId, id))).limit(1);
+      const [finance] = cost ? [] : await tx.select({ id: financeEvents.id }).from(financeEvents)
+        .where(and(eq(financeEvents.companyId, project.companyId), eq(financeEvents.projectId, id))).limit(1);
+      if (cost || finance) {
+        throw conflict("This project cannot be deleted because it has linked financial history. Archive it from the project's Configuration page to preserve financial reporting.", {
+          code: PROJECT_FINANCIAL_HISTORY_CODE,
         });
       }
       await tx.select({ id: projectWorkspaces.id }).from(projectWorkspaces).where(eq(projectWorkspaces.projectId, id)).for("update");

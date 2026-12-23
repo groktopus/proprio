@@ -1,4 +1,5 @@
 export const COMPANY_STATUSES = ["active", "paused", "archived"] as const;
+export const PROJECT_FINANCIAL_HISTORY_CODE = "project_financial_history";
 /**
  * IDs per `/issues/summaries` request. Large enough that a typical recent-task
  * list is one request; callers split longer lists into parallel chunks.

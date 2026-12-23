@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ProjectProperties } from "./ProjectProperties";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { queryKeys } from "../lib/queryKeys";
+import { accessApi } from "@/api/access";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -87,12 +88,12 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-async function render(project: Project, onFieldUpdate: (field: string, data: Record<string, unknown>) => void) {
+async function render(project: Project, onFieldUpdate: (field: string, data: Record<string, unknown>) => void, onArchive: (archived: boolean) => void = noop) {
   act(() => {
     root.render(
       <QueryClientProvider client={primedClient()}>
         <TooltipProvider>
-          <ProjectProperties project={project} onFieldUpdate={onFieldUpdate} onArchive={noop} />
+          <ProjectProperties project={project} onFieldUpdate={onFieldUpdate} onArchive={onArchive} />
         </TooltipProvider>
       </QueryClientProvider>,
     );
@@ -135,5 +136,30 @@ describe("ProjectProperties decision owner", () => {
       picker().dispatchEvent(new Event("change", { bubbles: true }));
     });
     expect(onFieldUpdate).toHaveBeenLastCalledWith("decision_owner", { decisionOwnerUserId: null });
+  });
+});
+
+describe("ProjectProperties archive guidance", () => {
+  it.each(["operator", "viewer"] as const)("keeps the existing archive flow scoped to %s access", async (membershipRole) => {
+    vi.mocked(accessApi.getCurrentBoardAccess).mockResolvedValueOnce({
+      user: null, userId: "board-user", isInstanceAdmin: false, keyId: null, source: "session",
+      companyIds: ["company-1"], memberships: [{ companyId: "company-1", membershipRole, status: "active" }],
+    });
+    const onArchive = vi.fn();
+    await render(makeProject({ companyId: "company-1" }), vi.fn(), onArchive);
+    const button = (label: string) => [...container.querySelectorAll("button")].find(node => node.textContent === label);
+    if (membershipRole === "viewer") {
+      expect(button("Archive project")).toBeUndefined();
+      expect(container.textContent).not.toContain("Projects with linked financial records");
+      return;
+    }
+    expect(container.textContent).toContain("Projects with linked financial records can’t be deleted");
+    act(() => button("Archive project")!.click());
+    expect(onArchive).not.toHaveBeenCalled();
+    act(() => button("Cancel")!.click());
+    expect(onArchive).not.toHaveBeenCalled();
+    act(() => button("Archive project")!.click());
+    act(() => button("Confirm")!.click());
+    expect(onArchive).toHaveBeenCalledExactlyOnceWith(true);
   });
 });

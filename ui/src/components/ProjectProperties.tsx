@@ -38,6 +38,7 @@ interface ProjectPropertiesProps {
   getFieldSaveState?: (field: ProjectConfigFieldKey) => ProjectFieldSaveState;
   onArchive?: (archived: boolean) => void;
   archivePending?: boolean;
+  archiveError?: string;
 }
 
 export type ProjectFieldSaveState = "idle" | "saving" | "saved" | "error";
@@ -152,10 +153,12 @@ function ArchiveDangerZone({
   project,
   onArchive,
   archivePending,
+  archiveError,
 }: {
   project: Project;
   onArchive: (archived: boolean) => void;
   archivePending?: boolean;
+  archiveError?: string;
 }) {
   const [confirming, setConfirming] = useState(false);
   const isArchive = !project.archivedAt;
@@ -168,6 +171,12 @@ function ArchiveDangerZone({
           ? "Archive this project to hide it from the sidebar and project selectors."
           : "Unarchive this project to restore it in the sidebar and project selectors."}
       </p>
+      {isArchive && (
+        <p className="text-sm text-muted-foreground">
+          Projects with linked financial records can’t be deleted. Archiving keeps those records linked for reporting.
+        </p>
+      )}
+      {archiveError && <p role="alert" className="text-sm text-destructive">{archiveError}</p>}
       {archivePending ? (
         <Button size="sm" variant="destructive" disabled>
           <Loader2 className="h-3 w-3 animate-spin mr-1" />
@@ -213,12 +222,17 @@ function ArchiveDangerZone({
   );
 }
 
-export function ProjectProperties({ project, repositories, onUpdate, onFieldUpdate, getFieldSaveState, onArchive, archivePending }: ProjectPropertiesProps) {
+export function ProjectProperties({ project, repositories, onUpdate, onFieldUpdate, getFieldSaveState, onArchive, archivePending, archiveError }: ProjectPropertiesProps) {
   const { visible: workspaceIsolationControlsVisible } = useWorkspaceIsolationControls();
   const { selectedCompanyId } = useCompany();
   const { data: privacySession } = useQuery({ queryKey: queryKeys.auth.session, queryFn: () => authApi.getSession() });
-  const { data: privacyAccess } = useQuery({ queryKey: queryKeys.access.currentBoardAccess, queryFn: () => accessApi.getCurrentBoardAccess() });
-  const canManagePrivacy = canManageProjectPrivacy(project, privacySession?.user?.id ?? privacySession?.session?.userId ?? null, privacyAccess);
+  const { data: boardAccess } = useQuery({ queryKey: queryKeys.access.currentBoardAccess, queryFn: () => accessApi.getCurrentBoardAccess() });
+  const canManagePrivacy = canManageProjectPrivacy(project, privacySession?.user?.id ?? privacySession?.session?.userId ?? null, boardAccess);
+  const canArchive = boardAccess?.source === "local_implicit" ||
+    (boardAccess?.companyIds.includes(project.companyId) &&
+      (boardAccess.isInstanceAdmin || !boardAccess.memberships || boardAccess.memberships.some(
+        (member) => member.companyId === project.companyId && member.status === "active" && member.membershipRole !== "viewer",
+      )));
   const queryClient = useQueryClient();
   const [openProjectConfirmation, setOpenProjectConfirmation] = useState(false);
   const [executionWorkspaceAdvancedOpen, setExecutionWorkspaceAdvancedOpen] = useState(false);
@@ -1076,7 +1090,7 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
 
       </div>
 
-      {onArchive && (
+      {onArchive && canArchive && (
         <>
           <Separator className="my-4" />
           <div className="space-y-4 py-4">
@@ -1087,6 +1101,7 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
               project={project}
               onArchive={onArchive}
               archivePending={archivePending}
+              archiveError={archiveError}
             />
           </div>
         </>

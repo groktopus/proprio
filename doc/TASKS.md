@@ -161,6 +161,11 @@ multiple teams.
 - Project status is **manually** updated (not auto-derived from issue states)
 - Projects can contain documents (specs, briefs) as linked entities
 
+Projects with directly linked financial records cannot be deleted. Archive the
+project to remove it from active use and keep its reporting links. See the
+[project API guide](../docs/api/goals-and-projects.md#delete-project) for the
+delete response and archive procedure.
+
 ---
 
 ## Milestones
