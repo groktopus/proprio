@@ -80,12 +80,25 @@ export async function runDecisionProvider(input: {
         response: { id: data.id, headers: record(error).responseHeaders } });
     }
     const rawAnswers = Array.isArray(data.answers) ? data.answers : Object.values(record(data.answers));
-    const refused = name.includes("Refusal") || record(data.error).type === "refusal" || rawAnswers.some(answer => record(answer).type === "refusal");
-    const errorCode = input.signal.aborted ? "timeout" : refused ? "refused"
-      : status === 401 || status === 403 ? "provider_auth_failed" : status === 429 ? "provider_rate_limited" : "provider_failed";
-    // An explicit authentication/validation rejection occurs before model work.
-    // Server errors and network failures remain unresolved: their charge is unknown.
-    const noProviderWork = receipt.costStatus === "unpriced" && [400, 401, 403, 404, 422, 429].includes(Number(status));
+    const providerError = record(data.error);
+    const refused = name.includes("Refusal") || providerError.type === "refusal" || rawAnswers.some(answer => record(answer).type === "refusal");
+    const openRouterRejection = input.provider !== "openrouter" ? undefined
+      : status === 402 ? "provider_insufficient_credits" : status === 413 ? "provider_payload_too_large" : undefined;
+    const errorMetadata = record(providerError.metadata);
+    // Relayed errors can contain upstream accounting, but raw diagnostics are not a receipt.
+    const upstreamRelay = "provider_name" in errorMetadata || "raw" in errorMetadata;
+    const directOpenRouterError = openRouterRejection !== undefined && !upstreamRelay && providerError.code === status
+      && typeof providerError.message === "string";
+    // Only the documented OpenRouter error envelope establishes these are
+    // pre-inference rejections. A bare HTTP status or an incomplete receipt does not.
+    const confirmedOpenRouterRejection = directOpenRouterError && !refused && receipt.costStatus === "unpriced"
+      && data.usage == null && data.answers == null;
+    const openRouterErrorCode = openRouterRejection === undefined ? undefined : confirmedOpenRouterRejection ? openRouterRejection
+      : receipt.costStatus === "unpriced" ? "provider_billing_unresolved" : "provider_failed";
+    const errorCode = input.signal.aborted ? "timeout" : openRouterErrorCode
+      ?? (refused ? "refused" : status === 401 || status === 403 ? "provider_auth_failed" : status === 429 ? "provider_rate_limited" : "provider_failed");
+    const noProviderWork = !input.signal.aborted && receipt.costStatus === "unpriced"
+      && (confirmedOpenRouterRejection || [400, 401, 403, 404, 422, 429].includes(Number(status)));
     if (noProviderWork) receipt = { ...receipt, inputTokens: 0, outputTokens: 0, costCents: "0.0000000", costStatus: "estimated",
       pricingProvenance: { source: "unknown", evidence: `Provider rejected request before model work (HTTP ${status})` } };
     return { errorCode, receipt, noProviderWork };
