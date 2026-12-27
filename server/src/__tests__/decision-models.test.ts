@@ -593,15 +593,22 @@ describe("company decision service", () => {
     { scenario: "HTTP 413 with a charge", status: 413, errorCode: "provider_failed", state: "settled", costStatus: "reported", costCents: 0.0005166 },
     { scenario: "HTTP 402 with a reported zero", status: 402, errorCode: "provider_failed", state: "settled", costStatus: "reported", costCents: 0 },
     { scenario: "HTTP 413 with a reported zero", status: 413, errorCode: "provider_failed", state: "settled", costStatus: "reported", costCents: 0 },
+    { scenario: "HTTP 402 with documented direct limit metadata", status: 402, directLimitMetadata: true, errorCode: "provider_insufficient_credits", state: "released", costStatus: "estimated", costCents: 0 },
     { scenario: "HTML HTTP 402", status: 402, rawBody: "<html>Payment Required</html>", errorCode: "provider_billing_unresolved", state: "held", costStatus: "unpriced", costCents: 0 },
     { scenario: "HTTP 413 with partial usage", status: 413, partialUsage: true, errorCode: "provider_billing_unresolved", state: "held", costStatus: "unpriced", costCents: 0 },
     { scenario: "relayed HTTP 402 with a raw object", status: 402, relay: "object", errorCode: "provider_billing_unresolved", state: "held", costStatus: "unpriced", costCents: 0 },
     { scenario: "relayed HTTP 413 with a raw JSON string", status: 413, relay: "json", errorCode: "provider_billing_unresolved", state: "held", costStatus: "unpriced", costCents: 0 },
     { scenario: "relayed HTTP 413 with a top-level charge", status: 413, relay: "json", errorCode: "provider_failed", state: "settled", costStatus: "reported", costCents: 0.0005166 },
+    { scenario: "HTTP 402 with upstream provider_code only", status: 402, providerCode: true, errorCode: "provider_billing_unresolved", state: "held", costStatus: "unpriced", costCents: 0 },
+    { scenario: "HTTP 413 with upstream provider_code only", status: 413, providerCode: true, errorCode: "provider_billing_unresolved", state: "held", costStatus: "unpriced", costCents: 0 },
+    { scenario: "HTTP 402 with a provider citation only", status: 402, citation: true, errorCode: "provider_billing_unresolved", state: "held", costStatus: "unpriced", costCents: 0 },
+    { scenario: "HTTP 413 with a provider citation only", status: 413, citation: true, errorCode: "provider_billing_unresolved", state: "held", costStatus: "unpriced", costCents: 0 },
+    { scenario: "HTTP 402 provider_code plus a reported charge", status: 402, providerCode: true, errorCode: "provider_failed", state: "settled", costStatus: "reported", costCents: 0.0005166 },
+    { scenario: "HTTP 413 citation plus an authoritative reported zero", status: 413, citation: true, errorCode: "provider_failed", state: "settled", costStatus: "reported", costCents: 0 },
     { scenario: "timeout without a receipt", status: null, expires: true, errorCode: "timeout", state: "held", costStatus: "unpriced", costCents: 0 },
     { scenario: "timeout with a late charge", status: 402, expires: true, errorCode: "timeout", state: "settled", costStatus: "reported", costCents: 0.0005166 },
     { scenario: "timeout with a late reported zero", status: 413, expires: true, errorCode: "timeout", state: "settled", costStatus: "reported", costCents: 0 },
-  ])("accounts for OpenRouter $scenario in the manual setup route", async ({ status, rawBody, partialUsage, relay, payloadId, headerId, expires, errorCode, state, costStatus, costCents }) => {
+  ])("accounts for OpenRouter $scenario in the manual setup route", async ({ status, rawBody, partialUsage, relay, providerCode, citation, directLimitMetadata, payloadId, headerId, expires, errorCode, state, costStatus, costCents }) => {
     const f = await fixture("openrouter");
     const reported = costStatus === "reported";
     const admitsSecondRequest = state === "released" || (reported && costCents === 0);
@@ -624,8 +631,12 @@ describe("company decision service", () => {
       if (rawBody) return new Response(rawBody, { status });
       return Response.json({
         error: { code: status, message: status === 402 ? "Insufficient credits" : status === 413 ? "Request payload too large" : "Server error",
-          ...(relay ? { metadata: { provider_name: "Fixture upstream", raw: relay === "object" ? raw : JSON.stringify(raw) } } : {}) },
+          type: null, param: null,
+          ...(relay ? { metadata: { provider_name: "Fixture upstream", raw: relay === "object" ? raw : JSON.stringify(raw) } }
+            : providerCode ? { metadata: { provider_code: "rate_limited" } }
+              : directLimitMetadata ? { metadata: { limit_source: "openrouter_credits", reason: "weight_exceeds_budget", remedy_hint: "Reduce the request or add credits." } } : {}) },
         id: reported ? "first-setup-charge" : payloadId,
+        ...(citation ? { annotations: [{ type: "url_citation", url: "https://example.com/source", title: "Source", start_index: 0, end_index: 6 }] } : {}),
         ...(reported ? { usage: { input_tokens: 123, output_tokens: 0, cost: costCents === 0 ? 0 : 0.000005166 } }
           : partialUsage ? { usage: { input_tokens: 123, output_tokens: 0 } } : {}),
       }, { status, headers: headerId ? { "x-request-id": headerId } : undefined });

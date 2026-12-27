@@ -10,8 +10,29 @@ export interface DecisionProviderReceipt {
   pricingProvenance: { source: "provider_reported" | "rate_card" | "unknown"; version?: string; evidence?: string; inputCentsPerMillion?: string };
 }
 export interface DecisionProviderOutcome { noProviderWork?: boolean; answers?: Record<string, DecisionAnswer>; errorCode?: string; receipt: DecisionProviderReceipt }
-const record = (v: unknown): Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {};
+const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
+const record = (v: unknown): Record<string, unknown> => isRecord(v) ? v : {};
+const hasOnlyKeys = (value: Record<string, unknown>, allowed: readonly string[]) => Object.keys(value).every(key => allowed.includes(key));
 const tokenCount = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && v <= 2_147_483_647 ? v : null;
+function isDocumentedOpenRouterRejection(data: unknown, status: number) {
+  if (!isRecord(data) || !hasOnlyKeys(data, ["error"]) || !isRecord(data.error)) return false;
+  const error = data.error;
+  if (!hasOnlyKeys(error, ["code", "message", "type", "param", "metadata"])
+    || error.code !== status || typeof error.message !== "string" || error.message.trim().length === 0
+    || (error.type !== undefined && error.type !== null) || (error.param !== undefined && error.param !== null)) return false;
+  if (error.metadata === undefined) return true;
+  if (!isRecord(error.metadata)) return false;
+  const metadata = error.metadata;
+  if (Object.keys(metadata).length === 0) return true;
+  if (status !== 402 || !hasOnlyKeys(metadata, ["limit_source", "reason", "remedy_hint"])) return false;
+  const source = metadata.limit_source;
+  const reason = metadata.reason;
+  if (source !== "openrouter_in_flight_budget" && source !== "openrouter_credits" && source !== "openrouter_key_limit") return false;
+  if (typeof metadata.remedy_hint !== "string" || metadata.remedy_hint.trim().length === 0 || metadata.remedy_hint.length > 1_000) return false;
+  if (reason !== undefined && !((source === "openrouter_in_flight_budget" && reason === "in_flight_budget_exhausted")
+    || (source === "openrouter_credits" && reason === "weight_exceeds_budget"))) return false;
+  return true;
+}
 function rejectedResponseData(error: unknown) {
   const value = record(error);
   if (value.data) return record(value.data);
@@ -84,16 +105,10 @@ export async function runDecisionProvider(input: {
     const refused = name.includes("Refusal") || providerError.type === "refusal" || rawAnswers.some(answer => record(answer).type === "refusal");
     const openRouterRejection = input.provider !== "openrouter" ? undefined
       : status === 402 ? "provider_insufficient_credits" : status === 413 ? "provider_payload_too_large" : undefined;
-    const errorMetadata = record(providerError.metadata);
-    // Relayed errors can contain upstream accounting, but raw diagnostics are not a receipt.
-    const upstreamRelay = "provider_name" in errorMetadata || "raw" in errorMetadata;
-    const directOpenRouterError = openRouterRejection !== undefined && !upstreamRelay && providerError.code === status
-      && typeof providerError.message === "string";
-    // Only the documented OpenRouter error envelope establishes these are
-    // pre-inference rejections. A payload ID can identify work; unlike a
-    // transport correlation header, it makes an unpriced rejection ambiguous.
-    const confirmedOpenRouterRejection = directOpenRouterError && !refused && receipt.costStatus === "unpriced"
-      && data.id == null && data.usage == null && data.answers == null;
+    // The pinned SDK preserves arbitrary response fields. Only the documented
+    // error envelope and its verified defaults establish a pre-inference rejection.
+    const directOpenRouterError = openRouterRejection !== undefined && isDocumentedOpenRouterRejection(data, Number(status));
+    const confirmedOpenRouterRejection = directOpenRouterError && !refused && receipt.costStatus === "unpriced";
     const openRouterErrorCode = openRouterRejection === undefined ? undefined : confirmedOpenRouterRejection ? openRouterRejection
       : receipt.costStatus === "unpriced" ? "provider_billing_unresolved" : "provider_failed";
     const errorCode = input.signal.aborted ? "timeout" : openRouterErrorCode

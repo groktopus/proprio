@@ -44,7 +44,7 @@ describe("decision provider contract", () => {
     [402, "Insufficient credits", "provider_insufficient_credits"],
     [413, "Request payload too large", "provider_payload_too_large"],
   ] as const)("classifies an uncharged OpenRouter HTTP %i rejection", async (status, message, errorCode) => {
-    const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ error: { code: status, message } },
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ error: { code: status, message, type: null, param: null } },
       { status, headers: { "x-request-id": "fixture-transport-id" } }));
     const result = await runDecisionProvider({ provider: "openrouter", model: DECISION_MODELS.openrouter.id, apiKey: "fixture-key",
       request: DECISION_TEST_REQUEST, signal: new AbortController().signal }, { fetch: transport });
@@ -54,6 +54,38 @@ describe("decision provider contract", () => {
       pricingProvenance: { source: "unknown", evidence: `Provider rejected request before model work (HTTP ${status})` },
     } });
     expect(result.answers).toBeUndefined();
+  });
+  it("accepts only documented direct 402 limit metadata", async () => {
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
+      error: { code: 402, message: "Insufficient credits", type: null, param: null,
+        metadata: { limit_source: "openrouter_credits", reason: "weight_exceeds_budget", remedy_hint: "Reduce the request or add credits." } },
+    }, { status: 402 }));
+    const result = await runDecisionProvider({ provider: "openrouter", model: DECISION_MODELS.openrouter.id, apiKey: "fixture-key",
+      request: DECISION_TEST_REQUEST, signal: new AbortController().signal }, { fetch: transport });
+    expect(transport).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({ errorCode: "provider_insufficient_credits", noProviderWork: true,
+      receipt: { costStatus: "estimated", costCents: "0.0000000" } });
+  });
+  it.each([
+    { status: 402, signal: "upstream provider code", errorFields: { metadata: { provider_code: "rate_limited" } } },
+    { status: 413, signal: "upstream provider code", errorFields: { metadata: { provider_code: "payload_too_large" } } },
+    { status: 402, signal: "provider citation", topLevelFields: { annotations: [{ type: "url_citation", url: "https://example.com/source", title: "Source", start_index: 0, end_index: 6 }] } },
+    { status: 413, signal: "provider citation", topLevelFields: { annotations: [{ type: "url_citation", url: "https://example.com/source", title: "Source", start_index: 0, end_index: 6 }] } },
+    { status: 402, signal: "unknown metadata", errorFields: { metadata: { future_field: "unknown" } } },
+    { status: 413, signal: "malformed metadata", errorFields: { metadata: "PRIVATE UPSTREAM CONTENT" } },
+    { status: 402, signal: "malformed direct metadata", errorFields: { metadata: { limit_source: 42, remedy_hint: "Try again" } } },
+    { status: 413, signal: "non-null SDK type", errorFields: { type: "provider_error" } },
+    { status: 413, signal: "unexpected provider output", topLevelFields: { provider: "Fixture provider" } },
+  ] as const)("keeps OpenRouter HTTP $status with $signal unresolved", async ({ status, errorFields, topLevelFields }) => {
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
+      error: { code: status, message: "Rejected", type: null, param: null, ...errorFields },
+      ...topLevelFields,
+    }, { status }));
+    const result = await runDecisionProvider({ provider: "openrouter", model: DECISION_MODELS.openrouter.id, apiKey: "fixture-key",
+      request: DECISION_TEST_REQUEST, signal: new AbortController().signal }, { fetch: transport });
+    expect(transport).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({ errorCode: "provider_billing_unresolved", noProviderWork: false,
+      receipt: { costStatus: "unpriced", costCents: null } });
   });
   it.each([
     [402, "gen-fixture"],
