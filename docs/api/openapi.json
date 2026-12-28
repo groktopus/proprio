@@ -121256,15 +121256,246 @@
           "decision-models"
         ],
         "summary": "Run the fixed billed three-question setup test as a connection manager",
-        "description": "People who manage connections configure, enable and test this in the Decision model section of the company-prefixed /company/settings/connections page; link it as a Markdown link to /<prefix>/company/settings/connections, not the general /company/settings page. Agent credentials cannot change or test it.",
+        "description": "People who manage connections configure, enable and test this in the Decision model section of the company-prefixed /company/settings/connections page; link it as a Markdown link to /<prefix>/company/settings/connections, not the general /company/settings page. An in-flight-budget failure includes `retryAfterSeconds` only when OpenRouter supplies a valid Retry-After value within the response schema's `retryAfterSeconds` bound; invalid, expired, or longer waits are omitted. Agent credentials cannot change or test it.",
         "responses": {
           "200": {
             "description": "Success",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "additionalProperties": {}
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "status": {
+                          "type": "string",
+                          "enum": [
+                            "succeeded"
+                          ]
+                        },
+                        "invocationId": {
+                          "type": "string"
+                        },
+                        "answers": {
+                          "type": "object",
+                          "additionalProperties": {
+                            "oneOf": [
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "type": {
+                                    "type": "string",
+                                    "enum": [
+                                      "boolean"
+                                    ]
+                                  },
+                                  "probability": {
+                                    "type": "number"
+                                  },
+                                  "confidence": {
+                                    "type": "number"
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "probability"
+                                ],
+                                "additionalProperties": false
+                              },
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "type": {
+                                    "type": "string",
+                                    "enum": [
+                                      "choice"
+                                    ]
+                                  },
+                                  "choice": {
+                                    "type": "string"
+                                  },
+                                  "probabilities": {
+                                    "type": "object",
+                                    "additionalProperties": {
+                                      "type": "number"
+                                    }
+                                  },
+                                  "confidence": {
+                                    "type": "number"
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "choice"
+                                ],
+                                "additionalProperties": false
+                              },
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "type": {
+                                    "type": "string",
+                                    "enum": [
+                                      "score"
+                                    ]
+                                  },
+                                  "score": {
+                                    "type": "number"
+                                  },
+                                  "probabilities": {
+                                    "type": "object",
+                                    "additionalProperties": {
+                                      "type": "number"
+                                    }
+                                  },
+                                  "confidence": {
+                                    "type": "number"
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "score"
+                                ],
+                                "additionalProperties": false
+                              }
+                            ]
+                          }
+                        },
+                        "usage": {
+                          "type": "object",
+                          "properties": {
+                            "inputTokens": {
+                              "type": "integer",
+                              "nullable": true
+                            },
+                            "outputTokens": {
+                              "type": "integer",
+                              "nullable": true
+                            },
+                            "costCents": {
+                              "type": "string",
+                              "nullable": true
+                            },
+                            "costStatus": {
+                              "type": "string",
+                              "enum": [
+                                "reported",
+                                "estimated",
+                                "unpriced"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "inputTokens",
+                            "outputTokens",
+                            "costCents",
+                            "costStatus"
+                          ],
+                          "additionalProperties": false
+                        }
+                      },
+                      "required": [
+                        "status",
+                        "invocationId",
+                        "answers",
+                        "usage"
+                      ],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "status": {
+                          "type": "string",
+                          "enum": [
+                            "unavailable"
+                          ]
+                        },
+                        "reason": {
+                          "type": "string",
+                          "enum": [
+                            "not_configured",
+                            "disabled",
+                            "connection_unavailable",
+                            "incompatible_connection",
+                            "access_denied",
+                            "responsible_user_missing",
+                            "background_disabled",
+                            "budget_blocked"
+                          ]
+                        },
+                        "invocationId": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "status",
+                        "reason"
+                      ],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "status": {
+                          "type": "string",
+                          "enum": [
+                            "failed"
+                          ]
+                        },
+                        "invocationId": {
+                          "type": "string"
+                        },
+                        "errorCode": {
+                          "type": "string"
+                        },
+                        "retryAfterSeconds": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 86400
+                        },
+                        "usage": {
+                          "type": "object",
+                          "properties": {
+                            "inputTokens": {
+                              "type": "integer",
+                              "nullable": true
+                            },
+                            "outputTokens": {
+                              "type": "integer",
+                              "nullable": true
+                            },
+                            "costCents": {
+                              "type": "string",
+                              "nullable": true
+                            },
+                            "costStatus": {
+                              "type": "string",
+                              "enum": [
+                                "reported",
+                                "estimated",
+                                "unpriced"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "inputTokens",
+                            "outputTokens",
+                            "costCents",
+                            "costStatus"
+                          ],
+                          "additionalProperties": false
+                        }
+                      },
+                      "required": [
+                        "status",
+                        "invocationId",
+                        "errorCode",
+                        "usage"
+                      ],
+                      "additionalProperties": false
+                    }
+                  ]
                 }
               }
             }

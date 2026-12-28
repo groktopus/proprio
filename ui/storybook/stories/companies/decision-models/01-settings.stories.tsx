@@ -1,5 +1,6 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { fn } from "storybook/test";
+import type { DecisionUsage } from "@groktopus/shared";
 import { DecisionModelSettingsView } from "@/components/decision-models/DecisionModelSettings";
 import { choices, configured, result, unconfigured } from "../../../support/decision-models/fixtures";
 
@@ -30,4 +31,29 @@ export const Revoked: Story = { args: { choices: [] } };
 export const Testing: Story = { args: { testing: true } };
 export const Results: Story = { args: { result } };
 export const Failure: Story = { args: { result: { status: "failed", invocationId: "decision-failure", errorCode: "provider_auth_failed", usage: { inputTokens: 0, outputTokens: 0, costCents: "0", costStatus: "estimated" } } } };
+const openRouter = choices[1]!;
+const openRouterSettings = { ...configured, connectionId: openRouter.id, grantId: openRouter.grantId, provider: "openrouter" as const, model: openRouter.decisionModel };
+const estimatedUsage: DecisionUsage = { inputTokens: 0, outputTokens: 0, costCents: "0", costStatus: "estimated" };
+const openRouterFailure = (errorCode: string, usage: DecisionUsage = estimatedUsage): Story => ({ args: {
+  settings: openRouterSettings,
+  result: { status: "failed", invocationId: "decision-rejection", errorCode,
+    usage },
+} });
+export const OpenRouterInsufficientCredits: Story = { ...openRouterFailure("provider_insufficient_credits") };
+export const OpenRouterInFlightBudgetWait: Story = { args: {
+  settings: openRouterSettings,
+  result: { status: "failed", invocationId: "decision-rejection", errorCode: "provider_in_flight_budget", retryAfterSeconds: 60, usage: estimatedUsage },
+} };
+export const OpenRouterPayloadTooLarge: Story = { ...openRouterFailure("provider_payload_too_large") };
+const unpricedUsage: DecisionUsage = { inputTokens: null, outputTokens: null, costCents: null, costStatus: "unpriced" };
+const rateLimitedUnpricedUsage: DecisionUsage = { inputTokens: 123, outputTokens: 4, costCents: null, costStatus: "unpriced" };
+const reportedCharge: DecisionUsage = { inputTokens: 123, outputTokens: 4, costCents: "0.0005166", costStatus: "reported" };
+const reportedZero: DecisionUsage = { ...reportedCharge, costCents: "0.0000000" };
+export const OpenRouterBillingUnresolved: Story = { ...openRouterFailure("provider_billing_unresolved", unpricedUsage) };
+export const OpenRouterRateLimitedUnpriced: Story = { ...openRouterFailure("provider_rate_limited", rateLimitedUnpricedUsage) };
+export const OpenRouterChargeReported: Story = { ...openRouterFailure("provider_failed", reportedCharge) };
+export const OpenRouterZeroReported: Story = { ...openRouterFailure("provider_failed", reportedZero) };
+export const OpenRouterTimeoutUnpriced: Story = { ...openRouterFailure("timeout", unpricedUsage) };
+export const OpenRouterTimeoutChargeReported: Story = { ...openRouterFailure("timeout", reportedCharge) };
+export const OpenRouterTimeoutZeroReported: Story = { ...openRouterFailure("timeout", reportedZero) };
 export const Mobile: Story = { args: { result }, globals: { viewport: { value: "mobile1", isRotated: false } } };

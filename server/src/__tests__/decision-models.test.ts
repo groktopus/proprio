@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { createOpenRouter } from "@openrouter/ai-sdk-provider";
+import { experimental_decide } from "ai";
 import { and, eq, sql } from "drizzle-orm";
 import {
   createDb, companies, agents, companyMemberships, companyDecisionModels, costEvents, costAdjustments, decisionInvocations,
@@ -10,11 +12,11 @@ import {
   heartbeatRuns, issues, projects, runIdentityContexts, secretAccessEvents, companySecrets, activityLog,
 } from "@groktopus/db";
 import { startEmbeddedPostgresTestDatabase } from "@groktopus/db/test-embedded-postgres";
-import { DECISION_TEST_REQUEST, updateDecisionModelSchema, createCostEventSchema } from "@groktopus/shared";
+import { DECISION_MODELS, DECISION_TEST_REQUEST, updateDecisionModelSchema, createCostEventSchema } from "@groktopus/shared";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { agentService } from "../services/agents.js";
 import { decisionModelService, settingsDecisionTest, defineDecisionFeature, type DecisionContext } from "../services/decision-models.js";
-import { decisionReceipt, type DecisionProviderOutcome } from "../services/decision-model-provider.js";
+import { decisionReceipt, runDecisionProvider, type DecisionProviderOutcome } from "../services/decision-model-provider.js";
 import { costService } from "../services/costs.js";
 import { billingReconciliationService } from "../services/billing-reconciliation.js";
 import { withAccountingTransaction } from "../services/accounting-transaction.js";
@@ -39,13 +41,13 @@ beforeAll(async () => {
 }, 90000);
 afterAll(async () => { await database?.cleanup(); vi.unstubAllEnvs(); if (home) await rm(home, { recursive: true, force: true }); });
 let sequence = 0;
-async function fixture() {
+async function fixture(connectionProvider: "openai" | "openrouter" = "openai") {
   const companyId = randomUUID(), agentId = randomUUID();
   await db.insert(companies).values({ id: companyId, name: "Decision tests", issuePrefix: `DC${++sequence}` });
   await db.insert(agents).values({ id: agentId, companyId, name: "Test agent", adapterType: "codex_local" });
   await db.insert(companyMemberships).values(["alice", "bob"].map(principalId => ({ companyId, principalId, principalType: "user", status: "active", membershipRole: "owner" })));
   const connections = aiConnectionService(db);
-  const binding = await connections.save(companyId, "alice", { provider: "openai", method: "api_key", name: "Decision key", ownership: "shared", apiKey: "fixture-key", agentIds: [], allAgents: true }, "fixture-key");
+  const binding = await connections.save(companyId, "alice", { provider: connectionProvider, method: "api_key", name: "Decision key", ownership: "shared", apiKey: "fixture-key", agentIds: [], allAgents: true }, "fixture-key");
   const provider = vi.fn().mockResolvedValue(structuredClone(outcome));
   const service = decisionModelService(db, { provider });
   const context: DecisionContext = { companyId, feature: settingsDecisionTest,
@@ -198,13 +200,22 @@ describe("company decision service", () => {
     }
   });
   it.each([
-    { recoveryFirst: true, priced: true, corrected: false }, { recoveryFirst: false, priced: true, corrected: false },
-    { recoveryFirst: true, priced: false, corrected: false }, { recoveryFirst: false, priced: false, corrected: false },
-    { recoveryFirst: true, priced: true, corrected: true },
-  ])("keeps a real result with recovery first: $recoveryFirst, priced: $priced, corrected: $corrected", async ({ recoveryFirst, priced, corrected }) => {
+    { recoveryFirst: true, priced: true, corrected: false, reportedUnpriced: false, sameUsage: false },
+    { recoveryFirst: false, priced: true, corrected: false, reportedUnpriced: false, sameUsage: false },
+    { recoveryFirst: true, priced: false, corrected: false, reportedUnpriced: false, sameUsage: false },
+    { recoveryFirst: false, priced: false, corrected: false, reportedUnpriced: false, sameUsage: false },
+    { recoveryFirst: true, priced: false, corrected: false, reportedUnpriced: true, sameUsage: false },
+    { recoveryFirst: true, priced: false, corrected: false, reportedUnpriced: true, sameUsage: true },
+    { recoveryFirst: true, priced: true, corrected: true, reportedUnpriced: false, sameUsage: false },
+  ])("keeps a real result with recovery first: $recoveryFirst, priced: $priced, corrected: $corrected, reported unpriced: $reportedUnpriced, same usage: $sameUsage",
+    async ({ recoveryFirst, priced, corrected, reportedUnpriced, sameUsage }) => {
     const f = await fixture();
     const realOutcome: DecisionProviderOutcome = priced ? structuredClone(outcome) : { ...structuredClone(outcome), receipt: {
-      ...outcome.receipt, costCents: null, costStatus: "unpriced", pricingProvenance: { source: "unknown" } } };
+      ...outcome.receipt, ...(sameUsage ? { inputTokens: 0, outputTokens: 0, providerRequestId: null } : {}),
+      costCents: null, costStatus: "unpriced",
+      pricingProvenance: reportedUnpriced
+        ? { source: "provider_reported", evidence: "Provider-reported cost was not representable as ledger cents" }
+        : { source: "unknown" } } };
     let finishProvider!: () => void, providerEntered!: () => void;
     const gate = new Promise<void>(resolve => { finishProvider = resolve; });
     const entered = new Promise<void>(resolve => { providerEntered = resolve; });
@@ -227,17 +238,20 @@ describe("company decision service", () => {
       const events = await db.select().from(costEvents).where(eq(costEvents.companyId, f.companyId));
       expect(events).toHaveLength(1);
       expect(events[0]).toMatchObject({ costStatus: corrected ? "reported" : priced ? "estimated" : "unpriced", costCents: corrected ? 0.005 : priced ? 0.001 : 0 });
-      expect(events[0]).toMatchObject({ inputTokens: 100, cachedInputTokens: 0, outputTokens: 0,
-        providerRequestId: outcome.receipt.providerRequestId });
+      expect(events[0]).toMatchObject({ inputTokens: sameUsage ? 0 : 100, cachedInputTokens: 0, outputTokens: 0,
+        providerRequestId: sameUsage ? null : outcome.receipt.providerRequestId });
       const corrections = await db.select().from(costAdjustments).where(eq(costAdjustments.companyId, f.companyId));
-      expect(corrections).toHaveLength(recoveryFirst ? corrected ? 2 : 1 : 0);
+      expect(corrections).toHaveLength(recoveryFirst ? corrected ? 2 : sameUsage && !reportedUnpriced ? 0 : 1 : 0);
       if (recoveryFirst) {
         expect(events[0]).toMatchObject({ receiptHash: originalHash, reportedCostCents: "0.0000000",
           reportedUsageJson: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, providerRequestId: null } });
-        expect(corrections.find(row => row.idempotencyKey.endsWith(":late-receipt") || row.idempotencyKey.endsWith(":late-usage"))?.previousUsageJson)
+        const lateCorrection = corrections.find(row => row.idempotencyKey.endsWith(":late-receipt") || row.idempotencyKey.endsWith(":late-usage"));
+        if (lateCorrection) expect(lateCorrection.previousUsageJson)
           .toMatchObject({ inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, providerRequestId: null });
         if (priced && !corrected) expect(JSON.parse(corrections[0].pricing.evidence as string)).toMatchObject({ inputTokens: 100, outputTokens: 0 });
       }
+      if (reportedUnpriced) expect(events[0].pricingProvenance).toMatchObject({ source: "provider_reported",
+        evidence: expect.stringContaining("not representable") });
       if (corrected) {
         expect(events[0].pricingProvenance).toEqual({ source: "operator" });
         const observed = await db.select().from(activityLog).where(and(eq(activityLog.companyId, f.companyId), eq(activityLog.action, "accounting.late_receipt_observed")));
@@ -245,7 +259,7 @@ describe("company decision service", () => {
         expect(observed[0].details).toMatchObject({ effectiveCostCents: "0.0050000", costCents: "0.0010000", inputTokens: 100 });
       }
       expect((await db.select().from(decisionInvocations).where(eq(decisionInvocations.companyId, f.companyId)))[0]).toMatchObject({
-        status: "succeeded", costEventId: events[0].id, inputTokens: 100, outputTokens: 0 });
+        status: "succeeded", costEventId: events[0].id, inputTokens: sameUsage ? 0 : 100, outputTokens: 0 });
       expect((await db.select().from(budgetReservations).where(eq(budgetReservations.companyId, f.companyId)))[0].state).toBe(priced ? "settled" : "held");
       expect(f.provider).toHaveBeenCalledOnce();
     } finally { finishProvider(); await pending.catch(() => undefined); }
@@ -581,6 +595,295 @@ describe("company decision service", () => {
     expect((await f.service.decide(f.context, DECISION_TEST_REQUEST)).status).toBe("failed");
     expect((await db.select().from(budgetReservations).where(eq(budgetReservations.companyId, f.companyId)))[0].state).toBe("released");
     expect((await db.select().from(costEvents).where(eq(costEvents.companyId, f.companyId)))[0].costCents).toBe(0);
+  });
+  it("keeps an unrepresentable reported OpenRouter 429 cost unpriced and held", async () => {
+    const f = await fixture("openrouter");
+    await db.insert(budgetPolicies).values({ companyId: f.companyId, scopeType: "company", scopeId: f.companyId,
+      windowKind: "calendar_month_utc", amount: 1, reservationCents: "1", notifyEnabled: false });
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
+      id: "rate-limited-charge", error: { code: 429, message: "Rate limited" },
+      usage: { input_tokens: 123, output_tokens: 4, cost: Number.MAX_VALUE },
+    }, { status: 429 }));
+    const service = decisionModelService(db, { provider: input => runDecisionProvider(input, { fetch: transport }) });
+    const result = await service.decide(f.context, DECISION_TEST_REQUEST);
+    expect(result).toMatchObject({ status: "failed", errorCode: "provider_rate_limited", usage: {
+      inputTokens: 123, outputTokens: 4, costStatus: "unpriced", costCents: null,
+    } });
+    const [invocation] = await db.select().from(decisionInvocations).where(eq(decisionInvocations.companyId, f.companyId));
+    const [event] = await db.select().from(costEvents).where(eq(costEvents.companyId, f.companyId));
+    const [reservation] = await db.select().from(budgetReservations).where(eq(budgetReservations.decisionInvocationId, invocation.id));
+    expect(invocation).toMatchObject({ status: "unknown", errorCode: "provider_rate_limited", providerRequestId: "rate-limited-charge",
+      inputTokens: 123, outputTokens: 4 });
+    expect(event).toMatchObject({ providerRequestId: "rate-limited-charge", inputTokens: 123, outputTokens: 4,
+      costStatus: "unpriced", costCents: 0, pricingProvenance: { source: "provider_reported" } });
+    expect(reservation).toMatchObject({ state: "held" });
+    expect(await service.decide(f.context, DECISION_TEST_REQUEST)).toMatchObject({ status: "unavailable", reason: "budget_blocked" });
+    expect(transport).toHaveBeenCalledOnce();
+  });
+  it.each([
+    { status: 403, errorCode: "provider_auth_failed", id: "auth-usage" },
+    { status: 429, errorCode: "provider_rate_limited", id: "rate-limited-usage" },
+  ] as const)("keeps a usage-bearing OpenRouter $status without a reported price unpriced and held", async ({ status, errorCode, id }) => {
+    const f = await fixture("openrouter");
+    await db.insert(budgetPolicies).values({ companyId: f.companyId, scopeType: "company", scopeId: f.companyId,
+      windowKind: "calendar_month_utc", amount: 1, reservationCents: "1", notifyEnabled: false });
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
+      id, error: { code: status, message: status === 403 ? "Forbidden" : "Rate limited" },
+      usage: { input_tokens: 123, output_tokens: 4 },
+    }, { status }));
+    const service = decisionModelService(db, { provider: input => runDecisionProvider(input, { fetch: transport }) });
+    expect(await service.decide(f.context, DECISION_TEST_REQUEST)).toMatchObject({ status: "failed", errorCode, usage: {
+      inputTokens: 123, outputTokens: 4, costStatus: "unpriced", costCents: null,
+    } });
+    const [invocation] = await db.select().from(decisionInvocations).where(eq(decisionInvocations.companyId, f.companyId));
+    const [event] = await db.select().from(costEvents).where(eq(costEvents.companyId, f.companyId));
+    const [reservation] = await db.select().from(budgetReservations).where(eq(budgetReservations.decisionInvocationId, invocation.id));
+    expect(invocation).toMatchObject({ status: "unknown", errorCode, providerRequestId: id,
+      inputTokens: 123, outputTokens: 4 });
+    expect(event).toMatchObject({ providerRequestId: id, inputTokens: 123, outputTokens: 4,
+      costStatus: "unpriced", costCents: 0, pricingProvenance: { source: "unknown" } });
+    expect(reservation).toMatchObject({ state: "held" });
+    expect(await service.decide(f.context, DECISION_TEST_REQUEST)).toMatchObject({ status: "unavailable", reason: "budget_blocked" });
+    expect(transport).toHaveBeenCalledOnce();
+  });
+  it("persists the captured OpenRouter receipt when SDK answer validation fails", async () => {
+    const f = await fixture("openrouter");
+    await db.insert(budgetPolicies).values({ companyId: f.companyId, scopeType: "company", scopeId: f.companyId,
+      windowKind: "calendar_month_utc", amount: 1, reservationCents: "1", notifyEnabled: false });
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
+      id: "captured-before-validation", model: DECISION_MODELS.openrouter.id,
+      usage: { input_tokens: 123, output_tokens: 4 },
+      answers: {
+        billing: { type: "noul", noul: 0.99 },
+        team: { type: "choice", choice: "invented", confidence: 0.85, probabilities: { billing: 0.9, technical: 0.1 } },
+        severity: { type: "score", score: 0.1, probabilities: { "0": 0.9, "1": 0.1, "2": 0 } },
+      },
+    }));
+    const service = decisionModelService(db, { provider: input => runDecisionProvider(input, { fetch: transport }) });
+    const result = await service.decide(f.context, DECISION_TEST_REQUEST);
+    expect(result).toMatchObject({ status: "failed", usage: {
+      inputTokens: 123, outputTokens: 4, costStatus: "unpriced", costCents: null,
+    } });
+    const [invocation] = await db.select().from(decisionInvocations).where(eq(decisionInvocations.companyId, f.companyId));
+    const [event] = await db.select().from(costEvents).where(eq(costEvents.companyId, f.companyId));
+    const [reservation] = await db.select().from(budgetReservations).where(eq(budgetReservations.decisionInvocationId, invocation.id));
+    expect(invocation).toMatchObject({ status: "unknown", providerRequestId: "captured-before-validation", inputTokens: 123, outputTokens: 4 });
+    expect(event).toMatchObject({ providerRequestId: "captured-before-validation", inputTokens: 123, outputTokens: 4, costStatus: "unpriced" });
+    expect(reservation).toMatchObject({ state: "held" });
+    expect(await service.decide(f.context, DECISION_TEST_REQUEST)).toMatchObject({ status: "unavailable", reason: "budget_blocked" });
+    expect(transport).toHaveBeenCalledOnce();
+  });
+  it.each([402, 413] as const)("keeps a foreign SDK HTTP %i abort request ID out of service accounting", async status => {
+    const f = await fixture("openrouter"), controller = new AbortController();
+    await db.insert(budgetPolicies).values({ companyId: f.companyId, scopeType: "company", scopeId: f.companyId,
+      windowKind: "calendar_month_utc", amount: 1, reservationCents: "1", notifyEnabled: false });
+    const foreignTransport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
+      error: { code: status, message: "Foreign fixture rejection" },
+    }, { status, headers: { "x-request-id": "foreign-request-id" } }));
+    let foreignError: unknown;
+    try {
+      await experimental_decide({
+        model: createOpenRouter({ apiKey: "fixture-key", fetch: foreignTransport }).evaluationModel(DECISION_MODELS.openrouter.id),
+        ...DECISION_TEST_REQUEST,
+        maxRetries: 0,
+        telemetry: { isEnabled: false, recordInputs: false, recordOutputs: false },
+      });
+    } catch (error) {
+      foreignError = error;
+    }
+    expect(foreignError).toMatchObject({ statusCode: status, responseHeaders: { "x-request-id": "foreign-request-id" } });
+    expect(foreignTransport).toHaveBeenCalledOnce();
+    const currentTransport = vi.fn<typeof fetch>();
+    const service = decisionModelService(db, { provider: input => {
+      controller.abort(foreignError);
+      return runDecisionProvider(input, { fetch: currentTransport });
+    } });
+    const result = await service.decide(f.context, DECISION_TEST_REQUEST, controller.signal);
+    expect(currentTransport).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ status: "failed", errorCode: "timeout", usage: { costStatus: "unpriced", costCents: null } });
+    const [invocation] = await db.select().from(decisionInvocations).where(eq(decisionInvocations.companyId, f.companyId));
+    const [event] = await db.select().from(costEvents).where(eq(costEvents.companyId, f.companyId));
+    const [reservation] = await db.select().from(budgetReservations).where(eq(budgetReservations.decisionInvocationId, invocation.id));
+    expect(invocation).toMatchObject({ status: "unknown", errorCode: "timeout", costEventId: event.id });
+    expect(event).toMatchObject({ providerRequestId: null, costStatus: "unpriced" });
+    expect(reservation).toMatchObject({ amountCents: "1.0000000", state: "held" });
+  });
+  it.each([
+    { scenario: "unpriced", bodyId: "current-invocation-id", headerId: "current-response-header", expectedRequestId: "current-invocation-id",
+      cost: undefined, costStatus: "unpriced" as const, resultCostCents: null, eventCostCents: 0, state: "held" as const, invocationStatus: "unknown" as const },
+    { scenario: "unpriced with empty body ID and valid header", bodyId: "", headerId: "current-response-header", expectedRequestId: "current-response-header",
+      cost: undefined, costStatus: "unpriced" as const, resultCostCents: null, eventCostCents: 0, state: "held" as const, invocationStatus: "unknown" as const },
+    { scenario: "unpriced with empty body and header IDs", bodyId: "", headerId: "", expectedRequestId: null,
+      cost: undefined, costStatus: "unpriced" as const, resultCostCents: null, eventCostCents: 0, state: "held" as const, invocationStatus: "unknown" as const },
+    { scenario: "unrepresentable reported", bodyId: "current-invocation-id", headerId: "current-response-header", expectedRequestId: "current-invocation-id",
+      cost: Number.MAX_VALUE, costStatus: "unpriced" as const, resultCostCents: null, eventCostCents: 0, state: "held" as const, invocationStatus: "unknown" as const },
+    { scenario: "positive reported", bodyId: "current-invocation-id", headerId: "current-response-header", expectedRequestId: "current-invocation-id",
+      cost: 0.000005166, costStatus: "reported" as const, resultCostCents: "0.0005166", eventCostCents: 0.0005166, state: "settled" as const, invocationStatus: "failed" as const },
+    { scenario: "zero reported", bodyId: "current-invocation-id", headerId: "current-response-header", expectedRequestId: "current-invocation-id",
+      cost: 0, costStatus: "reported" as const, resultCostCents: "0.0000000", eventCostCents: 0, state: "settled" as const, invocationStatus: "failed" as const },
+  ])("preserves a current $scenario receipt through a foreign post-call abort", async ({ bodyId, headerId, expectedRequestId, cost, costStatus, resultCostCents, eventCostCents, state, invocationStatus }) => {
+    const f = await fixture("openrouter"), controller = new AbortController();
+    await db.insert(budgetPolicies).values({ companyId: f.companyId, scopeType: "company", scopeId: f.companyId,
+      windowKind: "calendar_month_utc", amount: 1, reservationCents: "1", notifyEnabled: false });
+    const foreignTransport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
+      error: { code: 402, message: "Foreign fixture rejection" },
+    }, { status: 402, headers: { "x-request-id": "foreign-request-id" } }));
+    let foreignError: unknown;
+    try {
+      await experimental_decide({
+        model: createOpenRouter({ apiKey: "fixture-key", fetch: foreignTransport }).evaluationModel(DECISION_MODELS.openrouter.id),
+        ...DECISION_TEST_REQUEST,
+        maxRetries: 0,
+        telemetry: { isEnabled: false, recordInputs: false, recordOutputs: false },
+      });
+    } catch (error) {
+      foreignError = error;
+    }
+    expect(foreignError).toMatchObject({ statusCode: 402, responseHeaders: { "x-request-id": "foreign-request-id" } });
+    const currentTransport = vi.fn<typeof fetch>();
+    let headerIterations = 0;
+    currentTransport.mockImplementation(async () => {
+      const response = Response.json({
+        id: bodyId,
+        model: DECISION_MODELS.openrouter.id,
+        usage: { input_tokens: 123, output_tokens: 4, ...(cost === undefined ? {} : { cost }) },
+        answers: {
+          billing: { type: "noul", noul: 0.99 },
+          team: { type: "choice", choice: "billing", confidence: 0.85, probabilities: { billing: 0.9, technical: 0.1 } },
+          severity: { type: "score", score: 0.1, probabilities: { "0": 0.9, "1": 0.1, "2": 0 } },
+        },
+      }, { headers: { "x-request-id": headerId } });
+      const headers = response.headers;
+      Object.defineProperty(response, "headers", { configurable: true, value: new Proxy(headers, {
+        get(target, property) {
+          if (property === Symbol.iterator) return function* () {
+            const iteration = ++headerIterations;
+            yield* target.entries();
+            // The SDK reads headers again after parsing; abort at its post-call signal check.
+            if (iteration === 2) controller.abort(foreignError);
+          };
+          const value = Reflect.get(target, property, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      }) });
+      return response;
+    });
+    const service = decisionModelService(db, { provider: input => runDecisionProvider(input, { fetch: currentTransport }) });
+    const result = await service.decide(f.context, DECISION_TEST_REQUEST, controller.signal);
+    expect(currentTransport).toHaveBeenCalledOnce();
+    expect(headerIterations).toBe(2);
+    expect(controller.signal.reason).toBe(foreignError);
+    expect(result).toMatchObject({ status: "failed", errorCode: "timeout", usage: {
+      inputTokens: 123, outputTokens: 4, costStatus, costCents: resultCostCents,
+    } });
+    const [invocation] = await db.select().from(decisionInvocations).where(eq(decisionInvocations.companyId, f.companyId));
+    const [event] = await db.select().from(costEvents).where(eq(costEvents.companyId, f.companyId));
+    const [reservation] = await db.select().from(budgetReservations).where(eq(budgetReservations.decisionInvocationId, invocation.id));
+    expect(invocation).toMatchObject({ status: invocationStatus, errorCode: "timeout", providerRequestId: expectedRequestId,
+      inputTokens: 123, outputTokens: 4, costEventId: event.id });
+    expect(event).toMatchObject({ providerRequestId: expectedRequestId, inputTokens: 123, outputTokens: 4, costStatus, costCents: eventCostCents });
+    expect(reservation).toMatchObject({ amountCents: "1.0000000", state });
+  });
+  it.each([
+    { scenario: "HTTP 402 with a correlation header only", status: 402, headerId: "fixture-correlation", errorCode: "provider_insufficient_credits", state: "released", costStatus: "estimated", costCents: 0 },
+    { scenario: "HTTP 413 with a correlation header only", status: 413, headerId: "fixture-correlation", errorCode: "provider_payload_too_large", state: "released", costStatus: "estimated", costCents: 0 },
+    { scenario: "HTTP 402 with a payload ID only", status: 402, payloadId: "gen-fixture", errorCode: "provider_billing_unresolved", state: "held", costStatus: "unpriced", costCents: 0 },
+    { scenario: "HTTP 413 with a payload ID only", status: 413, payloadId: "opaque-fixture", errorCode: "provider_billing_unresolved", state: "held", costStatus: "unpriced", costCents: 0 },
+    { scenario: "HTTP 500", status: 500, errorCode: "provider_failed", state: "held", costStatus: "unpriced", costCents: 0 },
+    { scenario: "transport failure", status: null, errorCode: "provider_failed", state: "held", costStatus: "unpriced", costCents: 0 },
+    { scenario: "HTTP 402 with a charge", status: 402, errorCode: "provider_failed", state: "settled", costStatus: "reported", costCents: 0.0005166 },
+    { scenario: "HTTP 413 with a charge", status: 413, errorCode: "provider_failed", state: "settled", costStatus: "reported", costCents: 0.0005166 },
+    { scenario: "HTTP 402 with a reported zero", status: 402, errorCode: "provider_failed", state: "settled", costStatus: "reported", costCents: 0 },
+    { scenario: "HTTP 413 with a reported zero", status: 413, errorCode: "provider_failed", state: "settled", costStatus: "reported", costCents: 0 },
+    { scenario: "HTTP 402 with documented direct limit metadata", status: 402, directLimitMetadata: true, errorCode: "provider_insufficient_credits", state: "released", costStatus: "estimated", costCents: 0 },
+    { scenario: "HTTP 402 with documented in-flight budget metadata", status: 402, inFlightBudget: true, retryAfterSeconds: 60, errorCode: "provider_in_flight_budget", state: "released", costStatus: "estimated", costCents: 0 },
+    { scenario: "HTML HTTP 402", status: 402, rawBody: "<html>Payment Required</html>", errorCode: "provider_billing_unresolved", state: "held", costStatus: "unpriced", costCents: 0 },
+    { scenario: "HTTP 413 with partial usage", status: 413, partialUsage: true, errorCode: "provider_billing_unresolved", state: "held", costStatus: "unpriced", costCents: 0 },
+    { scenario: "relayed HTTP 402 with a raw object", status: 402, relay: "object", errorCode: "provider_billing_unresolved", state: "held", costStatus: "unpriced", costCents: 0 },
+    { scenario: "relayed HTTP 413 with a raw JSON string", status: 413, relay: "json", errorCode: "provider_billing_unresolved", state: "held", costStatus: "unpriced", costCents: 0 },
+    { scenario: "relayed HTTP 413 with a top-level charge", status: 413, relay: "json", errorCode: "provider_failed", state: "settled", costStatus: "reported", costCents: 0.0005166 },
+    { scenario: "HTTP 402 with upstream provider_code only", status: 402, providerCode: true, errorCode: "provider_billing_unresolved", state: "held", costStatus: "unpriced", costCents: 0 },
+    { scenario: "HTTP 413 with upstream provider_code only", status: 413, providerCode: true, errorCode: "provider_billing_unresolved", state: "held", costStatus: "unpriced", costCents: 0 },
+    { scenario: "HTTP 402 with a provider citation only", status: 402, citation: true, errorCode: "provider_billing_unresolved", state: "held", costStatus: "unpriced", costCents: 0 },
+    { scenario: "HTTP 413 with a provider citation only", status: 413, citation: true, errorCode: "provider_billing_unresolved", state: "held", costStatus: "unpriced", costCents: 0 },
+    { scenario: "HTTP 402 provider_code plus a reported charge", status: 402, providerCode: true, errorCode: "provider_failed", state: "settled", costStatus: "reported", costCents: 0.0005166 },
+    { scenario: "HTTP 413 citation plus an authoritative reported zero", status: 413, citation: true, errorCode: "provider_failed", state: "settled", costStatus: "reported", costCents: 0 },
+    { scenario: "timeout without a receipt", status: null, expires: true, errorCode: "timeout", state: "held", costStatus: "unpriced", costCents: 0 },
+    { scenario: "timeout with a late confirmed uncharged 402", status: 402, expires: true, errorCode: "timeout", state: "released", costStatus: "estimated", costCents: 0 },
+    { scenario: "timeout with a late confirmed uncharged 413", status: 413, expires: true, errorCode: "timeout", state: "released", costStatus: "estimated", costCents: 0 },
+    { scenario: "timeout with a late payload ID", status: 402, payloadId: "late-generation", expires: true, errorCode: "timeout", state: "held", costStatus: "unpriced", costCents: 0 },
+    { scenario: "timeout with late partial usage", status: 413, partialUsage: true, expires: true, errorCode: "timeout", state: "held", costStatus: "unpriced", costCents: 0 },
+    { scenario: "timeout with a late charge", status: 402, expires: true, errorCode: "timeout", state: "settled", costStatus: "reported", costCents: 0.0005166 },
+    { scenario: "timeout with a late reported zero", status: 413, expires: true, errorCode: "timeout", state: "settled", costStatus: "reported", costCents: 0 },
+  ])("accounts for OpenRouter $scenario in the manual setup route", async ({ status, rawBody, partialUsage, relay, providerCode, citation, directLimitMetadata, inFlightBudget, retryAfterSeconds, payloadId, headerId, expires, errorCode, state, costStatus, costCents }) => {
+    const f = await fixture("openrouter");
+    const reported = costStatus === "reported";
+    const admitsSecondRequest = state === "released" || (reported && costCents === 0);
+    await db.insert(budgetPolicies).values({ companyId: f.companyId, scopeType: "company", scopeId: f.companyId,
+      windowKind: "calendar_month_utc", amount: 1, reservationCents: "1", notifyEnabled: false });
+    const transport = vi.fn<typeof fetch>().mockImplementation(async () => Response.json({
+      id: "second-setup-attempt", model: "typesafe/jev-1.13", usage: { input_tokens: 123, output_tokens: 0, cost: 0.000005166 },
+      answers: {
+        billing: { type: "noul", noul: 0.99 },
+        team: { type: "choice", choice: "billing", confidence: 0.85, probabilities: { billing: 0.9, technical: 0.1 } },
+        severity: { type: "score", score: 0.1, probabilities: { "0": 0.9, "1": 0.1, "2": 0 } },
+      },
+    }));
+    const raw = { usage: { input_tokens: 456, output_tokens: 7, cost: 0.27 }, detail: "PRIVATE UPSTREAM CONTENT" };
+    const deadline = expires ? new AbortController() : null;
+    const timeout = deadline ? vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal) : null;
+    transport.mockImplementationOnce(async () => {
+      deadline?.abort(new DOMException("Fixture timed out", "TimeoutError"));
+      if (status === null) throw deadline?.signal.reason ?? new TypeError("Simulated transport failure");
+      if (rawBody) return new Response(rawBody, { status });
+      return Response.json({
+        error: { code: status, message: status === 402 ? "Insufficient credits" : status === 413 ? "Request payload too large" : "Server error",
+          type: null, param: null,
+          ...(relay ? { metadata: { provider_name: "Fixture upstream", raw: relay === "object" ? raw : JSON.stringify(raw) } }
+            : providerCode ? { metadata: { provider_code: "rate_limited" } }
+              : directLimitMetadata ? { metadata: { limit_source: "openrouter_credits", reason: "weight_exceeds_budget", remedy_hint: "Reduce the request or add credits." } }
+                : inFlightBudget ? { metadata: { limit_source: "openrouter_in_flight_budget", reason: "in_flight_budget_exhausted", remedy_hint: "Wait for outstanding requests to settle." } } : {}) },
+        id: reported ? "first-setup-charge" : payloadId,
+        ...(citation ? { annotations: [{ type: "url_citation", url: "https://example.com/source", title: "Source", start_index: 0, end_index: 6 }] } : {}),
+        ...(reported ? { usage: { input_tokens: 123, output_tokens: 0, cost: costCents === 0 ? 0 : 0.000005166 } }
+          : partialUsage ? { usage: { input_tokens: 123, output_tokens: 0 } } : {}),
+      }, { status, headers: { ...(headerId ? { "x-request-id": headerId } : {}),
+        ...(retryAfterSeconds !== undefined ? { "retry-after": String(retryAfterSeconds) } : {}) } });
+    });
+    vi.stubGlobal("fetch", transport);
+    try {
+      const app = express();
+      app.use((req, _res, next) => { req.actor = f.context.actor as typeof req.actor; next(); });
+      app.use("/api", decisionModelRoutes(db)); app.use(errorHandler);
+      const url = `/api/companies/${f.companyId}/decision-model/test`;
+      const first = await request(app).post(url);
+      expect(first.status).toBe(200);
+      expect(transport).toHaveBeenCalledOnce();
+      expect(String(transport.mock.calls[0][0])).toBe("https://openrouter.ai/api/alpha/decisions");
+      expect(JSON.parse(String(transport.mock.calls[0][1]?.body)).state).toBe(DECISION_TEST_REQUEST.state);
+      const [event] = await db.select().from(costEvents).where(eq(costEvents.companyId, f.companyId));
+      const [invocation] = await db.select().from(decisionInvocations).where(eq(decisionInvocations.companyId, f.companyId));
+      const [reservation] = await db.select().from(budgetReservations).where(eq(budgetReservations.decisionInvocationId, invocation.id));
+      const second = await request(app).post(url);
+      expect(second.status).toBe(200);
+      expect(second.body).toMatchObject(admitsSecondRequest
+        ? { status: "succeeded", usage: { costStatus: "reported", costCents: "0.0005166" } }
+        : { status: "unavailable", reason: "budget_blocked" });
+      expect(transport).toHaveBeenCalledTimes(admitsSecondRequest ? 2 : 1);
+      expect(first.body).toMatchObject({ status: "failed", errorCode, invocationId: invocation.id, usage: { costStatus } });
+      if (retryAfterSeconds !== undefined) expect(first.body.retryAfterSeconds).toBe(retryAfterSeconds);
+      if (inFlightBudget) expect(JSON.stringify(first.body)).not.toMatch(/limit_source|openrouter_in_flight_budget|in_flight_budget_exhausted|remedy_hint/);
+      expect(invocation).toMatchObject({ errorCode, status: state === "held" ? "unknown" : "failed", costEventId: event.id });
+      expect(event).toMatchObject({ usageKind: "decision", costCents, costStatus });
+      if (reported) {
+        expect(first.body.usage.costCents).toBe(costCents === 0 ? "0.0000000" : "0.0005166");
+        expect(event).toMatchObject({ providerRequestId: "first-setup-charge", inputTokens: 123, outputTokens: 0 });
+      }
+      if (partialUsage) expect(event).toMatchObject({ inputTokens: 123, outputTokens: 0 });
+      if (payloadId || headerId) expect(event.providerRequestId).toBe(payloadId ?? headerId);
+      if (relay) expect(JSON.stringify({ result: first.body, invocation, event })).not.toMatch(/Fixture upstream|PRIVATE UPSTREAM CONTENT/);
+      expect(reservation).toMatchObject({ amountCents: "1.0000000", state });
+    } finally { timeout?.mockRestore(); vi.unstubAllGlobals(); }
   });
   it("enforces manager-only configuration and tests, company isolation, and fixed sample execution", async () => {
     const f = await fixture(), other = await fixture();

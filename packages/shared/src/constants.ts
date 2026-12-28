@@ -1013,6 +1013,8 @@ export type BillingType = (typeof BILLING_TYPES)[number];
 export const COST_STATUSES = ["reported", "estimated", "unpriced"] as const;
 export type CostStatus = (typeof COST_STATUSES)[number];
 
+export const PROVIDER_RETRY_AFTER_MAX_SECONDS = 24 * 60 * 60;
+
 export const FINANCE_EVENT_KINDS = [
   "inference_charge",
   "platform_fee",

@@ -1,4 +1,5 @@
 import { parseSlackConfiguredCoverage, type SlackConfiguredCoverage } from "./chat-channels/slack/configured-coverage.js";
+import { hasOnlyKeys } from "../lib/objects.js";
 /** Closed Cloud-owned ingress catalog. No credential material belongs in this proof. */
 export interface IdleIncomingWakeCapability {
   version: 1;
@@ -16,14 +17,12 @@ export interface IdleCapabilities {
 }
 const object = (v: unknown): v is Record<string, unknown> =>
   Boolean(v && typeof v === "object" && !Array.isArray(v));
-const exact = (v: Record<string, unknown>, keys: string[]) =>
-  Object.keys(v).every((k) => keys.includes(k));
 const digest = (v: unknown): v is string =>
   typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
 export function parseIdleCapabilities(value: unknown): IdleCapabilities {
   if (
     !object(value) ||
-    !exact(value, ["incomingWake", "deadlineCatalog"]) ||
+    !hasOnlyKeys(value, ["incomingWake", "deadlineCatalog"]) ||
     !Object.keys(value).length
   )
     throw new Error("Invalid idle capabilities");
@@ -36,7 +35,7 @@ export function parseIdleCapabilities(value: unknown): IdleCapabilities {
     const v = value.incomingWake;
     if (
       !object(v) ||
-      !exact(v, [
+      !hasOnlyKeys(v, [
         "version",
         "ownerId",
         "generation",
@@ -64,19 +63,19 @@ export function parseIdleCapabilities(value: unknown): IdleCapabilities {
       throw new Error("Invalid incoming wake capability");
     if (v.routes.includes("tenant-api-http-v2")) {
       const proof = v.apiKeyProof;
-      if (!object(proof) || Object.keys(proof).length !== 2 || !exact(proof, ["version", "challenge"])
+      if (!object(proof) || Object.keys(proof).length !== 2 || !hasOnlyKeys(proof, ["version", "challenge"])
         || proof.version !== 1 || !digest(proof.challenge)) throw new Error("Invalid API wake challenge");
     } else if (v.apiKeyProof !== undefined) throw new Error("Unexpected API wake challenge");
     if (v.routes.includes("mcp-oauth-http-v1")) {
       const proof = v.mcpOAuthProof;
-      if (!object(proof) || Object.keys(proof).length !== 2 || !exact(proof, ["version", "challenge"])
+      if (!object(proof) || Object.keys(proof).length !== 2 || !hasOnlyKeys(proof, ["version", "challenge"])
         || proof.version !== 1 || !digest(proof.challenge)) throw new Error("Invalid MCP OAuth wake challenge");
     } else if (v.mcpOAuthProof !== undefined) throw new Error("Unexpected MCP OAuth wake challenge");
     if (v.routes.includes("github-broker-events-v1")) {
       const b = v.githubBroker;
       if (
         !object(b) ||
-        !exact(b, ["instanceId", "bindingsFingerprint"]) ||
+        !hasOnlyKeys(b, ["instanceId", "bindingsFingerprint"]) ||
         typeof b.instanceId !== "string" ||
         !/^[A-Za-z0-9_-]{1,200}$/.test(b.instanceId) ||
         !digest(b.bindingsFingerprint)

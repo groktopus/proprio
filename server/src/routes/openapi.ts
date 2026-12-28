@@ -21,6 +21,7 @@ import {
   toggleAllGitHubRepositoriesSchema,
   createAiConnectionSchema,
   updateDecisionModelSchema,
+  decisionResultSchema,
   updatePromptInjectionPreventionSchema,
   updateAgentObservabilitySchema,
   agentObservabilityRevisionSchema,
@@ -12547,9 +12548,9 @@ registerCurrentRoute({
 });
 registerCurrentRoute({
   method: "post", path: "/api/companies/{companyId}/decision-model/test", tags: ["decision-models"],
-  description: companyModelServiceSettingsPage("Decision model"),
+  description: companyModelServiceSettingsPage("Decision model", " An in-flight-budget failure includes `retryAfterSeconds` only when OpenRouter supplies a valid Retry-After value within the response schema's `retryAfterSeconds` bound; invalid, expired, or longer waits are omitted."),
   summary: "Run the fixed billed three-question setup test as a connection manager",
-  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+  responses: { 200: r.ok(decisionResultSchema), 401: r.unauthorized, 403: r.forbidden },
 });
 registerCurrentRoute({
   method: "get", path: "/api/companies/{companyId}/decision-model/history", tags: ["decision-models"],
