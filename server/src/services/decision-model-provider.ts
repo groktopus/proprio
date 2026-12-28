@@ -106,10 +106,10 @@ export async function runDecisionProvider(input: {
     // Keep only validated accounting fields, even in this failure path.
     const data = errorIsAbortReason ? {} : rejectedResponseData(error);
     const rawUsage = record(data.usage);
-    if (receipt.costStatus === "unpriced") {
+    if (receipt.costStatus === "unpriced" && !errorIsAbortReason) {
       receipt = decisionReceipt(input.provider, { usage: { inputTokens: rawUsage.input_tokens, outputTokens: rawUsage.output_tokens },
         providerMetadata: { openrouter: { usage: { cost: rawUsage.cost } } },
-        response: { id: data.id, headers: errorIsAbortReason ? undefined : record(error).responseHeaders } });
+        response: { id: data.id, headers: record(error).responseHeaders } });
     }
     const rawAnswers = Array.isArray(data.answers) ? data.answers : Object.values(record(data.answers));
     const providerError = record(data.error);

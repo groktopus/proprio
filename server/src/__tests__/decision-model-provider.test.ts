@@ -212,7 +212,51 @@ describe("decision provider contract", () => {
       request: DECISION_TEST_REQUEST, signal: controller.signal }, { fetch: currentTransport });
     expect(currentTransport).not.toHaveBeenCalled();
     expect(result).toMatchObject({ errorCode: "timeout", noProviderWork: false,
-      receipt: { providerRequestId: null, costStatus: "unpriced", costCents: null } });
+      receipt: { providerRequestId: null, inputTokens: null, outputTokens: null, costStatus: "unpriced", costCents: null } });
+  });
+  it("preserves the current unpriced response when a foreign SDK abort reason arrives after the response", async () => {
+    const foreignTransport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
+      error: { code: 402, message: "Foreign fixture rejection" },
+    }, { status: 402, headers: { "x-request-id": "foreign-request-id" } }));
+    let foreignError: unknown;
+    try {
+      await experimental_decide({
+        model: createOpenRouter({ apiKey: "fixture-key", fetch: foreignTransport }).evaluationModel(DECISION_MODELS.openrouter.id),
+        ...DECISION_TEST_REQUEST,
+        maxRetries: 0,
+        telemetry: { isEnabled: false, recordInputs: false, recordOutputs: false },
+      });
+    } catch (error) {
+      foreignError = error;
+    }
+    expect(foreignError).toMatchObject({ statusCode: 402, responseHeaders: { "x-request-id": "foreign-request-id" } });
+    const controller = new AbortController();
+    let headerIterations = 0;
+    const transport = vi.fn<typeof fetch>().mockImplementation(async () => {
+      const response = Response.json({ ...openrouterResponse(), id: "current-invocation-id",
+        usage: { input_tokens: 123, output_tokens: 4 } }, { headers: { "x-request-id": "current-response-header" } });
+      const headers = response.headers;
+      Object.defineProperty(response, "headers", { configurable: true, value: new Proxy(headers, {
+        get(target, property) {
+          if (property === Symbol.iterator) return function* () {
+            const iteration = ++headerIterations;
+            yield* target.entries();
+            if (iteration === 2) controller.abort(foreignError);
+          };
+          const value = Reflect.get(target, property, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      }) });
+      return response;
+    });
+    const result = await runDecisionProvider({ provider: "openrouter", model: DECISION_MODELS.openrouter.id, apiKey: "fixture-key",
+      request: DECISION_TEST_REQUEST, signal: controller.signal }, { fetch: transport });
+    expect(transport).toHaveBeenCalledOnce();
+    expect(headerIterations).toBe(2);
+    expect(controller.signal.reason).toBe(foreignError);
+    expect(result).toMatchObject({ errorCode: "timeout", noProviderWork: false, receipt: {
+      providerRequestId: "current-invocation-id", inputTokens: 123, outputTokens: 4, costStatus: "unpriced", costCents: null,
+    } });
   });
   it.each([
     { abortKind: "deadline", reason: "TimeoutError", status: 402 },

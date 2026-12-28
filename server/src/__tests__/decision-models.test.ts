@@ -620,6 +620,73 @@ describe("company decision service", () => {
     expect(reservation).toMatchObject({ amountCents: "1.0000000", state: "held" });
   });
   it.each([
+    { scenario: "unpriced", cost: undefined, costStatus: "unpriced" as const, resultCostCents: null, eventCostCents: 0, state: "held" as const, invocationStatus: "unknown" as const },
+    { scenario: "positive reported", cost: 0.000005166, costStatus: "reported" as const, resultCostCents: "0.0005166", eventCostCents: 0.0005166, state: "settled" as const, invocationStatus: "failed" as const },
+    { scenario: "zero reported", cost: 0, costStatus: "reported" as const, resultCostCents: "0.0000000", eventCostCents: 0, state: "settled" as const, invocationStatus: "failed" as const },
+  ])("preserves a current $scenario receipt through a foreign post-call abort", async ({ cost, costStatus, resultCostCents, eventCostCents, state, invocationStatus }) => {
+    const f = await fixture("openrouter"), controller = new AbortController();
+    await db.insert(budgetPolicies).values({ companyId: f.companyId, scopeType: "company", scopeId: f.companyId,
+      windowKind: "calendar_month_utc", amount: 1, reservationCents: "1", notifyEnabled: false });
+    const foreignTransport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
+      error: { code: 402, message: "Foreign fixture rejection" },
+    }, { status: 402, headers: { "x-request-id": "foreign-request-id" } }));
+    let foreignError: unknown;
+    try {
+      await experimental_decide({
+        model: createOpenRouter({ apiKey: "fixture-key", fetch: foreignTransport }).evaluationModel(DECISION_MODELS.openrouter.id),
+        ...DECISION_TEST_REQUEST,
+        maxRetries: 0,
+        telemetry: { isEnabled: false, recordInputs: false, recordOutputs: false },
+      });
+    } catch (error) {
+      foreignError = error;
+    }
+    expect(foreignError).toMatchObject({ statusCode: 402, responseHeaders: { "x-request-id": "foreign-request-id" } });
+    const currentTransport = vi.fn<typeof fetch>();
+    let headerIterations = 0;
+    currentTransport.mockImplementation(async () => {
+      const response = Response.json({
+        id: "current-invocation-id",
+        model: DECISION_MODELS.openrouter.id,
+        usage: { input_tokens: 123, output_tokens: 4, ...(cost === undefined ? {} : { cost }) },
+        answers: {
+          billing: { type: "noul", noul: 0.99 },
+          team: { type: "choice", choice: "billing", confidence: 0.85, probabilities: { billing: 0.9, technical: 0.1 } },
+          severity: { type: "score", score: 0.1, probabilities: { "0": 0.9, "1": 0.1, "2": 0 } },
+        },
+      }, { headers: { "x-request-id": "current-response-header" } });
+      const headers = response.headers;
+      Object.defineProperty(response, "headers", { configurable: true, value: new Proxy(headers, {
+        get(target, property) {
+          if (property === Symbol.iterator) return function* () {
+            const iteration = ++headerIterations;
+            yield* target.entries();
+            // The SDK reads headers again after parsing; abort at its post-call signal check.
+            if (iteration === 2) controller.abort(foreignError);
+          };
+          const value = Reflect.get(target, property, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      }) });
+      return response;
+    });
+    const service = decisionModelService(db, { provider: input => runDecisionProvider(input, { fetch: currentTransport }) });
+    const result = await service.decide(f.context, DECISION_TEST_REQUEST, controller.signal);
+    expect(currentTransport).toHaveBeenCalledOnce();
+    expect(headerIterations).toBe(2);
+    expect(controller.signal.reason).toBe(foreignError);
+    expect(result).toMatchObject({ status: "failed", errorCode: "timeout", usage: {
+      inputTokens: 123, outputTokens: 4, costStatus, costCents: resultCostCents,
+    } });
+    const [invocation] = await db.select().from(decisionInvocations).where(eq(decisionInvocations.companyId, f.companyId));
+    const [event] = await db.select().from(costEvents).where(eq(costEvents.companyId, f.companyId));
+    const [reservation] = await db.select().from(budgetReservations).where(eq(budgetReservations.decisionInvocationId, invocation.id));
+    expect(invocation).toMatchObject({ status: invocationStatus, errorCode: "timeout", providerRequestId: "current-invocation-id",
+      inputTokens: 123, outputTokens: 4, costEventId: event.id });
+    expect(event).toMatchObject({ providerRequestId: "current-invocation-id", inputTokens: 123, outputTokens: 4, costStatus, costCents: eventCostCents });
+    expect(reservation).toMatchObject({ amountCents: "1.0000000", state });
+  });
+  it.each([
     { scenario: "HTTP 402 with a correlation header only", status: 402, headerId: "fixture-correlation", errorCode: "provider_insufficient_credits", state: "released", costStatus: "estimated", costCents: 0 },
     { scenario: "HTTP 413 with a correlation header only", status: 413, headerId: "fixture-correlation", errorCode: "provider_payload_too_large", state: "released", costStatus: "estimated", costCents: 0 },
     { scenario: "HTTP 402 with a payload ID only", status: 402, payloadId: "gen-fixture", errorCode: "provider_billing_unresolved", state: "held", costStatus: "unpriced", costCents: 0 },
