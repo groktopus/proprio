@@ -41,6 +41,27 @@ it.each([
   } finally { act(() => root.unmount()); }
 });
 
+it.each([
+  [undefined, "Wait for outstanding OpenRouter requests to settle"],
+  [60, "OpenRouter’s Retry-After is 60 seconds"],
+] as const)("gives in-flight budget guidance with retry-after %s", async (retryAfterSeconds, expected) => {
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const settings = { ...configured, provider: "openrouter" as const, connectionId: choices[1]!.id,
+    grantId: choices[1]!.grantId, model: choices[1]!.decisionModel };
+  try {
+    await act(async () => root.render(<MemoryRouter><DecisionModelSettingsView settings={settings} choices={choices}
+      result={{ status: "failed", invocationId: "decision-fixture", errorCode: "provider_in_flight_budget",
+        ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+        usage: { inputTokens: 0, outputTokens: 0, costCents: "0.0000000", costStatus: "estimated" } }}
+      onSave={vi.fn()} onTest={vi.fn()} onAdd={vi.fn()} /></MemoryRouter>));
+    const alert = container.querySelector('[role="alert"]')?.textContent ?? "";
+    expect(alert).toContain(expected);
+    expect(alert).toContain("settle");
+    expect(alert).not.toMatch(/credits|spending limit|key limit|automatically retry/i);
+  } finally { act(() => root.unmount()); }
+});
+
 it("consumes an added connection once and preserves a later choice across refetches", async () => {
   const container = document.createElement("div"); document.body.appendChild(container);
   const root = createRoot(container), onSave = vi.fn();

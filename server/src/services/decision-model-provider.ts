@@ -3,35 +3,46 @@ import { createOpenAI } from "@ai-sdk/openai";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import { experimental_decide as decide, type Experimental_DecisionModel } from "ai";
 import { centsToUnits, unitsToCents, type DecisionAnswer, type DecisionProvider, type DecisionRequest } from "@groktopus/shared";
+import { hasOnlyKeys, readObject } from "../lib/objects.js";
 
 export interface DecisionProviderReceipt {
   inputTokens: number | null; outputTokens: number | null; providerRequestId: string | null;
   costCents: string | null; costStatus: "reported" | "estimated" | "unpriced";
   pricingProvenance: { source: "provider_reported" | "rate_card" | "unknown"; version?: string; evidence?: string; inputCentsPerMillion?: string };
 }
-export interface DecisionProviderOutcome { noProviderWork?: boolean; answers?: Record<string, DecisionAnswer>; errorCode?: string; receipt: DecisionProviderReceipt }
-const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
-const record = (v: unknown): Record<string, unknown> => isRecord(v) ? v : {};
-const hasOnlyKeys = (value: Record<string, unknown>, allowed: readonly string[]) => Object.keys(value).every(key => allowed.includes(key));
+export interface DecisionProviderOutcome {
+  noProviderWork?: boolean; answers?: Record<string, DecisionAnswer>; errorCode?: string; retryAfterSeconds?: number; receipt: DecisionProviderReceipt;
+}
+const record = (value: unknown): Record<string, unknown> => readObject(value) ?? {};
 const tokenCount = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && v <= 2_147_483_647 ? v : null;
-function isDocumentedOpenRouterRejection(data: unknown, status: number) {
-  if (!isRecord(data) || !hasOnlyKeys(data, ["error"]) || !isRecord(data.error)) return false;
-  const error = data.error;
+function documentedOpenRouterRejection(data: unknown, status: number): "in_flight_budget" | "other" | null {
+  const envelope = readObject(data);
+  if (!envelope || !hasOnlyKeys(envelope, ["error"])) return null;
+  const error = readObject(envelope.error);
+  if (!error) return null;
   if (!hasOnlyKeys(error, ["code", "message", "type", "param", "metadata"])
     || error.code !== status || typeof error.message !== "string" || error.message.trim().length === 0
-    || (error.type !== undefined && error.type !== null) || (error.param !== undefined && error.param !== null)) return false;
-  if (error.metadata === undefined) return true;
-  if (!isRecord(error.metadata)) return false;
-  const metadata = error.metadata;
-  if (Object.keys(metadata).length === 0) return true;
-  if (status !== 402 || !hasOnlyKeys(metadata, ["limit_source", "reason", "remedy_hint"])) return false;
+    || (error.type !== undefined && error.type !== null) || (error.param !== undefined && error.param !== null)) return null;
+  if (error.metadata === undefined) return "other";
+  const metadata = readObject(error.metadata);
+  if (!metadata) return null;
+  if (Object.keys(metadata).length === 0) return "other";
+  if (status !== 402 || !hasOnlyKeys(metadata, ["limit_source", "reason", "remedy_hint"])) return null;
   const source = metadata.limit_source;
   const reason = metadata.reason;
-  if (source !== "openrouter_in_flight_budget" && source !== "openrouter_credits" && source !== "openrouter_key_limit") return false;
-  if (typeof metadata.remedy_hint !== "string" || metadata.remedy_hint.trim().length === 0 || metadata.remedy_hint.length > 1_000) return false;
+  if (source !== "openrouter_in_flight_budget" && source !== "openrouter_credits" && source !== "openrouter_key_limit") return null;
+  if (typeof metadata.remedy_hint !== "string" || metadata.remedy_hint.trim().length === 0 || metadata.remedy_hint.length > 1_000) return null;
   if (reason !== undefined && !((source === "openrouter_in_flight_budget" && reason === "in_flight_budget_exhausted")
-    || (source === "openrouter_credits" && reason === "weight_exceeds_budget"))) return false;
-  return true;
+    || (source === "openrouter_credits" && reason === "weight_exceeds_budget"))) return null;
+  return source === "openrouter_in_flight_budget" ? "in_flight_budget" : "other";
+}
+function retryAfterSeconds(error: unknown): number | undefined {
+  const headers = readObject(record(error).responseHeaders);
+  const retryAfter = Object.entries(headers ?? {}).find(([key]) => key.toLowerCase() === "retry-after")?.[1];
+  if (typeof retryAfter !== "string") return undefined;
+  const value = retryAfter.trim();
+  const seconds = /^\d+$/.test(value) ? Number(value) : Math.ceil((Date.parse(value) - Date.now()) / 1_000);
+  return Number.isSafeInteger(seconds) && seconds > 0 ? seconds : undefined;
 }
 function rejectedResponseData(error: unknown) {
   const value = record(error);
@@ -107,9 +118,10 @@ export async function runDecisionProvider(input: {
       : status === 402 ? "provider_insufficient_credits" : status === 413 ? "provider_payload_too_large" : undefined;
     // The pinned SDK preserves arbitrary response fields. Only the documented
     // error envelope and its verified defaults establish a pre-inference rejection.
-    const directOpenRouterError = openRouterRejection !== undefined && isDocumentedOpenRouterRejection(data, Number(status));
-    const confirmedOpenRouterRejection = directOpenRouterError && !refused && receipt.costStatus === "unpriced";
-    const openRouterErrorCode = openRouterRejection === undefined ? undefined : confirmedOpenRouterRejection ? openRouterRejection
+    const documentedRejection = openRouterRejection !== undefined ? documentedOpenRouterRejection(data, Number(status)) : null;
+    const confirmedOpenRouterRejection = documentedRejection !== null && !refused && receipt.costStatus === "unpriced";
+    const openRouterErrorCode = openRouterRejection === undefined ? undefined : confirmedOpenRouterRejection
+      ? documentedRejection === "in_flight_budget" ? "provider_in_flight_budget" : openRouterRejection
       : receipt.costStatus === "unpriced" ? "provider_billing_unresolved" : "provider_failed";
     const errorCode = input.signal.aborted ? "timeout" : openRouterErrorCode
       ?? (refused ? "refused" : status === 401 || status === 403 ? "provider_auth_failed" : status === 429 ? "provider_rate_limited" : "provider_failed");
@@ -117,6 +129,10 @@ export async function runDecisionProvider(input: {
       && (confirmedOpenRouterRejection || [400, 401, 403, 404, 422, 429].includes(Number(status)));
     if (noProviderWork) receipt = { ...receipt, inputTokens: 0, outputTokens: 0, costCents: "0.0000000", costStatus: "estimated",
       pricingProvenance: { source: "unknown", evidence: `Provider rejected request before model work (HTTP ${status})` } };
-    return { errorCode, receipt, noProviderWork };
+    const retryAfter = errorCode === "provider_in_flight_budget" ? retryAfterSeconds(error) : undefined;
+    return {
+      errorCode, receipt, noProviderWork,
+      ...(retryAfter !== undefined ? { retryAfterSeconds: retryAfter } : {}),
+    };
   }
 }

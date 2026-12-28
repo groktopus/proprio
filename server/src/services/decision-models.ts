@@ -296,7 +296,8 @@ export function decisionModelService(db: Db, options: { provider?: typeof runDec
     const { inputTokens, outputTokens, costCents, costStatus } = outcome.receipt;
     const usage = { inputTokens, outputTokens, costCents, costStatus };
     return outcome.answers ? { status: "succeeded", invocationId: invocation.id, answers: outcome.answers, usage }
-      : { status: "failed", invocationId: invocation.id, errorCode: outcome.errorCode ?? "provider_failed", usage };
+      : { status: "failed", invocationId: invocation.id, errorCode: outcome.errorCode ?? "provider_failed",
+        ...(outcome.retryAfterSeconds !== undefined ? { retryAfterSeconds: outcome.retryAfterSeconds } : {}), usage };
   }
   async function recoverInterrupted() {
     const stale = await db.select().from(decisionInvocations).where(and(eq(decisionInvocations.status, "running"), lt(decisionInvocations.startedAt, new Date(Date.now() - 120_000)))).limit(100);

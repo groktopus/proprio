@@ -32,11 +32,13 @@ export const Testing: Story = { args: { testing: true } };
 export const Results: Story = { args: { result } };
 export const Failure: Story = { args: { result: { status: "failed", invocationId: "decision-failure", errorCode: "provider_auth_failed", usage: { inputTokens: 0, outputTokens: 0, costCents: "0", costStatus: "estimated" } } } };
 const openRouter = choices[1]!;
-const openRouterFailure = (errorCode: string, usage: DecisionUsage = { inputTokens: 0, outputTokens: 0, costCents: "0", costStatus: "estimated" }): Story => ({ args: {
+const openRouterFailure = (errorCode: string, usage: DecisionUsage = { inputTokens: 0, outputTokens: 0, costCents: "0", costStatus: "estimated" }, retryAfterSeconds?: number): Story => ({ args: {
   settings: { ...configured, connectionId: openRouter.id, grantId: openRouter.grantId, provider: "openrouter", model: openRouter.decisionModel },
-  result: { status: "failed", invocationId: "decision-rejection", errorCode, usage },
+  result: { status: "failed", invocationId: "decision-rejection", errorCode,
+    ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}), usage },
 } });
 export const OpenRouterInsufficientCredits: Story = { ...openRouterFailure("provider_insufficient_credits") };
+export const OpenRouterInFlightBudgetWait: Story = { ...openRouterFailure("provider_in_flight_budget", undefined, 60) };
 export const OpenRouterPayloadTooLarge: Story = { ...openRouterFailure("provider_payload_too_large") };
 const unpricedUsage: DecisionUsage = { inputTokens: null, outputTokens: null, costCents: null, costStatus: "unpriced" };
 const reportedCharge: DecisionUsage = { inputTokens: 123, outputTokens: 4, costCents: "0.0005166", costStatus: "reported" };

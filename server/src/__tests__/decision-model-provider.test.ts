@@ -66,6 +66,18 @@ describe("decision provider contract", () => {
     expect(result).toMatchObject({ errorCode: "provider_insufficient_credits", noProviderWork: true,
       receipt: { costStatus: "estimated", costCents: "0.0000000" } });
   });
+  it.each([["60", 60], [undefined, undefined]] as const)("classifies the OpenRouter in-flight budget and parses Retry-After %s", async (retryAfter, expectedSeconds) => {
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
+      error: { code: 402, message: "In-flight budget exhausted", type: null, param: null,
+        metadata: { limit_source: "openrouter_in_flight_budget", reason: "in_flight_budget_exhausted", remedy_hint: "Wait for in-flight requests to settle." } },
+    }, { status: 402, headers: retryAfter ? { "retry-after": retryAfter } : undefined }));
+    const result = await runDecisionProvider({ provider: "openrouter", model: DECISION_MODELS.openrouter.id, apiKey: "fixture-key",
+      request: DECISION_TEST_REQUEST, signal: new AbortController().signal }, { fetch: transport });
+    expect(transport).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({ errorCode: "provider_in_flight_budget", noProviderWork: true,
+      receipt: { costStatus: "estimated", costCents: "0.0000000" } });
+    expect(result.retryAfterSeconds).toBe(expectedSeconds);
+  });
   it.each([
     { status: 402, signal: "upstream provider code", errorFields: { metadata: { provider_code: "rate_limited" } } },
     { status: 413, signal: "upstream provider code", errorFields: { metadata: { provider_code: "payload_too_large" } } },

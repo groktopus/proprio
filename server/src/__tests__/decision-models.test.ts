@@ -594,6 +594,7 @@ describe("company decision service", () => {
     { scenario: "HTTP 402 with a reported zero", status: 402, errorCode: "provider_failed", state: "settled", costStatus: "reported", costCents: 0 },
     { scenario: "HTTP 413 with a reported zero", status: 413, errorCode: "provider_failed", state: "settled", costStatus: "reported", costCents: 0 },
     { scenario: "HTTP 402 with documented direct limit metadata", status: 402, directLimitMetadata: true, errorCode: "provider_insufficient_credits", state: "released", costStatus: "estimated", costCents: 0 },
+    { scenario: "HTTP 402 with documented in-flight budget metadata", status: 402, inFlightBudget: true, retryAfterSeconds: 60, errorCode: "provider_in_flight_budget", state: "released", costStatus: "estimated", costCents: 0 },
     { scenario: "HTML HTTP 402", status: 402, rawBody: "<html>Payment Required</html>", errorCode: "provider_billing_unresolved", state: "held", costStatus: "unpriced", costCents: 0 },
     { scenario: "HTTP 413 with partial usage", status: 413, partialUsage: true, errorCode: "provider_billing_unresolved", state: "held", costStatus: "unpriced", costCents: 0 },
     { scenario: "relayed HTTP 402 with a raw object", status: 402, relay: "object", errorCode: "provider_billing_unresolved", state: "held", costStatus: "unpriced", costCents: 0 },
@@ -608,7 +609,7 @@ describe("company decision service", () => {
     { scenario: "timeout without a receipt", status: null, expires: true, errorCode: "timeout", state: "held", costStatus: "unpriced", costCents: 0 },
     { scenario: "timeout with a late charge", status: 402, expires: true, errorCode: "timeout", state: "settled", costStatus: "reported", costCents: 0.0005166 },
     { scenario: "timeout with a late reported zero", status: 413, expires: true, errorCode: "timeout", state: "settled", costStatus: "reported", costCents: 0 },
-  ])("accounts for OpenRouter $scenario in the manual setup route", async ({ status, rawBody, partialUsage, relay, providerCode, citation, directLimitMetadata, payloadId, headerId, expires, errorCode, state, costStatus, costCents }) => {
+  ])("accounts for OpenRouter $scenario in the manual setup route", async ({ status, rawBody, partialUsage, relay, providerCode, citation, directLimitMetadata, inFlightBudget, retryAfterSeconds, payloadId, headerId, expires, errorCode, state, costStatus, costCents }) => {
     const f = await fixture("openrouter");
     const reported = costStatus === "reported";
     const admitsSecondRequest = state === "released" || (reported && costCents === 0);
@@ -634,12 +635,14 @@ describe("company decision service", () => {
           type: null, param: null,
           ...(relay ? { metadata: { provider_name: "Fixture upstream", raw: relay === "object" ? raw : JSON.stringify(raw) } }
             : providerCode ? { metadata: { provider_code: "rate_limited" } }
-              : directLimitMetadata ? { metadata: { limit_source: "openrouter_credits", reason: "weight_exceeds_budget", remedy_hint: "Reduce the request or add credits." } } : {}) },
+              : directLimitMetadata ? { metadata: { limit_source: "openrouter_credits", reason: "weight_exceeds_budget", remedy_hint: "Reduce the request or add credits." } }
+                : inFlightBudget ? { metadata: { limit_source: "openrouter_in_flight_budget", reason: "in_flight_budget_exhausted", remedy_hint: "Wait for outstanding requests to settle." } } : {}) },
         id: reported ? "first-setup-charge" : payloadId,
         ...(citation ? { annotations: [{ type: "url_citation", url: "https://example.com/source", title: "Source", start_index: 0, end_index: 6 }] } : {}),
         ...(reported ? { usage: { input_tokens: 123, output_tokens: 0, cost: costCents === 0 ? 0 : 0.000005166 } }
           : partialUsage ? { usage: { input_tokens: 123, output_tokens: 0 } } : {}),
-      }, { status, headers: headerId ? { "x-request-id": headerId } : undefined });
+      }, { status, headers: { ...(headerId ? { "x-request-id": headerId } : {}),
+        ...(retryAfterSeconds !== undefined ? { "retry-after": String(retryAfterSeconds) } : {}) } });
     });
     vi.stubGlobal("fetch", transport);
     try {
@@ -662,6 +665,8 @@ describe("company decision service", () => {
         : { status: "unavailable", reason: "budget_blocked" });
       expect(transport).toHaveBeenCalledTimes(admitsSecondRequest ? 2 : 1);
       expect(first.body).toMatchObject({ status: "failed", errorCode, invocationId: invocation.id, usage: { costStatus } });
+      if (retryAfterSeconds !== undefined) expect(first.body.retryAfterSeconds).toBe(retryAfterSeconds);
+      if (inFlightBudget) expect(JSON.stringify(first.body)).not.toMatch(/limit_source|openrouter_in_flight_budget|in_flight_budget_exhausted|remedy_hint/);
       expect(invocation).toMatchObject({ errorCode, status: state === "held" ? "unknown" : "failed", costEventId: event.id });
       expect(event).toMatchObject({ usageKind: "decision", costCents, costStatus });
       if (reported) {

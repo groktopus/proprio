@@ -47,7 +47,7 @@ export interface DecisionUsage {
 export type DecisionResult =
   | { status: "succeeded"; invocationId: string; answers: Record<string, DecisionAnswer>; usage: DecisionUsage }
   | { status: "unavailable"; reason: DecisionUnavailableReason; invocationId?: string }
-  | { status: "failed"; invocationId: string; errorCode: string; usage: DecisionUsage };
+  | { status: "failed"; invocationId: string; errorCode: string; retryAfterSeconds?: number; usage: DecisionUsage };
 export interface DecisionHistoryEntry {
   id: string; feature: string; actorType: string; responsibleUserId: string | null; userName: string | null;
   issueId: string | null; issueIdentifier: string | null; agentId: string | null; runId: string | null;

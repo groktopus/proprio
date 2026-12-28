@@ -28,6 +28,10 @@ const failureMessages: Record<string, string> = {
 };
 function decisionTestFeedback(result: DecisionResult | null | undefined) {
   if (!result || result.status === "succeeded") return null;
+  if (result.status === "failed" && result.errorCode === "provider_in_flight_budget") {
+    const interval = result.retryAfterSeconds;
+    return `OpenRouter rejected the test because its in-flight request budget is full. Wait for outstanding OpenRouter requests to settle.${interval ? ` OpenRouter’s Retry-After is ${interval} seconds; honor that interval before manually running another test.` : " Run the test manually after the requests settle."}`;
+  }
   if (result.status === "failed" && (result.errorCode === "provider_failed" || result.errorCode === "timeout")
     && result.usage.costStatus === "reported" && result.usage.costCents !== null) {
     const reason = result.errorCode === "timeout" ? "The provider did not respond in time." : "The decision could not be completed.";
