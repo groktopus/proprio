@@ -186,10 +186,47 @@ describe("decision provider contract", () => {
     expect(transport).toHaveBeenCalledOnce();
     expect(result).toMatchObject({ errorCode: "timeout", noProviderWork: false, receipt: { costStatus: "unpriced", costCents: null } });
   });
-  it.each([[0.000005166, "0.0005166"], [0, "0.0000000"]] as const)("keeps the timeout reason and reported cost of %s USD", async (cost, costCents) => {
+  it.each([
+    { abortKind: "deadline", reason: "TimeoutError", status: 402 },
+    { abortKind: "deadline", reason: "TimeoutError", status: 413 },
+    { abortKind: "caller abort", reason: "AbortError", status: 402 },
+    { abortKind: "caller abort", reason: "AbortError", status: 413 },
+  ] as const)("retains confirmed HTTP $status no-work proof after $abortKind", async ({ abortKind, reason, status }) => {
+    const controller = new AbortController();
+    const transport = vi.fn<typeof fetch>().mockImplementation(async () => {
+      controller.abort(new DOMException(`Fixture ${abortKind}`, reason));
+      return Response.json({ error: { code: status, message: "Rejected" } }, { status });
+    });
+    const result = await runDecisionProvider({ provider: "openrouter", model: DECISION_MODELS.openrouter.id, apiKey: "fixture-key",
+      request: DECISION_TEST_REQUEST, signal: controller.signal }, { fetch: transport });
+    expect(transport).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({ errorCode: "timeout", noProviderWork: true, receipt: {
+      inputTokens: 0, outputTokens: 0, costCents: "0.0000000", costStatus: "estimated",
+    } });
+  });
+  it.each([
+    { status: 402, signal: "payload ID", body: { id: "late-generation", error: { code: 402, message: "Rejected" } } },
+    { status: 413, signal: "partial usage", body: { error: { code: 413, message: "Rejected" }, usage: { input_tokens: 123, output_tokens: 4 } } },
+  ] as const)("keeps an ambiguous HTTP $status with $signal held after the deadline", async ({ status, body }) => {
     const controller = new AbortController();
     const transport = vi.fn<typeof fetch>().mockImplementation(async () => {
       controller.abort(new DOMException("Fixture timed out", "TimeoutError"));
+      return Response.json(body, { status });
+    });
+    const result = await runDecisionProvider({ provider: "openrouter", model: DECISION_MODELS.openrouter.id, apiKey: "fixture-key",
+      request: DECISION_TEST_REQUEST, signal: controller.signal }, { fetch: transport });
+    expect(transport).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({ errorCode: "timeout", noProviderWork: false, receipt: { costStatus: "unpriced", costCents: null } });
+  });
+  it.each([
+    { abortKind: "deadline", reason: "TimeoutError", cost: 0.000005166, costCents: "0.0005166" },
+    { abortKind: "deadline", reason: "TimeoutError", cost: 0, costCents: "0.0000000" },
+    { abortKind: "caller abort", reason: "AbortError", cost: 0.000005166, costCents: "0.0005166" },
+    { abortKind: "caller abort", reason: "AbortError", cost: 0, costCents: "0.0000000" },
+  ] as const)("keeps the timeout reason and reported cost of $cost USD after $abortKind", async ({ abortKind, reason, cost, costCents }) => {
+    const controller = new AbortController();
+    const transport = vi.fn<typeof fetch>().mockImplementation(async () => {
+      controller.abort(new DOMException(`Fixture ${abortKind}`, reason));
       return Response.json({ id: "fixture-late-receipt", usage: { cost }, error: { code: 402, message: "Rejected" } }, { status: 402 });
     });
     const result = await runDecisionProvider({ provider: "openrouter", model: DECISION_MODELS.openrouter.id, apiKey: "fixture-key",

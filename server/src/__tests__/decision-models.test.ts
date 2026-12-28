@@ -607,6 +607,10 @@ describe("company decision service", () => {
     { scenario: "HTTP 402 provider_code plus a reported charge", status: 402, providerCode: true, errorCode: "provider_failed", state: "settled", costStatus: "reported", costCents: 0.0005166 },
     { scenario: "HTTP 413 citation plus an authoritative reported zero", status: 413, citation: true, errorCode: "provider_failed", state: "settled", costStatus: "reported", costCents: 0 },
     { scenario: "timeout without a receipt", status: null, expires: true, errorCode: "timeout", state: "held", costStatus: "unpriced", costCents: 0 },
+    { scenario: "timeout with a late confirmed uncharged 402", status: 402, expires: true, errorCode: "timeout", state: "released", costStatus: "estimated", costCents: 0 },
+    { scenario: "timeout with a late confirmed uncharged 413", status: 413, expires: true, errorCode: "timeout", state: "released", costStatus: "estimated", costCents: 0 },
+    { scenario: "timeout with a late payload ID", status: 402, payloadId: "late-generation", expires: true, errorCode: "timeout", state: "held", costStatus: "unpriced", costCents: 0 },
+    { scenario: "timeout with late partial usage", status: 413, partialUsage: true, expires: true, errorCode: "timeout", state: "held", costStatus: "unpriced", costCents: 0 },
     { scenario: "timeout with a late charge", status: 402, expires: true, errorCode: "timeout", state: "settled", costStatus: "reported", costCents: 0.0005166 },
     { scenario: "timeout with a late reported zero", status: 413, expires: true, errorCode: "timeout", state: "settled", costStatus: "reported", costCents: 0 },
   ])("accounts for OpenRouter $scenario in the manual setup route", async ({ status, rawBody, partialUsage, relay, providerCode, citation, directLimitMetadata, inFlightBudget, retryAfterSeconds, payloadId, headerId, expires, errorCode, state, costStatus, costCents }) => {

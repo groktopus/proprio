@@ -18,7 +18,7 @@ it.each([
   ["provider_billing_unresolved", "Billing is unresolved. Review Costs", true, undefined],
   ["provider_failed", "The provider reported a charge. Review Costs", true, "0.0005166"],
   ["provider_failed", "The provider reported no charge. Review Costs", true, "0.0000000"],
-  ["timeout", "Billing is unresolved; review Costs", true, undefined],
+  ["timeout", "Review Costs for this test", true, undefined],
   ["timeout", "The provider reported a charge. Review Costs", true, "0.0005166"],
   ["timeout", "The provider reported no charge. Review Costs", true, "0.0000000"],
 ] as const)("explains %s: %s in the setup test feedback", async (errorCode, nextStep, noRetry, reportedCents) => {
@@ -38,6 +38,23 @@ it.each([
     if (errorCode === "timeout") expect(alert).toContain("The provider did not respond in time.");
     if (noRetry) expect(alert).not.toMatch(/insufficient credits|too large|try again|run the test again/i);
     if (reportedCents !== undefined) expect(alert).not.toContain("unresolved");
+  } finally { act(() => root.unmount()); }
+});
+
+it("keeps timeout copy neutral when billing is only estimated", async () => {
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const settings = { ...configured, provider: "openrouter" as const, connectionId: choices[1]!.id,
+    grantId: choices[1]!.grantId, model: choices[1]!.decisionModel };
+  try {
+    await act(async () => root.render(<MemoryRouter><DecisionModelSettingsView settings={settings} choices={choices}
+      result={{ status: "failed", invocationId: "decision-fixture", errorCode: "timeout",
+        usage: { inputTokens: 0, outputTokens: 0, costCents: "0.0000000", costStatus: "estimated" } }}
+      onSave={vi.fn()} onTest={vi.fn()} onAdd={vi.fn()} /></MemoryRouter>));
+    const alert = container.querySelector('[role="alert"]')?.textContent ?? "";
+    expect(alert).toContain("The provider did not respond in time.");
+    expect(alert).toContain("Review Costs for this test.");
+    expect(alert).not.toMatch(/unresolved|no charge|reported|try again|run the test again/i);
   } finally { act(() => root.unmount()); }
 });
 

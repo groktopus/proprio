@@ -23,7 +23,7 @@ const failureMessages: Record<string, string> = {
   provider_payload_too_large: "OpenRouter rejected the setup sample because it was too large. Choose another supported decision connection and run the test again.",
   provider_billing_unresolved: "OpenRouter did not provide enough information to confirm the test cost. Billing is unresolved. Review Costs for this test.",
   provider_rate_limited: "The provider is rate limited. Try again later.",
-  timeout: "The provider did not respond in time. Billing is unresolved; review Costs.",
+  timeout: "The provider did not respond in time. Review Costs for this test.",
   refused: "The model declined the test. Review the connection and try again.",
 };
 function decisionTestFeedback(result: DecisionResult | null | undefined) {

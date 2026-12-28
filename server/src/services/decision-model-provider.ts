@@ -123,8 +123,8 @@ export async function runDecisionProvider(input: {
       : receipt.costStatus === "unpriced" ? "provider_billing_unresolved" : "provider_failed";
     const errorCode = input.signal.aborted ? "timeout" : openRouterErrorCode
       ?? (refused ? "refused" : status === 401 || status === 403 ? "provider_auth_failed" : status === 429 ? "provider_rate_limited" : "provider_failed");
-    const noProviderWork = !input.signal.aborted && receipt.costStatus === "unpriced"
-      && (confirmedOpenRouterRejection || [400, 401, 403, 404, 422, 429].includes(Number(status)));
+    const noProviderWork = receipt.costStatus === "unpriced"
+      && (confirmedOpenRouterRejection || (!input.signal.aborted && [400, 401, 403, 404, 422, 429].includes(Number(status))));
     if (noProviderWork) receipt = { ...receipt, inputTokens: 0, outputTokens: 0, costCents: "0.0000000", costStatus: "estimated",
       pricingProvenance: { source: "unknown", evidence: `Provider rejected request before model work (HTTP ${status})` } };
     const retryAfter = errorCode === "provider_in_flight_budget" ? retryAfterSeconds(error) : undefined;
