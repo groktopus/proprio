@@ -620,24 +620,27 @@ describe("company decision service", () => {
     expect(await service.decide(f.context, DECISION_TEST_REQUEST)).toMatchObject({ status: "unavailable", reason: "budget_blocked" });
     expect(transport).toHaveBeenCalledOnce();
   });
-  it("keeps a usage-bearing OpenRouter 429 without a reported price unpriced and held", async () => {
+  it.each([
+    { status: 403, errorCode: "provider_auth_failed", id: "auth-usage" },
+    { status: 429, errorCode: "provider_rate_limited", id: "rate-limited-usage" },
+  ] as const)("keeps a usage-bearing OpenRouter $status without a reported price unpriced and held", async ({ status, errorCode, id }) => {
     const f = await fixture("openrouter");
     await db.insert(budgetPolicies).values({ companyId: f.companyId, scopeType: "company", scopeId: f.companyId,
       windowKind: "calendar_month_utc", amount: 1, reservationCents: "1", notifyEnabled: false });
     const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
-      id: "rate-limited-usage", error: { code: 429, message: "Rate limited" },
+      id, error: { code: status, message: status === 403 ? "Forbidden" : "Rate limited" },
       usage: { input_tokens: 123, output_tokens: 4 },
-    }, { status: 429 }));
+    }, { status }));
     const service = decisionModelService(db, { provider: input => runDecisionProvider(input, { fetch: transport }) });
-    expect(await service.decide(f.context, DECISION_TEST_REQUEST)).toMatchObject({ status: "failed", errorCode: "provider_rate_limited", usage: {
+    expect(await service.decide(f.context, DECISION_TEST_REQUEST)).toMatchObject({ status: "failed", errorCode, usage: {
       inputTokens: 123, outputTokens: 4, costStatus: "unpriced", costCents: null,
     } });
     const [invocation] = await db.select().from(decisionInvocations).where(eq(decisionInvocations.companyId, f.companyId));
     const [event] = await db.select().from(costEvents).where(eq(costEvents.companyId, f.companyId));
     const [reservation] = await db.select().from(budgetReservations).where(eq(budgetReservations.decisionInvocationId, invocation.id));
-    expect(invocation).toMatchObject({ status: "unknown", errorCode: "provider_rate_limited", providerRequestId: "rate-limited-usage",
+    expect(invocation).toMatchObject({ status: "unknown", errorCode, providerRequestId: id,
       inputTokens: 123, outputTokens: 4 });
-    expect(event).toMatchObject({ providerRequestId: "rate-limited-usage", inputTokens: 123, outputTokens: 4,
+    expect(event).toMatchObject({ providerRequestId: id, inputTokens: 123, outputTokens: 4,
       costStatus: "unpriced", costCents: 0, pricingProvenance: { source: "unknown" } });
     expect(reservation).toMatchObject({ state: "held" });
     expect(await service.decide(f.context, DECISION_TEST_REQUEST)).toMatchObject({ status: "unavailable", reason: "budget_blocked" });
