@@ -56,3 +56,7 @@ promotion lane below; do not treat source qualification as image qualification.
   evidence.
 - Record the owner and review date of any residual risks. The Core release
   record links deployment-specific evidence from its owning repository.
+- Before each self-hosted recovery qualification, complete the bounded
+  [upstream reliability review](UPSTREAM-RELIABILITY-REVIEW.md). Treat upstream
+  reports as leads; record any release hold only against evidence for the exact
+  candidate and the existing gates.
