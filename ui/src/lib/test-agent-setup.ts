@@ -9,6 +9,7 @@ export async function testAgentSetup(input: {
   agentId?: string;
   adapterType: string;
   runner?: import("@groktopus/shared").AgentRunnerChoice;
+  runnerChoice?: import("@groktopus/shared").AgentRunnerChoice;
   providerAdapter: string;
   adapterConfig: Record<string, unknown>;
   aiConnection?: import("@groktopus/shared").AiRuntimeConnectionBinding;
@@ -17,6 +18,7 @@ export async function testAgentSetup(input: {
 }): Promise<AdapterEnvironmentTestResult> {
   const payload = {
     ...(input.runner ? { runner: input.runner } : {}),
+    ...(input.runnerChoice ? { runnerChoice: input.runnerChoice } : {}),
     ...(input.agentId ? { agentId: input.agentId } : {}),
     ...(input.aiConnection ? { aiConnection: input.aiConnection } : {}),
     adapterConfig: input.adapterConfig,
@@ -45,6 +47,7 @@ export async function testAgentSetup(input: {
     {
       ...payload,
       runner: "legacy",
+      runnerChoice: "legacy",
       adapterConfig: {
         ...input.adapterConfig,
         engine: "cli",
@@ -72,5 +75,9 @@ export async function testAgentSetup(input: {
           ? "warn"
           : "pass",
     checks,
+    ...(runtime.verification ? { verification: runtime.verification } : {}),
+    ...(provider.status !== "fail" && runtime.setupVerificationProof
+      ? { setupVerificationProof: runtime.setupVerificationProof }
+      : {}),
   };
 }

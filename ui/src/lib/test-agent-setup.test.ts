@@ -68,6 +68,7 @@ it("does not report a connection when runtime readiness passes but provider auth
       agentId: "agent-1",
       environmentId: "sandbox-1",
       runner: "legacy",
+      runnerChoice: "legacy",
       adapterConfig: { ...input.adapterConfig, engine: "cli" },
     },
   );
@@ -85,6 +86,7 @@ it("probes native Grok credentials with the pinned prerequisite in the selected 
   });
   expect(testEnvironment).toHaveBeenLastCalledWith("company-1", "grok_local", {
     agentId: "agent-1", environmentId: "sandbox-1", runner: "legacy",
+    runnerChoice: "legacy",
     adapterConfig: { provider: "acpx", acpxAgent: "grok", model: "grok-4.7", engine: "cli", command: "/opt/proprio/providers/grok/1.0.13/grok" },
   });
   expect(result.checks.some((check) => check.code === "grok_hello_probe_passed")).toBe(true);
@@ -118,12 +120,52 @@ it("preserves runtime warnings after a successful provider request", async () =>
   expect((await testAgentSetup(input)).status).toBe("warn");
 });
 
+it("keeps automatic intent separate from the qualified runner sent for its test", async () => {
+  testEnvironment.mockResolvedValue({
+    ...ready,
+    checks: [{ code: "codex_hello_probe_passed", level: "info", message: "Hello" }],
+  });
+  await testAgentSetup({
+    ...input,
+    adapterType: "codex_local",
+    providerAdapter: "codex_local",
+    runner: "proprio",
+    runnerChoice: "auto",
+  });
+  expect(testEnvironment.mock.calls[0]?.[2]).toMatchObject({
+    runner: "proprio",
+    runnerChoice: "auto",
+  });
+});
+
 it("keeps the resolved native identity and explicitly bounds the supplementary Codex CLI probe to legacy", async () => {
-  testEnvironment.mockResolvedValueOnce(ready).mockResolvedValueOnce({ ...ready, adapterType: "codex_local" });
+  const proof = "signed-runner-proof";
+  testEnvironment.mockResolvedValueOnce({
+    ...ready,
+    verification: { performed: "runner_test", backend: "proprio", outcome: "passed" },
+    setupVerificationProof: proof,
+  }).mockResolvedValueOnce({ ...ready, adapterType: "codex_local" });
   const result = await testAgentSetup({ ...input, adapterType: "codex_local", providerAdapter: "codex_local", runner: "proprio" });
   expect(result.adapterType).toBe("proprio_runner");
+  expect(result.verification).toEqual({ performed: "runner_test", backend: "proprio", outcome: "passed" });
+  expect(result.setupVerificationProof).toBe(proof);
   expect(testEnvironment.mock.calls[0][2].runner).toBe("proprio");
   expect(testEnvironment.mock.calls[1][2].runner).toBe("legacy");
+});
+
+it("does not keep native setup proof when the supplementary CLI test fails", async () => {
+  testEnvironment.mockResolvedValueOnce({
+    ...ready,
+    verification: { performed: "runner_test", backend: "proprio", outcome: "passed" },
+    setupVerificationProof: "signed-runner-proof",
+  }).mockResolvedValueOnce({
+    ...ready,
+    adapterType: "codex_local",
+    status: "fail",
+  });
+  const result = await testAgentSetup({ ...input, adapterType: "codex_local", providerAdapter: "codex_local", runner: "proprio" });
+  expect(result.status).toBe("fail");
+  expect(result.setupVerificationProof).toBeUndefined();
 });
 
 describe("adapter availability discovery", () => {

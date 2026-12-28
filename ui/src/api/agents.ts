@@ -17,6 +17,7 @@ import type {
   AgentInstructionsFileDetail,
   AgentSkillSnapshot,
   AdapterEnvironmentTestResult,
+  TestAdapterEnvironment,
   AdapterAuthSignalResponse,
   AdapterAuthSessionResponse,
   AdapterAuthSessionOwnerResponse,
@@ -241,14 +242,7 @@ export const agentsApi = {
   testEnvironment: (
     companyId: string,
     type: string,
-    data: {
-      adapterConfig: Record<string, unknown>;
-      runner?: import("@groktopus/shared").AgentRunnerChoice;
-      aiConnection?: import("@groktopus/shared").AiRuntimeConnectionBinding;
-      agentId?: string;
-      testCredentials?: Record<string, string>;
-      environmentId?: string | null;
-    },
+    data: TestAdapterEnvironment,
     options?: RequestOptions,
   ) =>
     api.post<AdapterEnvironmentTestResult>(

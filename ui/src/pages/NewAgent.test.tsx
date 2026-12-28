@@ -51,7 +51,7 @@ describe("New agent setup", () => {
   it("retains the selected account while a company requires approval before preparing the computer", async () => {
     settings.get.mockResolvedValue({ defaultEnvironmentId: "computer" });
     envApi.list.mockResolvedValue([{ id: "computer", name: "Agent computer", status: "active", driver: "plugin", config: {} }]);
-    api.testEnvironment.mockResolvedValue({ ...pass, status: "warn", checks: [{
+    api.testEnvironment.mockResolvedValue({ ...pass, status: "warn", setupVerificationProof: "synthetic-setup-runner-proof", checks: [{
       code: "environment_agent_approval_required", level: "warn", message: "Verification follows hire approval",
     }] });
     await render("codex_local");
@@ -313,7 +313,10 @@ describe("New agent setup", () => {
         ? { ...adapter, defaultRunner: measured, supportedRunners: [measured] } : adapter);
       return { ok: true, driver: "sandbox", summary: "Measured image", details: { platformQualificationRecorded: true, leaseId: "owned-platform-lease" } };
     });
-    api.testEnvironment.mockImplementation(async () => { calls.push("adapter"); return pass; });
+    api.testEnvironment.mockImplementation(async () => {
+      calls.push("adapter");
+      return { ...pass, setupVerificationProof: "synthetic-setup-runner-proof" };
+    });
     await render("claude_local");
     expect(envApi.probe).not.toHaveBeenCalled();
     if (step === "Connect") {
@@ -341,11 +344,16 @@ describe("New agent setup", () => {
     expect(calls).toEqual(["discovery-before", "platform", "discovery-after", "adapter"]);
     expect(envApi.probe).toHaveBeenCalledExactlyOnceWith("sandbox-1", "company-1");
     expect(api.testEnvironment).toHaveBeenCalledTimes(1);
-    expect(api.testEnvironment.mock.calls[0][2]).toMatchObject({ agentId: api.create.mock.calls[0][1].setupId, runner: measured });
+    expect(api.testEnvironment.mock.calls[0][2]).toMatchObject({
+      agentId: api.create.mock.calls[0][1].setupId,
+      runner: measured,
+      runnerChoice: "auto",
+    });
     expect(api.hire).toHaveBeenCalledTimes(1);
     const tested = api.testEnvironment.mock.calls[0][2].adapterConfig;
     const saved = api.hire.mock.calls[0][1];
     expect(saved).not.toHaveProperty("runner");
+    expect(saved.runnerChoice).toBe("auto");
     expect(saved.adapterConfig).toEqual(tested);
     if (measured === "proprio") expect(tested).not.toHaveProperty("maxTurnsPerRun");
     else expect(tested.maxTurnsPerRun).toBe(1000);
@@ -415,6 +423,7 @@ describe("New agent setup", () => {
     await click("Finish setup");
     expect(api.testEnvironment).toHaveBeenCalledTimes(1);
     expect(api.testEnvironment.mock.calls[0][2].environmentId).toBe("local-1");
+    expect(api.testEnvironment.mock.calls[0][2]).not.toHaveProperty("runner");
     expect(api.hire.mock.calls[0][1].adapterConfig).not.toHaveProperty("maxTurnsPerRun");
   });
 
@@ -468,7 +477,7 @@ describe("New agent setup", () => {
     settings.getExperimental.mockResolvedValue({ enableNativeRunner: false });
     state.adapters = (state.adapters as any[]).map(adapter => adapter.type === "claude_local"
       ? { ...adapter, supportedRunners: ["proprio", "legacy"], defaultRunner: "proprio" } : adapter);
-    api.testEnvironment.mockResolvedValue({ ...pass, adapterType: "proprio_runner", checks: [
+    api.testEnvironment.mockResolvedValue({ ...pass, adapterType: "proprio_runner", setupVerificationProof: "synthetic-setup-runner-proof", checks: [
       { code: "acpx_runtime_ready", level: "info", message: "Runtime verified" },
       { code: "ai_connection_api_key_reverified", level: "info", message: "Key verified" },
     ] });
@@ -507,7 +516,8 @@ describe("New agent setup", () => {
     adapterApi.list.mockImplementation(async () => state.adapters.map((adapter: any) => adapter.type === "codex_local" ? { ...adapter, supportedRunners: ["legacy"], defaultRunner: "legacy" } : adapter));
     api.testEnvironment.mockImplementation(async (_company, adapterType, payload) => {
       if (adapterType === "codex_local" && payload.runner === "proprio") throw new Error("This target is not qualified for a new native default.");
-      return { ...pass, adapterType, checks: [{ code: "proprio_runner_codex_hello_probe_passed", level: "info", message: "Native runtime replied" }] };
+      return { ...pass, adapterType, setupVerificationProof: "synthetic-setup-runner-proof",
+        checks: [{ code: "proprio_runner_codex_hello_probe_passed", level: "info", message: "Native runtime replied" }] };
     });
     await render("proprio_runner", "codex");
     await connect("OpenAI");
@@ -918,7 +928,7 @@ describe("New agent setup", () => {
     settings.get.mockResolvedValue({ defaultEnvironmentId: "sandbox-1" });
     settings.getExperimental.mockResolvedValue({ enableManagedSandboxOnly: true, enableNativeRunner: true });
     api.getAdapterAuthSignal.mockResolvedValue({ status: "missing" });
-    api.testEnvironment.mockResolvedValue({ ...pass, adapterType });
+    api.testEnvironment.mockResolvedValue({ ...pass, adapterType, setupVerificationProof: "synthetic-setup-runner-proof" });
     await render(adapterType, "grok");
     expect(container.textContent).toContain("Connect a model");
     expect(container.textContent).not.toContain("Connect Atlas to Grok");
@@ -969,6 +979,16 @@ describe("New agent setup", () => {
     });
     expect(secrets.create).not.toHaveBeenCalled();
     await click("Finish setup");
+    expect(api.hire).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("Run Test again using the saved credentials");
+    expect(api.testEnvironment).toHaveBeenCalledTimes(2);
+    expect([...container.querySelectorAll("button")].find(button => button.textContent?.trim() === "Run test")?.disabled).toBe(false);
+    await click("Run test");
+    expect(api.testEnvironment).toHaveBeenCalledTimes(3);
+    expect(api.testEnvironment.mock.calls[2][2].testCredentials).toEqual({});
+    expect(container.textContent).not.toContain("Run Test again before hiring");
+    await click("Finish setup");
+    expect(container.textContent).toContain("Your agent is ready");
     const config = api.hire.mock.calls[0][1].adapterConfig;
     expect(config).toMatchObject({ repoUrl: "https://github.com/groktopus/proprio", repoStartingRef: "master", env: {
       CURSOR_API_KEY: { type: "secret_ref", secretId: "org-secret-1", version: "latest" },
@@ -991,6 +1011,17 @@ describe("New agent setup", () => {
       testCredentials: { CURSOR_API_KEY: "native-cursor-test-key" },
     }));
     await click("Finish setup");
+    expect(api.hire).not.toHaveBeenCalled();
+    await click("Run test");
+    expect(api.testEnvironment).toHaveBeenCalledTimes(3);
+    expect(api.testEnvironment.mock.calls[2][2]).toMatchObject({
+      testCredentials: {},
+      adapterConfig: {
+        env: { CURSOR_API_KEY: { type: "secret_ref", secretId: "org-secret-1", version: "latest" } },
+      },
+    });
+    expect(container.textContent).not.toContain("Run Test again before hiring");
+    await click("Finish setup");
     expect(api.hire).toHaveBeenCalledWith("company-1", expect.objectContaining({ adapterType: "proprio_runner",
       adapterConfig: expect.objectContaining({ provider: "cursor_cloud", model: "caller-custom-model", env: { CURSOR_API_KEY: { type: "secret_ref", secretId: "org-secret-1", version: "latest" } } }),
     }));
@@ -1012,6 +1043,9 @@ describe("New agent setup", () => {
       runner: "proprio", adapterConfig: expect.objectContaining({ model: "caller-custom-model" }),
     }));
     await click("Finish setup");
+    expect(api.hire).not.toHaveBeenCalled();
+    await click("Run test");
+    await click("Finish setup");
     expect(api.hire).toHaveBeenCalledWith("company-1", expect.objectContaining({ adapterType: "cursor_cloud", runner: "proprio" }));
     expect(JSON.stringify(api.hire.mock.calls)).not.toContain("ordinary-cursor-test-key");
   });
@@ -1027,6 +1061,9 @@ describe("New agent setup", () => {
     await fill("CURSOR_API_KEY", "new-cursor-key");
     await click("Finish setup");
     expect(secrets.create).toHaveBeenCalledWith("company-1", expect.objectContaining({ value: "new-cursor-key" }));
+    expect(api.hire).not.toHaveBeenCalled();
+    await click("Run test");
+    await click("Finish setup");
     expect(api.hire.mock.calls[0][1].adapterConfig.env.CURSOR_API_KEY).toMatchObject({ type: "secret_ref", secretId: "org-secret-1" });
   });
   it.each([
@@ -1038,6 +1075,7 @@ describe("New agent setup", () => {
     await fill(key, "adapter-test-key");
     await click("Finish setup");
     expect(api.testEnvironment.mock.calls[0][2].testCredentials).toEqual({ [key]: "adapter-test-key" });
+    expect(api.hire).toHaveBeenCalledTimes(1);
     expect(api.hire.mock.calls[0][1].adapterConfig.env[key]).toMatchObject({ type: "secret_ref", secretId: "org-secret-1" });
     expect(container.querySelector('[aria-label="Thinking effort"]')).toBeNull();
   });
@@ -1433,6 +1471,9 @@ describe("New agent setup", () => {
       expect(secrets.createMyUserSecret).not.toHaveBeenCalled();
       expect(api.testEnvironment.mock.calls[0][2].testCredentials).toEqual({ OPENROUTER_API_KEY: "example-test-secret" });
       await click("Finish setup");
+      expect(api.hire).not.toHaveBeenCalled();
+      await click("Run test");
+      await click("Finish setup");
       expect(api.hire.mock.calls[0][1].adapterConfig.env.OPENROUTER_API_KEY).toEqual({
         type: "secret_ref",
         secretId: "org-secret-1",
@@ -1648,8 +1689,12 @@ describe("New agent setup", () => {
     await fill("OPENROUTER_API_KEY", "new-key");
     api.hire.mockRejectedValueOnce(new Error("Response lost"));
     await click("Finish setup");
+    expect(api.hire).not.toHaveBeenCalled();
     expect(secrets.remove).not.toHaveBeenCalled();
     expect(api.update.mock.calls.at(-1)![1].adapterConfig.env.OPENROUTER_API_KEY).toMatchObject({ type: "secret_ref" });
+    await click("Run test");
+    await click("Finish setup");
+    expect(api.hire).toHaveBeenCalledTimes(1);
     await click("Finish setup");
     expect(secrets.create).toHaveBeenCalledTimes(1);
     expect(api.hire).toHaveBeenCalledTimes(2);

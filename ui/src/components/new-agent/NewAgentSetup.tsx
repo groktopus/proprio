@@ -250,6 +250,8 @@ function Setup({
   const [environmentSaving, setEnvironmentSaving] = useState(false);
   const [environmentSaveError, setEnvironmentSaveError] = useState<string | null>(null);
   const generation = useRef(0);
+  const testResultRef = useRef<AdapterEnvironmentTestResult | null>(null);
+  const testConfigRef = useRef<Record<string, unknown> | null>(null);
   const qualificationTransition = useRef<{ run: number; companyId: string; environmentId: string | null; runner: AgentRunner } | null>(null);
   const savingRef = useRef(false);
   useEffect(
@@ -261,6 +263,8 @@ function Setup({
   const resetTest = () => {
     qualificationTransition.current = null;
     generation.current++;
+    testResultRef.current = null;
+    testConfigRef.current = null;
     setResult(null);
     setTestState("idle");
     setError(null);
@@ -393,7 +397,7 @@ function Setup({
   );
   const selectedBinding =
     adapterType === "cursor_cloud"
-      ? nativeCursorCloud ? providerBinding : null
+      ? providerBinding
       : (providerBinding ??
         (savedOrganizationKey
           ? {
@@ -590,7 +594,7 @@ function Setup({
     return buildConfig(nextConnection, selectedBinding, setupRunner);
   }
   function pendingCredentials(nextConnection = connection) {
-    if (aiBinding || nextConnection?.aiConnection) return {};
+    if (aiBinding || nextConnection?.aiConnection || providerBinding) return {};
     return {
       ...nextConnection?.credentials,
       ...(hasCredentialField && apiKey.trim()
@@ -668,6 +672,9 @@ function Setup({
     const rememberCredentials = () => {
       if (!staged.length) return;
       setApiKey("");
+      setConnection(current => current?.credentials
+        ? { ...current, credentials: undefined }
+        : current);
       setProviderBinding((adapterType === "hermes_gateway" ? config.apiKey : (config.env as Record<string, EnvBinding>)?.[envKey]) as EnvBinding);
     };
     try {
@@ -727,6 +734,8 @@ function Setup({
     const run = ++generation.current;
     const setupEnvironment = setupEnvironmentRef.current;
     setTestState("running");
+    testResultRef.current = null;
+    testConfigRef.current = null;
     setResult(null);
     setError(null);
     try {
@@ -749,13 +758,20 @@ function Setup({
         agentId: created?.id,
         adapterType: requestAdapterType,
         providerAdapter: brandType,
-        ...(["codex_local", "claude_local", "opencode_local", "pi_local", "cursor_cloud"].includes(adapterType) && (qualified || runner !== "auto") ? { runner: qualified?.runner ?? runner } : {}),
+        ...(["codex_local", "claude_local", "opencode_local", "pi_local", "cursor_cloud"].includes(adapterType)
+          ? {
+              runnerChoice: runner,
+              ...(qualified || runner !== "auto" ? { runner: qualified && runner === "auto" ? qualified.runner : runner } : {}),
+            }
+          : {}),
         adapterConfig: config,
         testCredentials: pendingCredentials(nextConnection),
         aiConnection: runtimeAiBinding ?? nextConnection?.aiConnection,
         environmentId,
       });
     if (run !== generation.current) return null;
+      testResultRef.current = tested;
+      testConfigRef.current = config;
       setResult(tested);
       setTestState(blocking(tested) ? "fail" : tested.status);
       return (
@@ -768,6 +784,7 @@ function Setup({
       ) ? config : null;
     } catch (cause) {
       if (run === generation.current) {
+        testConfigRef.current = null;
         setError(
           describeError(cause).body,
         );
@@ -794,18 +811,33 @@ function Setup({
     setError(null);
     try {
       const credentials = pendingCredentials();
-      const config = (connectionAdapter && testState === "idle") || Object.keys(credentials).length
+      const requiresSetupProof = proprioRunnerProfileForHarness(brandType);
+      const config = (requiresSetupProof && !testResultRef.current?.setupVerificationProof)
+        || (connectionAdapter && testState === "idle")
+        || Object.keys(credentials).length
         ? await runTest()
-        : preparedConfig();
+        : testConfigRef.current ?? preparedConfig();
       if (!config) return;
-      if (Object.keys(credentials).length) await saveDraft(connection, false, config);
+      const setupVerificationProof = testResultRef.current?.setupVerificationProof;
+      if (Object.keys(credentials).length) {
+        await saveDraft(connection, false, config);
+      }
+      if (proprioRunnerProfileForHarness(brandType) && !setupVerificationProof) {
+        resetTest();
+        setError(Object.keys(credentials).length
+          ? "Credentials were saved. Run Test again using the saved credentials before hiring."
+          : "Run Test again before hiring.");
+        return;
+      }
       const response = await agentsApi.hire(companyId, {
         setupAgentId: created.id,
+        ...(setupVerificationProof ? { setupVerificationProof } : {}),
         name: created.name,
         appearance: created.appearance ?? appearanceDraft.appearance,
         role: created.role,
         reportsTo: created.reportsTo,
         adapterType: requestAdapterType,
+        ...(["codex_local", "claude_local", "opencode_local", "pi_local", "cursor_cloud"].includes(adapterType) ? { runnerChoice: runner } : {}),
         ...(["codex_local", "claude_local", "opencode_local", "pi_local", "cursor_cloud"].includes(adapterType) && runner !== "auto" ? { runner } : {}),
         adapterConfig: config,
         defaultEnvironmentId: nativeCursorCloud ? null :
@@ -841,9 +873,22 @@ function Setup({
         }),
       ]);
     } catch (cause) {
-      setError(
-        describeError(cause).body,
-      );
+      const staleRunnerProof = cause instanceof ApiError
+        && (cause.code === "agent_setup_runner_verification_stale"
+          || (cause.body && typeof cause.body === "object"
+            && "details" in cause.body
+            && cause.body.details && typeof cause.body.details === "object"
+            && "code" in cause.body.details
+            && cause.body.details.code === "agent_setup_runner_verification_stale"));
+      if (staleRunnerProof) resetTest();
+      const missingSetupProof = proprioRunnerProfileForHarness(brandType)
+        && !testResultRef.current?.setupVerificationProof;
+      if (missingSetupProof && !staleRunnerProof) resetTest();
+      setError(staleRunnerProof
+        ? "The runner selection changed since the test. Run Test again before hiring."
+        : missingSetupProof
+          ? `${describeError(cause).body} Run Test again before hiring.`
+          : describeError(cause).body);
     } finally {
       void cache.invalidateQueries({
         queryKey: queryKeys.secrets.myUserSecrets(companyId),

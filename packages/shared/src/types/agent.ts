@@ -346,11 +346,19 @@ export interface AdapterEnvironmentCheck {
   retryable?: boolean;
 }
 
+export interface AdapterEnvironmentVerification {
+  performed: "runner_test" | "account_model" | "pool_readiness" | "metadata_readiness" | "environment_readiness";
+  backend: "proprio" | "legacy";
+  outcome: "passed" | "warning" | "failed" | "not_run";
+}
+
 export interface AdapterEnvironmentTestResult {
   adapterType: string;
   status: AdapterEnvironmentTestStatus;
   checks: AdapterEnvironmentCheck[];
   testedAt: string;
+  verification?: AdapterEnvironmentVerification;
+  setupVerificationProof?: string;
 }
 
 // The cheap tri-state authentication signal for one adapter type. "present"

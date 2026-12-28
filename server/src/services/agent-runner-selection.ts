@@ -35,6 +35,7 @@ export interface AgentRunnerSelection {
   adapterConfig?: Record<string, unknown>;
   runner?: AgentRunnerChoice;
   target?: RunnerTarget;
+  onRunnerTarget?: (target: RunnerTarget) => void;
   /** Server-owned inactive setup drafts may precede model selection. Never use for a hire or run. */
   setupOnly?: boolean;
   onConfigurationWarnings?: (warnings: AgentConfigurationWarning[]) => void;
@@ -397,7 +398,9 @@ export async function resolveNewAgentRunnerForCompany(db: Db, companyId: string,
         throw unprocessable("Cursor Cloud is disabled on this instance. Enable its adapter or choose another harness.", { code: "agent_runner_unavailable" });
       }
       assertProviderApiPlacementPolicy(settings.general ?? {});
-      const selected = resolveNewAgentRunner({ ...input, ...(useSetupDefault ? { runner: "proprio" as const } : {}), target: localAgentRunnerTarget() });
+      const target = localAgentRunnerTarget();
+      input.onRunnerTarget?.(target);
+      const selected = resolveNewAgentRunner({ ...input, ...(useSetupDefault ? { runner: "proprio" as const } : {}), target });
       try { if (!input.setupOnly) resolveProviderApiPlacement({ agent: selected }); }
       catch (error) {
         if (error instanceof ProprioRunnerProviderProfileError) throw unprocessable(error.message, { code: error.code });
@@ -409,6 +412,7 @@ export async function resolveNewAgentRunnerForCompany(db: Db, companyId: string,
   if (!proprioRunnerProfileForHarness(agentHarnessType(input.adapterType ?? "process", input.adapterConfig))
     || input.runner === "legacy" || (input.adapterType === "proprio_runner" && (input.runner === undefined || input.runner === "proprio"))) return resolveNewAgentRunner(input);
   const target = await resolveAgentRunnerTargetForCompany(db, companyId, input.defaultEnvironmentId, input.disabledTypes);
+  input.onRunnerTarget?.(target);
   return resolveNewAgentRunner({ ...input, target });
 }
 

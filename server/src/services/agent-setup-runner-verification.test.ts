@@ -1,0 +1,144 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  normalizeAgentSetupRunnerProofInputs,
+  signAgentSetupRunnerProof,
+  verifyAgentSetupRunnerProof,
+  type AgentSetupRunnerProofContext,
+} from "./agent-setup-runner-verification.js";
+import { signDecisionSpec } from "./decision-signing.js";
+
+const context: AgentSetupRunnerProofContext = {
+  version: 1,
+  companyId: "company-1",
+  setupAgentId: "agent-1",
+  actorUserId: "operator-1",
+  runnerChoice: "auto",
+  backend: "proprio",
+  adapterType: "proprio_runner",
+  harness: "codex_local",
+  model: "gpt-5.6",
+  defaultEnvironmentId: null,
+  adapterConfigFingerprint: "v1.hmac-sha256:config",
+  accountFingerprint: "v1.hmac-sha256:account",
+  qualificationFingerprint: "v1.hmac-sha256:target",
+  dependencyFingerprint: "v1.hmac-sha256:dependencies",
+};
+
+beforeEach(() => vi.stubEnv("PROPRIO_DECISION_SIGNING_SECRET", "setup-runner-proof-test-key-0123456789"));
+afterEach(() => vi.unstubAllEnvs());
+
+describe("agent setup runner proof", () => {
+  it("treats an empty managed environment override as omitted", () => {
+    const input = {
+      adapterType: "claude_local",
+      accountBinding: null,
+      environment: null,
+    };
+
+    expect(normalizeAgentSetupRunnerProofInputs({
+      ...input,
+      adapterConfig: {},
+    })).toEqual(normalizeAgentSetupRunnerProofInputs({
+      ...input,
+      adapterConfig: { env: {} },
+    }));
+    expect(normalizeAgentSetupRunnerProofInputs({
+      ...input,
+      adapterConfig: { env: { ANTHROPIC_BASE_URL: "https://gateway.example" } },
+    }).adapterConfig).toEqual({ env: { ANTHROPIC_BASE_URL: "https://gateway.example" } });
+  });
+
+  it.each([
+    {
+      useHostAuth: true,
+      expectedHomeMode: "preconfigured",
+      expectedAccountBinding: null,
+    },
+    {
+      useHostAuth: false,
+      expectedHomeMode: "isolated",
+      expectedAccountBinding: { provider: "openai", method: "api_key", mode: "responsible_user" },
+    },
+  ])("normalizes SSH proof inputs from saved host-auth policy: $useHostAuth", ({ useHostAuth, expectedHomeMode, expectedAccountBinding }) => {
+    const accountBinding = { provider: "openai", method: "api_key", mode: "responsible_user" };
+    expect(normalizeAgentSetupRunnerProofInputs({
+      adapterType: "proprio_runner",
+      adapterConfig: { provider: "codex", model: "gpt-5.6" },
+      accountBinding,
+      environment: { driver: "ssh", config: { useHostAuth } },
+    })).toEqual({
+      adapterConfig: { provider: "codex", model: "gpt-5.6", homeMode: expectedHomeMode },
+      accountBinding: expectedAccountBinding,
+    });
+  });
+
+  it("binds the signed test to the server-owned setup context without exposing credentials", () => {
+    const secret = "provider-secret-that-must-not-escape";
+    const contextWithCredentialFingerprints = {
+      ...context,
+      adapterConfigFingerprint: signDecisionSpec({ apiKey: secret }),
+      accountFingerprint: signDecisionSpec({ credentialId: secret }),
+    };
+    const proof = signAgentSetupRunnerProof(contextWithCredentialFingerprints, {
+      performed: "account_model",
+      backend: "proprio",
+      outcome: "passed",
+    });
+    const encodedPayload = proof.split(".")[0]!;
+    const payload = Buffer.from(encodedPayload, "base64url").toString("utf8");
+
+    expect(verifyAgentSetupRunnerProof(proof, contextWithCredentialFingerprints)).toBe(true);
+    expect(payload).not.toContain(secret);
+    expect(JSON.parse(payload).context).not.toHaveProperty("adapterConfig");
+    expect(verifyAgentSetupRunnerProof(proof, { ...context, adapterConfigFingerprint: "v1.hmac-sha256:changed" })).toBe(false);
+    expect(verifyAgentSetupRunnerProof(`${proof}tampered`, context)).toBe(false);
+  });
+
+  it.each([
+    ["runner choice", { runnerChoice: "legacy" }],
+    ["backend", { backend: "legacy" }],
+    ["harness", { harness: "claude_local" }],
+    ["model", { model: "gpt-5.5" }],
+    ["environment", { defaultEnvironmentId: "environment-1" }],
+    ["adapter configuration", { adapterConfigFingerprint: "v1.hmac-sha256:changed" }],
+    ["account", { accountFingerprint: "v1.hmac-sha256:changed" }],
+    ["qualification", { qualificationFingerprint: "v1.hmac-sha256:changed" }],
+    ["dependency revision", { dependencyFingerprint: "v1.hmac-sha256:changed" }],
+  ] as const)("rejects stale %s context", (_label, changed) => {
+    const proof = signAgentSetupRunnerProof(context, {
+      performed: "account_model",
+      backend: "proprio",
+      outcome: "passed",
+    });
+
+    expect(verifyAgentSetupRunnerProof(proof, { ...context, ...changed })).toBe(false);
+  });
+
+  it("does not allow a failed setup test to authorize hire", () => {
+    const proof = signAgentSetupRunnerProof(context, {
+      performed: "runner_test",
+      backend: "proprio",
+      outcome: "failed",
+    });
+
+    expect(verifyAgentSetupRunnerProof(proof, context)).toBe(false);
+  });
+
+  it.each([
+    { performed: "account_model", outcome: "warning" },
+    { performed: "account_model", outcome: "not_run" },
+    { performed: "pool_readiness", outcome: "not_run" },
+    { performed: "metadata_readiness", outcome: "passed" },
+    { performed: "environment_readiness", outcome: "not_run" },
+  ] as const)("does not allow non-authoritative $performed/$outcome evidence to authorize hire", verification => {
+    const proof = signAgentSetupRunnerProof({
+      ...context,
+      backend: "legacy",
+    }, {
+      ...verification,
+      backend: "legacy",
+    });
+
+    expect(verifyAgentSetupRunnerProof(proof, { ...context, backend: "legacy" })).toBe(false);
+  });
+});

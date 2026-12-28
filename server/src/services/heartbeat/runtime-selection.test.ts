@@ -173,6 +173,22 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     expect(await coordinators(f.run.id)).toHaveLength(1);
   });
 
+  it.each([
+    { adapterType: "proprio_runner", expectedRuntimeMode: "native" },
+    { adapterType: "codex_local", expectedRuntimeMode: "legacy" },
+  ])("persists the resolved first-dispatch mode for $adapterType", async ({ adapterType, expectedRuntimeMode }) => {
+    const f = await fixture(adapterType);
+    expect(f.run.runtimeMode).toBe("legacy");
+    expect(f.run.runtimeModeResolvedAt).toBeNull();
+
+    expect((await selectHeartbeatRuntime(db, f.input)).selected).toBe(true);
+
+    expect(await read(f.run.id)).toMatchObject({
+      runtimeMode: expectedRuntimeMode,
+      runtimeModeResolvedAt: expect.any(Date),
+    });
+  });
+
   it("does not apply local Runner configuration to remote native selection", async () => {
     const f = await fixture();
     vi.stubEnv("PROPRIO_RUNNER_BINARY", "relative-unused-remote-controller");
