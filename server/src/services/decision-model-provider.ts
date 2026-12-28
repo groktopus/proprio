@@ -4,6 +4,7 @@ import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import { experimental_decide as decide, type Experimental_DecisionModel } from "ai";
 import { centsToUnits, unitsToCents, type DecisionAnswer, type DecisionProvider, type DecisionRequest } from "@groktopus/shared";
 import { hasOnlyKeys, readObject } from "../lib/objects.js";
+import { providerRetryAfterSeconds } from "./provider-retry-after.js";
 
 export interface DecisionProviderReceipt {
   inputTokens: number | null; outputTokens: number | null; providerRequestId: string | null;
@@ -39,10 +40,7 @@ function documentedOpenRouterRejection(data: unknown, status: number): "in_fligh
 function retryAfterSeconds(error: unknown): number | undefined {
   const headers = readObject(record(error).responseHeaders);
   const retryAfter = Object.entries(headers ?? {}).find(([key]) => key.toLowerCase() === "retry-after")?.[1];
-  if (typeof retryAfter !== "string") return undefined;
-  const value = retryAfter.trim();
-  const seconds = /^\d+$/.test(value) ? Number(value) : Math.ceil((Date.parse(value) - Date.now()) / 1_000);
-  return Number.isSafeInteger(seconds) && seconds > 0 ? seconds : undefined;
+  return typeof retryAfter === "string" ? providerRetryAfterSeconds(retryAfter) : undefined;
 }
 function rejectedResponseData(error: unknown) {
   const value = record(error);

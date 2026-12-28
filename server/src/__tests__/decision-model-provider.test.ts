@@ -66,7 +66,18 @@ describe("decision provider contract", () => {
     expect(result).toMatchObject({ errorCode: "provider_insufficient_credits", noProviderWork: true,
       receipt: { costStatus: "estimated", costCents: "0.0000000" } });
   });
-  it.each([["60", 60], [undefined, undefined]] as const)("classifies the OpenRouter in-flight budget and parses Retry-After %s", async (retryAfter, expectedSeconds) => {
+  it.each([
+    ["60", 60],
+    [undefined, undefined],
+    ["0", undefined],
+    ["-3", undefined],
+    ["86401", undefined],
+    ["9007199254740991", undefined],
+    ["9007199254740992", undefined],
+    ["2099-01-01T00:00:00Z", undefined],
+    ["not a date", undefined],
+    [new Date(Date.now() - 60_000).toUTCString(), undefined],
+  ] as const)("classifies the OpenRouter in-flight budget and parses Retry-After %s", async (retryAfter, expectedSeconds) => {
     const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
       error: { code: 402, message: "In-flight budget exhausted", type: null, param: null,
         metadata: { limit_source: "openrouter_in_flight_budget", reason: "in_flight_budget_exhausted", remedy_hint: "Wait for in-flight requests to settle." } },

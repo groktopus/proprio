@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { providerRetryAt } from "./provider-retry-after.js";
+import { providerRetryAfterSeconds, providerRetryAt } from "./provider-retry-after.js";
 import { githubContinuityRevision, githubGrantContinuityDeadline } from "./tool-access/github-grant-continuity.js";
 const now = Date.parse("2026-01-01T00:00:00Z");
 describe("provider and credential deadlines", () => {
@@ -8,6 +8,28 @@ describe("provider and credential deadlines", () => {
     expect(providerRetryAt(new Date(now + 60_000).toUTCString(), now)).toBe(now + 60_000);
     expect(providerRetryAt("999999999999", now)).toBe(now + 24 * 3600_000);
     for (const value of [null, "", "unknown", "-3", new Date(now - 1).toUTCString()]) expect(providerRetryAt(value, now)).toBeUndefined();
+  });
+  it("accepts only valid HTTP Retry-After values within the 24-hour limit", () => {
+    expect(providerRetryAfterSeconds("120", now)).toBe(120);
+    expect(providerRetryAfterSeconds("86400", now)).toBe(86400);
+    expect(providerRetryAfterSeconds("Thu, 01 Jan 2026 00:01:00 GMT", now)).toBe(60);
+    expect(providerRetryAfterSeconds("Thursday, 01-Jan-26 00:01:00 GMT", now)).toBe(60);
+    expect(providerRetryAfterSeconds("Thu Jan  1 00:01:00 2026", now)).toBe(60);
+    for (const value of [
+      null,
+      "",
+      "0",
+      "-3",
+      "86401",
+      "9007199254740991",
+      "9007199254740992",
+      "not a date",
+      "2099-01-01T00:00:00Z",
+      "Wed, 01 Jan 2026 00:01:00 GMT",
+      new Date(now - 1).toUTCString(),
+    ]) {
+      expect(providerRetryAfterSeconds(value, now)).toBeUndefined();
+    }
   });
   it("reconstructs expiry, continuity and saved retries and preempts a retry when credentials change", () => {
     const connection = { config: { sourceTemplateKey: "github", oauth: { connectorProfile: "github.code" } } };
