@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { createOpenRouter } from "@openrouter/ai-sdk-provider";
+import { experimental_decide } from "ai";
 import { and, eq, sql } from "drizzle-orm";
 import {
   createDb, companies, agents, companyMemberships, companyDecisionModels, costEvents, costAdjustments, decisionInvocations,
@@ -10,11 +12,11 @@ import {
   heartbeatRuns, issues, projects, runIdentityContexts, secretAccessEvents, companySecrets, activityLog,
 } from "@groktopus/db";
 import { startEmbeddedPostgresTestDatabase } from "@groktopus/db/test-embedded-postgres";
-import { DECISION_TEST_REQUEST, updateDecisionModelSchema, createCostEventSchema } from "@groktopus/shared";
+import { DECISION_MODELS, DECISION_TEST_REQUEST, updateDecisionModelSchema, createCostEventSchema } from "@groktopus/shared";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { agentService } from "../services/agents.js";
 import { decisionModelService, settingsDecisionTest, defineDecisionFeature, type DecisionContext } from "../services/decision-models.js";
-import { decisionReceipt, type DecisionProviderOutcome } from "../services/decision-model-provider.js";
+import { decisionReceipt, runDecisionProvider, type DecisionProviderOutcome } from "../services/decision-model-provider.js";
 import { costService } from "../services/costs.js";
 import { billingReconciliationService } from "../services/billing-reconciliation.js";
 import { withAccountingTransaction } from "../services/accounting-transaction.js";
@@ -581,6 +583,41 @@ describe("company decision service", () => {
     expect((await f.service.decide(f.context, DECISION_TEST_REQUEST)).status).toBe("failed");
     expect((await db.select().from(budgetReservations).where(eq(budgetReservations.companyId, f.companyId)))[0].state).toBe("released");
     expect((await db.select().from(costEvents).where(eq(costEvents.companyId, f.companyId)))[0].costCents).toBe(0);
+  });
+  it.each([402, 413] as const)("keeps a foreign SDK HTTP %i abort request ID out of service accounting", async status => {
+    const f = await fixture("openrouter"), controller = new AbortController();
+    await db.insert(budgetPolicies).values({ companyId: f.companyId, scopeType: "company", scopeId: f.companyId,
+      windowKind: "calendar_month_utc", amount: 1, reservationCents: "1", notifyEnabled: false });
+    const foreignTransport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
+      error: { code: status, message: "Foreign fixture rejection" },
+    }, { status, headers: { "x-request-id": "foreign-request-id" } }));
+    let foreignError: unknown;
+    try {
+      await experimental_decide({
+        model: createOpenRouter({ apiKey: "fixture-key", fetch: foreignTransport }).evaluationModel(DECISION_MODELS.openrouter.id),
+        ...DECISION_TEST_REQUEST,
+        maxRetries: 0,
+        telemetry: { isEnabled: false, recordInputs: false, recordOutputs: false },
+      });
+    } catch (error) {
+      foreignError = error;
+    }
+    expect(foreignError).toMatchObject({ statusCode: status, responseHeaders: { "x-request-id": "foreign-request-id" } });
+    expect(foreignTransport).toHaveBeenCalledOnce();
+    const currentTransport = vi.fn<typeof fetch>();
+    const service = decisionModelService(db, { provider: input => {
+      controller.abort(foreignError);
+      return runDecisionProvider(input, { fetch: currentTransport });
+    } });
+    const result = await service.decide(f.context, DECISION_TEST_REQUEST, controller.signal);
+    expect(currentTransport).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ status: "failed", errorCode: "timeout", usage: { costStatus: "unpriced", costCents: null } });
+    const [invocation] = await db.select().from(decisionInvocations).where(eq(decisionInvocations.companyId, f.companyId));
+    const [event] = await db.select().from(costEvents).where(eq(costEvents.companyId, f.companyId));
+    const [reservation] = await db.select().from(budgetReservations).where(eq(budgetReservations.decisionInvocationId, invocation.id));
+    expect(invocation).toMatchObject({ status: "unknown", errorCode: "timeout", costEventId: event.id });
+    expect(event).toMatchObject({ providerRequestId: null, costStatus: "unpriced" });
+    expect(reservation).toMatchObject({ amountCents: "1.0000000", state: "held" });
   });
   it.each([
     { scenario: "HTTP 402 with a correlation header only", status: 402, headerId: "fixture-correlation", errorCode: "provider_insufficient_credits", state: "released", costStatus: "estimated", costCents: 0 },

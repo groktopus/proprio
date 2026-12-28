@@ -109,7 +109,7 @@ export async function runDecisionProvider(input: {
     if (receipt.costStatus === "unpriced") {
       receipt = decisionReceipt(input.provider, { usage: { inputTokens: rawUsage.input_tokens, outputTokens: rawUsage.output_tokens },
         providerMetadata: { openrouter: { usage: { cost: rawUsage.cost } } },
-        response: { id: data.id, headers: record(error).responseHeaders } });
+        response: { id: data.id, headers: errorIsAbortReason ? undefined : record(error).responseHeaders } });
     }
     const rawAnswers = Array.isArray(data.answers) ? data.answers : Object.values(record(data.answers));
     const providerError = record(data.error);

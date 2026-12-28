@@ -191,7 +191,7 @@ describe("decision provider contract", () => {
   it.each([402, 413] as const)("keeps a foreign SDK HTTP %i abort reason unpriced and held", async status => {
     const foreignTransport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
       error: { code: status, message: "Foreign fixture rejection" },
-    }, { status }));
+    }, { status, headers: { "x-request-id": "foreign-request-id" } }));
     let foreignError: unknown;
     try {
       await experimental_decide({
@@ -204,14 +204,15 @@ describe("decision provider contract", () => {
       foreignError = error;
     }
     expect(foreignTransport).toHaveBeenCalledOnce();
-    expect(foreignError).toMatchObject({ statusCode: status });
+    expect(foreignError).toMatchObject({ statusCode: status, responseHeaders: { "x-request-id": "foreign-request-id" } });
     const controller = new AbortController();
     controller.abort(foreignError);
     const currentTransport = vi.fn<typeof fetch>();
     const result = await runDecisionProvider({ provider: "openrouter", model: DECISION_MODELS.openrouter.id, apiKey: "fixture-key",
       request: DECISION_TEST_REQUEST, signal: controller.signal }, { fetch: currentTransport });
     expect(currentTransport).not.toHaveBeenCalled();
-    expect(result).toMatchObject({ errorCode: "timeout", noProviderWork: false, receipt: { costStatus: "unpriced", costCents: null } });
+    expect(result).toMatchObject({ errorCode: "timeout", noProviderWork: false,
+      receipt: { providerRequestId: null, costStatus: "unpriced", costCents: null } });
   });
   it.each([
     { abortKind: "deadline", reason: "TimeoutError", status: 402 },
