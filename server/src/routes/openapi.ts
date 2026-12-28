@@ -21,6 +21,7 @@ import {
   toggleAllGitHubRepositoriesSchema,
   createAiConnectionSchema,
   updateDecisionModelSchema,
+  decisionResultSchema,
   updatePromptInjectionPreventionSchema,
   updateAgentObservabilitySchema,
   agentObservabilityRevisionSchema,
@@ -12545,43 +12546,11 @@ registerCurrentRoute({
   summary: "Check local decision configuration and caller authorization without contacting a provider",
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
 });
-const decisionAnswerResponseSchema = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("boolean"), probability: z.number(), confidence: z.number().optional() }).strict(),
-  z.object({ type: z.literal("choice"), choice: z.string(), probabilities: z.record(z.string(), z.number()).optional(), confidence: z.number().optional() }).strict(),
-  z.object({ type: z.literal("score"), score: z.number(), probabilities: z.record(z.string(), z.number()).optional(), confidence: z.number().optional() }).strict(),
-]);
-const decisionUsageResponseSchema = z.object({
-  inputTokens: z.number().int().nullable(),
-  outputTokens: z.number().int().nullable(),
-  costCents: z.string().nullable(),
-  costStatus: z.enum(["reported", "estimated", "unpriced"]),
-}).strict();
-const decisionTestResultResponseSchema = z.discriminatedUnion("status", [
-  z.object({
-    status: z.literal("succeeded"),
-    invocationId: z.string(),
-    answers: z.record(z.string(), decisionAnswerResponseSchema),
-    usage: decisionUsageResponseSchema,
-  }).strict(),
-  z.object({
-    status: z.literal("unavailable"),
-    reason: z.enum(["not_configured", "disabled", "connection_unavailable", "incompatible_connection", "access_denied", "responsible_user_missing", "background_disabled", "budget_blocked"]),
-    invocationId: z.string().optional(),
-  }).strict(),
-  z.object({
-    status: z.literal("failed"),
-    invocationId: z.string(),
-    errorCode: z.string(),
-    retryAfterSeconds: z.number().int().min(1).max(86_400).optional()
-      .describe("Present only for an in-flight-budget rejection when the provider supplies a valid Retry-After value of at most 24 hours."),
-    usage: decisionUsageResponseSchema,
-  }).strict(),
-]);
 registerCurrentRoute({
   method: "post", path: "/api/companies/{companyId}/decision-model/test", tags: ["decision-models"],
   description: companyModelServiceSettingsPage("Decision model", " An in-flight-budget failure includes `retryAfterSeconds` only when OpenRouter supplies a valid Retry-After value no greater than 24 hours; invalid, expired, or longer waits are omitted."),
   summary: "Run the fixed billed three-question setup test as a connection manager",
-  responses: { 200: r.ok(decisionTestResultResponseSchema), 401: r.unauthorized, 403: r.forbidden },
+  responses: { 200: r.ok(decisionResultSchema), 401: r.unauthorized, 403: r.forbidden },
 });
 registerCurrentRoute({
   method: "get", path: "/api/companies/{companyId}/decision-model/history", tags: ["decision-models"],

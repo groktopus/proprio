@@ -14,7 +14,6 @@ describe("provider and credential deadlines", () => {
     expect(providerRetryAfterSeconds("86400", now)).toBe(86400);
     expect(providerRetryAfterSeconds("Thu, 01 Jan 2026 00:01:00 GMT", now)).toBe(60);
     expect(providerRetryAfterSeconds("Thursday, 01-Jan-26 00:01:00 GMT", now)).toBe(60);
-    expect(providerRetryAfterSeconds("Thu Jan  1 00:01:00 2026", now)).toBe(60);
     for (const value of [
       null,
       "",
@@ -26,10 +25,20 @@ describe("provider and credential deadlines", () => {
       "not a date",
       "2099-01-01T00:00:00Z",
       "Wed, 01 Jan 2026 00:01:00 GMT",
+      "\u00a060\u00a0",
       new Date(now - 1).toUTCString(),
     ]) {
       expect(providerRetryAfterSeconds(value, now)).toBeUndefined();
     }
+  });
+  it("accepts only RFC asctime day padding", () => {
+    expect(providerRetryAfterSeconds("Thu Jan  1 00:01:00 2026", now)).toBe(60);
+    expect(providerRetryAfterSeconds("Fri Jan 02 00:01:00 2026", Date.parse("2026-01-02T00:00:00Z"))).toBe(60);
+    expect(providerRetryAfterSeconds("Thu Jan 1 00:01:00 2026", now)).toBeUndefined();
+    expect(providerRetryAfterSeconds("Thu Jan  01 00:01:00 2026", now)).toBeUndefined();
+  });
+  it("accepts the HTTP-date leap second", () => {
+    expect(providerRetryAfterSeconds("Sat, 31 Dec 2016 23:59:60 GMT", Date.parse("2016-12-31T23:59:55Z"))).toBe(5);
   });
   it("reconstructs expiry, continuity and saved retries and preempts a retry when credentials change", () => {
     const connection = { config: { sourceTemplateKey: "github", oauth: { connectorProfile: "github.code" } } };

@@ -1,3 +1,5 @@
+import { PROVIDER_RETRY_AFTER_MAX_SECONDS } from "@groktopus/shared";
+
 export function providerRetryAt(value: string | null, now = Date.now()): number | undefined {
   if (!value?.trim()) return undefined;
   const seconds = /^\d+$/.test(value.trim()) ? Number(value) : Number.NaN;
@@ -5,7 +7,6 @@ export function providerRetryAt(value: string | null, now = Date.now()): number 
   return Number.isFinite(deadline) && deadline > now ? Math.min(deadline, now + 24 * 3600_000) : undefined;
 }
 
-const maxRetryAfterSeconds = 24 * 60 * 60;
 const shortWeekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const longWeekdays = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -20,14 +21,14 @@ function httpDateTimestamp(
   second: number,
 ): number | undefined {
   const month = months.indexOf(monthName);
-  if (month < 0 || hour > 23 || minute > 59 || second > 59) return undefined;
+  if (month < 0 || hour > 23 || minute > 59 || second > 60) return undefined;
   const date = new Date(0);
   date.setUTCFullYear(year, month, day);
-  date.setUTCHours(hour, minute, second, 0);
+  date.setUTCHours(hour, minute, second === 60 ? 59 : second, 0);
   if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month || date.getUTCDate() !== day
-    || date.getUTCHours() !== hour || date.getUTCMinutes() !== minute || date.getUTCSeconds() !== second
+    || date.getUTCHours() !== hour || date.getUTCMinutes() !== minute || date.getUTCSeconds() !== (second === 60 ? 59 : second)
     || (weekday !== shortWeekdays[date.getUTCDay()] && weekday !== longWeekdays[date.getUTCDay()])) return undefined;
-  return date.getTime();
+  return date.getTime() + (second === 60 ? 1_000 : 0);
 }
 
 // HTTP recipients accept IMF-fixdate and the two obsolete HTTP-date formats.
@@ -46,7 +47,7 @@ function parseHttpDate(value: string, now: number): number | undefined {
     return httpDateTimestamp(rfc850Date[1]!, year, rfc850Date[3]!, Number(rfc850Date[2]),
       Number(rfc850Date[5]), Number(rfc850Date[6]), Number(rfc850Date[7]));
   }
-  const asctimeDate = /^(Sun|Mon|Tue|Wed|Thu|Fri|Sat) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) {1,2}(\d{1,2}) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/.exec(value);
+  const asctimeDate = /^(Sun|Mon|Tue|Wed|Thu|Fri|Sat) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{2}| \d) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/.exec(value);
   if (asctimeDate) {
     return httpDateTimestamp(asctimeDate[1]!, Number(asctimeDate[7]), asctimeDate[2]!, Number(asctimeDate[3]),
       Number(asctimeDate[4]), Number(asctimeDate[5]), Number(asctimeDate[6]));
@@ -55,13 +56,13 @@ function parseHttpDate(value: string, now: number): number | undefined {
 }
 
 export function providerRetryAfterSeconds(value: string | null, now = Date.now()): number | undefined {
-  const normalized = value?.trim();
+  const normalized = value?.replace(/^[\t ]+|[\t ]+$/g, "");
   if (!normalized) return undefined;
   if (/^\d+$/.test(normalized)) {
     const seconds = Number(normalized);
-    return Number.isSafeInteger(seconds) && seconds > 0 && seconds <= maxRetryAfterSeconds ? seconds : undefined;
+    return Number.isSafeInteger(seconds) && seconds > 0 && seconds <= PROVIDER_RETRY_AFTER_MAX_SECONDS ? seconds : undefined;
   }
   const deadline = parseHttpDate(normalized, now);
-  if (deadline === undefined || deadline <= now || deadline - now > maxRetryAfterSeconds * 1_000) return undefined;
+  if (deadline === undefined || deadline <= now || deadline - now > PROVIDER_RETRY_AFTER_MAX_SECONDS * 1_000) return undefined;
   return Math.ceil((deadline - now) / 1_000);
 }

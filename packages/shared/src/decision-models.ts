@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { COST_STATUSES, PROVIDER_RETRY_AFTER_MAX_SECONDS } from "./constants.js";
 import type { AiManagedConnectionSummary } from "./ai-connections.js";
 
 export const DECISION_MODELS = {
@@ -22,7 +23,11 @@ export interface DecisionModelSettings extends UpdateDecisionModel {
   model: string | null;
 }
 export type DecisionConnectionChoice = AiManagedConnectionSummary & { decisionModel: string };
-export type DecisionUnavailableReason = "not_configured" | "disabled" | "connection_unavailable" | "incompatible_connection" | "access_denied" | "responsible_user_missing" | "background_disabled" | "budget_blocked";
+export const decisionUnavailableReasonSchema = z.enum([
+  "not_configured", "disabled", "connection_unavailable", "incompatible_connection", "access_denied",
+  "responsible_user_missing", "background_disabled", "budget_blocked",
+]);
+export type DecisionUnavailableReason = z.infer<typeof decisionUnavailableReasonSchema>;
 export type DecisionAvailability = { available: true } | { available: false; reason: DecisionUnavailableReason };
 const instructions = z.string().trim().min(1).max(8000);
 export const decisionQuestionSchema = z.discriminatedUnion("type", [
@@ -36,18 +41,40 @@ export const decisionRequestSchema = z.object({
     .refine(v => Object.keys(v).length > 0 && Object.keys(v).length <= 20),
 });
 export type DecisionRequest = z.infer<typeof decisionRequestSchema>;
-export type DecisionAnswer =
-  | { type: "boolean"; probability: number; confidence?: number }
-  | { type: "choice"; choice: string; probabilities?: Record<string, number>; confidence?: number }
-  | { type: "score"; score: number; probabilities?: Record<string, number>; confidence?: number };
-export interface DecisionUsage {
-  inputTokens: number | null; outputTokens: number | null; costCents: string | null;
-  costStatus: "reported" | "estimated" | "unpriced";
-}
-export type DecisionResult =
-  | { status: "succeeded"; invocationId: string; answers: Record<string, DecisionAnswer>; usage: DecisionUsage }
-  | { status: "unavailable"; reason: DecisionUnavailableReason; invocationId?: string }
-  | { status: "failed"; invocationId: string; errorCode: string; retryAfterSeconds?: number; usage: DecisionUsage };
+export const decisionAnswerSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("boolean"), probability: z.number(), confidence: z.number().optional() }).strict(),
+  z.object({ type: z.literal("choice"), choice: z.string(), probabilities: z.record(z.string(), z.number()).optional(), confidence: z.number().optional() }).strict(),
+  z.object({ type: z.literal("score"), score: z.number(), probabilities: z.record(z.string(), z.number()).optional(), confidence: z.number().optional() }).strict(),
+]);
+export type DecisionAnswer = z.infer<typeof decisionAnswerSchema>;
+export const decisionUsageSchema = z.object({
+  inputTokens: z.number().int().nullable(),
+  outputTokens: z.number().int().nullable(),
+  costCents: z.string().nullable(),
+  costStatus: z.enum(COST_STATUSES),
+}).strict();
+export type DecisionUsage = z.infer<typeof decisionUsageSchema>;
+export const decisionResultSchema = z.discriminatedUnion("status", [
+  z.object({
+    status: z.literal("succeeded"),
+    invocationId: z.string(),
+    answers: z.record(z.string(), decisionAnswerSchema),
+    usage: decisionUsageSchema,
+  }).strict(),
+  z.object({
+    status: z.literal("unavailable"),
+    reason: decisionUnavailableReasonSchema,
+    invocationId: z.string().optional(),
+  }).strict(),
+  z.object({
+    status: z.literal("failed"),
+    invocationId: z.string(),
+    errorCode: z.string(),
+    retryAfterSeconds: z.number().int().min(1).max(PROVIDER_RETRY_AFTER_MAX_SECONDS).optional(),
+    usage: decisionUsageSchema,
+  }).strict(),
+]);
+export type DecisionResult = z.infer<typeof decisionResultSchema>;
 export interface DecisionHistoryEntry {
   id: string; feature: string; actorType: string; responsibleUserId: string | null; userName: string | null;
   issueId: string | null; issueIdentifier: string | null; agentId: string | null; runId: string | null;

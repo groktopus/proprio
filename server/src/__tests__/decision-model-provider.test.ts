@@ -76,6 +76,7 @@ describe("decision provider contract", () => {
     ["9007199254740992", undefined],
     ["2099-01-01T00:00:00Z", undefined],
     ["not a date", undefined],
+    ["\u00a060\u00a0", undefined],
     [new Date(Date.now() - 60_000).toUTCString(), undefined],
   ] as const)("classifies the OpenRouter in-flight budget and parses Retry-After %s", async (retryAfter, expectedSeconds) => {
     const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
