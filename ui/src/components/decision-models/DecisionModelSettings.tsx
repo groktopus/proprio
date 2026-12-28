@@ -30,9 +30,6 @@ function decisionFailureReason(errorCode: string) {
   if (errorCode === "provider_auth_failed") return "The provider rejected the connection.";
   if (errorCode === "provider_rate_limited") return "The provider rate-limited this test.";
   if (errorCode === "provider_billing_unresolved") return "OpenRouter did not provide enough information to confirm the test cost.";
-  if (errorCode === "provider_in_flight_budget") return "OpenRouter rejected the test because its in-flight request budget is full.";
-  if (errorCode === "provider_insufficient_credits") return "OpenRouter rejected the test for insufficient credits or quota.";
-  if (errorCode === "provider_payload_too_large") return "OpenRouter rejected the setup sample because it was too large.";
   if (errorCode === "refused") return "The model declined the test.";
   return "The decision could not be completed.";
 }
@@ -47,8 +44,10 @@ function decisionTestFeedback(result: DecisionResult | null | undefined) {
     return `${reason} Billing is unresolved. Review Costs for this test.`;
   }
   if (result.status === "failed" && result.usage.costStatus === "reported" && result.usage.costCents !== null) {
-    const charge = Number(result.usage.costCents) === 0 ? "no charge" : "a charge";
-    return `${decisionFailureReason(result.errorCode)} The provider reported ${charge}. Review Costs for this test.`;
+    const receipt = Number(result.usage.costCents) === 0
+      ? "The provider-reported cost rounds to zero at ledger precision."
+      : "The provider reported a charge.";
+    return `${decisionFailureReason(result.errorCode)} ${receipt} Review Costs for this test.`;
   }
   if (result.status === "failed" && result.errorCode === "provider_in_flight_budget") {
     const interval = result.retryAfterSeconds;

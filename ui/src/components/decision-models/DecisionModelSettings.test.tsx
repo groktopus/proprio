@@ -18,10 +18,10 @@ it.each([
   ["provider_payload_too_large", "Choose another supported decision connection", false, undefined],
   ["provider_billing_unresolved", "Billing is unresolved. Review Costs", true, undefined],
   ["provider_failed", "The provider reported a charge. Review Costs", true, "0.0005166"],
-  ["provider_failed", "The provider reported no charge. Review Costs", true, "0.0000000"],
+  ["provider_failed", "The provider-reported cost rounds to zero at ledger precision. Review Costs for this test.", true, "0.0000000"],
   ["timeout", "Review Costs for this test", true, undefined],
   ["timeout", "The provider reported a charge. Review Costs", true, "0.0005166"],
-  ["timeout", "The provider reported no charge. Review Costs", true, "0.0000000"],
+  ["timeout", "The provider-reported cost rounds to zero at ledger precision. Review Costs for this test.", true, "0.0000000"],
 ] as const)("explains %s: %s in the setup test feedback", async (errorCode, nextStep, noRetry, reportedCents) => {
   const container = document.createElement("div");
   const root = createRoot(container);
@@ -39,6 +39,26 @@ it.each([
     if (errorCode === "timeout") expect(alert).toContain("The provider did not respond in time.");
     if (noRetry) expect(alert).not.toMatch(/insufficient credits|too large|try again|run the test again/i);
     if (reportedCents !== undefined) expect(alert).not.toContain("unresolved");
+  } finally { act(() => root.unmount()); }
+});
+
+it.each([
+  { scenario: "positive subprecision provider cost" },
+  { scenario: "explicit provider-reported zero" },
+])("describes a $scenario using its recorded ledger amount", async () => {
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const settings = { ...configured, provider: "openrouter" as const, connectionId: choices[1]!.id,
+    grantId: choices[1]!.grantId, model: choices[1]!.decisionModel };
+  try {
+    await act(async () => root.render(<MemoryRouter><DecisionModelSettingsView settings={settings} choices={choices}
+      result={{ status: "failed", invocationId: "decision-fixture", errorCode: "provider_failed",
+        usage: { inputTokens: 123, outputTokens: 4, costCents: "0.0000000", costStatus: "reported" } }}
+      onSave={vi.fn()} onTest={vi.fn()} onAdd={vi.fn()} /></MemoryRouter>));
+    const alert = container.querySelector('[role="alert"]')?.textContent ?? "";
+    expect(alert).toContain("The provider-reported cost rounds to zero at ledger precision.");
+    expect(alert).toContain("Review Costs for this test.");
+    expect(alert).not.toMatch(/no charge|did not charge/i);
   } finally { act(() => root.unmount()); }
 });
 
@@ -79,18 +99,11 @@ const billingStateCases: { name: string; result: DecisionResult; expected: strin
     forbidden: /try again|retry/i,
   },
   {
-    name: "directs an unpriced 402 to Costs instead of credit retry advice",
-    result: { status: "failed", invocationId: "decision-fixture", errorCode: "provider_insufficient_credits",
+    name: "directs an ambiguous usage-bearing provider rejection to Costs without asserting its cause",
+    result: { status: "failed", invocationId: "decision-fixture", errorCode: "provider_billing_unresolved",
       usage: { inputTokens: 123, outputTokens: 4, costCents: null, costStatus: "unpriced" } },
-    expected: ["OpenRouter rejected the test for insufficient credits or quota.", "Billing is unresolved.", "Review Costs for this test."],
-    forbidden: /add credits|spending limit|run the test again/i,
-  },
-  {
-    name: "directs an unpriced 413 to Costs instead of connection retry advice",
-    result: { status: "failed", invocationId: "decision-fixture", errorCode: "provider_payload_too_large",
-      usage: { inputTokens: 123, outputTokens: 4, costCents: null, costStatus: "unpriced" } },
-    expected: ["OpenRouter rejected the setup sample because it was too large.", "Billing is unresolved.", "Review Costs for this test."],
-    forbidden: /choose another supported|run the test again/i,
+    expected: ["OpenRouter did not provide enough information to confirm the test cost.", "Billing is unresolved.", "Review Costs for this test."],
+    forbidden: /insufficient credits|too large|add credits|spending limit|choose another supported|run the test again/i,
   },
   {
     name: "directs another unpriced provider failure to Costs",
@@ -117,7 +130,7 @@ const billingStateCases: { name: string; result: DecisionResult; expected: strin
     name: "reports a confirmed 429 zero instead of suggesting retry",
     result: { status: "failed", invocationId: "decision-fixture", errorCode: "provider_rate_limited",
       usage: { inputTokens: 123, outputTokens: 4, costCents: "0.0000000", costStatus: "reported" } },
-    expected: ["The provider rate-limited this test.", "The provider reported no charge.", "Review Costs for this test."],
+    expected: ["The provider rate-limited this test.", "The provider-reported cost rounds to zero at ledger precision.", "Review Costs for this test."],
     forbidden: /try again|later|unresolved/i,
   },
   {
@@ -125,13 +138,6 @@ const billingStateCases: { name: string; result: DecisionResult; expected: strin
     result: { status: "unavailable", reason: "connection_unavailable" },
     expected: ["The connection is unavailable. Reconnect it and try again."],
     forbidden: /Billing is unresolved|Review Costs for this test/i,
-  },
-  {
-    name: "does not offer the in-flight wait remedy when usage is unpriced",
-    result: { status: "failed", invocationId: "decision-fixture", errorCode: "provider_in_flight_budget",
-      usage: { inputTokens: 123, outputTokens: 4, costCents: null, costStatus: "unpriced" } },
-    expected: ["Billing is unresolved.", "Review Costs for this test."],
-    forbidden: /wait|retry|run the test manually/i,
   },
 ];
 

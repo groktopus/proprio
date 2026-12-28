@@ -377,6 +377,15 @@ describe("decision provider contract", () => {
     expect(decisionReceipt("openrouter", { usage: { inputTokens: 1 } }).costCents).toBeNull();
     expect(decisionReceipt("openrouter", { providerMetadata: { openrouter: { usage: { cost: 0 } } } }).costStatus).toBe("reported");
   });
+  it.each([
+    { scenario: "positive subprecision provider cost", cost: 0.0000000004 },
+    { scenario: "explicit provider-reported zero", cost: 0 },
+  ])("retains a $scenario as a reported zero at ledger precision", ({ cost }) => {
+    expect(decisionReceipt("openrouter", {
+      usage: { inputTokens: 123, outputTokens: 4 },
+      providerMetadata: { openrouter: { usage: { cost } } },
+    })).toMatchObject({ costCents: "0.0000000", costStatus: "reported", pricingProvenance: { source: "provider_reported" } });
+  });
   it("falls back from an empty body request ID to a valid response header", () => {
     expect(decisionReceipt("openrouter", { response: { id: "", headers: { "x-request-id": "header-request-id" } } }).providerRequestId)
       .toBe("header-request-id");
