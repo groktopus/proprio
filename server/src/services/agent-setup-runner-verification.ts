@@ -1,7 +1,11 @@
-import { and, eq, inArray } from "drizzle-orm";
-import { companySecrets, type Db } from "@groktopus/db";
+import { and, eq, inArray, isNull } from "drizzle-orm";
+import { companySecrets, userSecretDefinitions, type Db } from "@groktopus/db";
 import { agentHarnessType, type AgentRunnerChoice, type AdapterEnvironmentTestStatus } from "@groktopus/shared";
-import { harnessVerificationDependencyRevision, readHarnessVerificationDependencies } from "./agent-harness-verification.js";
+import {
+  harnessVerificationDependencyRevision,
+  readHarnessVerificationDependencies,
+  type HarnessVerificationDependencySnapshot,
+} from "./agent-harness-verification.js";
 import { signDecisionSpec, verifyDecisionSpec } from "./decision-signing.js";
 import type { RunnerTarget } from "./agent-runner-selection.js";
 
@@ -96,6 +100,17 @@ function collectSecretIds(value: unknown, ids: Set<string>): void {
   for (const item of Object.values(record)) collectSecretIds(item, ids);
 }
 
+function collectUserSecretKeys(value: unknown, keys: Set<string>): void {
+  if (!value || typeof value !== "object") return;
+  if (Array.isArray(value)) {
+    for (const item of value) collectUserSecretKeys(item, keys);
+    return;
+  }
+  const record = value as Record<string, unknown>;
+  if (record.type === "user_secret_ref" && typeof record.key === "string") keys.add(record.key);
+  for (const item of Object.values(record)) collectUserSecretKeys(item, keys);
+}
+
 export function adapterSetupVerification(
   performed: AgentSetupVerificationPerformed,
   adapterType: string,
@@ -126,14 +141,18 @@ export async function createAgentSetupRunnerProofContext(
     accountBinding: Record<string, unknown> | null;
     defaultEnvironmentId: string | null;
     target: RunnerTarget | null;
+    secretOwnerUserId?: string | null;
+    environmentSnapshot?: HarnessVerificationDependencySnapshot["environment"] | null;
   },
-): Promise<AgentSetupRunnerProofContext> {
+): Promise<AgentSetupRunnerProofContext | null> {
   const dependencies = await readHarnessVerificationDependencies(db, {
     companyId: input.companyId,
     binding: input.accountBinding,
     environmentId: input.defaultEnvironmentId,
     agentId: input.setupAgentId,
   });
+  if (input.environmentSnapshot !== undefined
+    && signDecisionSpec(input.environmentSnapshot) !== signDecisionSpec(dependencies.environment)) return null;
   const effective = normalizeAgentSetupRunnerProofInputs({
     adapterType: input.adapterType,
     adapterConfig: input.adapterConfig,
@@ -154,6 +173,52 @@ export async function createAgentSetupRunnerProofContext(
       inArray(companySecrets.id, [...secretIds]),
     )).then(rows => rows.sort((left, right) => left.id.localeCompare(right.id)))
     : [];
+  const userSecretKeys = new Set<string>();
+  collectUserSecretKeys(effective.adapterConfig, userSecretKeys);
+  collectUserSecretKeys(dependencies.environment?.envVars, userSecretKeys);
+  const secretOwnerUserId = input.secretOwnerUserId === undefined ? input.actorUserId : input.secretOwnerUserId;
+  const userSecretRows = userSecretKeys.size
+    ? await db.select({
+      key: userSecretDefinitions.key,
+      definitionId: userSecretDefinitions.id,
+      definitionStatus: userSecretDefinitions.status,
+      definitionUpdatedAt: userSecretDefinitions.updatedAt,
+      secretId: companySecrets.id,
+      secretStatus: companySecrets.status,
+      latestVersion: companySecrets.latestVersion,
+      aiSessionEpoch: companySecrets.aiSessionEpoch,
+      secretUpdatedAt: companySecrets.updatedAt,
+    }).from(userSecretDefinitions).leftJoin(companySecrets, and(
+      eq(companySecrets.companyId, userSecretDefinitions.companyId),
+      eq(companySecrets.userSecretDefinitionId, userSecretDefinitions.id),
+      eq(companySecrets.scope, "user"),
+      eq(companySecrets.ownerUserId, secretOwnerUserId ?? ""),
+      isNull(companySecrets.deletedAt),
+    )).where(and(
+      eq(userSecretDefinitions.companyId, input.companyId),
+      inArray(userSecretDefinitions.key, [...userSecretKeys]),
+      isNull(userSecretDefinitions.deletedAt),
+    )).then(rows => rows.sort((left, right) => left.key.localeCompare(right.key)))
+    : [];
+  const userSecretRevisions = [...userSecretKeys].sort().map(key => {
+    const row = userSecretRows.find(candidate => candidate.key === key);
+    return {
+      ownerUserId: secretOwnerUserId,
+      key,
+      definition: row ? {
+        id: row.definitionId,
+        status: row.definitionStatus,
+        updatedAt: row.definitionUpdatedAt,
+      } : null,
+      value: row?.secretId ? {
+        id: row.secretId,
+        status: row.secretStatus,
+        latestVersion: row.latestVersion,
+        aiSessionEpoch: row.aiSessionEpoch,
+        updatedAt: row.secretUpdatedAt,
+      } : null,
+    };
+  });
   const model = input.adapterConfig.model;
   return {
     version: 1,
@@ -172,6 +237,7 @@ export async function createAgentSetupRunnerProofContext(
     dependencyFingerprint: signDecisionSpec({
       revision: harnessVerificationDependencyRevision(dependencies),
       extraSecretVersions,
+      userSecretRevisions,
     }),
   };
 }

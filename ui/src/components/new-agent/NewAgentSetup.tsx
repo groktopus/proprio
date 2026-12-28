@@ -86,6 +86,14 @@ const nativeSetupHarnesses: Record<string, string> = {
 const blocking = (result: AdapterEnvironmentTestResult) =>
   result.status === "fail" ||
   result.checks.some((check) => check.code === ADAPTER_AUTH_MISSING_CHECK_CODE);
+const cursorCloudLifecycleVerified = (result: AdapterEnvironmentTestResult | null | undefined) =>
+  result?.adapterType === "proprio_runner"
+  && result.status !== "fail"
+  && result.verification?.performed === "account_model"
+  && result.verification.backend === "proprio"
+  && result.checks.some(check => check.code === "cursor_cloud_account_ready" && check.level === "info");
+const isRouterAiBinding = (binding: unknown) =>
+  binding !== null && typeof binding === "object" && (binding as { mode?: unknown }).mode === "router";
 
 export function NewAgentSetup() {
   const { selectedCompanyId } = useCompany();
@@ -776,7 +784,9 @@ function Setup({
       setTestState(blocking(tested) ? "fail" : tested.status);
       return (
         !blocking(tested) &&
-        (tested.checks.some(check => check.code === "environment_agent_approval_required") || !connectionAdapter ||
+        (tested.checks.some(check => check.code === "environment_agent_approval_required")
+          || tested.verification?.performed === "pool_readiness"
+          || !connectionAdapter ||
           tested.checks.some((check) =>
             check.code.endsWith("hello_probe_passed") || check.code === "ai_connection_api_key_reverified"
             || (brandType === "antigravity_runtime" && check.code === "antigravity_metadata_verified"),
@@ -811,8 +821,10 @@ function Setup({
     setError(null);
     try {
       const credentials = pendingCredentials();
-      const requiresSetupProof = proprioRunnerProfileForHarness(brandType);
-      const config = (requiresSetupProof && !testResultRef.current?.setupVerificationProof)
+      const requiresSetupProof = () => Boolean(proprioRunnerProfileForHarness(brandType)
+        && !isRouterAiBinding(runtimeAiBinding ?? connection?.aiConnection)
+        && !(adapterType === "cursor_cloud" && cursorCloudLifecycleVerified(testResultRef.current)));
+      const config = (requiresSetupProof() && !testResultRef.current?.setupVerificationProof)
         || (connectionAdapter && testState === "idle")
         || Object.keys(credentials).length
         ? await runTest()
@@ -822,7 +834,7 @@ function Setup({
       if (Object.keys(credentials).length) {
         await saveDraft(connection, false, config);
       }
-      if (proprioRunnerProfileForHarness(brandType) && !setupVerificationProof) {
+      if (requiresSetupProof() && !setupVerificationProof) {
         resetTest();
         setError(Object.keys(credentials).length
           ? "Credentials were saved. Run Test again using the saved credentials before hiring."
@@ -881,8 +893,10 @@ function Setup({
             && "code" in cause.body.details
             && cause.body.details.code === "agent_setup_runner_verification_stale"));
       if (staleRunnerProof) resetTest();
-      const missingSetupProof = proprioRunnerProfileForHarness(brandType)
-        && !testResultRef.current?.setupVerificationProof;
+      const missingSetupProof = Boolean(proprioRunnerProfileForHarness(brandType)
+        && !isRouterAiBinding(runtimeAiBinding ?? connection?.aiConnection)
+        && !(adapterType === "cursor_cloud" && cursorCloudLifecycleVerified(testResultRef.current))
+        && !testResultRef.current?.setupVerificationProof);
       if (missingSetupProof && !staleRunnerProof) resetTest();
       setError(staleRunnerProof
         ? "The runner selection changed since the test. Run Test again before hiring."

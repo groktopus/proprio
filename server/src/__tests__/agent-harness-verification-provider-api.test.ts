@@ -4,11 +4,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { agents, companies, createDb, applyPendingMigrations, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
-  environments, environmentLeases, executionWorkspaces, heartbeatRuns, plugins, type Db } from "@groktopus/db";
+  companyMemberships, environments, environmentLeases, executionWorkspaces, heartbeatRuns, plugins, type Db } from "@groktopus/db";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import express from "express";
+import request from "supertest";
 import { requireServerAdapter } from "../adapters/index.js";
 import { agentHarnessVerificationService } from "../services/agent-harness-verification.js";
 import { createAgentLifecycle, configureAgentLifecycle } from "../services/agent-lifecycle.js";
+import { agentRoutes } from "../routes/agents.js";
+import { errorHandler } from "../middleware/error-handler.js";
 import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { environmentService } from "../services/environments.js";
@@ -75,6 +79,64 @@ describe.skipIf(!support.supported)("Cursor Cloud API controller activation", ()
     expect(await db.select().from(executionWorkspaces)).toHaveLength(0);
     expect(await db.select().from(heartbeatRuns)).toHaveLength(0);
   }
+
+  it("allows a tested Cursor Cloud setup to hire, then keeps it held until lifecycle verification", async () => {
+    const operator = "cursor-setup-operator";
+    await db.insert(companyMemberships).values({
+      companyId, principalId: operator, principalType: "user", status: "active", membershipRole: "owner",
+    });
+    const app = express(); app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = { type: "board", source: "session", userId: operator, companyIds: [companyId], isInstanceAdmin: true };
+      next();
+    });
+    app.use("/api", agentRoutes(db)); app.use(errorHandler);
+    const setupId = randomUUID();
+    const draft = await request(app).post(`/api/companies/${companyId}/agents`).send({
+      setupId, name: "Cursor setup", adapterType: "proprio_runner", adapterConfig: { provider: "cursor_cloud" },
+    });
+    expect(draft.status, JSON.stringify(draft.body)).toBe(201);
+
+    const tested = await request(app).post(`/api/companies/${companyId}/adapters/proprio_runner/test-environment`).send({
+      agentId: setupId, runner: "proprio", runnerChoice: "proprio", adapterConfig: config,
+    });
+    expect(tested.status, JSON.stringify(tested.body)).toBe(200);
+    expect(tested.body).toMatchObject({
+      status: "warn",
+      verification: { performed: "account_model", backend: "proprio", outcome: "warning" },
+    });
+    expect(tested.body.checks).toContainEqual(expect.objectContaining({ code: "cursor_cloud_account_ready", level: "info" }));
+    expect(tested.body.setupVerificationProof).toBeUndefined();
+
+    const emptyProof = await request(app).post(`/api/companies/${companyId}/agent-hires`).send({
+      setupAgentId: setupId, name: "Cursor setup", adapterType: "proprio_runner",
+      runner: "proprio", runnerChoice: "proprio", adapterConfig: config,
+      runtimeConfig: { heartbeat: { enabled: false } }, setupVerificationProof: "",
+    });
+    expect(emptyProof.status, JSON.stringify(emptyProof.body)).toBe(409);
+    expect(emptyProof.body.details?.code ?? emptyProof.body.code).toBe("agent_setup_runner_verification_stale");
+    expect((await current(setupId)).lifecycleHolds).toContain("setup");
+
+    const hired = await request(app).post(`/api/companies/${companyId}/agent-hires`).send({
+      setupAgentId: setupId, name: "Cursor setup", adapterType: "proprio_runner",
+      runner: "proprio", runnerChoice: "proprio", adapterConfig: config,
+      runtimeConfig: { heartbeat: { enabled: false } },
+    });
+    expect(hired.status, JSON.stringify(hired.body)).toBe(201);
+    expect(await current(setupId)).toMatchObject({ status: "paused", lifecycleState: "preparing" });
+    expect((await current(setupId)).lifecycleHolds).not.toContain("setup");
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, setupId))).toHaveLength(0);
+
+    const probe = vi.spyOn(requireServerAdapter("proprio_runner"), "testEnvironment");
+    const worker = configureAgentLifecycle(db, createLifecycleDriver(db, {} as never));
+    workers.push(worker);
+    await worker.process(setupId);
+    expect(await current(setupId)).toMatchObject({ status: "idle", lifecycleState: "ready", lifecycleHolds: [] });
+    expect(probe).toHaveBeenCalledOnce();
+    const lifecycleResult = await probe.mock.results[0]!.value;
+    expect(lifecycleResult.status).toBe("warn");
+    expect(lifecycleResult.checks).toContainEqual(expect.objectContaining({ code: "cursor_cloud_account_ready", level: "info" }));
+  });
 
   it.each([false, true])("finishes the same held draft and reaches Ready with an experimental account WARN, inherited plugin Computer=%s", async defaultComputer => {
     if (defaultComputer) {

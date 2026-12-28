@@ -24,7 +24,7 @@ import { instanceSettingsService } from "../services/instance-settings.js";
 import { toolAccessService } from "../services/tool-access.js";
 import { waitForPendingRunFailureReports } from "../services/run-failure-report.js";
 import { accessService } from "../services/access.js";
-import { configureAgentLifecycle } from "../services/agent-lifecycle.js";
+import { configureAgentLifecycle, createAgentLifecycle } from "../services/agent-lifecycle.js";
 
 const captureRunFailure = vi.hoisted(() => vi.fn());
 vi.mock("../sentry.js", async (importOriginal) => ({
@@ -150,6 +150,73 @@ describe("agent-created hires use managed AI connections", () => {
     // authoritative connection metadata when selecting each pool member.
     expect(response.body.details?.code).toBe("ai_connection_pool_no_eligible_member");
     expect(await db.select().from(agents).where(eq(agents.companyId, f.companyId))).toHaveLength(1);
+  });
+
+  it("lets a pool-backed setup enter lifecycle verification without dispatching early", async () => {
+    const f = await fixture("openai");
+    const p = await poolFixture(f);
+    await db.update(companies).set({ requireBoardApprovalForNewAgents: false }).where(eq(companies.id, f.companyId));
+    const settings = instanceSettingsService(db);
+    const previousExperimental = await settings.getExperimental();
+    await settings.updateExperimental({ enableNativeRunner: true });
+    try {
+      await db.insert(principalPermissionGrants).values({
+        companyId: f.companyId, principalType: "user", principalId: f.userId, permissionKey: "agents:configure",
+      });
+      const draft = await createAgentLifecycle(db).requestHire(f.companyId, {
+        name: "Pool setup", adapterType: "proprio_runner",
+        adapterConfig: { provider: "codex", model: "gpt-5.6-sol" },
+      }, { setupOnly: true, runnerResolved: true, createdByUserId: f.userId, responsibleUserId: f.userId });
+      await createAgentLifecycle(db).updateConfiguration(draft.id, {
+        runtimeConfig: { aiConnection: p.binding, heartbeat: { enabled: false } },
+      });
+      const app = express(); app.use(express.json());
+      app.use((req, _res, next) => {
+        req.actor = {
+          type: "board", source: "local_implicit", userId: f.userId, companyIds: [f.companyId],
+          memberships: [{ companyId: f.companyId, membershipRole: "owner", status: "active" }],
+        };
+        next();
+      });
+      app.use("/api", agentRoutes(db)); app.use(errorHandler);
+
+      const tested = await request(app).post(`/api/companies/${f.companyId}/adapters/proprio_runner/test-environment`).send({
+        agentId: draft.id, runner: "proprio", adapterConfig: draft.adapterConfig,
+      });
+      expect(tested.status, JSON.stringify(tested.body)).toBe(200);
+      expect(tested.body).toMatchObject({
+        verification: { performed: "pool_readiness", backend: "proprio", outcome: "not_run" },
+      });
+      expect(tested.body.setupVerificationProof).toBeUndefined();
+
+      const hireBody = {
+        setupAgentId: draft.id, name: "Pool setup", adapterType: "proprio_runner", runner: "proprio",
+        adapterConfig: draft.adapterConfig, runtimeConfig: { aiConnection: p.binding, heartbeat: { enabled: false } },
+      };
+      const invalidProof = await request(app).post(`/api/companies/${f.companyId}/agent-hires`).send({
+        ...hireBody, setupVerificationProof: "not-a-signed-proof",
+      });
+      expect(invalidProof.status, JSON.stringify(invalidProof.body)).toBe(409);
+      expect(invalidProof.body.details?.code ?? invalidProof.body.code).toBe("agent_setup_runner_verification_stale");
+      expect((await db.select().from(agents).where(eq(agents.id, draft.id)))[0]!.lifecycleHolds).toContain("setup");
+
+      const emptyProof = await request(app).post(`/api/companies/${f.companyId}/agent-hires`).send({
+        ...hireBody, setupVerificationProof: "",
+      });
+      expect(emptyProof.status, JSON.stringify(emptyProof.body)).toBe(409);
+      expect(emptyProof.body.details?.code ?? emptyProof.body.code).toBe("agent_setup_runner_verification_stale");
+      expect((await db.select().from(agents).where(eq(agents.id, draft.id)))[0]!.lifecycleHolds).toContain("setup");
+
+      const hired = await request(app).post(`/api/companies/${f.companyId}/agent-hires`).send(hireBody);
+      expect(hired.status, JSON.stringify(hired.body)).toBe(201);
+      const [saved] = await db.select().from(agents).where(eq(agents.id, draft.id));
+      expect(saved!.runtimeConfig.aiConnection).toEqual(p.binding);
+      expect(saved!.lifecycleHolds).not.toContain("setup");
+      expect(saved!.lifecycleState).not.toBe("ready");
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, draft.id))).toHaveLength(0);
+    } finally {
+      await settings.updateExperimental(previousExperimental);
+    }
   });
 
   it.each(["OPENAI_API_KEY", "ANTHROPIC_API_KEY"])("pool inheritance honors only the child's own provider auth override (%s)", async (key) => {

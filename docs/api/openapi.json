@@ -34278,6 +34278,18 @@
                     "type": "string",
                     "format": "uuid"
                   },
+                  "runnerChoice": {
+                    "type": "string",
+                    "enum": [
+                      "auto",
+                      "proprio",
+                      "legacy"
+                    ]
+                  },
+                  "setupVerificationProof": {
+                    "type": "string",
+                    "maxLength": 16384
+                  },
                   "sourceIssueId": {
                     "type": "string",
                     "format": "uuid",
@@ -40527,6 +40539,14 @@
                 "type": "object",
                 "properties": {
                   "runner": {
+                    "type": "string",
+                    "enum": [
+                      "auto",
+                      "proprio",
+                      "legacy"
+                    ]
+                  },
+                  "runnerChoice": {
                     "type": "string",
                     "enum": [
                       "auto",

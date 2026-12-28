@@ -88,6 +88,7 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
     companyId: string;
     adapterType: string;
     environmentId: string | null;
+    environmentSnapshot?: Awaited<ReturnType<typeof environmentsSvc.getById>>;
   }): Promise<{
     executionTarget: AdapterExecutionTarget | null;
     environmentName: string | null;
@@ -106,7 +107,9 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
       };
     }
 
-    const requestedEnvironment = await environmentsSvc.getById(input.environmentId);
+    const requestedEnvironment = input.environmentSnapshot === undefined
+      ? await environmentsSvc.getById(input.environmentId)
+      : input.environmentSnapshot;
     if (!requestedEnvironment) {
       return {
         executionTarget: null,

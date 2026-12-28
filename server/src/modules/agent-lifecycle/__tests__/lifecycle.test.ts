@@ -311,15 +311,20 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(created.status, JSON.stringify(created.body)).toBe(201);
     expect(created.body.adapterConfig.env.SETUP_LABEL).toEqual({ type: "plain", value: "***REDACTED***" });
     const probe = vi.spyOn(requireServerAdapter("proprio_runner"), "testEnvironment").mockResolvedValue({ adapterType: "proprio_runner", status: "pass", checks: [], testedAt: new Date().toISOString() });
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
     let setupVerificationProof: string | undefined;
     try {
+      Object.defineProperty(process, "platform", { ...originalPlatform, value: "linux" });
       const tested = await request(app).post(`/api/companies/${companyId}/adapters/codex_local/test-environment`).send({
         agentId: setupId, runner: "proprio", adapterConfig: created.body.adapterConfig,
       });
       expect(tested.status, JSON.stringify(tested.body)).toBe(200);
       setupVerificationProof = tested.body.setupVerificationProof;
       expect(probe).toHaveBeenCalledWith(expect.objectContaining({ config: expect.objectContaining({ env: { SETUP_LABEL: "saved-native-value" } }) }));
-    } finally { probe.mockRestore(); }
+    } finally {
+      Object.defineProperty(process, "platform", originalPlatform);
+      probe.mockRestore();
+    }
     const finished = await request(app).post(`/api/companies/${companyId}/agent-hires`).send({ setupAgentId: setupId, name: "Native saved setup",
       adapterType: "codex_local", runner: "proprio", adapterConfig: created.body.adapterConfig,
       setupVerificationProof,

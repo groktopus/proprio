@@ -3447,10 +3447,7 @@ export function agentRoutes(
       await assertCanCreateAgentsForCompany(req, companyId);
 
       const requestedBinding = req.body.aiConnection ? aiRuntimeConnectionBindingSchema.parse(req.body.aiConnection) : undefined;
-      let aiBinding = requestedBinding?.mode === "router" ? undefined : requestedBinding;
-      if (aiBinding && req.body.testCredentials && Object.keys(req.body.testCredentials).length) throw unprocessable("A managed connection test cannot override its credentials");
       const requestedAdapterConfig = stripUntrustedManagedProbeMarkers((req.body?.adapterConfig ?? {}) as Record<string, unknown>);
-      const inputAdapterConfig = aiBinding ? { ...requestedAdapterConfig, env: stripAiAuthBindings(requestedAdapterConfig.env) } : requestedAdapterConfig;
       const savedAgentId = typeof req.body.agentId === "string" ? req.body.agentId : null;
       const savedAgent = savedAgentId
         ? await getAccessibleResource(req, res, svc.getById(savedAgentId), "Agent not found")
@@ -3462,6 +3459,8 @@ export function agentRoutes(
       }
       const testingSetup = savedAgent ? isAgentSetupDraft(savedAgent) : false;
       let poolBinding = requestedBinding ?? (savedAgent?.runtimeConfig?.aiConnection ? aiRuntimeConnectionBindingSchema.parse(savedAgent.runtimeConfig.aiConnection) : undefined);
+      let aiBinding = requestedBinding?.mode === "router" ? undefined : requestedBinding ?? (poolBinding?.mode === "router" ? undefined : poolBinding);
+      let inputAdapterConfig = aiBinding ? { ...requestedAdapterConfig, env: stripAiAuthBindings(requestedAdapterConfig.env) } : requestedAdapterConfig;
       const requestedRunnerChoice = req.body.runnerChoice ?? req.body.runner;
       const prospectiveCursorDefault = type === "cursor_cloud" && !savedAgent
         && (requestedRunnerChoice === undefined || requestedRunnerChoice === "auto")
@@ -3505,6 +3504,8 @@ export function agentRoutes(
         if (!aiBinding && poolBinding?.mode !== "router") aiBinding = poolBinding;
         if (!aiBinding && !poolBinding) throw unprocessable("Select an AI account for this agent or enable authentication configured on the remote machine in the SSH environment's advanced settings.", { code: "ssh_ai_connection_required" });
       }
+      inputAdapterConfig = aiBinding ? { ...requestedAdapterConfig, env: stripAiAuthBindings(requestedAdapterConfig.env) } : requestedAdapterConfig;
+      if (aiBinding && req.body.testCredentials && Object.keys(req.body.testCredentials).length) throw unprocessable("A managed connection test cannot override its credentials");
       // Agent reads redact every plain environment value. When this is a saved
       // agent test, restore those display-only placeholders from the
       // server-side config before validating or resolving secrets; otherwise
@@ -3547,11 +3548,12 @@ export function agentRoutes(
         : requestedEnvironmentId;
       adapterConfigForTest = { ...selection.adapterConfig,
         ...(type === "proprio_runner" && requestedEnvironment?.driver === "ssh" ? { homeMode: requestedEnvironment.config.useHostAuth === false ? "isolated" : "preconfigured" } : {}) };
+      const setupProofEligible = Boolean(testingSetup && savedAgent && req.actor.userId
+        && proprioRunnerProfileForHarness(agentHarnessType(type, selectedAdapterConfigForVerification))
+        && !(req.body.testCredentials && Object.keys(req.body.testCredentials).length > 0));
       let setupProofContextAtProbeStart: AgentSetupRunnerProofContext | null = null;
       const getSetupProofContext = async () => {
-        if (!testingSetup || !savedAgent || !req.actor.userId
-          || !proprioRunnerProfileForHarness(agentHarnessType(type, selectedAdapterConfigForVerification))
-          || (req.body.testCredentials && Object.keys(req.body.testCredentials).length > 0)) return null;
+        if (!setupProofEligible || !savedAgent || !req.actor.userId) return null;
         return createAgentSetupRunnerProofContext(db, {
           companyId,
           setupAgentId: savedAgent.id,
@@ -3559,9 +3561,17 @@ export function agentRoutes(
           runnerChoice: (requestedRunnerChoice ?? "auto") as AgentRunnerChoice,
           adapterType: type,
           adapterConfig: selectedAdapterConfigForVerification,
-          accountBinding: poolBinding ? { ...poolBinding } : null,
+          accountBinding: aiBinding ? { ...aiBinding } : null,
           defaultEnvironmentId: selectedEnvironmentId,
           target: runnerTarget,
+          secretOwnerUserId: responsibleUserForAiRequest(req),
+          environmentSnapshot: requestedEnvironment ? {
+            id: requestedEnvironment.id,
+            driver: requestedEnvironment.driver,
+            updatedAt: requestedEnvironment.updatedAt,
+            config: requestedEnvironment.config,
+            envVars: requestedEnvironment.envVars,
+          } : null,
         });
       };
       const respondWithTestResult = async (
@@ -3642,12 +3652,18 @@ export function agentRoutes(
       let releaseExecution: (status?: "released" | "failed") => Promise<void> = async () => {};
       try {
         setupProofContextAtProbeStart = await getSetupProofContext();
+        if (setupProofEligible && !setupProofContextAtProbeStart) {
+          throw conflict("The selected environment changed while preparing the test. Run Test again.", {
+            code: "agent_setup_runner_verification_stale",
+          });
+        }
         const { executionTarget, environmentName, fallbackChecks, sandboxIdentityCheck, release } =
           await resolveAdapterTestExecutionContext({
             companyId,
             agentId: savedAgentId ?? undefined,
             adapterType: type,
             environmentId: requestedEnvironmentId,
+            environmentSnapshot: requestedEnvironment?.id === requestedEnvironmentId ? requestedEnvironment : undefined,
           });
         releaseExecution = release;
         if (req.actor.type === "agent" && requestedEnvironmentId && requestedEnvironment?.driver !== "local" && !executionTarget) {
@@ -3695,7 +3711,9 @@ export function agentRoutes(
         const environmentEnvChecks: AdapterEnvironmentCheck[] = [];
         let effectiveAdapterConfig = runtimeAdapterConfig;
         if (requestedEnvironmentId) {
-          const selectedEnvironment = await environmentsSvc.getById(requestedEnvironmentId);
+          const selectedEnvironment = requestedEnvironment?.id === requestedEnvironmentId
+            ? requestedEnvironment
+            : await environmentsSvc.getById(requestedEnvironmentId);
           const environmentEnv = Object.fromEntries(
             Object.entries(aiBinding ? stripAiAuthBindings(selectedEnvironment?.envVars) : parseObject(selectedEnvironment?.envVars)).filter(
               ([key]) => !isForbiddenConfigEnvKey(key),
@@ -4906,9 +4924,18 @@ export function agentRoutes(
           accountBinding: requestedRuntimeBinding,
           defaultEnvironmentId: verificationEnvironmentId,
           target: hireRunnerTarget,
+          secretOwnerUserId: responsibleUserForAiRequest(req),
         })
         : null;
-      if (!proofContext || !verifyAgentSetupRunnerProof(setupVerificationProof, proofContext)) {
+      const setupProofValid = Boolean(proofContext && verifyAgentSetupRunnerProof(setupVerificationProof, proofContext));
+      const setupProofSupplied = setupVerificationProof !== undefined;
+      const lifecycleVerifiesBeforeReady = Boolean(setupAgent && (
+        requestedRuntimeBinding?.mode === "router" || providerApiHire?.kind === "provider_api"
+      ));
+      // Pools need lifecycle to choose and test a concrete member. Cursor Cloud's
+      // account-only setup test also cannot attest the effective model. Both
+      // paths stay held until the lifecycle verifier establishes readiness.
+      if (setupProofSupplied ? !setupProofValid : !lifecycleVerifiesBeforeReady) {
         throw conflict("This setup's runner test is missing or stale. Keep the draft, then run Test again before hiring.", {
           code: "agent_setup_runner_verification_stale",
         });
