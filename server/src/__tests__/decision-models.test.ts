@@ -584,6 +584,57 @@ describe("company decision service", () => {
     expect((await db.select().from(budgetReservations).where(eq(budgetReservations.companyId, f.companyId)))[0].state).toBe("released");
     expect((await db.select().from(costEvents).where(eq(costEvents.companyId, f.companyId)))[0].costCents).toBe(0);
   });
+  it("keeps an unrepresentable reported OpenRouter 429 cost unpriced and held", async () => {
+    const f = await fixture("openrouter");
+    await db.insert(budgetPolicies).values({ companyId: f.companyId, scopeType: "company", scopeId: f.companyId,
+      windowKind: "calendar_month_utc", amount: 1, reservationCents: "1", notifyEnabled: false });
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
+      id: "rate-limited-charge", error: { code: 429, message: "Rate limited" },
+      usage: { input_tokens: 123, output_tokens: 4, cost: Number.MAX_VALUE },
+    }, { status: 429 }));
+    const service = decisionModelService(db, { provider: input => runDecisionProvider(input, { fetch: transport }) });
+    const result = await service.decide(f.context, DECISION_TEST_REQUEST);
+    expect(result).toMatchObject({ status: "failed", errorCode: "provider_rate_limited", usage: {
+      inputTokens: 123, outputTokens: 4, costStatus: "unpriced", costCents: null,
+    } });
+    const [invocation] = await db.select().from(decisionInvocations).where(eq(decisionInvocations.companyId, f.companyId));
+    const [event] = await db.select().from(costEvents).where(eq(costEvents.companyId, f.companyId));
+    const [reservation] = await db.select().from(budgetReservations).where(eq(budgetReservations.decisionInvocationId, invocation.id));
+    expect(invocation).toMatchObject({ status: "unknown", errorCode: "provider_rate_limited", providerRequestId: "rate-limited-charge",
+      inputTokens: 123, outputTokens: 4 });
+    expect(event).toMatchObject({ providerRequestId: "rate-limited-charge", inputTokens: 123, outputTokens: 4,
+      costStatus: "unpriced", costCents: 0, pricingProvenance: { source: "provider_reported" } });
+    expect(reservation).toMatchObject({ state: "held" });
+    expect(await service.decide(f.context, DECISION_TEST_REQUEST)).toMatchObject({ status: "unavailable", reason: "budget_blocked" });
+    expect(transport).toHaveBeenCalledOnce();
+  });
+  it("persists the captured OpenRouter receipt when SDK answer validation fails", async () => {
+    const f = await fixture("openrouter");
+    await db.insert(budgetPolicies).values({ companyId: f.companyId, scopeType: "company", scopeId: f.companyId,
+      windowKind: "calendar_month_utc", amount: 1, reservationCents: "1", notifyEnabled: false });
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
+      id: "captured-before-validation", model: DECISION_MODELS.openrouter.id,
+      usage: { input_tokens: 123, output_tokens: 4 },
+      answers: {
+        billing: { type: "noul", noul: 0.99 },
+        team: { type: "choice", choice: "invented", confidence: 0.85, probabilities: { billing: 0.9, technical: 0.1 } },
+        severity: { type: "score", score: 0.1, probabilities: { "0": 0.9, "1": 0.1, "2": 0 } },
+      },
+    }));
+    const service = decisionModelService(db, { provider: input => runDecisionProvider(input, { fetch: transport }) });
+    const result = await service.decide(f.context, DECISION_TEST_REQUEST);
+    expect(result).toMatchObject({ status: "failed", usage: {
+      inputTokens: 123, outputTokens: 4, costStatus: "unpriced", costCents: null,
+    } });
+    const [invocation] = await db.select().from(decisionInvocations).where(eq(decisionInvocations.companyId, f.companyId));
+    const [event] = await db.select().from(costEvents).where(eq(costEvents.companyId, f.companyId));
+    const [reservation] = await db.select().from(budgetReservations).where(eq(budgetReservations.decisionInvocationId, invocation.id));
+    expect(invocation).toMatchObject({ status: "unknown", providerRequestId: "captured-before-validation", inputTokens: 123, outputTokens: 4 });
+    expect(event).toMatchObject({ providerRequestId: "captured-before-validation", inputTokens: 123, outputTokens: 4, costStatus: "unpriced" });
+    expect(reservation).toMatchObject({ state: "held" });
+    expect(await service.decide(f.context, DECISION_TEST_REQUEST)).toMatchObject({ status: "unavailable", reason: "budget_blocked" });
+    expect(transport).toHaveBeenCalledOnce();
+  });
   it.each([402, 413] as const)("keeps a foreign SDK HTTP %i abort request ID out of service accounting", async status => {
     const f = await fixture("openrouter"), controller = new AbortController();
     await db.insert(budgetPolicies).values({ companyId: f.companyId, scopeType: "company", scopeId: f.companyId,

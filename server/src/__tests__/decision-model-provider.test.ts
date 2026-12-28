@@ -141,6 +141,27 @@ describe("decision provider contract", () => {
     } });
     expect(JSON.stringify(result)).not.toContain("PRIVATE DATA");
   });
+  it("does not treat an unrepresentable reported 429 cost as proof of no provider work", async () => {
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
+      id: "rate-limited-charge", error: { code: 429, message: "Rate limited" },
+      usage: { input_tokens: 123, output_tokens: 4, cost: Number.MAX_VALUE },
+    }, { status: 429 }));
+    const result = await runDecisionProvider({ provider: "openrouter", model: DECISION_MODELS.openrouter.id, apiKey: "fixture-key",
+      request: DECISION_TEST_REQUEST, signal: new AbortController().signal }, { fetch: transport });
+    expect(transport).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({ errorCode: "provider_rate_limited", noProviderWork: false, receipt: {
+      providerRequestId: "rate-limited-charge", inputTokens: 123, outputTokens: 4, costStatus: "unpriced", costCents: null,
+      reportedCostPresent: true,
+    } });
+  });
+  it("keeps the unpriced OpenRouter 429 no-work fallback when no cost was reported", async () => {
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ error: { code: 429, message: "Rate limited" } }, { status: 429 }));
+    const result = await runDecisionProvider({ provider: "openrouter", model: DECISION_MODELS.openrouter.id, apiKey: "fixture-key",
+      request: DECISION_TEST_REQUEST, signal: new AbortController().signal }, { fetch: transport });
+    expect(result).toMatchObject({ errorCode: "provider_rate_limited", noProviderWork: true, receipt: {
+      reportedCostPresent: false, inputTokens: 0, outputTokens: 0, costStatus: "estimated", costCents: "0.0000000",
+    } });
+  });
   it.each([
     ["bare HTML", () => new Response("<html>Payment Required</html>", { status: 402 })],
     ["malformed JSON", () => new Response('{"error":', { status: 413, headers: { "content-type": "application/json" } })],
@@ -312,6 +333,18 @@ describe("decision provider contract", () => {
     const result = await runDecisionProvider({ provider: "openrouter", model: "typesafe/jev-1.13", apiKey: "key", request: DECISION_TEST_REQUEST, signal: new AbortController().signal }, { fetch: async () => Response.json(response) });
     expect(result.answers).toBeUndefined(); expect(result.receipt.costStatus).toBe("reported");
   });
+  it("preserves a captured unpriced receipt when SDK answer validation fails", async () => {
+    const wire = openrouterResponse();
+    const response = { ...wire, usage: { input_tokens: 123, output_tokens: 4 },
+      answers: { ...wire.answers, team: { ...wire.answers.team, choice: "invented" } } };
+    const result = await runDecisionProvider({ provider: "openrouter", model: DECISION_MODELS.openrouter.id, apiKey: "key",
+      request: DECISION_TEST_REQUEST, signal: new AbortController().signal }, { fetch: async () => Response.json(response) });
+    expect(result.answers).toBeUndefined();
+    expect(result).toMatchObject({ noProviderWork: false, receipt: {
+      providerRequestId: "decision-fixture", inputTokens: 123, outputTokens: 4, costStatus: "unpriced", costCents: null,
+      reportedCostPresent: false,
+    } });
+  });
   it.each(["openai", "openrouter"] as const)("retains the %s receipt when the SDK rejects malformed wire answers", async provider => {
     const wire = provider === "openai" ? { ...openaiResponse(), answers: [{ type: "predicate", name: "billing", probability: 2 }] }
       : { ...openrouterResponse(), answers: { billing: { type: "noul", noul: "not-a-probability" } } };
@@ -342,6 +375,7 @@ describe("decision provider contract", () => {
       response: { id: "current-invocation-id" },
     })).toMatchObject({
       providerRequestId: "current-invocation-id", inputTokens: 123, outputTokens: 4, costStatus: "unpriced", costCents: null,
+      reportedCostPresent: true, pricingProvenance: { source: "provider_reported" },
     });
   });
   it("rejects subscription, personal endpoint routing and other provider capabilities", () => {
