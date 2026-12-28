@@ -151,7 +151,20 @@ describe("decision provider contract", () => {
     expect(transport).toHaveBeenCalledOnce();
     expect(result).toMatchObject({ errorCode: "provider_rate_limited", noProviderWork: false, receipt: {
       providerRequestId: "rate-limited-charge", inputTokens: 123, outputTokens: 4, costStatus: "unpriced", costCents: null,
-      reportedCostPresent: true,
+      pricingProvenance: { source: "provider_reported" },
+    } });
+  });
+  it("holds a usage-bearing OpenRouter 429 without a reported price", async () => {
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
+      id: "rate-limited-usage", error: { code: 429, message: "Rate limited" },
+      usage: { input_tokens: 123, output_tokens: 4 },
+    }, { status: 429 }));
+    const result = await runDecisionProvider({ provider: "openrouter", model: DECISION_MODELS.openrouter.id, apiKey: "fixture-key",
+      request: DECISION_TEST_REQUEST, signal: new AbortController().signal }, { fetch: transport });
+    expect(transport).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({ errorCode: "provider_rate_limited", noProviderWork: false, receipt: {
+      providerRequestId: "rate-limited-usage", inputTokens: 123, outputTokens: 4, costStatus: "unpriced", costCents: null,
+      pricingProvenance: { source: "unknown" },
     } });
   });
   it("keeps the unpriced OpenRouter 429 no-work fallback when no cost was reported", async () => {
@@ -159,7 +172,8 @@ describe("decision provider contract", () => {
     const result = await runDecisionProvider({ provider: "openrouter", model: DECISION_MODELS.openrouter.id, apiKey: "fixture-key",
       request: DECISION_TEST_REQUEST, signal: new AbortController().signal }, { fetch: transport });
     expect(result).toMatchObject({ errorCode: "provider_rate_limited", noProviderWork: true, receipt: {
-      reportedCostPresent: false, inputTokens: 0, outputTokens: 0, costStatus: "estimated", costCents: "0.0000000",
+      inputTokens: 0, outputTokens: 0, costStatus: "estimated", costCents: "0.0000000",
+      pricingProvenance: { source: "unknown" },
     } });
   });
   it.each([
@@ -342,7 +356,7 @@ describe("decision provider contract", () => {
     expect(result.answers).toBeUndefined();
     expect(result).toMatchObject({ noProviderWork: false, receipt: {
       providerRequestId: "decision-fixture", inputTokens: 123, outputTokens: 4, costStatus: "unpriced", costCents: null,
-      reportedCostPresent: false,
+      pricingProvenance: { source: "unknown" },
     } });
   });
   it.each(["openai", "openrouter"] as const)("retains the %s receipt when the SDK rejects malformed wire answers", async provider => {
@@ -375,7 +389,7 @@ describe("decision provider contract", () => {
       response: { id: "current-invocation-id" },
     })).toMatchObject({
       providerRequestId: "current-invocation-id", inputTokens: 123, outputTokens: 4, costStatus: "unpriced", costCents: null,
-      reportedCostPresent: true, pricingProvenance: { source: "provider_reported" },
+      pricingProvenance: { source: "provider_reported" },
     });
   });
   it("rejects subscription, personal endpoint routing and other provider capabilities", () => {

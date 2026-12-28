@@ -186,12 +186,19 @@ export function decisionModelService(db: Db, options: { provider?: typeof runDec
             inputTokens: receipt.inputTokens, outputTokens: receipt.outputTokens, evidence: receipt.pricingProvenance.evidence }) },
           actorId: "cost_accounting" });
         else {
-          if (Object.entries(receiptUsage).some(([key, value]) => existing[key as keyof typeof existing] !== value))
+          const usageChanged = Object.entries(receiptUsage).some(([key, value]) => existing[key as keyof typeof existing] !== value);
+          const reportedUnpricedReceiptArrived = existing.costStatus === "unpriced" && receipt.costStatus === "unpriced"
+            && receipt.pricingProvenance.source === "provider_reported" && (existing.pricingProvenance?.source ?? "unknown") === "unknown";
+          if (usageChanged || reportedUnpricedReceiptArrived)
             await applyCostCorrectionInTransaction(tx, publications, { companyId: invocation.companyId, eventId: existing.id,
               idempotencyKey: `decision:${invocation.id}:late-usage`, expectedCents: existing.costCents, correctedCents: existing.costCents,
               costStatus: existing.costStatus === "unpriced" ? "unpriced" : existing.costStatus === "estimated" ? "estimated" : "reported", receiptUsage,
-              reason: "Provider usage arrived after interrupted accounting recovery",
-              pricing: existing.pricingProvenance ?? { source: "unknown" }, actorId: "cost_accounting" });
+              reason: reportedUnpricedReceiptArrived ? "Provider-reported cost evidence arrived after interrupted accounting recovery"
+                : "Provider usage arrived after interrupted accounting recovery",
+              pricing: reportedUnpricedReceiptArrived
+                ? { ...receipt.pricingProvenance, evidence: JSON.stringify({ providerRequestId: receipt.providerRequestId,
+                  inputTokens: receipt.inputTokens, outputTokens: receipt.outputTokens, evidence: receipt.pricingProvenance.evidence }) }
+                : existing.pricingProvenance ?? { source: "unknown" }, actorId: "cost_accounting" });
           if (existing.costStatus !== "unpriced") await logActivity(tx, { companyId: invocation.companyId,
             actorType: "system", actorId: "cost_accounting", responsibleUserIdOverride: invocation.responsibleUserId,
             action: "accounting.late_receipt_observed", entityType: "cost_event", entityId: existing.id,

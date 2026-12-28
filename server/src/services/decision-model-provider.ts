@@ -8,7 +8,6 @@ import { providerRetryAfterSeconds } from "./provider-retry-after.js";
 
 export interface DecisionProviderReceipt {
   inputTokens: number | null; outputTokens: number | null; providerRequestId: string | null;
-  reportedCostPresent: boolean;
   costCents: string | null; costStatus: "reported" | "estimated" | "unpriced";
   pricingProvenance: { source: "provider_reported" | "rate_card" | "unknown"; version?: string; evidence?: string; inputCentsPerMillion?: string };
 }
@@ -19,6 +18,9 @@ const record = (value: unknown): Record<string, unknown> => readObject(value) ??
 const tokenCount = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && v <= 2_147_483_647 ? v : null;
 function providerRequestId(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value.slice(0, 250) : null;
+}
+function hasProviderReportedCost(receipt: DecisionProviderReceipt): boolean {
+  return receipt.pricingProvenance.source === "provider_reported";
 }
 function documentedOpenRouterRejection(data: unknown, status: number): "in_flight_budget" | "other" | null {
   const envelope = readObject(data);
@@ -65,7 +67,7 @@ export function decisionReceipt(provider: DecisionProvider, result: unknown): De
   const providerUsage = record(record(metadata.openrouter).usage);
   const reported = providerUsage.cost;
   const reportedCostPresent = provider === "openrouter" && Object.hasOwn(providerUsage, "cost") && reported !== null && reported !== undefined;
-  const base = { inputTokens, outputTokens, providerRequestId: providerRequestId(response.id) ?? providerRequestId(headers["x-request-id"]), reportedCostPresent };
+  const base = { inputTokens, outputTokens, providerRequestId: providerRequestId(response.id) ?? providerRequestId(headers["x-request-id"]) };
   if (reportedCostPresent) {
     const parsedCost = typeof reported === "number" && Number.isFinite(reported) && reported >= 0
       ? exactCentsSchema.safeParse(reported * 100) : null;
@@ -82,15 +84,14 @@ export function decisionReceipt(provider: DecisionProvider, result: unknown): De
   return { ...base, costCents: null, costStatus: "unpriced", pricingProvenance: { source: "unknown" } };
 }
 function mergeReceipts(captured: DecisionProviderReceipt, candidate: DecisionProviderReceipt): DecisionProviderReceipt {
-  const candidateHasBetterCost = !captured.reportedCostPresent
-    && (candidate.reportedCostPresent || (captured.costStatus === "unpriced" && candidate.costStatus !== "unpriced"));
+  const candidateHasBetterCost = !hasProviderReportedCost(captured)
+    && (hasProviderReportedCost(candidate) || (captured.costStatus === "unpriced" && candidate.costStatus !== "unpriced"));
   const billing = candidateHasBetterCost ? candidate : captured;
   return {
     ...billing,
     inputTokens: captured.inputTokens ?? candidate.inputTokens,
     outputTokens: captured.outputTokens ?? candidate.outputTokens,
     providerRequestId: captured.providerRequestId ?? candidate.providerRequestId,
-    reportedCostPresent: captured.reportedCostPresent || candidate.reportedCostPresent,
   };
 }
 export async function runDecisionProvider(input: {
@@ -144,13 +145,15 @@ export async function runDecisionProvider(input: {
     // The pinned SDK preserves arbitrary response fields. Only the documented
     // error envelope and its verified defaults establish a pre-inference rejection.
     const documentedRejection = openRouterRejection !== undefined ? documentedOpenRouterRejection(data, Number(status)) : null;
-    const confirmedOpenRouterRejection = documentedRejection !== null && !refused && !receipt.reportedCostPresent && receipt.costStatus === "unpriced";
+    const confirmedOpenRouterRejection = documentedRejection !== null && !refused
+      && !hasProviderReportedCost(receipt) && receipt.costStatus === "unpriced";
     const openRouterErrorCode = openRouterRejection === undefined ? undefined : confirmedOpenRouterRejection
       ? documentedRejection === "in_flight_budget" ? "provider_in_flight_budget" : openRouterRejection
       : receipt.costStatus === "unpriced" ? "provider_billing_unresolved" : "provider_failed";
     const errorCode = input.signal.aborted ? "timeout" : openRouterErrorCode
       ?? (refused ? "refused" : status === 401 || status === 403 ? "provider_auth_failed" : status === 429 ? "provider_rate_limited" : "provider_failed");
-    const noProviderWork = !receipt.reportedCostPresent && receipt.costStatus === "unpriced"
+    const hasUsage = receipt.inputTokens !== null || receipt.outputTokens !== null;
+    const noProviderWork = !hasProviderReportedCost(receipt) && !hasUsage && receipt.costStatus === "unpriced"
       && (confirmedOpenRouterRejection || (!input.signal.aborted && [400, 401, 403, 404, 422, 429].includes(Number(status))));
     if (noProviderWork) receipt = { ...receipt, inputTokens: 0, outputTokens: 0, costCents: "0.0000000", costStatus: "estimated",
       pricingProvenance: { source: "unknown", evidence: `Provider rejected request before model work (HTTP ${status})` } };

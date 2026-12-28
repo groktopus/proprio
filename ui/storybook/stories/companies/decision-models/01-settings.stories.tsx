@@ -46,9 +46,11 @@ export const OpenRouterInFlightBudgetWait: Story = { args: {
 } };
 export const OpenRouterPayloadTooLarge: Story = { ...openRouterFailure("provider_payload_too_large") };
 const unpricedUsage: DecisionUsage = { inputTokens: null, outputTokens: null, costCents: null, costStatus: "unpriced" };
+const rateLimitedUnpricedUsage: DecisionUsage = { inputTokens: 123, outputTokens: 4, costCents: null, costStatus: "unpriced" };
 const reportedCharge: DecisionUsage = { inputTokens: 123, outputTokens: 4, costCents: "0.0005166", costStatus: "reported" };
 const reportedZero: DecisionUsage = { ...reportedCharge, costCents: "0.0000000" };
 export const OpenRouterBillingUnresolved: Story = { ...openRouterFailure("provider_billing_unresolved", unpricedUsage) };
+export const OpenRouterRateLimitedUnpriced: Story = { ...openRouterFailure("provider_rate_limited", rateLimitedUnpricedUsage) };
 export const OpenRouterChargeReported: Story = { ...openRouterFailure("provider_failed", reportedCharge) };
 export const OpenRouterZeroReported: Story = { ...openRouterFailure("provider_failed", reportedZero) };
 export const OpenRouterTimeoutUnpriced: Story = { ...openRouterFailure("timeout", unpricedUsage) };

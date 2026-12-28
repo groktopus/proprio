@@ -200,13 +200,22 @@ describe("company decision service", () => {
     }
   });
   it.each([
-    { recoveryFirst: true, priced: true, corrected: false }, { recoveryFirst: false, priced: true, corrected: false },
-    { recoveryFirst: true, priced: false, corrected: false }, { recoveryFirst: false, priced: false, corrected: false },
-    { recoveryFirst: true, priced: true, corrected: true },
-  ])("keeps a real result with recovery first: $recoveryFirst, priced: $priced, corrected: $corrected", async ({ recoveryFirst, priced, corrected }) => {
+    { recoveryFirst: true, priced: true, corrected: false, reportedUnpriced: false, sameUsage: false },
+    { recoveryFirst: false, priced: true, corrected: false, reportedUnpriced: false, sameUsage: false },
+    { recoveryFirst: true, priced: false, corrected: false, reportedUnpriced: false, sameUsage: false },
+    { recoveryFirst: false, priced: false, corrected: false, reportedUnpriced: false, sameUsage: false },
+    { recoveryFirst: true, priced: false, corrected: false, reportedUnpriced: true, sameUsage: false },
+    { recoveryFirst: true, priced: false, corrected: false, reportedUnpriced: true, sameUsage: true },
+    { recoveryFirst: true, priced: true, corrected: true, reportedUnpriced: false, sameUsage: false },
+  ])("keeps a real result with recovery first: $recoveryFirst, priced: $priced, corrected: $corrected, reported unpriced: $reportedUnpriced, same usage: $sameUsage",
+    async ({ recoveryFirst, priced, corrected, reportedUnpriced, sameUsage }) => {
     const f = await fixture();
     const realOutcome: DecisionProviderOutcome = priced ? structuredClone(outcome) : { ...structuredClone(outcome), receipt: {
-      ...outcome.receipt, costCents: null, costStatus: "unpriced", pricingProvenance: { source: "unknown" } } };
+      ...outcome.receipt, ...(sameUsage ? { inputTokens: 0, outputTokens: 0, providerRequestId: null } : {}),
+      costCents: null, costStatus: "unpriced",
+      pricingProvenance: reportedUnpriced
+        ? { source: "provider_reported", evidence: "Provider-reported cost was not representable as ledger cents" }
+        : { source: "unknown" } } };
     let finishProvider!: () => void, providerEntered!: () => void;
     const gate = new Promise<void>(resolve => { finishProvider = resolve; });
     const entered = new Promise<void>(resolve => { providerEntered = resolve; });
@@ -229,17 +238,20 @@ describe("company decision service", () => {
       const events = await db.select().from(costEvents).where(eq(costEvents.companyId, f.companyId));
       expect(events).toHaveLength(1);
       expect(events[0]).toMatchObject({ costStatus: corrected ? "reported" : priced ? "estimated" : "unpriced", costCents: corrected ? 0.005 : priced ? 0.001 : 0 });
-      expect(events[0]).toMatchObject({ inputTokens: 100, cachedInputTokens: 0, outputTokens: 0,
-        providerRequestId: outcome.receipt.providerRequestId });
+      expect(events[0]).toMatchObject({ inputTokens: sameUsage ? 0 : 100, cachedInputTokens: 0, outputTokens: 0,
+        providerRequestId: sameUsage ? null : outcome.receipt.providerRequestId });
       const corrections = await db.select().from(costAdjustments).where(eq(costAdjustments.companyId, f.companyId));
-      expect(corrections).toHaveLength(recoveryFirst ? corrected ? 2 : 1 : 0);
+      expect(corrections).toHaveLength(recoveryFirst ? corrected ? 2 : sameUsage && !reportedUnpriced ? 0 : 1 : 0);
       if (recoveryFirst) {
         expect(events[0]).toMatchObject({ receiptHash: originalHash, reportedCostCents: "0.0000000",
           reportedUsageJson: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, providerRequestId: null } });
-        expect(corrections.find(row => row.idempotencyKey.endsWith(":late-receipt") || row.idempotencyKey.endsWith(":late-usage"))?.previousUsageJson)
+        const lateCorrection = corrections.find(row => row.idempotencyKey.endsWith(":late-receipt") || row.idempotencyKey.endsWith(":late-usage"));
+        if (lateCorrection) expect(lateCorrection.previousUsageJson)
           .toMatchObject({ inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, providerRequestId: null });
         if (priced && !corrected) expect(JSON.parse(corrections[0].pricing.evidence as string)).toMatchObject({ inputTokens: 100, outputTokens: 0 });
       }
+      if (reportedUnpriced) expect(events[0].pricingProvenance).toMatchObject({ source: "provider_reported",
+        evidence: expect.stringContaining("not representable") });
       if (corrected) {
         expect(events[0].pricingProvenance).toEqual({ source: "operator" });
         const observed = await db.select().from(activityLog).where(and(eq(activityLog.companyId, f.companyId), eq(activityLog.action, "accounting.late_receipt_observed")));
@@ -247,7 +259,7 @@ describe("company decision service", () => {
         expect(observed[0].details).toMatchObject({ effectiveCostCents: "0.0050000", costCents: "0.0010000", inputTokens: 100 });
       }
       expect((await db.select().from(decisionInvocations).where(eq(decisionInvocations.companyId, f.companyId)))[0]).toMatchObject({
-        status: "succeeded", costEventId: events[0].id, inputTokens: 100, outputTokens: 0 });
+        status: "succeeded", costEventId: events[0].id, inputTokens: sameUsage ? 0 : 100, outputTokens: 0 });
       expect((await db.select().from(budgetReservations).where(eq(budgetReservations.companyId, f.companyId)))[0].state).toBe(priced ? "settled" : "held");
       expect(f.provider).toHaveBeenCalledOnce();
     } finally { finishProvider(); await pending.catch(() => undefined); }
@@ -604,6 +616,29 @@ describe("company decision service", () => {
       inputTokens: 123, outputTokens: 4 });
     expect(event).toMatchObject({ providerRequestId: "rate-limited-charge", inputTokens: 123, outputTokens: 4,
       costStatus: "unpriced", costCents: 0, pricingProvenance: { source: "provider_reported" } });
+    expect(reservation).toMatchObject({ state: "held" });
+    expect(await service.decide(f.context, DECISION_TEST_REQUEST)).toMatchObject({ status: "unavailable", reason: "budget_blocked" });
+    expect(transport).toHaveBeenCalledOnce();
+  });
+  it("keeps a usage-bearing OpenRouter 429 without a reported price unpriced and held", async () => {
+    const f = await fixture("openrouter");
+    await db.insert(budgetPolicies).values({ companyId: f.companyId, scopeType: "company", scopeId: f.companyId,
+      windowKind: "calendar_month_utc", amount: 1, reservationCents: "1", notifyEnabled: false });
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
+      id: "rate-limited-usage", error: { code: 429, message: "Rate limited" },
+      usage: { input_tokens: 123, output_tokens: 4 },
+    }, { status: 429 }));
+    const service = decisionModelService(db, { provider: input => runDecisionProvider(input, { fetch: transport }) });
+    expect(await service.decide(f.context, DECISION_TEST_REQUEST)).toMatchObject({ status: "failed", errorCode: "provider_rate_limited", usage: {
+      inputTokens: 123, outputTokens: 4, costStatus: "unpriced", costCents: null,
+    } });
+    const [invocation] = await db.select().from(decisionInvocations).where(eq(decisionInvocations.companyId, f.companyId));
+    const [event] = await db.select().from(costEvents).where(eq(costEvents.companyId, f.companyId));
+    const [reservation] = await db.select().from(budgetReservations).where(eq(budgetReservations.decisionInvocationId, invocation.id));
+    expect(invocation).toMatchObject({ status: "unknown", errorCode: "provider_rate_limited", providerRequestId: "rate-limited-usage",
+      inputTokens: 123, outputTokens: 4 });
+    expect(event).toMatchObject({ providerRequestId: "rate-limited-usage", inputTokens: 123, outputTokens: 4,
+      costStatus: "unpriced", costCents: 0, pricingProvenance: { source: "unknown" } });
     expect(reservation).toMatchObject({ state: "held" });
     expect(await service.decide(f.context, DECISION_TEST_REQUEST)).toMatchObject({ status: "unavailable", reason: "budget_blocked" });
     expect(transport).toHaveBeenCalledOnce();

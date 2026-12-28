@@ -41,6 +41,24 @@ it.each([
   } finally { act(() => root.unmount()); }
 });
 
+it("directs a usage-bearing rate-limited test with unresolved billing to Costs", async () => {
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const settings = { ...configured, provider: "openrouter" as const, connectionId: choices[1]!.id,
+    grantId: choices[1]!.grantId, model: choices[1]!.decisionModel };
+  try {
+    await act(async () => root.render(<MemoryRouter><DecisionModelSettingsView settings={settings} choices={choices}
+      result={{ status: "failed", invocationId: "decision-fixture", errorCode: "provider_rate_limited",
+        usage: { inputTokens: 123, outputTokens: 4, costCents: null, costStatus: "unpriced" } }}
+      onSave={vi.fn()} onTest={vi.fn()} onAdd={vi.fn()} /></MemoryRouter>));
+    const alert = container.querySelector('[role="alert"]')?.textContent ?? "";
+    expect(alert).toContain("Billing is unresolved");
+    expect(alert).toContain("Review Costs");
+    expect(alert).not.toMatch(/try again|wait|later|retry/i);
+    expect(container.querySelector('a[href="/activity/costs?tab=decisions"]')?.textContent).toBe("View usage");
+  } finally { act(() => root.unmount()); }
+});
+
 it("keeps timeout copy neutral when billing is only estimated", async () => {
   const container = document.createElement("div");
   const root = createRoot(container);
