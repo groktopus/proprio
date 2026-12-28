@@ -233,7 +233,7 @@ describe("decision provider contract", () => {
     const controller = new AbortController();
     let headerIterations = 0;
     const transport = vi.fn<typeof fetch>().mockImplementation(async () => {
-      const response = Response.json({ ...openrouterResponse(), id: "current-invocation-id",
+      const response = Response.json({ ...openrouterResponse(), id: "",
         usage: { input_tokens: 123, output_tokens: 4 } }, { headers: { "x-request-id": "current-response-header" } });
       const headers = response.headers;
       Object.defineProperty(response, "headers", { configurable: true, value: new Proxy(headers, {
@@ -255,7 +255,7 @@ describe("decision provider contract", () => {
     expect(headerIterations).toBe(2);
     expect(controller.signal.reason).toBe(foreignError);
     expect(result).toMatchObject({ errorCode: "timeout", noProviderWork: false, receipt: {
-      providerRequestId: "current-invocation-id", inputTokens: 123, outputTokens: 4, costStatus: "unpriced", costCents: null,
+      providerRequestId: "current-response-header", inputTokens: 123, outputTokens: 4, costStatus: "unpriced", costCents: null,
     } });
   });
   it.each([
@@ -329,6 +329,20 @@ describe("decision provider contract", () => {
     expect(decisionReceipt("openai", { usage: { inputTokens: 100_000 } }).costStatus).toBe("unpriced");
     expect(decisionReceipt("openrouter", { usage: { inputTokens: 1 } }).costCents).toBeNull();
     expect(decisionReceipt("openrouter", { providerMetadata: { openrouter: { usage: { cost: 0 } } } }).costStatus).toBe("reported");
+  });
+  it("falls back from an empty body request ID to a valid response header", () => {
+    expect(decisionReceipt("openrouter", { response: { id: "", headers: { "x-request-id": "header-request-id" } } }).providerRequestId)
+      .toBe("header-request-id");
+    expect(decisionReceipt("openrouter", { response: { id: "", headers: { "x-request-id": "" } } }).providerRequestId).toBeNull();
+  });
+  it("keeps an unrepresentable OpenRouter charge unpriced with its receipt metadata", () => {
+    expect(decisionReceipt("openrouter", {
+      usage: { inputTokens: 123, outputTokens: 4 },
+      providerMetadata: { openrouter: { usage: { cost: Number.MAX_VALUE } } },
+      response: { id: "current-invocation-id" },
+    })).toMatchObject({
+      providerRequestId: "current-invocation-id", inputTokens: 123, outputTokens: 4, costStatus: "unpriced", costCents: null,
+    });
   });
   it("rejects subscription, personal endpoint routing and other provider capabilities", () => {
     expect(decisionProviderForConnection({ provider: "openai", method: "subscription" })).toBeNull();

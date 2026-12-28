@@ -16,6 +16,9 @@ export interface DecisionProviderOutcome {
 }
 const record = (value: unknown): Record<string, unknown> => readObject(value) ?? {};
 const tokenCount = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && v <= 2_147_483_647 ? v : null;
+function providerRequestId(value: unknown): string | null {
+  return typeof value === "string" && value.length > 0 ? value.slice(0, 250) : null;
+}
 function documentedOpenRouterRejection(data: unknown, status: number): "in_flight_budget" | "other" | null {
   const envelope = readObject(data);
   if (!envelope || !hasOnlyKeys(envelope, ["error"])) return null;
@@ -59,9 +62,13 @@ export function decisionReceipt(provider: DecisionProvider, result: unknown): De
   const headers = record(response.headers);
   const inputTokens = tokenCount(usage.inputTokens), outputTokens = tokenCount(usage.outputTokens);
   const reported = record(record(metadata.openrouter).usage).cost;
-  const base = { inputTokens, outputTokens, providerRequestId: typeof response.id === "string" ? response.id.slice(0, 250) : typeof headers["x-request-id"] === "string" ? headers["x-request-id"].slice(0, 250) : null };
+  const base = { inputTokens, outputTokens, providerRequestId: providerRequestId(response.id) ?? providerRequestId(headers["x-request-id"]) };
   if (provider === "openrouter" && typeof reported === "number" && Number.isFinite(reported) && reported >= 0) {
-    return { ...base, costCents: unitsToCents(centsToUnits(reported * 100)), costStatus: "reported", pricingProvenance: { source: "provider_reported" } };
+    try {
+      return { ...base, costCents: unitsToCents(centsToUnits(reported * 100)), costStatus: "reported", pricingProvenance: { source: "provider_reported" } };
+    } catch {
+      // Preserve usage and request identity when a provider cost exceeds ledger precision.
+    }
   }
   // V1 uses the official default endpoint and bounded short text requests. Decisions has its own rate, not the chat model's rate.
   if (provider === "openai" && inputTokens !== null && inputTokens <= 32_000) {

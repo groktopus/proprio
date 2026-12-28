@@ -620,10 +620,19 @@ describe("company decision service", () => {
     expect(reservation).toMatchObject({ amountCents: "1.0000000", state: "held" });
   });
   it.each([
-    { scenario: "unpriced", cost: undefined, costStatus: "unpriced" as const, resultCostCents: null, eventCostCents: 0, state: "held" as const, invocationStatus: "unknown" as const },
-    { scenario: "positive reported", cost: 0.000005166, costStatus: "reported" as const, resultCostCents: "0.0005166", eventCostCents: 0.0005166, state: "settled" as const, invocationStatus: "failed" as const },
-    { scenario: "zero reported", cost: 0, costStatus: "reported" as const, resultCostCents: "0.0000000", eventCostCents: 0, state: "settled" as const, invocationStatus: "failed" as const },
-  ])("preserves a current $scenario receipt through a foreign post-call abort", async ({ cost, costStatus, resultCostCents, eventCostCents, state, invocationStatus }) => {
+    { scenario: "unpriced", bodyId: "current-invocation-id", headerId: "current-response-header", expectedRequestId: "current-invocation-id",
+      cost: undefined, costStatus: "unpriced" as const, resultCostCents: null, eventCostCents: 0, state: "held" as const, invocationStatus: "unknown" as const },
+    { scenario: "unpriced with empty body ID and valid header", bodyId: "", headerId: "current-response-header", expectedRequestId: "current-response-header",
+      cost: undefined, costStatus: "unpriced" as const, resultCostCents: null, eventCostCents: 0, state: "held" as const, invocationStatus: "unknown" as const },
+    { scenario: "unpriced with empty body and header IDs", bodyId: "", headerId: "", expectedRequestId: null,
+      cost: undefined, costStatus: "unpriced" as const, resultCostCents: null, eventCostCents: 0, state: "held" as const, invocationStatus: "unknown" as const },
+    { scenario: "unrepresentable reported", bodyId: "current-invocation-id", headerId: "current-response-header", expectedRequestId: "current-invocation-id",
+      cost: Number.MAX_VALUE, costStatus: "unpriced" as const, resultCostCents: null, eventCostCents: 0, state: "held" as const, invocationStatus: "unknown" as const },
+    { scenario: "positive reported", bodyId: "current-invocation-id", headerId: "current-response-header", expectedRequestId: "current-invocation-id",
+      cost: 0.000005166, costStatus: "reported" as const, resultCostCents: "0.0005166", eventCostCents: 0.0005166, state: "settled" as const, invocationStatus: "failed" as const },
+    { scenario: "zero reported", bodyId: "current-invocation-id", headerId: "current-response-header", expectedRequestId: "current-invocation-id",
+      cost: 0, costStatus: "reported" as const, resultCostCents: "0.0000000", eventCostCents: 0, state: "settled" as const, invocationStatus: "failed" as const },
+  ])("preserves a current $scenario receipt through a foreign post-call abort", async ({ bodyId, headerId, expectedRequestId, cost, costStatus, resultCostCents, eventCostCents, state, invocationStatus }) => {
     const f = await fixture("openrouter"), controller = new AbortController();
     await db.insert(budgetPolicies).values({ companyId: f.companyId, scopeType: "company", scopeId: f.companyId,
       windowKind: "calendar_month_utc", amount: 1, reservationCents: "1", notifyEnabled: false });
@@ -646,7 +655,7 @@ describe("company decision service", () => {
     let headerIterations = 0;
     currentTransport.mockImplementation(async () => {
       const response = Response.json({
-        id: "current-invocation-id",
+        id: bodyId,
         model: DECISION_MODELS.openrouter.id,
         usage: { input_tokens: 123, output_tokens: 4, ...(cost === undefined ? {} : { cost }) },
         answers: {
@@ -654,7 +663,7 @@ describe("company decision service", () => {
           team: { type: "choice", choice: "billing", confidence: 0.85, probabilities: { billing: 0.9, technical: 0.1 } },
           severity: { type: "score", score: 0.1, probabilities: { "0": 0.9, "1": 0.1, "2": 0 } },
         },
-      }, { headers: { "x-request-id": "current-response-header" } });
+      }, { headers: { "x-request-id": headerId } });
       const headers = response.headers;
       Object.defineProperty(response, "headers", { configurable: true, value: new Proxy(headers, {
         get(target, property) {
@@ -681,9 +690,9 @@ describe("company decision service", () => {
     const [invocation] = await db.select().from(decisionInvocations).where(eq(decisionInvocations.companyId, f.companyId));
     const [event] = await db.select().from(costEvents).where(eq(costEvents.companyId, f.companyId));
     const [reservation] = await db.select().from(budgetReservations).where(eq(budgetReservations.decisionInvocationId, invocation.id));
-    expect(invocation).toMatchObject({ status: invocationStatus, errorCode: "timeout", providerRequestId: "current-invocation-id",
+    expect(invocation).toMatchObject({ status: invocationStatus, errorCode: "timeout", providerRequestId: expectedRequestId,
       inputTokens: 123, outputTokens: 4, costEventId: event.id });
-    expect(event).toMatchObject({ providerRequestId: "current-invocation-id", inputTokens: 123, outputTokens: 4, costStatus, costCents: eventCostCents });
+    expect(event).toMatchObject({ providerRequestId: expectedRequestId, inputTokens: 123, outputTokens: 4, costStatus, costCents: eventCostCents });
     expect(reservation).toMatchObject({ amountCents: "1.0000000", state });
   });
   it.each([
