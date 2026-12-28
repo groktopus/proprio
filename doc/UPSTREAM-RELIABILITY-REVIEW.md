@@ -13,10 +13,17 @@ Run one bounded pass for every self-hosted recovery qualification, before the
 release maintainer records candidate go/no-go. This is part of the existing
 release process, not a scheduled job.
 
-If a review window is missed, record the gap and, before the next candidate
-decision, catch up from the last recorded cutoff through the current review
-date. Include changed or newly discovered source IDs, do not backdate the pass,
-and do not describe an unreviewed interval as clear.
+Keep the `last review date` and `coverage cutoff` separate. The last review
+date is the date of the most recent pass, even when it left search pages
+unreviewed. The coverage cutoff is the latest date through which every
+required query result was reviewed or an explicit sampling decision was
+recorded. Do not describe a sampled interval as fully covered.
+
+If a review window is missed, record the date gap and its exact queries as
+backlog. Before the next candidate decision, run a fresh search after the last
+review date and resume older backlog. A pass may advance the last review date
+while backlog remains; it must not advance the coverage cutoff past that
+backlog.
 
 ## Review method
 
@@ -26,10 +33,35 @@ Proprio still supports. Record the date window, search terms, source IDs and
 URLs, reported upstream version/runtime when available, exact Proprio SHA,
 evidence checked, disposition, and any Proprio issue or focused check.
 
-Search the upstream issue and pull-request lists from the previous cutoff,
-then follow links between a report and its proposed or merged fix. Compare
-candidate fixes with the exact Proprio source and existing regression evidence;
-do not infer applicability from a title, report, or upstream merge alone.
+Search the upstream issue and pull-request lists for new activity from the day
+after the last review date through the current review date, inclusive. Record
+that exact date window. Then follow links between a report and its proposed or
+merged fix. Compare candidate fixes with the exact Proprio source and existing
+regression evidence; do not infer applicability from a title, report, or
+upstream merge alone.
+
+Keep each pass bounded to at most 10 results per exact query. Record the fixed
+date window, exact query, total match count, returned IDs, `hasNextPage`,
+`endCursor`, and the next cursor. If a window has more than 10 matches, split
+it at the midpoint into non-overlapping, day-aligned date subwindows. The
+earlier subwindow ends the day before the later one starts. Split each
+overflowing subwindow again until its result count fits in one page. Record
+each exact subwindow and its result count in the backlog. If a one-day
+subwindow still has more than 10 matches, use cursor pagination and record the
+next cursor.
+
+Keep a parent window open until every child subwindow is complete. A subwindow
+is complete only when all returned IDs have been recorded and reviewed and
+`hasNextPage` is false. Do not move a cursor or coverage cutoff past
+unreviewed results. If no cursor was saved, or a cursor no longer works, rerun
+the exact query from the first page and deduplicate IDs already recorded. Do
+not replace an open backlog window with a newer window. Keep the original
+window open until its results are exhausted or explicitly sampled.
+
+For sampling, record that unsampled results are dropped and mark the window
+`sampled`, not fully covered. Advancing the coverage cutoff after sampling
+means those results will not be reviewed later unless they appear in a new
+window.
 
 Deduplicate by symptom and affected execution path. Keep all upstream links on
 one Proprio lead when they describe the same demonstrated cause. Keep records
@@ -68,9 +100,11 @@ described in [SECURITY.md](../SECURITY.md). Keep only a non-sensitive
 triage. SECURITY.md asks reporters to include the source SHA and says
 maintainers aim to acknowledge within seven calendar days.
 
-## First bounded pass: updated 2026-09-29 through 2026-12-28
+## First bounded pass: reviewed 2026-12-28; query window 2026-09-29 through 2026-12-28
 
-The disposition cutoff is 2026-12-28, against exact Core revision
+The last review date is 2026-12-28. No coverage cutoff is established because
+the six date-bounded queries below were not exhausted and no sampling decision
+was recorded. The inspected Core revision was
 [`6ffc50c27059076b136efd66fa39b6377fbc3b73`](https://github.com/groktopus/proprio/commit/6ffc50c27059076b136efd66fa39b6377fbc3b73),
 the fetched `origin/main` head. The date range is the upstream
 `updated:` qualifier, not a claim that every report was created in this range.
@@ -100,13 +134,31 @@ page was intentionally truncated.
 | PRs, Stop | `repo:paperclipai/paperclip is:pr updated:2026-09-29..2026-12-28 stop in:title sort:updated-desc` | 534; #19907, #24542, #22508, #24598, #27658, #21459, #22978, #27574, #27572, #27571 |
 | PRs, restart | `repo:paperclipai/paperclip is:pr updated:2026-09-29..2026-12-28 restart in:title sort:updated-desc` | 239; #21928, #26048, #19804, #21019, #26935, #27354, #26952, #24577, #26219, #24593 |
 
+All six date-bounded queries remain open backlog. The first 10 IDs in each row
+were checked for metadata; the remaining results were not reviewed. The
+original pass did not save GraphQL pagination cursors or subwindow counts. On
+the next pass, rerun each exact query with the same root date window, skip the
+IDs already listed here, and split overflowing results into non-overlapping
+date subwindows as described above. Record every subwindow, its query, count,
+reviewed IDs, and cursor state. Keep each root query in backlog until every
+subwindow is complete or a sampling decision records that the unsampled
+results are dropped. Search the new activity window after 2026-12-28
+separately, even while this backlog remains.
+
+The reproducible seed split for each root query is
+`2026-09-29..2026-11-12` and `2026-11-13..2026-12-28`. These inclusive
+subwindows do not overlap and cover the full root date window. Apply the same
+title term and `is:issue` or `is:pr` filter from the root query to each
+subwindow. Record each new count; split any subwindow above 10 at its midpoint
+until it fits one page, or paginate a one-day subwindow with a saved cursor.
+
 Minimal GitHub API metadata reads on 2026-12-28 used
 `gh api repos/paperclipai/paperclip/issues/<number>` with the field filter
 `{number,title,state,created_at,updated_at,closed_at,html_url}`. Metadata
 lookups succeeded for the selected issues; no bodies or comments were included
 in the output:
 
-| Source | State at cutoff | Created | Updated |
+| Source | State at review date | Created | Updated |
 | --- | --- | --- | --- |
 | [#18315](https://github.com/paperclipai/paperclip/issues/18315) | open | 2026-10-30 14:17:27Z | 2026-12-28 10:19:36Z |
 | [#18679](https://github.com/paperclipai/paperclip/issues/18679) | open | 2026-11-02 21:44:37Z | 2026-11-17 11:05:08Z |
@@ -116,10 +168,10 @@ in the output:
 
 | Area | Sources and evidence | Disposition |
 | --- | --- | --- |
-| Execution ownership and wake | Proprio [#513](https://github.com/groktopus/proprio/issues/513) links upstream [#18315](https://github.com/paperclipai/paperclip/issues/18315) and [#18679](https://github.com/paperclipai/paperclip/issues/18679), both open at the cutoff. #513 recorded source-path evidence at `e013f302d8b3ad7c0528883a28f15ce116ffb1e7` but explicitly said it was unconfirmed end to end. Proprio [#691](https://github.com/groktopus/proprio/pull/691) is merged at [81ff90f2c79beab55e52cd74c5ed99228c1bfeed](https://github.com/groktopus/proprio/commit/81ff90f2c79beab55e52cd74c5ed99228c1bfeed), an ancestor of the inspected SHA. Current source includes durable review-wake saving and current-stage checks in [`issues.ts`](https://github.com/groktopus/proprio/blob/6ffc50c27059076b136efd66fa39b6377fbc3b73/server/src/routes/issues.ts#L3067-L3118) and [`issue-review-wake.ts`](https://github.com/groktopus/proprio/blob/6ffc50c27059076b136efd66fa39b6377fbc3b73/server/src/modules/wake-queue/domain/issue-review-wake.ts). | `fixed-on-base` for the Proprio #513 symptom. This does not establish that the upstream issues are closed or fixed. The PR records focused local regression results; this pass did not rerun them or qualify a release. |
-| Additional review-wake lead | Upstream [#27481](https://github.com/paperclipai/paperclip/issues/27481) appeared in the capped wake-issue results and was open at the cutoff. Only public metadata/title were checked; there was no Proprio source comparison. | `needs-base-recheck`; unconfirmed on Proprio and not a release hold. |
-| Stop/cancellation | Upstream [#20801](https://github.com/paperclipai/paperclip/issues/20801) appeared in the capped Stop-issue results and was open at the cutoff. No Proprio source comparison or focused check was made. | `needs-base-recheck`; unconfirmed on Proprio and not a release hold. |
-| Restart/recovery | Upstream [#27478](https://github.com/paperclipai/paperclip/issues/27478) appeared in the capped Stop and restart issue results and was open at the cutoff. No Proprio source comparison or focused check was made. | `needs-base-recheck`; unconfirmed on Proprio and not a release hold. |
+| Execution ownership and wake | Proprio [#513](https://github.com/groktopus/proprio/issues/513) links upstream [#18315](https://github.com/paperclipai/paperclip/issues/18315) and [#18679](https://github.com/paperclipai/paperclip/issues/18679), both open at the review date. #513 recorded source-path evidence at `e013f302d8b3ad7c0528883a28f15ce116ffb1e7` but explicitly said it was unconfirmed end to end. Proprio [#691](https://github.com/groktopus/proprio/pull/691) is merged at [81ff90f2c79beab55e52cd74c5ed99228c1bfeed](https://github.com/groktopus/proprio/commit/81ff90f2c79beab55e52cd74c5ed99228c1bfeed), an ancestor of the inspected SHA. Current source includes durable review-wake saving and current-stage checks in [`issues.ts`](https://github.com/groktopus/proprio/blob/6ffc50c27059076b136efd66fa39b6377fbc3b73/server/src/routes/issues.ts#L3067-L3118) and [`issue-review-wake.ts`](https://github.com/groktopus/proprio/blob/6ffc50c27059076b136efd66fa39b6377fbc3b73/server/src/modules/wake-queue/domain/issue-review-wake.ts). | `fixed-on-base` for the Proprio #513 symptom. This does not establish that the upstream issues are closed or fixed. The PR records focused local regression results; this pass did not rerun them or qualify a release. |
+| Additional review-wake lead | Upstream [#27481](https://github.com/paperclipai/paperclip/issues/27481) appeared in the capped wake-issue results and was open at the review date. Only public metadata/title were checked; there was no Proprio source comparison. | `needs-base-recheck`; unconfirmed on Proprio and not a release hold. |
+| Stop/cancellation | Upstream [#20801](https://github.com/paperclipai/paperclip/issues/20801) appeared in the capped Stop-issue results and was open at the review date. No Proprio source comparison or focused check was made. | `needs-base-recheck`; unconfirmed on Proprio and not a release hold. |
+| Restart/recovery | Upstream [#27478](https://github.com/paperclipai/paperclip/issues/27478) appeared in the capped Stop and restart issue results and was open at the review date. No Proprio source comparison or focused check was made. | `needs-base-recheck`; unconfirmed on Proprio and not a release hold. |
 
 This is bounded discovery and metadata triage, not full review of all search
 matches, an upstream code audit, or release qualification. The initial
@@ -127,5 +179,7 @@ matches, an upstream code audit, or release qualification. The initial
 review also reported HTTP 400 for #20801 and #27478. GitHub API metadata reads
 later succeeded without displaying bodies or comments. Direct issue-page
 content was not fetched, and the first-page caps leave the other matches
-untriaged. The next pass starts after 2026-12-28, rechecks the carried leads
-and searches changed/new source IDs.
+untriaged. The next pass searches new activity from 2026-12-29 through its
+review date, rechecks the carried leads, and resumes all six open query
+windows. The coverage cutoff stays unset until each window is exhausted or
+explicitly marked sampled with its unsampled results recorded as dropped.
