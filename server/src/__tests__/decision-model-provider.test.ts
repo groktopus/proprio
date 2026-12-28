@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
+import { createOpenRouter } from "@openrouter/ai-sdk-provider";
+import { experimental_decide } from "ai";
 import { DECISION_MODELS, DECISION_TEST_REQUEST, decisionProviderForConnection } from "@groktopus/shared";
 import { decisionReceipt, runDecisionProvider } from "../services/decision-model-provider.js";
 
@@ -184,6 +186,31 @@ describe("decision provider contract", () => {
     const result = await runDecisionProvider({ provider: "openrouter", model: DECISION_MODELS.openrouter.id, apiKey: "fixture-key",
       request: DECISION_TEST_REQUEST, signal: controller.signal }, { fetch: transport });
     expect(transport).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({ errorCode: "timeout", noProviderWork: false, receipt: { costStatus: "unpriced", costCents: null } });
+  });
+  it.each([402, 413] as const)("keeps a foreign SDK HTTP %i abort reason unpriced and held", async status => {
+    const foreignTransport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
+      error: { code: status, message: "Foreign fixture rejection" },
+    }, { status }));
+    let foreignError: unknown;
+    try {
+      await experimental_decide({
+        model: createOpenRouter({ apiKey: "fixture-key", fetch: foreignTransport }).evaluationModel(DECISION_MODELS.openrouter.id),
+        ...DECISION_TEST_REQUEST,
+        maxRetries: 0,
+        telemetry: { isEnabled: false, recordInputs: false, recordOutputs: false },
+      });
+    } catch (error) {
+      foreignError = error;
+    }
+    expect(foreignTransport).toHaveBeenCalledOnce();
+    expect(foreignError).toMatchObject({ statusCode: status });
+    const controller = new AbortController();
+    controller.abort(foreignError);
+    const currentTransport = vi.fn<typeof fetch>();
+    const result = await runDecisionProvider({ provider: "openrouter", model: DECISION_MODELS.openrouter.id, apiKey: "fixture-key",
+      request: DECISION_TEST_REQUEST, signal: controller.signal }, { fetch: currentTransport });
+    expect(currentTransport).not.toHaveBeenCalled();
     expect(result).toMatchObject({ errorCode: "timeout", noProviderWork: false, receipt: { costStatus: "unpriced", costCents: null } });
   });
   it.each([

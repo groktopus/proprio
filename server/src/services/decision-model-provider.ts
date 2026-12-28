@@ -99,10 +99,12 @@ export async function runDecisionProvider(input: {
   } catch (error) {
     // Never expose provider error messages/bodies; they may contain inputs or credentials.
     const name = error instanceof Error ? error.name : "";
-    const status = record(error).statusCode;
+    // An abort reason may be an SDK error from a different invocation.
+    const errorIsAbortReason = input.signal.aborted && error === input.signal.reason;
+    const status = errorIsAbortReason ? undefined : record(error).statusCode;
     // SDKs can reject refusals or malformed answers before normalized usage.
     // Keep only validated accounting fields, even in this failure path.
-    const data = rejectedResponseData(error);
+    const data = errorIsAbortReason ? {} : rejectedResponseData(error);
     const rawUsage = record(data.usage);
     if (receipt.costStatus === "unpriced") {
       receipt = decisionReceipt(input.provider, { usage: { inputTokens: rawUsage.input_tokens, outputTokens: rawUsage.output_tokens },
