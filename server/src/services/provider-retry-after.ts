@@ -21,7 +21,8 @@ function httpDateTimestamp(
   second: number,
 ): number | undefined {
   const month = months.indexOf(monthName);
-  if (month < 0 || hour > 23 || minute > 59 || second > 60) return undefined;
+  if (month < 0 || hour > 23 || minute > 59 || second > 60
+    || (second === 60 && (hour !== 23 || minute !== 59))) return undefined;
   const date = new Date(0);
   date.setUTCFullYear(year, month, day);
   date.setUTCHours(hour, minute, second === 60 ? 59 : second, 0);

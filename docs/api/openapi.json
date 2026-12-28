@@ -121256,7 +121256,7 @@
           "decision-models"
         ],
         "summary": "Run the fixed billed three-question setup test as a connection manager",
-        "description": "People who manage connections configure, enable and test this in the Decision model section of the company-prefixed /company/settings/connections page; link it as a Markdown link to /<prefix>/company/settings/connections, not the general /company/settings page. An in-flight-budget failure includes `retryAfterSeconds` only when OpenRouter supplies a valid Retry-After value no greater than 24 hours; invalid, expired, or longer waits are omitted. Agent credentials cannot change or test it.",
+        "description": "People who manage connections configure, enable and test this in the Decision model section of the company-prefixed /company/settings/connections page; link it as a Markdown link to /<prefix>/company/settings/connections, not the general /company/settings page. An in-flight-budget failure includes `retryAfterSeconds` only when OpenRouter supplies a valid Retry-After value within the response schema's `retryAfterSeconds` bound; invalid, expired, or longer waits are omitted. Agent credentials cannot change or test it.",
         "responses": {
           "200": {
             "description": "Success",

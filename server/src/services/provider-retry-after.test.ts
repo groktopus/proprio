@@ -39,6 +39,7 @@ describe("provider and credential deadlines", () => {
   });
   it("accepts the HTTP-date leap second", () => {
     expect(providerRetryAfterSeconds("Sat, 31 Dec 2016 23:59:60 GMT", Date.parse("2016-12-31T23:59:55Z"))).toBe(5);
+    expect(providerRetryAfterSeconds("Thu, 01 Jan 2026 00:00:60 GMT", Date.parse("2026-01-01T00:00:55Z"))).toBeUndefined();
   });
   it("reconstructs expiry, continuity and saved retries and preempts a retry when credentials change", () => {
     const connection = { config: { sourceTemplateKey: "github", oauth: { connectorProfile: "github.code" } } };
