@@ -35,6 +35,26 @@ const describePostgres = support.supported ? describe : describe.skip;
 const realEnvironmentTests = environmentTests.agentEnvironmentTestService;
 const realSecretService = secretService;
 
+function waitForConsumptionReady(readiness: Promise<void>, consumption: Promise<unknown>): Promise<void> {
+  let readinessSignaled = false;
+  const ready = readiness.then(() => { readinessSignaled = true; });
+  const completed = consumption.then(() => {
+    if (!readinessSignaled) {
+      throw new Error("Proof-consumption transaction finished before readiness was signaled.");
+    }
+  });
+  return Promise.race([ready, completed]);
+}
+
+describe("waitForConsumptionReady", () => {
+  it("propagates a proof-consumption failure before the readiness signal", async () => {
+    const failure = new Error("locked proof context failed");
+    const readiness = new Promise<void>(() => {});
+
+    await expect(waitForConsumptionReady(readiness, Promise.reject(failure))).rejects.toBe(failure);
+  });
+});
+
 describePostgres("saved harness account preflight", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
@@ -1098,22 +1118,25 @@ describePostgres("saved harness account preflight", () => {
       signalConsumptionReady();
       await consumptionGate;
     });
-    await consumptionReady;
+    const concurrentMutations: Promise<unknown>[] = [];
     let adapterRotationFinished = false;
     let ownerRotationFinished = false;
-    const adapterRotation = db.update(companySecrets).set({ updatedAt: new Date(Date.now() + 1_000) })
-      .where(eq(companySecrets.id, adapterSecret.id)).then(() => { adapterRotationFinished = true; });
-    const ownerRotation = db.update(companySecrets).set({ updatedAt: new Date(Date.now() + 2_000) })
-      .where(eq(companySecrets.id, secret.id)).then(() => { ownerRotationFinished = true; });
     try {
+      await waitForConsumptionReady(consumptionReady, consumption);
+      const adapterRotation = db.update(companySecrets).set({ updatedAt: new Date(Date.now() + 1_000) })
+        .where(eq(companySecrets.id, adapterSecret.id)).then(() => { adapterRotationFinished = true; });
+      const ownerRotation = db.update(companySecrets).set({ updatedAt: new Date(Date.now() + 2_000) })
+        .where(eq(companySecrets.id, secret.id)).then(() => { ownerRotationFinished = true; });
+      concurrentMutations.push(adapterRotation, ownerRotation);
       expect(await waitForBlockedSecretStatements(2, "update")).toBe(true);
       expect(adapterRotationFinished).toBe(false);
       expect(ownerRotationFinished).toBe(false);
     } finally {
       releaseConsumption();
+      await Promise.allSettled([consumption, ...concurrentMutations]);
     }
     await consumption;
-    await Promise.all([adapterRotation, ownerRotation]);
+    await Promise.all(concurrentMutations);
     expect(adapterRotationFinished).toBe(true);
     expect(ownerRotationFinished).toBe(true);
   });
@@ -1159,20 +1182,23 @@ describePostgres("saved harness account preflight", () => {
       signalConsumptionReady();
       await consumptionGate;
     });
-    await consumptionReady;
+    const concurrentMutations: Promise<unknown>[] = [];
     let valueCreated = false;
-    const valueCreation = secretService(db).createCurrentUserSecretValue(agent.companyId, userId, {
-      definitionId: definition.id,
-      value: "fixture-optional-owner-secret",
-    }, { userId }).then(() => { valueCreated = true; });
     try {
+      await waitForConsumptionReady(consumptionReady, consumption);
+      const valueCreation = secretService(db).createCurrentUserSecretValue(agent.companyId, userId, {
+        definitionId: definition.id,
+        value: "fixture-optional-owner-secret",
+      }, { userId }).then(() => { valueCreated = true; });
+      concurrentMutations.push(valueCreation);
       expect(await waitForBlockedSecretStatements(1, "insert")).toBe(true);
       expect(valueCreated).toBe(false);
     } finally {
       releaseConsumption();
+      await Promise.allSettled([consumption, ...concurrentMutations]);
     }
     await consumption;
-    await valueCreation;
+    await Promise.all(concurrentMutations);
     expect(valueCreated).toBe(true);
   });
 
