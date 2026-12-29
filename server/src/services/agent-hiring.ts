@@ -31,6 +31,8 @@ export async function prepareAgentHire(db: Db, companyId: string, input: CreateA
   await notifyAttentionRetentionWork(db, { companyId });
   const { runner, ...data } = input;
   let setupRunnerTarget: RunnerTarget | null = null;
+  let setupEffectiveEnvironmentId: string | null = null;
+  let setupEffectiveEnvironmentResolved = false;
   const setupRunnerChoice = options?.setupRunnerVerification?.runnerChoice ?? options?.setupRunnerChoice;
   const revalidateSetupSelection = Boolean(options?.setupAgentId);
   const selection = options?.runnerResolved && !revalidateSetupSelection
@@ -40,7 +42,13 @@ export async function prepareAgentHire(db: Db, companyId: string, input: CreateA
         adapterConfig: isPlainRecord(data.adapterConfig) ? data.adapterConfig : {},
         runner: setupRunnerChoice ?? runner,
         requireTargetResolution: revalidateSetupSelection,
-        ...(revalidateSetupSelection ? { onRunnerTarget: target => { setupRunnerTarget = target; } } : {}),
+        ...(revalidateSetupSelection ? {
+          onRunnerTarget: target => { setupRunnerTarget = target; },
+          onEffectiveEnvironmentId: environmentId => {
+            setupEffectiveEnvironmentId = environmentId;
+            setupEffectiveEnvironmentResolved = true;
+          },
+        } : {}),
       });
   if (options?.setupRunnerVerification) {
     if (!options.setupAgentId) throw conflict("This setup's runner test is missing or stale. Keep the draft, then run Test again before hiring.", {
@@ -91,7 +99,9 @@ export async function prepareAgentHire(db: Db, companyId: string, input: CreateA
       adapterType,
       adapterConfig,
       accountBinding: isPlainRecord(runtimeConfig.aiConnection) ? runtimeConfig.aiConnection : null,
-      defaultEnvironmentId: typeof prepared.defaultEnvironmentId === "string" ? prepared.defaultEnvironmentId : null,
+      defaultEnvironmentId: setupEffectiveEnvironmentResolved
+        ? setupEffectiveEnvironmentId
+        : typeof prepared.defaultEnvironmentId === "string" ? prepared.defaultEnvironmentId : null,
       target: setupRunnerTarget,
       secretOwnerUserId: options.setupRunnerVerification.secretOwnerUserId,
       lockDependencies: true,

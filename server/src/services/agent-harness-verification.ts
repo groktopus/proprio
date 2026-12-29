@@ -434,9 +434,22 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
           }) === selectedBindingRevision);
           const currentVersions = dependencies.secrets.filter(row => credentialSecretIds.includes(row.id))
             .sort((a, b) => a.id.localeCompare(b.id));
-          const sameEpochs = currentVersions.length === credentialVersions.length && currentVersions.every((row, index) =>
+          const sameCredentialEpochs = currentVersions.length === credentialVersions.length && currentVersions.every((row, index) =>
             row.id === credentialVersions[index]!.id && row.aiSessionEpoch === credentialVersions[index]!.aiSessionEpoch);
-          if (!sameEpochs || !sameBindingRevision || !runnerStable || !environmentStable || !routerStable) return false;
+          const credentialIds = new Set(credentialSecretIds);
+          const initialDependencySecrets = [...initialDependencies.secrets].sort((a, b) => a.id.localeCompare(b.id));
+          const currentDependencySecrets = [...dependencies.secrets].sort((a, b) => a.id.localeCompare(b.id));
+          // A provider may refresh its own credential during a successful probe.
+          // Other referenced secret versions must remain exactly the ones the probe used.
+          const sameDependencySecretRevisions = initialDependencySecrets.length === currentDependencySecrets.length
+            && initialDependencySecrets.every((before, index) => {
+              const current = currentDependencySecrets[index];
+              return current?.id === before.id
+                && current.aiSessionEpoch === before.aiSessionEpoch
+                && (credentialIds.has(before.id) || current.latestVersion === before.latestVersion);
+            });
+          if (!sameCredentialEpochs || !sameDependencySecretRevisions || !sameBindingRevision
+            || !runnerStable || !environmentStable || !routerStable) return false;
 
           const dependencyRevision = harnessVerificationDependencyRevision(dependencies);
           const verifiedVersions = currentVersions.map(({ id, latestVersion, aiSessionEpoch }) => ({ id, latestVersion, aiSessionEpoch }));

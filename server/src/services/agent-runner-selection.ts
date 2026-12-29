@@ -36,6 +36,8 @@ export interface AgentRunnerSelection {
   onRunnerTarget?: (target: RunnerTarget) => void;
   /** New setup paths resolve the selected target even when the stored adapter is already native. */
   requireTargetResolution?: boolean;
+  /** The selected runner target may differ from the saved environment override. */
+  onEffectiveEnvironmentId?: (environmentId: string | null) => void;
   /** Existing agents keep their persisted native choice; this is not a new selection. */
   preservePersistedNative?: boolean;
   /** Server-owned inactive setup drafts may precede model selection. Never use for a hire or run. */
@@ -424,6 +426,7 @@ export async function resolveNewAgentRunnerForCompany(db: Db, companyId: string,
       assertProviderApiPlacementPolicy(settings.general ?? {});
       const target = localAgentRunnerTarget();
       input.onRunnerTarget?.(target);
+      input.onEffectiveEnvironmentId?.(null);
       const selected = resolveNewAgentRunner({ ...input, ...(useSetupDefault ? { runner: "proprio" as const } : {}), target });
       try { if (!input.setupOnly) resolveProviderApiPlacement({ agent: selected }); }
       catch (error) {
@@ -441,14 +444,24 @@ export async function resolveNewAgentRunnerForCompany(db: Db, companyId: string,
       && !proprioRunnerProfileForHarness(agentHarnessType(input.adapterType ?? "process", input.adapterConfig)))) {
     return resolveNewAgentRunner(input);
   }
-  const target = await resolveAgentRunnerTargetForCompany(db, companyId, input.defaultEnvironmentId, input.disabledTypes);
+  let effectiveEnvironmentId: string | null = null;
+  const target = await resolveAgentRunnerTargetForCompany(db, companyId, input.defaultEnvironmentId, input.disabledTypes,
+    environmentId => { effectiveEnvironmentId = environmentId; });
+  input.onEffectiveEnvironmentId?.(effectiveEnvironmentId);
   input.onRunnerTarget?.(target);
   return resolveNewAgentRunner({ ...input, target });
 }
 
-export async function resolveAgentRunnerTargetForCompany(db: Db, companyId: string, defaultEnvironmentId?: string | null, disabledTypes?: string[]): Promise<RunnerTarget> {
+export async function resolveAgentRunnerTargetForCompany(
+  db: Db,
+  companyId: string,
+  defaultEnvironmentId?: string | null,
+  disabledTypes?: string[],
+  onEffectiveEnvironmentId?: (environmentId: string | null) => void,
+): Promise<RunnerTarget> {
   await waitForExternalAdapters();
   const { environment, driver, executionMode } = await resolveAgentRunnerEnvironmentForCompany(db, companyId, defaultEnvironmentId);
+  onEffectiveEnvironmentId?.(environment?.id ?? null);
   const withPolicy = (value: RunnerTarget): RunnerTarget => ({ ...value, ...(executionMode ? { executionMode } : {}) });
   let target: RunnerTarget = driver === "local" ? localAgentRunnerTarget()
     : { driver };

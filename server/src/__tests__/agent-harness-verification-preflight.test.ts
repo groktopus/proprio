@@ -620,6 +620,83 @@ describePostgres("saved harness account preflight", () => {
     }
   });
 
+  it("keeps lifecycle held when an environment credential rotates after the probe before proof persistence", async () => {
+    const environment = await localHarnessEnvironment();
+    const secret = await secretService(db).create(agent.companyId, {
+      name: "Lifecycle environment credential",
+      key: "LIFECYCLE_ENVIRONMENT_CREDENTIAL",
+      provider: "local_encrypted",
+      value: "fixture-environment-secret-v1",
+    }, { userId });
+    await db.update(environments).set({
+      envVars: {
+        LIFECYCLE_ENVIRONMENT_TOKEN: { type: "secret_ref", secretId: secret.id, version: "latest" },
+      },
+    }).where(eq(environments.id, environment.id));
+    await secretService(db).createBinding({
+      companyId: agent.companyId,
+      secretId: secret.id,
+      targetType: "environment",
+      targetId: environment.id,
+      configPath: "env.LIFECYCLE_ENVIRONMENT_TOKEN",
+    });
+    vi.spyOn(environmentTests, "agentEnvironmentTestService").mockImplementation((database, manager) => ({
+      ...realEnvironmentTests(database, manager),
+      resolveAdapterTestEnvironmentId: vi.fn().mockResolvedValue(environment.id),
+      assertAdapterTestEnvironmentForCompany: vi.fn().mockResolvedValue(undefined),
+      resolveAdapterTestExecutionContext: allocate,
+      testManagedEnvironment: probe,
+    }));
+    const candidate = await createAgentLifecycle(db).requestHire(agent.companyId, {
+      name: "Environment credential rotation race",
+      adapterType: "opencode_local",
+      adapterConfig: { model: "openrouter/anthropic/claude-sonnet-4.5" },
+      runtimeConfig: { aiConnection: binding, heartbeat: { enabled: false } },
+      defaultEnvironmentId: environment.id,
+    }, { responsibleUserId: userId });
+    probe.mockImplementationOnce(async (_adapterType, context) => {
+      expect(context.config.env).toMatchObject({ LIFECYCLE_ENVIRONMENT_TOKEN: "fixture-environment-secret-v1" });
+      await secretService(db).rotate(secret.id, {
+        expectedLatestVersion: secret.latestVersion,
+        value: "fixture-environment-secret-v2",
+      }, { userId });
+      return passed;
+    });
+
+    const verification = agentHarnessVerificationService(db, {} as PluginWorkerManager);
+    const onReady = vi.fn();
+    let verificationFailure: unknown;
+    const worker = configureAgentLifecycle(db, {
+      requiredPluginIds: async () => [],
+      runPlugin: async () => "complete" as const,
+      runHost: async lifecycleAgent => {
+        if (lifecycleAgent.lifecycleState !== "verifying") return "complete" as const;
+        try {
+          return await verification.verify(lifecycleAgent);
+        } catch (error) {
+          verificationFailure = error;
+          throw error;
+        }
+      },
+      onReady,
+    });
+    try {
+      await worker.process(candidate.id);
+      expect(verificationFailure, String(verificationFailure)).toBeUndefined();
+      expect(probe).toHaveBeenCalledOnce();
+      const [held] = await db.select().from(agents).where(eq(agents.id, candidate.id));
+      expect(held).toMatchObject({
+        lifecycleState: "verifying",
+        lifecycleOperation: { pendingReason: "host_step_pending", pendingPasses: 1 },
+        harnessVerifiedDigest: null,
+      });
+      expect(onReady).not.toHaveBeenCalled();
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, candidate.id))).toHaveLength(0);
+    } finally {
+      await worker.stop();
+    }
+  });
+
   it("records nothing when the probe tested a different account than the digest describes (A, then B, then A)", async () => {
     const other = await aiConnectionService(db).save(agent.companyId, userId, {
       provider: "openrouter", method: "api_key", ownership: "personal", name: "Second account",

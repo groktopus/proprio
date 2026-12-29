@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import express from "express";
 import request from "supertest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { activityLog, agents, authUsers, companies, companyMemberships, createDb, closeRegisteredClients, environments, heartbeatRuns, issues, plugins, principalPermissionGrants, toolConnections, toolConnectionInstalls } from "@groktopus/db";
 import { type AiConnectionBinding, type AiConnectionPoolMember, type ProprioPluginManifestV1 } from "@groktopus/shared";
@@ -27,10 +27,15 @@ import { accessService } from "../services/access.js";
 import { configureAgentLifecycle, createAgentLifecycle } from "../services/agent-lifecycle.js";
 import { approvalService } from "../services/approvals.js";
 import * as environmentTests from "../services/agent-environment-test.js";
+import * as environmentRuntime from "../services/environment-runtime.js";
+import { environmentService } from "../services/environments.js";
+import { resolveAgentRunnerEnvironmentForCompany } from "../services/agent-runner-selection.js";
+import { sandboxBinding } from "../services/environment-probe.js";
 import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
 
 const captureRunFailure = vi.hoisted(() => vi.fn());
 const realAgentEnvironmentTestService = environmentTests.agentEnvironmentTestService;
+const realEnvironmentRuntimeService = environmentRuntime.environmentRuntimeService;
 vi.mock("../sentry.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("../sentry.js")>(),
   captureRunFailure,
@@ -103,6 +108,143 @@ async function markLegacyAdoption(connectionId: string) {
   await db.update(toolConnections).set({ config: { ...connection.config, aiLegacyAdoption: true } }).where(eq(toolConnections.id, connectionId));
 }
 
+function boardApp(f: Awaited<ReturnType<typeof fixture>>) {
+  const app = express();
+  app.use(express.json());
+  app.use((req, _res, next) => {
+    req.actor = {
+      type: "board",
+      source: "session",
+      userId: f.userId,
+      companyIds: [f.companyId],
+      isInstanceAdmin: true,
+      memberships: [{ companyId: f.companyId, membershipRole: "owner", status: "active" }],
+    };
+    next();
+  });
+  app.use("/api", agentRoutes(db));
+  app.use(errorHandler);
+  return app;
+}
+
+async function allowSetupApproval(f: Awaited<ReturnType<typeof fixture>>) {
+  await db.update(companies).set({ requireBoardApprovalForNewAgents: true }).where(eq(companies.id, f.companyId));
+  await db.insert(principalPermissionGrants).values({
+    companyId: f.companyId,
+    principalType: "user",
+    principalId: f.userId,
+    permissionKey: "agents:configure",
+  }).onConflictDoNothing();
+}
+
+async function qualifySyntheticSandbox(environmentId: string, companyId: string) {
+  const service = environmentService(db);
+  const environment = await service.getById(environmentId);
+  if (!environment) throw new Error(`Synthetic sandbox ${environmentId} was not found`);
+  const image = "registry.example.test/proprio/runner@sha256:" + "a".repeat(64);
+  const config = { ...environment.config, image };
+  await db.update(environments).set({ config }).where(eq(environments.id, environmentId));
+  const updated = await service.getById(environmentId);
+  if (!updated) throw new Error(`Synthetic sandbox ${environmentId} disappeared`);
+  const binding = await sandboxBinding(db, updated, companyId);
+  if (!binding || !("image" in binding)) throw new Error(`Synthetic sandbox ${environmentId} did not resolve an immutable image`);
+  const recorded = await service.recordSandboxPlatformProbe({
+    environmentId,
+    companyId,
+    config,
+    proof: {
+      v: 1,
+      companyId,
+      ...binding,
+      facts: { platform: "linux", architecture: "x64", libc: "glibc", glibcVersion: "2.39" },
+      probedAt: new Date().toISOString(),
+    },
+  });
+  if (!recorded) throw new Error(`Synthetic sandbox ${environmentId} changed while qualifying`);
+}
+
+function installSyntheticSandboxRuntime() {
+  return vi.spyOn(environmentRuntime, "environmentRuntimeService").mockImplementation((database, options = {}) =>
+    realEnvironmentRuntimeService(database, {
+      ...options,
+      // Keep lease bookkeeping real while replacing only the external provider boundary.
+      drivers: [{
+        driver: "sandbox",
+        async acquireRunLease(input: {
+          companyId: string;
+          environment: { id: string };
+          executionWorkspaceId?: string | null;
+          issueId: string | null;
+          heartbeatRunId: string | null;
+          agentId?: string | null;
+          assertCompanyBinding?: boolean;
+        }) {
+          return environmentService(database).acquireLease({
+            companyId: input.companyId,
+            environmentId: input.environment.id,
+            executionWorkspaceId: input.executionWorkspaceId,
+            issueId: input.issueId,
+            heartbeatRunId: input.heartbeatRunId,
+            provider: "synthetic-local-fixture",
+            assertCompanyBinding: input.assertCompanyBinding,
+            metadata: { remoteCwd: "/fixture", ...(input.agentId ? { agentId: input.agentId } : {}) },
+          });
+        },
+        async releaseRunLease(input: { lease: { id: string }; status: "released" | "failed" }) {
+          return environmentService(database).releaseLease(input.lease.id, input.status);
+        },
+        async realizeWorkspace() {
+          return { cwd: "/fixture" };
+        },
+      } as never],
+    }),
+  );
+}
+
+function stubManagedProbe() {
+  type Probe = ReturnType<typeof realAgentEnvironmentTestService>["testManagedEnvironment"];
+  const contexts: Parameters<Probe>[1][] = [];
+  const result = {
+    adapterType: "proprio_runner",
+    status: "pass" as const,
+    testedAt: new Date().toISOString(),
+    checks: [{ code: "proprio_runner_codex_hello_probe_passed", level: "info" as const, message: "Runner probe passed." }],
+  };
+  const probe = vi.fn<Probe>().mockImplementation(async (_adapterType, context) => {
+    contexts.push(context);
+    return { ...result, adapterType: _adapterType };
+  });
+  const serviceSpy = vi.spyOn(environmentTests, "agentEnvironmentTestService").mockImplementation((database, manager) => ({
+    ...realAgentEnvironmentTestService(database, manager),
+    testManagedEnvironment: probe,
+  }));
+  return { contexts, probe, serviceSpy };
+}
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+async function waitForBlockedForUpdate(tableName: string) {
+  for (let attempt = 0; attempt < 80; attempt += 1) {
+    const [waiting] = await db.execute<{ waiting: boolean }>(sql`
+      SELECT EXISTS (
+        SELECT 1
+        FROM pg_stat_activity
+        WHERE state = 'active'
+          AND wait_event_type = 'Lock'
+          AND query ILIKE ${`%${tableName}%`}
+          AND query ILIKE '%for update%'
+      ) AS waiting
+    `);
+    if (waiting?.waiting) return true;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  return false;
+}
+
 async function poolFixture(f: Awaited<ReturnType<typeof fixture>>, extraMembers: AiConnectionPoolMember[] = []) {
   await instanceSettingsService(db).updateExperimental({ enableAiConnectionRouters: true });
   const pluginKey = `fixture.pool-${f.companyId}`;
@@ -154,6 +296,393 @@ describe("agent-created hires use managed AI connections", () => {
     // authoritative connection metadata when selecting each pool member.
     expect(response.body.details?.code).toBe("ai_connection_pool_no_eligible_member");
     expect(await db.select().from(agents).where(eq(agents.companyId, f.companyId))).toHaveLength(1);
+  });
+
+  it("keeps forced Kubernetes as the actual setup Test and Hire target", async () => {
+    const f = await fixture("openai");
+    const settings = instanceSettingsService(db);
+    const previous = await settings.get();
+    const previousGeneral = await settings.getGeneral();
+    const previousExperimental = await settings.getExperimental();
+    const sandboxRuntimeSpy = installSyntheticSandboxRuntime();
+    const probe = stubManagedProbe();
+    try {
+      await allowSetupApproval(f);
+      const [ssh] = await db.insert(environments).values({
+        name: "Forced Kubernetes SSH override",
+        driver: "ssh",
+        status: "active",
+        config: {
+          host: "fixture.invalid",
+          port: 22,
+          username: "fixture",
+          useHostAuth: false,
+          privateKey: null,
+          privateKeySecretRef: null,
+          knownHosts: null,
+          strictHostKeyChecking: false,
+          remoteWorkspacePath: "/fixture",
+        },
+      }).returning();
+      await settings.update({ defaultEnvironmentId: ssh!.id });
+      await settings.updateGeneral({ executionMode: "kubernetes" });
+      await settings.updateExperimental({
+        ...previousExperimental,
+        enableManagedSandboxOnly: false,
+      });
+      const kubernetes = await environmentService(db).ensureKubernetesEnvironment(f.companyId, {
+        backend: "job",
+        inCluster: true,
+      });
+      const config = {
+        model: "gpt-5.6-sol",
+        dangerouslyBypassApprovalsAndSandbox: true,
+      };
+      const draft = await createAgentLifecycle(db).requestHire(f.companyId, {
+        name: "Forced Kubernetes setup",
+        adapterType: f.adapterType,
+        adapterConfig: config,
+        runtimeConfig: { aiConnection: f.binding, heartbeat: { enabled: false } },
+        defaultEnvironmentId: ssh!.id,
+      }, { setupOnly: true, runnerResolved: true, createdByUserId: f.userId, responsibleUserId: f.userId });
+      const app = boardApp(f);
+      const tested = await request(app).post(`/api/companies/${f.companyId}/adapters/${f.adapterType}/test-environment`).send({
+        agentId: draft.id,
+        runner: "legacy",
+        adapterConfig: config,
+        aiConnection: f.binding,
+      });
+      expect(tested.status, JSON.stringify(tested.body)).toBe(200);
+      expect(tested.body.setupVerificationProof, JSON.stringify(tested.body)).toEqual(expect.any(String));
+      expect(probe.probe.mock.calls.length, JSON.stringify(tested.body)).toBe(1);
+
+      const hired = await request(app).post(`/api/companies/${f.companyId}/agent-hires`).send({
+        setupAgentId: draft.id,
+        name: "Forced Kubernetes setup",
+        adapterType: f.adapterType,
+        runner: "legacy",
+        adapterConfig: config,
+        runtimeConfig: { aiConnection: f.binding, heartbeat: { enabled: false } },
+        defaultEnvironmentId: ssh!.id,
+        setupVerificationProof: tested.body.setupVerificationProof,
+      });
+      expect(hired.status, JSON.stringify(hired.body)).toBe(201);
+      expect(hired.body.agent.status).toBe("pending_approval");
+      expect(hired.body.approval.status).toBe("pending");
+      const effectiveAfterHire = await resolveAgentRunnerEnvironmentForCompany(
+        db,
+        f.companyId,
+        hired.body.agent.defaultEnvironmentId,
+      );
+
+      expect({
+        probeEnvironmentId: probe.contexts[0]?.executionTarget?.environmentId ?? null,
+        hiredEnvironmentId: effectiveAfterHire.environment?.id ?? null,
+      }).toEqual({
+        probeEnvironmentId: kubernetes.id,
+        hiredEnvironmentId: kubernetes.id,
+      });
+    } finally {
+      probe.serviceSpy.mockRestore();
+      sandboxRuntimeSpy.mockRestore();
+      await settings.update({ defaultEnvironmentId: previous.defaultEnvironmentId });
+      await settings.updateGeneral({ executionMode: previousGeneral.executionMode });
+      await settings.updateExperimental(previousExperimental);
+    }
+  });
+
+  it("uses the managed sandbox for a saved Local override under managed-only policy", async () => {
+    const f = await fixture("openai");
+    const settings = instanceSettingsService(db);
+    const previous = await settings.get();
+    const previousGeneral = await settings.getGeneral();
+    const previousExperimental = await settings.getExperimental();
+    const sandboxRuntimeSpy = installSyntheticSandboxRuntime();
+    const probe = stubManagedProbe();
+    try {
+      await allowSetupApproval(f);
+      await settings.update({ defaultEnvironmentId: null });
+      await settings.updateGeneral({ executionMode: "any" });
+      await settings.updateExperimental({
+        ...previousExperimental,
+        enableNativeRunner: true,
+        enableManagedSandboxOnly: true,
+      });
+      const service = environmentService(db);
+      const local = await service.ensureLocalEnvironment(f.companyId);
+      const managed = await service.ensureKubernetesEnvironment(f.companyId, {
+        backend: "job",
+        inCluster: true,
+      });
+      await qualifySyntheticSandbox(managed.id, f.companyId);
+      const config = {
+        provider: "codex",
+        model: "gpt-5.6-sol",
+        lifecycleMode: "per_turn",
+        dangerouslyBypassApprovalsAndSandbox: true,
+      };
+      const draft = await createAgentLifecycle(db).requestHire(f.companyId, {
+        name: "Managed-only setup",
+        adapterType: "proprio_runner",
+        adapterConfig: config,
+        runtimeConfig: { aiConnection: f.binding, heartbeat: { enabled: false } },
+        defaultEnvironmentId: local.id,
+      }, { setupOnly: true, runnerResolved: true, createdByUserId: f.userId, responsibleUserId: f.userId });
+      const app = boardApp(f);
+      const tested = await request(app).post(`/api/companies/${f.companyId}/adapters/proprio_runner/test-environment`).send({
+        agentId: draft.id,
+        runner: "proprio",
+        adapterConfig: config,
+        aiConnection: f.binding,
+      });
+      expect(tested.status, JSON.stringify(tested.body)).toBe(200);
+      expect(tested.body.setupVerificationProof).toEqual(expect.any(String));
+      expect(probe.probe).toHaveBeenCalledOnce();
+      expect(probe.contexts[0]?.executionTarget).toMatchObject({
+        kind: "remote",
+        transport: "sandbox",
+        environmentId: managed.id,
+      });
+
+      const hired = await request(app).post(`/api/companies/${f.companyId}/agent-hires`).send({
+        setupAgentId: draft.id,
+        name: "Managed-only setup",
+        adapterType: "proprio_runner",
+        runner: "proprio",
+        adapterConfig: config,
+        runtimeConfig: { aiConnection: f.binding, heartbeat: { enabled: false } },
+        defaultEnvironmentId: local.id,
+        setupVerificationProof: tested.body.setupVerificationProof,
+      });
+      expect(hired.status, JSON.stringify(hired.body)).toBe(201);
+      expect(hired.body.agent.status).toBe("pending_approval");
+      const effectiveAfterHire = await resolveAgentRunnerEnvironmentForCompany(
+        db,
+        f.companyId,
+        hired.body.agent.defaultEnvironmentId,
+      );
+      expect(effectiveAfterHire.environment?.id).toBe(managed.id);
+      expect(hired.body.agent.defaultEnvironmentId).toBe(local.id);
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, draft.id))).toHaveLength(0);
+    } finally {
+      probe.serviceSpy.mockRestore();
+      sandboxRuntimeSpy.mockRestore();
+      await settings.update({ defaultEnvironmentId: previous.defaultEnvironmentId });
+      await settings.updateGeneral({ executionMode: previousGeneral.executionMode });
+      await settings.updateExperimental(previousExperimental);
+    }
+  });
+
+  it("does not credit readiness when approval re-resolves a changed default target", async () => {
+    const f = await fixture("openai");
+    const settings = instanceSettingsService(db);
+    const previous = await settings.get();
+    const previousGeneral = await settings.getGeneral();
+    const previousExperimental = await settings.getExperimental();
+    const sandboxRuntimeSpy = installSyntheticSandboxRuntime();
+    const probe = stubManagedProbe();
+    try {
+      await allowSetupApproval(f);
+      await settings.update({ defaultEnvironmentId: null });
+      await settings.updateGeneral({ executionMode: "any" });
+      await settings.updateExperimental({
+        ...previousExperimental,
+        enableNativeRunner: true,
+        enableManagedSandboxOnly: false,
+      });
+      const testedEnvironment = await environmentService(db).ensureKubernetesEnvironment(f.companyId, {
+        backend: "job",
+        inCluster: true,
+      });
+      await qualifySyntheticSandbox(testedEnvironment.id, f.companyId);
+      await settings.update({ defaultEnvironmentId: testedEnvironment.id });
+      const config = {
+        provider: "codex",
+        model: "gpt-5.6-sol",
+        lifecycleMode: "per_turn",
+        dangerouslyBypassApprovalsAndSandbox: true,
+      };
+      const draft = await createAgentLifecycle(db).requestHire(f.companyId, {
+        name: "Approval drift setup",
+        adapterType: "proprio_runner",
+        adapterConfig: config,
+        runtimeConfig: { aiConnection: f.binding, heartbeat: { enabled: false } },
+        defaultEnvironmentId: testedEnvironment.id,
+      }, { setupOnly: true, runnerResolved: true, createdByUserId: f.userId, responsibleUserId: f.userId });
+      const app = boardApp(f);
+      const tested = await request(app).post(`/api/companies/${f.companyId}/adapters/proprio_runner/test-environment`).send({
+        agentId: draft.id,
+        runner: "proprio",
+        adapterConfig: config,
+        aiConnection: f.binding,
+        environmentId: testedEnvironment.id,
+      });
+      expect(tested.status, JSON.stringify(tested.body)).toBe(200);
+      expect(tested.body.setupVerificationProof).toEqual(expect.any(String));
+      expect(probe.contexts[0]?.executionTarget).toMatchObject({
+        kind: "remote",
+        transport: "sandbox",
+        environmentId: testedEnvironment.id,
+      });
+      const hired = await request(app).post(`/api/companies/${f.companyId}/agent-hires`).send({
+        setupAgentId: draft.id,
+        name: "Approval drift setup",
+        adapterType: "proprio_runner",
+        runner: "proprio",
+        adapterConfig: config,
+        runtimeConfig: { aiConnection: f.binding, heartbeat: { enabled: false } },
+        defaultEnvironmentId: testedEnvironment.id,
+        setupVerificationProof: tested.body.setupVerificationProof,
+      });
+      expect(hired.status, JSON.stringify(hired.body)).toBe(201);
+      expect(hired.body.agent.status).toBe("pending_approval");
+
+      const alternateImage = "registry.example.test/proprio/runner@sha256:" + "b".repeat(64);
+      const [alternate] = await db.insert(environments).values({
+        name: "Alternate Kubernetes target",
+        driver: "sandbox",
+        status: "active",
+        config: { provider: "kubernetes", backend: "job", inCluster: true, image: alternateImage },
+        metadata: { managedKubernetesSandbox: true },
+        updatedAt: new Date(Date.now() + 1000),
+      }).returning();
+      await qualifySyntheticSandbox(alternate!.id, f.companyId);
+      await settings.updateGeneral({ executionMode: "kubernetes" });
+      const resolvedAfterDrift = await resolveAgentRunnerEnvironmentForCompany(
+        db,
+        f.companyId,
+        hired.body.agent.defaultEnvironmentId,
+      );
+      expect(resolvedAfterDrift.environment?.id).toBe(alternate!.id);
+
+      await approvalService(db).approve(hired.body.approval.id, f.userId, "Approved after target drift.");
+      const [afterApproval] = await db.select().from(agents).where(eq(agents.id, draft.id));
+      expect(afterApproval?.lifecycleState).not.toBe("ready");
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, draft.id))).toHaveLength(0);
+    } finally {
+      probe.serviceSpy.mockRestore();
+      sandboxRuntimeSpy.mockRestore();
+      await settings.update({ defaultEnvironmentId: previous.defaultEnvironmentId });
+      await settings.updateGeneral({ executionMode: previousGeneral.executionMode });
+      await settings.updateExperimental(previousExperimental);
+    }
+  });
+
+  it("keeps the setup draft held when a credential rotates before transactional consumption", async () => {
+    const f = await fixture("openai");
+    const settings = instanceSettingsService(db);
+    const previous = await settings.get();
+    const previousGeneral = await settings.getGeneral();
+    const previousExperimental = await settings.getExperimental();
+    const sandboxRuntimeSpy = installSyntheticSandboxRuntime();
+    const probe = stubManagedProbe();
+    const lockReached = deferred();
+    const releaseSetupLock = deferred();
+    let holder: Promise<void> | undefined;
+    let hirePromise: Promise<request.Response> | undefined;
+    try {
+      await allowSetupApproval(f);
+      await settings.update({ defaultEnvironmentId: null });
+      await settings.updateGeneral({ executionMode: "any" });
+      await settings.updateExperimental({
+        ...previousExperimental,
+        enableNativeRunner: true,
+        enableManagedSandboxOnly: false,
+      });
+      const environment = await environmentService(db).ensureKubernetesEnvironment(f.companyId, {
+        backend: "job",
+        inCluster: true,
+      });
+      await qualifySyntheticSandbox(environment.id, f.companyId);
+      await settings.update({ defaultEnvironmentId: environment.id });
+      const secret = await secretService(db).create(f.companyId, {
+        name: "Setup consumption credential",
+        key: "SETUP_CONSUMPTION_CREDENTIAL",
+        provider: "local_encrypted",
+        value: "fixture-setup-secret-v1",
+      }, { userId: f.userId });
+      const config = {
+        provider: "codex",
+        model: "gpt-5.6-sol",
+        lifecycleMode: "per_turn",
+        dangerouslyBypassApprovalsAndSandbox: true,
+        env: { TOOL_API_KEY: { type: "secret_ref", secretId: secret.id } },
+      };
+      const draft = await createAgentLifecycle(db).requestHire(f.companyId, {
+        name: "Credential rotation setup",
+        adapterType: "proprio_runner",
+        adapterConfig: config,
+        runtimeConfig: { aiConnection: f.binding, heartbeat: { enabled: false } },
+        defaultEnvironmentId: environment.id,
+      }, { setupOnly: true, runnerResolved: true, createdByUserId: f.userId, responsibleUserId: f.userId });
+      const savedConfig = draft.adapterConfig as Record<string, unknown>;
+      const app = boardApp(f);
+      const tested = await request(app).post(`/api/companies/${f.companyId}/adapters/proprio_runner/test-environment`).send({
+        agentId: draft.id,
+        runner: "proprio",
+        adapterConfig: savedConfig,
+        aiConnection: f.binding,
+        environmentId: environment.id,
+      });
+      expect(tested.status, JSON.stringify(tested.body)).toBe(200);
+      expect(tested.body.setupVerificationProof).toEqual(expect.any(String));
+      expect(probe.probe).toHaveBeenCalledOnce();
+      expect((probe.contexts[0]?.config as { env?: Record<string, unknown> }).env?.TOOL_API_KEY)
+        .toBe("fixture-setup-secret-v1");
+
+      holder = db.transaction(async (tx) => {
+        await tx.select({ id: agents.id }).from(agents).where(eq(agents.id, draft.id)).for("update");
+        lockReached.resolve();
+        await releaseSetupLock.promise;
+      });
+      await lockReached.promise;
+      hirePromise = Promise.resolve(request(app).post(`/api/companies/${f.companyId}/agent-hires`).send({
+        setupAgentId: draft.id,
+        name: "Credential rotation setup",
+        adapterType: "proprio_runner",
+        runner: "proprio",
+        adapterConfig: savedConfig,
+        runtimeConfig: { aiConnection: f.binding, heartbeat: { enabled: false } },
+        defaultEnvironmentId: environment.id,
+        setupVerificationProof: tested.body.setupVerificationProof,
+      }));
+      try {
+        const blocked = await waitForBlockedForUpdate("agents");
+        if (!blocked) {
+          releaseSetupLock.resolve();
+          const earlyResponse = await hirePromise;
+          throw new Error(`Hire did not wait for the setup-row lock: ${earlyResponse.status} ${JSON.stringify(earlyResponse.body)}`);
+        }
+        await secretService(db).rotate(secret.id, {
+          expectedLatestVersion: secret.latestVersion,
+          value: "fixture-setup-secret-v2",
+        }, { userId: f.userId });
+      } finally {
+        releaseSetupLock.resolve();
+      }
+      await holder;
+      const hired = await hirePromise;
+      expect(hired.status, JSON.stringify(hired.body)).toBe(409);
+      expect(hired.body.details?.code ?? hired.body.code).toBe("agent_setup_runner_verification_stale");
+
+      const [afterRotation] = await db.select().from(agents).where(eq(agents.id, draft.id));
+      expect(afterRotation).toMatchObject({
+        status: "paused",
+        lifecycleState: "paused",
+        harnessVerifiedDigest: null,
+      });
+      expect(afterRotation?.lifecycleHolds).toContain("setup");
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, draft.id))).toHaveLength(0);
+    } finally {
+      releaseSetupLock.resolve();
+      await holder;
+      if (hirePromise) await hirePromise.catch(() => undefined);
+      probe.serviceSpy.mockRestore();
+      sandboxRuntimeSpy.mockRestore();
+      await settings.update({ defaultEnvironmentId: previous.defaultEnvironmentId });
+      await settings.updateGeneral({ executionMode: previousGeneral.executionMode });
+      await settings.updateExperimental(previousExperimental);
+    }
   });
 
   it("lets a pool-backed setup enter lifecycle verification without dispatching early", async () => {
