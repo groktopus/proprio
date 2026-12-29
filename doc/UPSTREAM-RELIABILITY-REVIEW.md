@@ -5,6 +5,27 @@ upstream report is not proof of a Proprio defect, a release blocker, or a
 candidate to import. The existing Proprio-specific review guidance remains in
 [UPSTREAM-TRIAGE.md](../UPSTREAM-TRIAGE.md).
 
+## Privacy exception
+
+When a source or linked report may be security-sensitive, stop public
+discussion and use the private disclosure route described under
+**Suspected security issues**. Keep its source identifier, URL, title,
+technical details, and evidence only in the restricted disclosure record. Do
+not add them to this shared/public record, its query-result lists, inventory,
+backlog, or retry history. If this shared/public record needs an audit marker,
+use only a non-identifying `private-security-review` marker. This exception
+overrides all source-link, inventory, evidence, retry, and historical-record
+requirements. If a source is recognized as security-sensitive after it was
+recorded, stop further publication and contact the project maintainers through
+the private disclosure route to coordinate removal or redaction of its
+identifiers, URL, title, details, and evidence from the current shared/public
+record, replacing them only with the non-identifying marker if needed. Editing
+the visible record does not remove prior Git revisions, diffs, mirrors, or
+cached copies. Do not rewrite Git history or purge caches as part of this
+review; follow the disclosure maintainers' guidance for broader remediation
+and do not claim full redaction unless they confirm it. Continue the bounded
+pass without adding a public row for the source.
+
 ## Owner and cadence
 
 The release maintainer owns the review and its record. The Runner/runtime
@@ -53,6 +74,10 @@ unknown observed revision remains eligible for the backlog even when an
 earlier revision has a completed disposition. Sampling is intentionally not
 review: a known `sampled_updatedAt` suppresses retries until that revision
 changes; an unknown sample suppresses retries only for that pass.
+For each disposition supported by a Proprio source comparison or regression
+check, also record `disposition_proprio_sha`. This identifies the exact
+candidate revision supporting the local conclusion; it is separate from the
+upstream evidence completion receipt.
 
 Queue an item-by-ID lookup for each source whose latest observed revision is
 unknown or differs from its evidence-reviewed revision, or whose evidence or
@@ -70,6 +95,14 @@ A metadata-only or `read-unavailable` item remains open unless explicitly
 sampled, even if a provisional lead disposition was recorded. If a point lookup
 or content read fails, retain the item as open and queue another item-by-ID
 retry; it does not hold the fresh search open and cannot support `fixed-on-base`.
+
+A Proprio-local disposition is candidate-specific. Before relying on one for a
+candidate decision, require `disposition_proprio_sha` to match the candidate
+SHA. Otherwise, treat the old disposition as historical and recheck only that
+lead locally, recording the new SHA and result before relying on it. Unchanged
+upstream evidence remains reusable; a candidate SHA change alone does not
+enqueue or require rereading the entire upstream backlog. These local
+candidate rechecks do not consume the 24-unit upstream request budget.
 
 Then follow links between a report and its proposed or merged fix. Compare
 candidate fixes with the exact Proprio source and existing regression evidence;
@@ -147,11 +180,11 @@ Use one disposition per lead:
 
 | Disposition | Meaning |
 | --- | --- |
-| `fixed-on-base` | The applicable fix is already present at the inspected Proprio SHA. |
+| `fixed-on-base` | The applicable fix is present at the exact `disposition_proprio_sha`. |
 | `unsupported-environment` | The reported runtime or topology is outside the supported Proprio scope. |
-| `unconfirmed` | The report is not yet supported by evidence on the inspected Proprio revision. |
+| `unconfirmed` | The report is not yet supported by evidence on the exact `disposition_proprio_sha`. |
 | `needs-base-recheck` | The report is tied to another or unclear upstream version, or the source comparison is incomplete. |
-| `verified-on-proprio` | A safe regression check confirms the behavior on the inspected Proprio revision. Link the test and one owning issue or check. |
+| `verified-on-proprio` | A safe regression check confirms the behavior at the exact `disposition_proprio_sha`. Link the test and one owning issue or check. |
 | `duplicate-of` | The symptom and affected path are already tracked; link the canonical Proprio record. |
 | `feature-defer` | The lead is a feature request rather than a supported-path reliability failure. |
 | `private-security-review` | The lead may be security-sensitive; use the private process below. |
@@ -170,10 +203,12 @@ inspected Proprio SHA.
 
 Stop public discussion and do not publish technical details. Use the
 [private vulnerability report form](https://github.com/groktopus/proprio/security/advisories/new)
-described in [SECURITY.md](../SECURITY.md). Keep only a non-sensitive
-`private-security-review` marker and restricted record reference in release
-triage. SECURITY.md asks reporters to include the source SHA and says
-maintainers aim to acknowledge within seven calendar days.
+described in [SECURITY.md](../SECURITY.md). Keep source identity, details, and
+evidence only in the restricted disclosure record. Do not put a source ID, URL,
+title, or restricted-record identifier in shared/public release triage; if a
+marker is needed, use only non-identifying `private-security-review`.
+SECURITY.md asks reporters to include the source SHA and says maintainers aim
+to acknowledge within seven calendar days.
 
 ## First-pass inventory: reviewed 2026-12-28; query window 2026-09-29 through 2026-12-28
 
@@ -280,14 +315,15 @@ body-read attempt was recorded. It remains open for an item-by-ID source read.
 
 | Area | Sources and evidence | Disposition |
 | --- | --- | --- |
-| Execution ownership and wake | Proprio [#513](https://github.com/groktopus/proprio/issues/513) links upstream [#18315](https://github.com/paperclipai/paperclip/issues/18315) and [#18679](https://github.com/paperclipai/paperclip/issues/18679), both open at the review date. #513 recorded source-path evidence at `e013f302d8b3ad7c0528883a28f15ce116ffb1e7` but explicitly said it was unconfirmed end to end. Proprio [#691](https://github.com/groktopus/proprio/pull/691) is merged at [81ff90f2c79beab55e52cd74c5ed99228c1bfeed](https://github.com/groktopus/proprio/commit/81ff90f2c79beab55e52cd74c5ed99228c1bfeed), an ancestor of the inspected SHA. Current source includes durable review-wake saving and current-stage checks in [`issues.ts`](https://github.com/groktopus/proprio/blob/6ffc50c27059076b136efd66fa39b6377fbc3b73/server/src/routes/issues.ts#L3067-L3118) and [`issue-review-wake.ts`](https://github.com/groktopus/proprio/blob/6ffc50c27059076b136efd66fa39b6377fbc3b73/server/src/modules/wake-queue/domain/issue-review-wake.ts). | `fixed-on-base` for the Proprio #513 symptom. This does not establish that the upstream issues are closed or fixed. The PR records focused local regression results; this pass did not rerun them or qualify a release. |
+| Execution ownership and wake | Proprio [#513](https://github.com/groktopus/proprio/issues/513) links upstream [#18315](https://github.com/paperclipai/paperclip/issues/18315) and [#18679](https://github.com/paperclipai/paperclip/issues/18679), both open at the review date. #513 recorded source-path evidence at `e013f302d8b3ad7c0528883a28f15ce116ffb1e7` but explicitly said it was unconfirmed end to end. Proprio [#691](https://github.com/groktopus/proprio/pull/691) is merged at [81ff90f2c79beab55e52cd74c5ed99228c1bfeed](https://github.com/groktopus/proprio/commit/81ff90f2c79beab55e52cd74c5ed99228c1bfeed), an ancestor of the inspected SHA. Current source includes durable review-wake saving and current-stage checks in [`issues.ts`](https://github.com/groktopus/proprio/blob/6ffc50c27059076b136efd66fa39b6377fbc3b73/server/src/routes/issues.ts#L3067-L3118) and [`issue-review-wake.ts`](https://github.com/groktopus/proprio/blob/6ffc50c27059076b136efd66fa39b6377fbc3b73/server/src/modules/wake-queue/domain/issue-review-wake.ts). | `fixed-on-base` for the Proprio #513 symptom (`disposition_proprio_sha=6ffc50c27059076b136efd66fa39b6377fbc3b73`). This does not establish that the upstream issues are closed or fixed. The PR records focused local regression results; this pass did not rerun them or qualify a release. |
 | Additional review-wake lead | Upstream [#27481](https://github.com/paperclipai/paperclip/issues/27481) appeared in the capped wake-issue results and was open at the review date. Only public metadata/title were checked; there was no Proprio source comparison. | Provisional `needs-base-recheck`; metadata-only inventory remains open for point lookup and source review. Not a release hold. |
 | Stop/cancellation | Upstream [#20801](https://github.com/paperclipai/paperclip/issues/20801) appeared in the capped Stop-issue results and was open at the review date. The content read failed; no Proprio source comparison or focused check was made. | Provisional `needs-base-recheck`; `read-unavailable` inventory remains open for point lookup and retry. Not a release hold. |
 | Restart/recovery | Upstream [#27478](https://github.com/paperclipai/paperclip/issues/27478) appeared in the capped Stop and restart issue results and was open at the review date. The content read failed; no Proprio source comparison or focused check was made. | Provisional `needs-base-recheck`; `read-unavailable` inventory remains open for point lookup and retry. Not a release hold. |
 
 The `fixed-on-base` disposition in the #513 row applies only to the Proprio
-symptom; it does not complete upstream inventory items #18315 or #18679. Both
-remain `read-unavailable` and open for point lookup and retry.
+symptom at the recorded `disposition_proprio_sha`; it does not complete
+upstream inventory items #18315 or #18679. Both remain `read-unavailable` and
+open for point lookup and retry.
 
 ### Example: fresh intake and an older failed read
 
