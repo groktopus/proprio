@@ -83,6 +83,9 @@ const controlClass = nativeSelectClassName;
 const nativeSetupHarnesses: Record<string, string> = {
   codex: "codex_local", claude: "claude_local", opencode: "opencode_local", pi: "pi_local", cursor_cloud: "cursor_cloud",
 };
+const runnerSelectionAdapters = new Set([
+  "codex_local", "claude_local", "opencode_local", "pi_local", "cursor_cloud", "proprio_runner",
+]);
 const blocking = (result: AdapterEnvironmentTestResult) =>
   result.status === "fail" ||
   result.checks.some((check) => check.code === ADAPTER_AUTH_MISSING_CHECK_CODE);
@@ -125,6 +128,7 @@ export function NewAgentSetup() {
       adapterType={params.get("adapterType") === "proprio_runner" && Object.hasOwn(nativeSetupHarnesses, params.get("runnerProvider") ?? "codex") ? nativeSetupHarnesses[params.get("runnerProvider") ?? "codex"] : params.get("adapterType") ?? ""}
       initialRunner={params.get("runner") ?? (params.get("adapterType") === "proprio_runner" && Object.hasOwn(nativeSetupHarnesses, params.get("runnerProvider") ?? "codex") ? "proprio" : params.has("setupAgentId") && ["codex_local", "claude_local", "opencode_local", "pi_local", "cursor_cloud"].includes(params.get("adapterType") ?? "") ? "legacy" : "auto")}
       preserveNativeHarness={params.get("adapterType") === "proprio_runner" && Object.hasOwn(nativeSetupHarnesses, params.get("runnerProvider") ?? "codex")}
+      runnerChoiceExplicit={params.has("runner")}
       runnerProvider={params.get("runnerProvider") ?? "codex"}
       createdAgentId={params.get("createdAgentId")}
       setupAgentId={params.get("setupAgentId")}
@@ -139,6 +143,7 @@ function Setup({
   runnerProvider,
   initialRunner,
   preserveNativeHarness,
+  runnerChoiceExplicit,
   createdAgentId,
   setupAgentId,
 }: {
@@ -148,6 +153,7 @@ function Setup({
   runnerProvider: string;
   initialRunner: string;
   preserveNativeHarness: boolean;
+  runnerChoiceExplicit: boolean;
   createdAgentId: string | null;
   setupAgentId: string | null;
 }) {
@@ -242,6 +248,7 @@ function Setup({
     && created.adapterType === "proprio_runner"
     && proprioRunnerProfileForHarness(brandType),
   );
+  const runnerSelectionPayload = runnerSelectionAdapters.has(adapterType);
   const savedSetupChoice = pendingAgentSetupChoice(created);
   const resumeSavedChoice = savedSetupChoice && (adapterType !== savedSetupChoice.adapterType || runnerProvider !== savedSetupChoice.runnerProvider);
   useEffect(() => {
@@ -683,7 +690,7 @@ function Setup({
     const agent = savedAgent.data;
     if (agent.pauseReason !== "setup") { setScreen("saved"); return; }
     const config = agent.adapterConfig;
-    if (proprioRunnerProfileForHarness(brandType) || adapterType === "cursor_cloud") {
+    if (!runnerChoiceExplicit && (proprioRunnerProfileForHarness(brandType) || adapterType === "cursor_cloud")) {
       setRunner(agent.adapterType === "proprio_runner" ? "proprio" : "legacy");
     }
     setModel(typeof config.model === "string" && config.model ? config.model : antigravityCandidate?.model ?? "");
@@ -707,7 +714,7 @@ function Setup({
     if (binding && connectionAdapter) setConnection({ env: {}, aiConnection: binding });
     else if (binding) setRuntimeAiBinding(binding);
     setScreen(binding || !connectionAdapter ? "runtime" : "connect");
-  }, [savedAgent.data, companyId, connectionAdapter, brandType]);
+  }, [savedAgent.data, companyId, connectionAdapter, brandType, runnerChoiceExplicit]);
 
   async function saveDraft(nextConnection = connection, exit = false, testedConfig?: Record<string, unknown>, selectedEnvironment = environmentOverride) {
     if (pendingAntigravity) return;
@@ -806,7 +813,7 @@ function Setup({
         agentId: created?.id,
         adapterType: requestAdapterType,
         providerAdapter: brandType,
-        ...(["codex_local", "claude_local", "opencode_local", "pi_local", "cursor_cloud"].includes(adapterType)
+        ...(runnerSelectionPayload
           ? {
               runnerChoice: runner,
               ...(qualified || runner !== "auto" ? { runner: qualified && runner === "auto" ? qualified.runner : runner } : {}),
@@ -890,8 +897,8 @@ function Setup({
         role: created.role,
         reportsTo: created.reportsTo,
         adapterType: requestAdapterType,
-        ...(["codex_local", "claude_local", "opencode_local", "pi_local", "cursor_cloud"].includes(adapterType) ? { runnerChoice: runner } : {}),
-        ...(["codex_local", "claude_local", "opencode_local", "pi_local", "cursor_cloud"].includes(adapterType) && runner !== "auto" ? { runner } : {}),
+        ...(runnerSelectionPayload ? { runnerChoice: runner } : {}),
+        ...(runnerSelectionPayload && runner !== "auto" ? { runner } : {}),
         adapterConfig: config,
         defaultEnvironmentId: selectedDefaultEnvironmentId,
         runtimeConfig: { ...buildNewAgentRuntimeConfig({ heartbeatEnabled: false }), ...(aiBinding ? { aiConnection: aiBinding } : {}) },

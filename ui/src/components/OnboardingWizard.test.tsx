@@ -2462,18 +2462,25 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
         await pickSource(/OpenAI/);
         expect(mockAgentsApi.hire).toHaveBeenCalledTimes(1);
         expect(document.body.textContent).toContain("Let's get started...");
-        if (outcome === "failed probe") mockAgentsApi.testEnvironment.mockResolvedValue({ adapterType: "codex_local", status: "fail", checks: [], testedAt: new Date().toISOString() });
         if (outcome === "failed save") mockAgentsApi.update.mockRejectedValueOnce(new Error("account save failed"));
         const back = () => [...document.body.querySelectorAll("button")].find(button => button.textContent?.trim().startsWith("Back"))!;
         await act(async () => back().click());
         for (let i = 0; i < 10; i++) await flushReact();
         await act(async () => (document.querySelector('[aria-label="Use API key instead"]') as HTMLButtonElement).click());
         await pickSource(/OpenAI.*API/);
+        if (outcome === "failed probe") mockAgentsApi.testEnvironment.mockResolvedValue({ adapterType: native ? "proprio_runner" : "codex_local", status: "fail", checks: [], testedAt: new Date().toISOString() });
+        else if (native) mockAgentsApi.testEnvironment.mockResolvedValue({
+          adapterType: "proprio_runner", status: "pass",
+          checks: [{ code: "proprio_runner_codex_hello_probe_passed", level: "info", message: "Native Codex replied." }],
+          testedAt: new Date().toISOString(),
+        } as never);
         await act(async () => setControlledValue(document.querySelector('input[aria-label="API key"]')!, "example-api-key"));
         await pressArcPrimary();
         expect(managedApi.create).toHaveBeenCalledWith("company-new", expect.objectContaining({ provider: "openai", method: "api_key", apiKey: "example-api-key" }));
         expect(managedApi.setDefault).toHaveBeenLastCalledWith("company-new", "managed-grant");
-        expect(mockAgentsApi.testEnvironment).toHaveBeenLastCalledWith("company-new", "codex_local", expect.objectContaining({ agentId: "agent-1", environmentId: "saved-environment", runner: native ? "proprio" : "legacy" }), expect.anything());
+        expect(mockAgentsApi.testEnvironment).toHaveBeenLastCalledWith("company-new", native ? "proprio_runner" : "codex_local",
+          expect.objectContaining({ agentId: "agent-1", environmentId: "saved-environment", ...(native ? {} : { runner: "legacy" }) }), expect.anything());
+        if (native) expect(mockAgentsApi.testEnvironment.mock.calls.at(-1)?.[2]).not.toHaveProperty("runner");
         expect(mockAgentsApi.hire).toHaveBeenCalledTimes(1);
         const update = mockAgentsApi.update.mock.calls.find(([id, body]) => id === "agent-1" && (body.runtimeConfig as Record<string, unknown>)?.aiConnection);
         if (outcome === "failed probe") {
@@ -2482,7 +2489,13 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
           return;
         }
         expect(update).toBeTruthy();
-        expect(update![1]).toMatchObject({ runner: native ? "proprio" : "legacy", runtimeConfig: { aiConnection: { provider: "openai", method: "api_key", mode: "responsible_user" }, customRuntime: "preserve", heartbeat: { intervalSec: 300, enabled: false } }, adapterConfig: { customSetting: "preserve", env: { KEEP: { type: "plain", value: "keep" } } } });
+        expect(update![1]).toMatchObject({
+          adapterType: native ? "proprio_runner" : "codex_local",
+          ...(native ? {} : { runner: "legacy" }),
+          runtimeConfig: { aiConnection: { provider: "openai", method: "api_key", mode: "responsible_user" }, customRuntime: "preserve", heartbeat: { intervalSec: 300, enabled: false } },
+          adapterConfig: { customSetting: "preserve", env: { KEEP: { type: "plain", value: "keep" } } },
+        });
+        if (native) expect(update![1]).not.toHaveProperty("runner");
         expect((update![1].adapterConfig as { env?: Record<string, unknown> }).env).not.toHaveProperty("CODEX_HOME");
         expect(JSON.stringify(update![1])).not.toContain("example-api-key");
         expect(document.body.textContent).toContain(outcome === "failed save" ? "Connect a model" : "Let's get started...");
@@ -4938,12 +4951,42 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
         const ssh = { id: "ssh-existing", name: "Remote SSH", driver: "ssh", status: "active", config: { host: "ssh.example.test" } };
         mockEnvironmentsApi.list.mockResolvedValue([ssh]);
         mockInstanceSettingsApi.get.mockResolvedValue({ defaultEnvironmentId: ssh.id });
-        const { root } = await openStep4({ adapterType: "codex_local", runner: "proprio", createdAgentId: agentId });
+        mockAdaptersApi.list.mockResolvedValue([
+          setupAdapterInfo({ type: "codex_local", defaultRunner: "legacy", supportedRunners: ["legacy"] }),
+        ]);
+        mockAgentsApi.get.mockResolvedValue({
+          id: agentId, companyId: "company-new", name: "Ada", adapterType: "proprio_runner",
+          adapterConfig: { provider: "codex", model: "gpt-5.6" }, runtimeConfig: {},
+          defaultEnvironmentId: ssh.id, status: "idle", lifecycleState: "ready",
+        } as never);
+        managedApi.list.mockResolvedValue({ currentUserId: "user-1", connections: [{
+          id: "openai-account", grantId: "openai-grant", companyId: "company-new",
+          provider: "openai", method: "subscription", ownership: "personal", ownerUserId: "user-1",
+          isDefault: true, status: "connected", name: "OpenAI subscription",
+        }] } as never);
+        mockAdapterBuild.buildAdapterConfig.mockImplementation(values => buildCodexRunnerConfig(values!));
+        mockAgentsApi.testEnvironment.mockResolvedValue({
+          adapterType: "proprio_runner", status: "pass",
+          checks: [{ code: "proprio_runner_codex_hello_probe_passed", level: "info", message: "Native Codex replied." }],
+          testedAt: new Date().toISOString(),
+        } as never);
+        const { root } = await openStep4({
+          adapterType: "codex_local", runner: "proprio", createdAgentId: agentId,
+        });
         try {
           await settle();
           expect(document.body.textContent).toContain("This existing agent keeps its saved Proprio Runner selection.");
           expect([...document.body.querySelectorAll("button")].some(candidate => candidate.textContent?.trim() === "Use Legacy runner")).toBe(false);
-          expect(mockAgentsApi.testEnvironment).not.toHaveBeenCalled();
+          await pickSource(/OpenAI/);
+          expect(mockAgentsApi.testEnvironment).toHaveBeenCalledWith("company-new", "proprio_runner", expect.objectContaining({
+            agentId, environmentId: ssh.id,
+          }), expect.anything());
+          expect(mockAgentsApi.testEnvironment.mock.calls[0][2]).not.toHaveProperty("runner");
+          expect(mockAgentsApi.update).toHaveBeenCalledWith(agentId, expect.objectContaining({
+            adapterType: "proprio_runner",
+          }), "company-new");
+          const updated = mockAgentsApi.update.mock.calls.find(([id]) => id === agentId);
+          expect(updated?.[1]).not.toHaveProperty("runner");
         } finally { await act(async () => root.unmount()); }
       });
 
