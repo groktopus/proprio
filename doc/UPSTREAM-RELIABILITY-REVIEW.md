@@ -41,30 +41,33 @@ boundaries. This deliberately overlaps the previous scan's final day. Record
 that exact date window; do not change an earlier pass's historical query.
 
 Maintain one inventory record for every returned or linked source, keyed by
-source kind (`issue` or `pull_request`) and ID. Record its exact UTC
-`updatedAt`, or `unknown` if it was not saved; the last lookup date, method,
-and result; evidence status; review status; lead disposition; and next action.
-A result-list entry or metadata-only lookup is not a completed disposition.
-Keep `review_status=open` until source evidence is checked and a disposition
-is recorded. An explicit sampling decision sets `review_status=sampled`.
-Record the exact source kind, ID, query bucket, and sampling reason; that
-decision does not become a reusable deduplication record for later revisions.
+source kind (`issue` or `pull_request`) and ID. Record
+`latest_observed_updatedAt` from search or metadata and
+`evidence_reviewed_updatedAt` only after evidence at that revision is checked
+as separate exact UTC values or `unknown`. Also record the last lookup date,
+method, result, evidence status, review status, lead disposition, and next
+action. A result-list entry or metadata-only lookup is not a completion
+receipt.
+`evidence_reviewed_updatedAt` is the only completion receipt: a changed or
+unknown observed revision remains eligible for the backlog even when an
+earlier revision has a completed disposition. Sampling is intentionally not
+review: a known `sampled_updatedAt` suppresses retries until that revision
+changes; an unknown sample suppresses retries only for that pass.
 
-Queue an item-by-ID lookup for each source whose timestamp is unknown or
-changed, or whose evidence or disposition is incomplete. Process these in
-saved inventory order up to the per-pass backlog budget; carry unattempted IDs
-forward. Do this independently of the fresh `updated:` searches, so an older
-item does not disappear from follow-up when its last update predates the next
-date window. For an upstream issue, use
-`gh api repos/paperclipai/paperclip/issues/<number>`; for a pull request, use
-`gh api repos/paperclipai/paperclip/pulls/<number>`. Retrieve and review the
-source evidence, then record the new timestamp and result. Reuse a completed
-disposition only when source kind, ID, and current `updatedAt` match the
-inventory and the evidence review is complete. A metadata-only or
-`read-unavailable` item remains open even if a provisional lead disposition
-was recorded. If a point lookup or content read fails, retain the item as open
-and queue another item-by-ID retry; it does not hold the fresh search open and
-cannot support `fixed-on-base`.
+Queue an item-by-ID lookup for each source whose latest observed revision is
+unknown or differs from its evidence-reviewed revision, or whose evidence or
+disposition is incomplete. Process these in saved inventory order up to the
+per-pass backlog budget; carry unattempted IDs forward. Do this independently
+of the fresh `updated:` searches, so an older item does not disappear from
+follow-up when its last update predates the next date window. For an upstream
+issue, use `gh api repos/paperclipai/paperclip/issues/<number>`; for a pull
+request, use `gh api repos/paperclipai/paperclip/pulls/<number>`. Retrieve and
+review the source evidence, then record the latest observed and
+evidence-reviewed revisions separately. A metadata-only or `read-unavailable`
+item remains open unless explicitly sampled, even if a provisional lead
+disposition was recorded. If a point lookup or content read fails, retain the
+item as open and queue another item-by-ID retry; it does not hold the fresh
+search open and cannot support `fixed-on-base`.
 
 Then follow links between a report and its proposed or merged fix. Compare
 candidate fixes with the exact Proprio source and existing regression evidence;
@@ -87,9 +90,9 @@ rule, the IDs actually inspected, and mark that query bucket `sampled`. In
 either case, do not say the unreturned results were reviewed or that the date
 range is fully covered. Keep each observation unchanged; a rerun is a new
 observation of the same query/date bucket. Deduplicate source evidence by
-source kind, ID, and `updatedAt` revision. Reuse a completed disposition only
-when all three match the inventory; changed or unknown revisions require a
-point lookup and evidence review.
+source kind, ID, and `updatedAt` revision. A revision is reusable only when
+`latest_observed_updatedAt` matches `evidence_reviewed_updatedAt`; a changed
+or unknown observed revision is backlog-eligible.
 
 Each pass has a hard budget of 24 upstream request units: at most 12 for fresh
 activity and at most 12 for the open per-ID backlog. One unit is one search
@@ -99,27 +102,32 @@ request and retry. Do not transfer unused units between buckets.
 Use the fresh-activity bucket first for one first-page request for each of the
 six source-kind/topic query families (issue and pull request searches for
 wake, stop, and restart), in that order. Use at most the remaining six units
-for ID reads of sources returned by those searches, in returned-ID order.
+for eligible ID reads of sources returned by those searches, in returned-ID
+order.
 Record a failed search and continue with the remaining query families. A
 failed source read becomes an open per-ID backlog item and does not prevent
 fresh searches from running.
 
-Use the backlog bucket only for item-by-ID retries of known open inventory
-items with unknown timestamps, incomplete evidence, or no completed
-disposition, in saved inventory order. At the start of each pass, record the
-units used in each bucket and the next backlog source kind and ID when that
-bucket runs out. The next pass runs its fresh searches regardless of whether
-any backlog item remains unavailable, then continues those ID retries within
-the new backlog budget. Search failures and source-read failures remain
-separate records; neither is evidence that a lead is `fixed-on-base`.
+Before spending an ID-read unit in either bucket, apply the completion and
+sampling rule above. Record each fresh search observation even when that rule
+skips an ID read.
+
+Use the backlog bucket only for item-by-ID retries eligible under the
+completion and sampling rule above, in saved inventory order. At the start of
+each pass, record the units used in each bucket and the next backlog source
+kind and ID when that bucket runs out. The next pass runs its fresh searches
+regardless of whether any backlog item remains unavailable, then continues
+eligible ID retries within the new backlog budget. Search failures and
+source-read failures remain separate records; neither is evidence that a lead
+is `fixed-on-base`.
 
 For a failed source or metadata read, record its URL, UTC attempt date, method,
 status or error, and retry owner/date in the source's inventory row. Keep the
 item open with evidence status `read-unavailable`, separate from its lead
 disposition. A failed lookup does not hold a query bucket open. For source-level
-sampling, record the exact source kind and ID, its query window, and why it is
-sampled out; set `review_status=sampled` for that item. Sampling a known item
-does not create a reusable skip for a later revision.
+sampling, record the exact source kind and ID, query bucket, sample reason,
+`sampled_updatedAt` or `unknown`, and pass; set `review_status=sampled` for
+that item.
 
 Deduplicate by symptom and affected execution path. Keep all upstream links on
 one Proprio lead when they describe the same demonstrated cause. Keep records
@@ -201,31 +209,30 @@ backlog to resume with cursors. All six counts exceed the 10-result cap, so
 each query's unreturned remainder is `unreviewed`. The source kind is shown
 for each set; every returned ID is an item keyed by that kind and ID. Although
 the search responses included `updatedAt`, this record retained per-ID values
-only for the five selected issues below. Treat the saved timestamp as
-`unknown` for every other returned ID. The first 10 IDs in each row were
-checked for metadata; the unreturned results were not reviewed. Listing an ID
-or checking its title/metadata does not complete its evidence review or
-disposition. For every other returned ID not expanded in the selected-issue
-and failed-read rows below, the saved inventory values are:
+only for the five selected issues below. Treat both
+`latest_observed_updatedAt` and `evidence_reviewed_updatedAt` as `unknown` for
+every other returned ID. The first 10 IDs in each row were checked for
+metadata; the unreturned results were not reviewed. Listing an ID or checking
+its title/metadata does not complete its evidence review or disposition. For
+every other returned ID not expanded in the selected-issue and failed-read
+rows below, the saved inventory values are:
 
 - `last_lookup`: GraphQL search on 2026-12-28
-- `updatedAt`: `unknown`
+- `latest_observed_updatedAt`: `unknown`
+- `evidence_reviewed_updatedAt`: `unknown`
 - `evidence_status`: `metadata-only`
 - `review_status`: `open`
 - `disposition`: `undispositioned`
 - `next_action`: point lookup by the recorded source kind and ID
 
 On the next pass, create or update one inventory row per unique source kind
-and ID, preserving the query/date buckets in which it appeared. Record the
-known timestamp or `unknown`, latest dated lookup result, evidence/review
-status, disposition, and exact next action. Queue every unknown, unavailable,
-or otherwise incomplete item for point lookup by source kind and ID, separate
-from the fresh date searches. Process queued IDs in saved order under the
-12-unit backlog cap and carry unattempted items forward. Reuse a disposition
-only when the current source kind, ID, and `updatedAt` match the inventory and
-its evidence has a completed disposition. The original pass did not save a
-complete request-unit ledger; do not reconstruct one or claim it met the new
-budget retroactively.
+and ID, preserving the query/date buckets in which it appeared. Record both
+revisions, latest dated lookup result, evidence/review status, disposition,
+and exact next action. Queue IDs under the completion and sampling rule above,
+separate from the fresh date searches. Process queued IDs in saved order under
+the 12-unit backlog cap and carry unattempted items forward. The original pass
+did not save a complete request-unit ledger; do not reconstruct one or claim
+it met the new budget retroactively.
 
 Keep the six historical root queries and their exact date range above
 unchanged. A new fresh pass runs the six query families from 2026-12-28, the
@@ -248,8 +255,11 @@ in the output:
 | `issue` / [#27478](https://github.com/paperclipai/paperclip/issues/27478) | open | 2026-12-27 20:03:17Z | 2026-12-27 20:03:17Z |
 | `issue` / [#27481](https://github.com/paperclipai/paperclip/issues/27481) | open | 2026-12-27 20:27:59Z | 2026-12-27 20:27:59Z |
 
-The filtered metadata reads succeeded for these selected issues. They do not
-complete a source review. The content failures below have dated open retries;
+The timestamps in this table are `latest_observed_updatedAt`; all five
+`evidence_reviewed_updatedAt` values remain `unknown` because the source bodies
+were not reviewed. The filtered metadata reads succeeded for these selected
+issues but do not complete a source review. The content failures below have
+dated open retries;
 the `updatedAt` values for #18679 and #27478 are older than the next
 one-day-overlap search and must be retrieved directly by ID. #27481 is
 metadata-only; its metadata lookup was recorded on 2026-12-28, but no
