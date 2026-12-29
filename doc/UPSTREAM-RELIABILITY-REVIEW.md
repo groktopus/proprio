@@ -61,13 +61,15 @@ per-pass backlog budget; carry unattempted IDs forward. Do this independently
 of the fresh `updated:` searches, so an older item does not disappear from
 follow-up when its last update predates the next date window. For an upstream
 issue, use `gh api repos/paperclipai/paperclip/issues/<number>`; for a pull
-request, use `gh api repos/paperclipai/paperclip/pulls/<number>`. Retrieve and
-review the source evidence, then record the latest observed and
-evidence-reviewed revisions separately. A metadata-only or `read-unavailable`
-item remains open unless explicitly sampled, even if a provisional lead
-disposition was recorded. If a point lookup or content read fails, retain the
-item as open and queue another item-by-ID retry; it does not hold the fresh
-search open and cannot support `fixed-on-base`.
+request, use `gh api repos/paperclipai/paperclip/pulls/<number>`. Prefer one
+item-by-ID response that supplies both the reviewed content and its `updated_at`;
+record `evidence_reviewed_updatedAt` from that response. If content and revision
+metadata are separate and their match cannot be established, leave the item
+open with evidence incomplete and its evidence-reviewed revision `unknown`.
+A metadata-only or `read-unavailable` item remains open unless explicitly
+sampled, even if a provisional lead disposition was recorded. If a point lookup
+or content read fails, retain the item as open and queue another item-by-ID
+retry; it does not hold the fresh search open and cannot support `fixed-on-base`.
 
 Then follow links between a report and its proposed or merged fix. Compare
 candidate fixes with the exact Proprio source and existing regression evidence;
@@ -115,12 +117,14 @@ skips an ID read.
 Use the backlog bucket only for item-by-ID retries eligible under the
 completion and sampling rule above. Initialize both counters at zero at pass
 start; count each search, item read, and retry against its bucket as it happens.
-Run the fresh searches first, then resume backlog at the saved next source kind
-and ID. After each item attempt, move any still-eligible failed or incomplete
-item behind IDs not yet attempted. Append newly eligible revisions at the
-tail. At pass end, save actual units used in each bucket and the next backlog
-source kind and ID. The next pass runs its fresh searches, then resumes at that
-saved backlog position. Search failures and source-read failures remain
+Run the fresh searches first, then reconcile the saved ordered backlog with
+their results. Resume at the first still-eligible entry in that saved order,
+skipping entries made complete or sampled by fresh reads; do not restart or
+drop later entries when the saved next ID is no longer eligible. After each
+item attempt, move any still-eligible failed or incomplete item behind IDs not
+yet attempted. Append newly eligible revisions at the tail. At pass end, save
+actual units used in each bucket and the next still-eligible backlog source
+kind and ID, or `none`. Search failures and source-read failures remain
 separate records; neither is evidence that a lead is `fixed-on-base`.
 
 For a failed source or metadata read, record its URL, UTC attempt date, method,
