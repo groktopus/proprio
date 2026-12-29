@@ -9,7 +9,7 @@ import express from "express";
 import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agents, authUsers, companies, companyMemberships, createDb, closeRegisteredClients, environments, heartbeatRuns, issues, plugins, principalPermissionGrants, toolConnections, toolConnectionInstalls } from "@groktopus/db";
+import { activityLog, agents, authUsers, companies, companyMemberships, companySecrets, connectionGrants, createDb, closeRegisteredClients, environments, heartbeatRuns, issues, plugins, principalPermissionGrants, toolConnections, toolConnectionInstalls } from "@groktopus/db";
 import { type AiConnectionBinding, type AiConnectionPoolMember, type ProprioPluginManifestV1 } from "@groktopus/shared";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { agentRoutes } from "../routes/agents.js";
@@ -201,8 +201,11 @@ function installSyntheticSandboxRuntime() {
   );
 }
 
-function stubManagedProbe() {
-  type Probe = ReturnType<typeof realAgentEnvironmentTestService>["testManagedEnvironment"];
+type ManagedProbe = ReturnType<typeof realAgentEnvironmentTestService>["testManagedEnvironment"];
+type ManagedProbeContext = Parameters<ManagedProbe>[1];
+
+function stubManagedProbe(afterProbe?: (context: ManagedProbeContext) => Promise<void>) {
+  type Probe = ManagedProbe;
   const contexts: Parameters<Probe>[1][] = [];
   const result = {
     adapterType: "proprio_runner",
@@ -212,6 +215,7 @@ function stubManagedProbe() {
   };
   const probe = vi.fn<Probe>().mockImplementation(async (_adapterType, context) => {
     contexts.push(context);
+    await afterProbe?.(context);
     return { ...result, adapterType: _adapterType };
   });
   const serviceSpy = vi.spyOn(environmentTests, "agentEnvironmentTestService").mockImplementation((database, manager) => ({
@@ -284,6 +288,52 @@ describe("agent-created hires use managed AI connections", () => {
     }));
     expect(agent.runtimeConfig.aiConnection).toEqual(p.binding);
     expect(agent.adapterConfig).toMatchObject({ provider: "codex", model: "gpt-5.6-sol", lifecycleMode: "per_turn" });
+  });
+
+  it("tests and hires Legacy Codex with the persisted default config", async () => {
+    const f = await fixture("openai");
+    const probe = stubManagedProbe();
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    const config = { model: "gpt-5.6-sol" };
+    try {
+      Object.defineProperty(process, "platform", { ...originalPlatform, value: "linux" });
+      const draft = await createAgentLifecycle(db).requestHire(f.companyId, {
+        name: "Legacy Codex setup",
+        adapterType: "codex_local",
+        adapterConfig: config,
+        runtimeConfig: { aiConnection: f.binding, heartbeat: { enabled: false } },
+      }, { setupOnly: true, runnerResolved: true, createdByUserId: f.userId, responsibleUserId: f.userId });
+      const app = boardApp(f);
+      const tested = await request(app).post(`/api/companies/${f.companyId}/adapters/codex_local/test-environment`).send({
+        agentId: draft.id,
+        runner: "legacy",
+        adapterConfig: config,
+        aiConnection: f.binding,
+      });
+      expect(tested.status, JSON.stringify(tested.body)).toBe(200);
+      expect(tested.body.setupVerificationProof).toEqual(expect.any(String));
+      expect(probe.contexts[0]?.config).toMatchObject({
+        dangerouslyBypassApprovalsAndSandbox: true,
+      });
+      Object.defineProperty(process, "platform", originalPlatform);
+
+      const hired = await request(app).post(`/api/companies/${f.companyId}/agent-hires`).send({
+        setupAgentId: draft.id,
+        name: "Legacy Codex setup",
+        adapterType: "codex_local",
+        runner: "legacy",
+        adapterConfig: config,
+        runtimeConfig: { aiConnection: f.binding, heartbeat: { enabled: false } },
+        setupVerificationProof: tested.body.setupVerificationProof,
+      });
+      expect(hired.status, JSON.stringify(hired.body)).toBe(201);
+      expect(hired.body.agent.adapterConfig).toMatchObject({
+        dangerouslyBypassApprovalsAndSandbox: true,
+      });
+    } finally {
+      Object.defineProperty(process, "platform", originalPlatform);
+      probe.serviceSpy.mockRestore();
+    }
   });
 
   it("rejects an inherited pool with no compatible harness instead of dropping its binding", async () => {
@@ -685,6 +735,72 @@ describe("agent-created hires use managed AI connections", () => {
     }
   });
 
+  it("does not issue setup proof after an external same-epoch credential rotation during the probe", async () => {
+    const f = await fixture("openai");
+    const settings = instanceSettingsService(db);
+    const previousExperimental = await settings.getExperimental();
+    await settings.updateExperimental({
+      ...previousExperimental,
+      enableNativeRunner: true,
+      enableManagedSandboxOnly: false,
+    });
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    const [grant] = await db.select({ credentialSecretRefs: connectionGrants.credentialSecretRefs })
+      .from(connectionGrants).where(eq(connectionGrants.id, f.account.grantId));
+    const credentialRef = grant?.credentialSecretRefs.find(ref => ref.configPath === "ai.credential");
+    if (!credentialRef?.secretId) throw new Error("Fixture AI connection has no credential secret");
+    const [credential] = await db.select({ latestVersion: companySecrets.latestVersion })
+      .from(companySecrets).where(eq(companySecrets.id, credentialRef.secretId));
+    if (!credential) throw new Error("Fixture AI credential secret was not found");
+    const probe = stubManagedProbe(async context => {
+      expect((context.config as { env?: Record<string, unknown> }).env?.OPENAI_API_KEY).toBe("fixture-api-key");
+      await secretService(db).rotate(credentialRef.secretId!, {
+        expectedLatestVersion: credential.latestVersion,
+        value: "fixture-external-managed-key-v2",
+        preserveAiSessionEpoch: true,
+      }, { userId: f.userId });
+    });
+    try {
+      Object.defineProperty(process, "platform", { ...originalPlatform, value: "linux" });
+      const config = { provider: "codex", model: "gpt-5.6-sol", lifecycleMode: "per_turn" };
+      const draft = await createAgentLifecycle(db).requestHire(f.companyId, {
+        name: "Same-epoch rotation setup",
+        adapterType: "proprio_runner",
+        adapterConfig: config,
+        runtimeConfig: { aiConnection: f.binding, heartbeat: { enabled: false } },
+      }, { setupOnly: true, runnerResolved: true, createdByUserId: f.userId, responsibleUserId: f.userId });
+      const app = boardApp(f);
+      const tested = await request(app).post(`/api/companies/${f.companyId}/adapters/proprio_runner/test-environment`).send({
+        agentId: draft.id,
+        runner: "proprio",
+        adapterConfig: config,
+        aiConnection: f.binding,
+      });
+      expect(tested.status, JSON.stringify(tested.body)).toBe(200);
+      expect(probe.probe).toHaveBeenCalledOnce();
+      expect(tested.body.verification).toMatchObject({ outcome: "passed" });
+      expect(tested.body.setupVerificationProof).toBeUndefined();
+
+      const hired = await request(app).post(`/api/companies/${f.companyId}/agent-hires`).send({
+        setupAgentId: draft.id,
+        name: "Same-epoch rotation setup",
+        adapterType: "proprio_runner",
+        runner: "proprio",
+        adapterConfig: config,
+        runtimeConfig: { aiConnection: f.binding, heartbeat: { enabled: false } },
+      });
+      expect(hired.status, JSON.stringify(hired.body)).toBe(409);
+      expect(hired.body.details?.code ?? hired.body.code).toBe("agent_setup_runner_verification_stale");
+      const [after] = await db.select().from(agents).where(eq(agents.id, draft.id));
+      expect(after?.lifecycleHolds).toContain("setup");
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, draft.id))).toHaveLength(0);
+    } finally {
+      Object.defineProperty(process, "platform", originalPlatform);
+      probe.serviceSpy.mockRestore();
+      await settings.updateExperimental(previousExperimental);
+    }
+  });
+
   it("lets a pool-backed setup enter lifecycle verification without dispatching early", async () => {
     const f = await fixture("openai");
     const p = await poolFixture(f);
@@ -1013,7 +1129,8 @@ describe("agent-created hires use managed AI connections", () => {
       checks: [
         { code: "pi_model_configured", level: "info" as const, message: `Configured model: ${config.model}` },
         { code: "pi_hello_probe_passed", level: "info" as const, message: "Pi hello probe succeeded." },
-        { code: "pi_models_discovery_failed", level: "warn" as const, message: "Pi model discovery failed." },
+        { code: "pi_models_empty", level: "warn" as const, message: "Pi returned no models." },
+        { code: "pi_model_not_found", level: "warn" as const, message: `Configured model "${config.model}" not found in available models.` },
       ],
     };
     const target = {
@@ -1089,6 +1206,91 @@ describe("agent-created hires use managed AI connections", () => {
         acpxAgent: "pi",
         model: config.model,
       });
+    } finally {
+      environmentTestSpy.mockRestore();
+      await settings.updateExperimental(previousExperimental);
+    }
+  });
+
+  it("applies the plugin warm lifecycle default before setup Test and Hire", async () => {
+    const f = await fixture("openai");
+    const settings = instanceSettingsService(db);
+    const previousExperimental = await settings.getExperimental();
+    await settings.updateExperimental({ ...previousExperimental, enableNativeRunner: true });
+    const pluginKey = `fixture.warm-lifecycle-${f.companyId}`;
+    const pluginId = randomUUID();
+    await db.insert(plugins).values({
+      id: pluginId,
+      pluginKey,
+      packageName: pluginKey,
+      version: "1.0.0",
+      status: "ready",
+      manifestJson: {
+        capabilities: ["environment.drivers.register"],
+        environmentDrivers: [{ driverKey: "tasks", requiresAgent: true, supportsTasks: true, warmTaskVersion: 1 }],
+      } as never,
+    });
+    const [environment] = await db.insert(environments).values({
+      name: "Warm lifecycle Computer",
+      driver: "plugin",
+      status: "active",
+      config: { pluginKey, driverKey: "tasks", driverConfig: {} },
+    }).returning();
+    const config = { provider: "codex", model: "gpt-5.6-sol" };
+    const target = {
+      kind: "remote",
+      transport: "plugin",
+      environmentId: environment!.id,
+      remoteCwd: "/fixture",
+    };
+    const managedProbe = vi.fn<ReturnType<typeof realAgentEnvironmentTestService>["testManagedEnvironment"]>()
+      .mockResolvedValue({
+        adapterType: "proprio_runner",
+        status: "pass",
+        testedAt: new Date().toISOString(),
+        checks: [{ code: "proprio_runner_codex_hello_probe_passed", level: "info", message: "Runner probe passed." }],
+      });
+    const environmentTestSpy = vi.spyOn(environmentTests, "agentEnvironmentTestService").mockImplementation((database, manager) => ({
+      ...realAgentEnvironmentTestService(database, manager),
+      resolveAdapterTestExecutionContext: vi.fn().mockResolvedValue({
+        executionTarget: target as never,
+        environmentName: environment!.name,
+        fallbackChecks: [],
+        release: vi.fn().mockResolvedValue(undefined),
+      }),
+      testManagedEnvironment: managedProbe,
+    }));
+    try {
+      const draft = await createAgentLifecycle(db).requestHire(f.companyId, {
+        name: "Warm lifecycle setup",
+        adapterType: "proprio_runner",
+        adapterConfig: config,
+        runtimeConfig: { aiConnection: f.binding, heartbeat: { enabled: false } },
+        defaultEnvironmentId: environment!.id,
+      }, { setupOnly: true, runnerResolved: true, createdByUserId: f.userId, responsibleUserId: f.userId });
+      const tested = await request(boardApp(f)).post(`/api/companies/${f.companyId}/adapters/proprio_runner/test-environment`).send({
+        agentId: draft.id,
+        runner: "proprio",
+        adapterConfig: config,
+        aiConnection: f.binding,
+        environmentId: environment!.id,
+      });
+      expect(tested.status, JSON.stringify(tested.body)).toBe(200);
+      expect(tested.body.setupVerificationProof).toEqual(expect.any(String));
+      expect(managedProbe.mock.calls[0]?.[1].config).toMatchObject({ lifecycleMode: "warm" });
+
+      const hired = await request(boardApp(f)).post(`/api/companies/${f.companyId}/agent-hires`).send({
+        setupAgentId: draft.id,
+        name: "Warm lifecycle setup",
+        adapterType: "proprio_runner",
+        runner: "proprio",
+        adapterConfig: config,
+        runtimeConfig: { aiConnection: f.binding, heartbeat: { enabled: false } },
+        defaultEnvironmentId: environment!.id,
+        setupVerificationProof: tested.body.setupVerificationProof,
+      });
+      expect(hired.status, JSON.stringify(hired.body)).toBe(201);
+      expect(hired.body.agent.adapterConfig).toMatchObject({ lifecycleMode: "warm" });
     } finally {
       environmentTestSpy.mockRestore();
       await settings.updateExperimental(previousExperimental);

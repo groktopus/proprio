@@ -2994,8 +2994,8 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
         .from(toolConnections).where(eq(toolConnections.id, account.connectionId));
       expect(connectionAfterProbe?.updatedAt).not.toEqual(connectionBeforeProbe?.updatedAt);
       const proofContextAfterProbe = await createAgentSetupRunnerProofContext(db, proofContextInput);
-      expect(proofContextAfterProbe?.stableDependencyFingerprint)
-        .not.toEqual(proofContextBeforeProbe?.stableDependencyFingerprint);
+      expect(proofContextAfterProbe?.dependencyFingerprint)
+        .not.toEqual(proofContextBeforeProbe?.dependencyFingerprint);
       expect(tested.body.setupVerificationProof).toBeUndefined();
 
       const stale = await request(app).post(`/api/companies/${companyId}/agent-hires`).send({

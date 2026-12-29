@@ -38,7 +38,6 @@ export type AgentSetupRunnerProofContext = {
   accountFingerprint: string;
   qualificationFingerprint: string;
   dependencyFingerprint: string;
-  stableDependencyFingerprint: string;
 };
 
 export function normalizeAgentSetupRunnerProofInputs(input: {
@@ -143,11 +142,17 @@ export function isExactPiHelloSetupWarning(
 ): boolean {
   const model = typeof adapterConfig.model === "string" ? adapterConfig.model.trim() : "";
   const warnings = result.checks.filter(check => check.level === "warn");
+  const warningCodes = new Set(warnings.map(check => check.code));
+  const recognizedDiscoveryWarning = warnings.length === 1
+    && warningCodes.has("pi_models_discovery_failed");
+  const recognizedEmptyCatalogWarnings = warnings.length === 2
+    && warningCodes.size === 2
+    && warningCodes.has("pi_models_empty")
+    && warningCodes.has("pi_model_not_found");
   return agentHarnessType(adapterType, adapterConfig) === "pi_local"
     && model.length > 0
     && result.status === "warn"
-    && warnings.length === 1
-    && warnings[0]?.code === "pi_models_discovery_failed"
+    && (recognizedDiscoveryWarning || recognizedEmptyCatalogWarnings)
     && result.checks.every(check => check.level !== "error")
     && result.checks.some(check => check.code === "pi_model_configured" && check.message === `Configured model: ${model}`)
     && result.checks.some(check => check.code === "pi_hello_probe_passed" && check.level === "info");
@@ -246,16 +251,6 @@ export async function createAgentSetupRunnerProofContext(
       } : null,
     };
   });
-  const stableDependencies = {
-    dependencies: {
-      ...dependencies,
-      secrets: dependencies.secrets.map(({ id, aiSessionEpoch }) => ({ id, aiSessionEpoch })),
-    },
-    extraSecretVersions,
-    userSecretRevisions,
-  };
-  // Convert database Date instances before signing; signDecisionSpec's canonical form is for JSON values.
-  const stableDependencyFingerprint = signDecisionSpec(JSON.parse(JSON.stringify(stableDependencies)) as unknown);
   const model = input.adapterConfig.model;
   return {
     version: 1,
@@ -276,7 +271,6 @@ export async function createAgentSetupRunnerProofContext(
       extraSecretVersions,
       userSecretRevisions,
     }),
-    stableDependencyFingerprint,
   };
 }
 
@@ -286,17 +280,6 @@ export function sameAgentSetupRunnerProofContext(
 ): boolean {
   return signDecisionSpec({ domain: `${PROOF_DOMAIN}:context`, context: left })
     === signDecisionSpec({ domain: `${PROOF_DOMAIN}:context`, context: right });
-}
-
-export function sameAgentSetupRunnerProofContextAfterManagedRefresh(
-  left: AgentSetupRunnerProofContext,
-  right: AgentSetupRunnerProofContext,
-): boolean {
-  if (left.stableDependencyFingerprint !== right.stableDependencyFingerprint) return false;
-  const { dependencyFingerprint: _leftDependency, ...leftStable } = left;
-  const { dependencyFingerprint: _rightDependency, ...rightStable } = right;
-  return signDecisionSpec({ domain: `${PROOF_DOMAIN}:context`, context: leftStable })
-    === signDecisionSpec({ domain: `${PROOF_DOMAIN}:context`, context: rightStable });
 }
 
 export function signAgentSetupRunnerProof(

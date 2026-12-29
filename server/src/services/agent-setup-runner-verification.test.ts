@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   normalizeAgentSetupRunnerProofInputs,
   isExactPiHelloSetupWarning,
-  sameAgentSetupRunnerProofContextAfterManagedRefresh,
   signAgentSetupRunnerProof,
   verifyAgentSetupRunnerProof,
   type AgentSetupRunnerProofContext,
@@ -24,14 +23,13 @@ const context: AgentSetupRunnerProofContext = {
   accountFingerprint: "v1.hmac-sha256:account",
   qualificationFingerprint: "v1.hmac-sha256:target",
   dependencyFingerprint: "v1.hmac-sha256:dependencies",
-  stableDependencyFingerprint: "v1.hmac-sha256:stable-dependencies",
 };
 
 beforeEach(() => vi.stubEnv("PROPRIO_DECISION_SIGNING_SECRET", "setup-runner-proof-test-key-0123456789"));
 afterEach(() => vi.unstubAllEnvs());
 
 describe("agent setup runner proof", () => {
-  it("grants Pi proof authority only for an exact-model hello with model discovery as the sole warning", () => {
+  it("grants Pi proof authority only for an exact-model hello with a recognized catalog warning", () => {
     const config = { provider: "acpx", acpxAgent: "pi", model: "openrouter/anthropic/claude-sonnet-4.5" };
     const exact = {
       adapterType: "proprio_runner",
@@ -44,9 +42,18 @@ describe("agent setup runner proof", () => {
       ],
     };
     expect(isExactPiHelloSetupWarning("proprio_runner", config, exact)).toBe(true);
-    expect(isExactPiHelloSetupWarning("proprio_runner", config, {
+    const emptyCatalog = {
       ...exact,
-      checks: [...exact.checks, { code: "other_warning", level: "warn" as const, message: "Incomplete check." }],
+      checks: [
+        ...exact.checks.filter(check => check.level !== "warn"),
+        { code: "pi_models_empty", level: "warn" as const, message: "Pi returned no models." },
+        { code: "pi_model_not_found", level: "warn" as const, message: `Configured model "${config.model}" not found in available models.` },
+      ],
+    };
+    expect(isExactPiHelloSetupWarning("proprio_runner", config, emptyCatalog)).toBe(true);
+    expect(isExactPiHelloSetupWarning("proprio_runner", config, {
+      ...emptyCatalog,
+      checks: [...emptyCatalog.checks, { code: "other_warning", level: "warn" as const, message: "Incomplete check." }],
     })).toBe(false);
     expect(isExactPiHelloSetupWarning("proprio_runner", config, {
       ...exact,
@@ -180,17 +187,6 @@ describe("agent setup runner proof", () => {
     });
 
     expect(verifyAgentSetupRunnerProof(proof, context)).toBe(false);
-  });
-
-  it("accepts only an observed managed secret refresh with the same session epoch", () => {
-    const refreshed = { ...context, dependencyFingerprint: "v1.hmac-sha256:refreshed" };
-    expect(sameAgentSetupRunnerProofContextAfterManagedRefresh(context, refreshed)).toBe(true);
-    expect(sameAgentSetupRunnerProofContextAfterManagedRefresh(context, {
-      ...refreshed, stableDependencyFingerprint: "v1.hmac-sha256:external-rotation",
-    })).toBe(false);
-    expect(sameAgentSetupRunnerProofContextAfterManagedRefresh(context, {
-      ...refreshed, model: "changed-model",
-    })).toBe(false);
   });
 
   it.each([

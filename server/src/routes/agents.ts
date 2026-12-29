@@ -22,7 +22,6 @@ import {
   isAuthoritativeAgentSetupVerification,
   isExactPiHelloSetupWarning,
   sameAgentSetupRunnerProofContext,
-  sameAgentSetupRunnerProofContextAfterManagedRefresh,
   signAgentSetupRunnerProof,
   verifyAgentSetupRunnerProof,
   type AgentSetupRunnerProofContext,
@@ -32,6 +31,7 @@ import { PLUGIN_RUNNER_AI_CONNECTION_REQUIRED, pluginEnvironmentRunnerTaskDriver
 import { agentEnvironmentTestService } from "../services/agent-environment-test.js";
 import { qualifyAgentRunner } from "../services/agent-runner-qualification.js";
 import { createAgentLifecycle } from "../services/agent-lifecycle.js";
+import { applyWarmRunnerLifecycleDefault } from "../services/agent-hiring.js";
 import { isAgentSetupDraft } from "../modules/agent-lifecycle/index.js";
 
 import { agentIdentityService } from "../services/agent-identity.js";
@@ -3571,7 +3571,19 @@ export function agentRoutes(
         && requestedEnvironment.config.useHostAuth !== false && effectiveTestEnvironment?.driver !== "ssh"
         ? { ...selection.adapterConfig, env: stripAiAuthBindings(selection.adapterConfig.env) }
         : selection.adapterConfig;
-      const normalizedSelectedAdapterConfig = normalizeProprioRunnerAdapterConfig(type, effectiveAdapterConfigForVerification);
+      let normalizedSelectedAdapterConfig = normalizeProprioRunnerAdapterConfig(type, effectiveAdapterConfigForVerification);
+      if (testingSetup && type === "codex_local") {
+        normalizedSelectedAdapterConfig = applyCreateDefaultsByAdapterType(type, normalizedSelectedAdapterConfig);
+      }
+      if (testingSetup) {
+        normalizedSelectedAdapterConfig = await applyWarmRunnerLifecycleDefault(
+          db,
+          companyId,
+          type,
+          normalizedSelectedAdapterConfig,
+          effectiveTestEnvironmentId,
+        );
+      }
       adapterConfigForTest = { ...normalizedSelectedAdapterConfig,
         ...(type === "proprio_runner" && effectiveTestEnvironment?.driver === "ssh"
           ? { homeMode: effectiveTestEnvironment.config.useHostAuth === false ? "isolated" : "preconfigured" } : {}) };
@@ -3611,8 +3623,7 @@ export function agentRoutes(
         let setupVerificationProof: string | undefined;
         if (setupProofContextAtProbeStart && isAuthoritativeAgentSetupVerification(verification)) {
           const currentProofContext = await getSetupProofContext();
-          if (currentProofContext && (sameAgentSetupRunnerProofContext(setupProofContextAtProbeStart, currentProofContext)
-            || sameAgentSetupRunnerProofContextAfterManagedRefresh(setupProofContextAtProbeStart, currentProofContext))) {
+          if (currentProofContext && sameAgentSetupRunnerProofContext(setupProofContextAtProbeStart, currentProofContext)) {
             setupVerificationProof = signAgentSetupRunnerProof(currentProofContext, verification);
           }
         }
@@ -4946,11 +4957,18 @@ export function agentRoutes(
       ),
       "add",
     );
-    const normalizedAdapterConfig = await normalizeMediatedAdapterConfigForPersistence({
+    const normalizedAdapterConfigBase = await normalizeMediatedAdapterConfigForPersistence({
       companyId,
       adapterType: hireInput.adapterType,
       adapterConfig: desiredSkillAssignment.adapterConfig,
     });
+    const normalizedAdapterConfig = await applyWarmRunnerLifecycleDefault(
+      db,
+      companyId,
+      hireInput.adapterType,
+      normalizedAdapterConfigBase,
+      hireEffectiveEnvironmentResolved ? hireEffectiveEnvironmentId : hireInput.defaultEnvironmentId,
+    );
     const normalizedRuntimeConfig = await normalizeCreatedAgentRuntimeConfig(req, companyId, hireInput.adapterType, normalizedAdapterConfig, hireInput.runtimeConfig);
     const setupAgent = setupAgentId ? await svc.getById(setupAgentId) : null;
     if (setupAgent?.runtimeConfig?.aiConnection && !normalizedRuntimeConfig.aiConnection) {

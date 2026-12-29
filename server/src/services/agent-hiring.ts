@@ -24,6 +24,25 @@ import { createAgentSetupRunnerProofContext, verifyAgentSetupRunnerProof } from 
 import { instanceSettingsService } from "./instance-settings.js";
 import { assertProviderApiPlacementPolicy, isProviderApiSetupDraft, resolveProviderApiPlacement } from "./native-runtime/provider-api-placement.js";
 
+export async function applyWarmRunnerLifecycleDefault(
+  db: Db,
+  companyId: string,
+  adapterType: string,
+  adapterConfig: Record<string, unknown>,
+  defaultEnvironmentId: string | null | undefined,
+  setupOnly = false,
+): Promise<Record<string, unknown>> {
+  const profile = { adapterType, adapterConfig };
+  const providerApiDraft = setupOnly && isProviderApiSetupDraft(profile);
+  const providerApi = providerApiDraft ? null : resolveProviderApiPlacement({ agent: profile });
+  if (!providerApiDraft && !providerApi && adapterType === "proprio_runner"
+    && !["openai_dot", "grok_bot", "muse"].includes(String(adapterConfig.provider))
+    && (await resolveAgentRunnerTaskDriverForCompany(db, companyId, defaultEnvironmentId))?.warmTaskVersion === 1) {
+    return { ...adapterConfig, lifecycleMode: "warm" };
+  }
+  return adapterConfig;
+}
+
 export async function prepareAgentHire(db: Db, companyId: string, input: CreateAgentData, options?: CreateAgentOptions): Promise<CreateAgentData> {
   assertNoInitialAgentInteractionPermissions(input.permissions);
   await assertAgentInteraction(db, { companyId, actorAgentId: options?.createdByAgentId, actorCompanyId: options?.createdByAgentCompanyId,
@@ -86,7 +105,18 @@ export async function prepareAgentHire(db: Db, companyId: string, input: CreateA
   const rawAdapterConfig = isPlainRecord(data.adapterConfig)
     ? await secretService(db).normalizeAdapterConfigForPersistence(companyId, data.adapterConfig, { adapterType })
     : {};
-  const adapterConfig = normalizeProprioRunnerAdapterConfig(adapterType, rawAdapterConfig);
+  const normalizedAdapterConfig = normalizeProprioRunnerAdapterConfig(adapterType, rawAdapterConfig);
+  const lifecycleEnvironmentId = setupEffectiveEnvironmentResolved
+    ? setupEffectiveEnvironmentId
+    : data.defaultEnvironmentId;
+  const adapterConfig = await applyWarmRunnerLifecycleDefault(
+    db,
+    companyId,
+    adapterType,
+    normalizedAdapterConfig,
+    lifecycleEnvironmentId,
+    options?.setupOnly,
+  );
   const prepared: CreateAgentData = { ...data, name: uniqueName,
     appearance: data.appearance == null ? randomAgentAppearance() : agentAppearanceSchema.parse(data.appearance),
     role, adapterType, adapterConfig, permissions: normalizedPermissions, runtimeConfig };
@@ -116,10 +146,6 @@ export async function prepareAgentHire(db: Db, companyId: string, input: CreateA
   const providerApiDraft = options?.setupOnly === true && isProviderApiSetupDraft(profile);
   const providerApi = providerApiDraft ? null : resolveProviderApiPlacement({ agent: profile });
   if (providerApi) assertProviderApiPlacementPolicy(await instanceSettingsService(db).getGeneral());
-  if (!providerApiDraft && !providerApi && adapterType === "proprio_runner" && !["openai_dot", "grok_bot", "muse"].includes(String(adapterConfig.provider)) &&
-      (await resolveAgentRunnerTaskDriverForCompany(db, companyId, data.defaultEnvironmentId))?.warmTaskVersion === 1) {
-    adapterConfig.lifecycleMode = "warm";
-  }
   await agentCredentialService(db).enforceClaudeOAuthBindingClaim(db, {
     companyId, consume: true, environmentId: data.defaultEnvironmentId ?? null,
     childAdapterConfig: adapterConfig, claudeLogin: options?.claudeLogin,

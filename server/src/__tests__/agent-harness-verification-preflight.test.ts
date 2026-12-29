@@ -23,7 +23,7 @@ import { readAiConnectionConfigurationFailure } from "../services/ai-connection-
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { agentConfigurationRevision } from "../lib/agent-configuration-revision.js";
-import { createAgentSetupRunnerProofContext, sameAgentSetupRunnerProofContextAfterManagedRefresh } from "../services/agent-setup-runner-verification.js";
+import { createAgentSetupRunnerProofContext } from "../services/agent-setup-runner-verification.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { configureAgentLifecycle, createAgentLifecycle } from "../services/agent-lifecycle.js";
 import { registerServerAdapter, unregisterServerAdapter, type AdapterExecutionContext } from "../adapters/index.js";
@@ -240,7 +240,7 @@ describePostgres("saved harness account preflight", () => {
     }, { userId });
     const after = await createAgentSetupRunnerProofContext(db, proofInput);
     expect(after).not.toBeNull();
-    expect(sameAgentSetupRunnerProofContextAfterManagedRefresh(before!, after!)).toBe(false);
+    expect(after!.dependencyFingerprint).not.toEqual(before!.dependencyFingerprint);
   });
 
   it("fingerprints router pool config changes independently of revision and updatedAt", async () => {
