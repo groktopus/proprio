@@ -1,5 +1,4 @@
-import { and, eq, inArray, isNull } from "drizzle-orm";
-import { companySecrets, userSecretDefinitions, type Db } from "@groktopus/db";
+import type { Db } from "@groktopus/db";
 import { agentHarnessType, type AgentRunnerChoice, type AdapterEnvironmentTestResult, type AdapterEnvironmentTestStatus } from "@groktopus/shared";
 import {
   harnessVerificationDependencyRevision,
@@ -92,31 +91,6 @@ const OUTCOME_VALUES = new Set<AgentSetupVerification["outcome"]>([
   "not_run",
 ]);
 
-function collectSecretIds(value: unknown, ids: Set<string>): void {
-  if (!value || typeof value !== "object") return;
-  if (Array.isArray(value)) {
-    for (const item of value) collectSecretIds(item, ids);
-    return;
-  }
-  const record = value as Record<string, unknown>;
-  if ((record.type === "secret_ref" || record.type === "user_secret_ref")
-    && typeof record.secretId === "string") {
-    ids.add(record.secretId);
-  }
-  for (const item of Object.values(record)) collectSecretIds(item, ids);
-}
-
-function collectUserSecretKeys(value: unknown, keys: Set<string>): void {
-  if (!value || typeof value !== "object") return;
-  if (Array.isArray(value)) {
-    for (const item of value) collectUserSecretKeys(item, keys);
-    return;
-  }
-  const record = value as Record<string, unknown>;
-  if (record.type === "user_secret_ref" && typeof record.key === "string") keys.add(record.key);
-  for (const item of Object.values(record)) collectUserSecretKeys(item, keys);
-}
-
 export function adapterSetupVerification(
   performed: AgentSetupVerificationPerformed,
   adapterType: string,
@@ -175,82 +149,29 @@ export async function createAgentSetupRunnerProofContext(
     lockDependencies?: boolean;
   },
 ): Promise<AgentSetupRunnerProofContext | null> {
-  const dependencies = await readHarnessVerificationDependencies(db, {
+  const dependencyInput = {
     companyId: input.companyId,
     binding: input.accountBinding,
     environmentId: input.defaultEnvironmentId,
     agentId: input.setupAgentId,
     lockRows: input.lockDependencies,
-  });
+  };
+  const environmentDependencies = await readHarnessVerificationDependencies(db, dependencyInput);
   if (input.environmentSnapshot !== undefined
-    && signDecisionSpec(input.environmentSnapshot) !== signDecisionSpec(dependencies.environment)) return null;
+    && signDecisionSpec(input.environmentSnapshot) !== signDecisionSpec(environmentDependencies.environment)) return null;
   const effective = normalizeAgentSetupRunnerProofInputs({
     adapterType: input.adapterType,
     adapterConfig: input.adapterConfig,
     accountBinding: input.accountBinding,
-    environment: dependencies.environment,
+    environment: environmentDependencies.environment,
   });
-  const secretIds = new Set<string>();
-  collectSecretIds(effective.adapterConfig, secretIds);
-  collectSecretIds(dependencies.environment?.config, secretIds);
-  collectSecretIds(dependencies.environment?.envVars, secretIds);
-  const extraSecretVersions = secretIds.size
-    ? await db.select({
-      id: companySecrets.id,
-      latestVersion: companySecrets.latestVersion,
-      aiSessionEpoch: companySecrets.aiSessionEpoch,
-      updatedAt: companySecrets.updatedAt,
-    }).from(companySecrets).where(and(
-      eq(companySecrets.companyId, input.companyId),
-      inArray(companySecrets.id, [...secretIds]),
-    )).then(rows => rows.sort((left, right) => left.id.localeCompare(right.id)))
-    : [];
-  const userSecretKeys = new Set<string>();
-  collectUserSecretKeys(effective.adapterConfig, userSecretKeys);
-  collectUserSecretKeys(dependencies.environment?.envVars, userSecretKeys);
   const secretOwnerUserId = input.secretOwnerUserId === undefined ? input.actorUserId : input.secretOwnerUserId;
-  const userSecretRows = userSecretKeys.size
-    ? await db.select({
-      key: userSecretDefinitions.key,
-      definitionId: userSecretDefinitions.id,
-      definitionStatus: userSecretDefinitions.status,
-      definitionUpdatedAt: userSecretDefinitions.updatedAt,
-      secretId: companySecrets.id,
-      secretStatus: companySecrets.status,
-      latestVersion: companySecrets.latestVersion,
-      aiSessionEpoch: companySecrets.aiSessionEpoch,
-      secretUpdatedAt: companySecrets.updatedAt,
-    }).from(userSecretDefinitions).leftJoin(companySecrets, and(
-      eq(companySecrets.companyId, userSecretDefinitions.companyId),
-      eq(companySecrets.userSecretDefinitionId, userSecretDefinitions.id),
-      eq(companySecrets.scope, "user"),
-      eq(companySecrets.ownerUserId, secretOwnerUserId ?? ""),
-      isNull(companySecrets.deletedAt),
-    )).where(and(
-      eq(userSecretDefinitions.companyId, input.companyId),
-      inArray(userSecretDefinitions.key, [...userSecretKeys]),
-      isNull(userSecretDefinitions.deletedAt),
-    )).then(rows => rows.sort((left, right) => left.key.localeCompare(right.key)))
-    : [];
-  const userSecretRevisions = [...userSecretKeys].sort().map(key => {
-    const row = userSecretRows.find(candidate => candidate.key === key);
-    return {
-      ownerUserId: secretOwnerUserId,
-      key,
-      definition: row ? {
-        id: row.definitionId,
-        status: row.definitionStatus,
-        updatedAt: row.definitionUpdatedAt,
-      } : null,
-      value: row?.secretId ? {
-        id: row.secretId,
-        status: row.secretStatus,
-        latestVersion: row.latestVersion,
-        aiSessionEpoch: row.aiSessionEpoch,
-        updatedAt: row.secretUpdatedAt,
-      } : null,
-    };
+  const dependencies = await readHarnessVerificationDependencies(db, {
+    ...dependencyInput,
+    adapterConfig: effective.adapterConfig,
+    secretOwnerUserId,
   });
+  if (signDecisionSpec(environmentDependencies.environment) !== signDecisionSpec(dependencies.environment)) return null;
   const model = input.adapterConfig.model;
   return {
     version: 1,
@@ -266,11 +187,7 @@ export async function createAgentSetupRunnerProofContext(
     adapterConfigFingerprint: signDecisionSpec({ adapterType: input.adapterType, adapterConfig: effective.adapterConfig }),
     accountFingerprint: signDecisionSpec(effective.accountBinding),
     qualificationFingerprint: signDecisionSpec(input.runnerChoice === "legacy" ? null : input.target),
-    dependencyFingerprint: signDecisionSpec({
-      revision: harnessVerificationDependencyRevision(dependencies),
-      extraSecretVersions,
-      userSecretRevisions,
-    }),
+    dependencyFingerprint: signDecisionSpec({ revision: harnessVerificationDependencyRevision(dependencies) }),
   };
 }
 

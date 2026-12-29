@@ -3,8 +3,8 @@ import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { eq } from "drizzle-orm";
-import { agents, agentWakeupRequests, aiConnectionPools, aiProviderDefaults, authUsers, companies, companyMemberships, connectionGrants, createDb, environments, heartbeatRuns, issues, plugins, toolConnections } from "@groktopus/db";
+import { eq, sql } from "drizzle-orm";
+import { agents, agentWakeupRequests, aiConnectionPools, aiProviderDefaults, authUsers, companies, companyMemberships, companySecrets, connectionGrants, createDb, environments, heartbeatRuns, issues, plugins, toolConnections } from "@groktopus/db";
 import type { AiConnectionPoolMember } from "@groktopus/shared";
 import type { AdapterEnvironmentTestResult } from "@groktopus/adapter-utils";
 import { agentHarnessVerificationService, harnessRunnerRevisionHash, harnessVerificationDependencyRevision,
@@ -24,6 +24,7 @@ import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { agentConfigurationRevision } from "../lib/agent-configuration-revision.js";
 import { createAgentSetupRunnerProofContext } from "../services/agent-setup-runner-verification.js";
+import { sameAgentSetupRunnerProofContext } from "../services/agent-setup-runner-verification.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { configureAgentLifecycle, createAgentLifecycle } from "../services/agent-lifecycle.js";
 import { registerServerAdapter, unregisterServerAdapter, type AdapterExecutionContext } from "../adapters/index.js";
@@ -97,6 +98,22 @@ describePostgres("saved harness account preflight", () => {
     const environment = await environmentService(db).ensureLocalEnvironment(agent.companyId);
     localEnvironmentUnderTestId = environment.id;
     return environment;
+  }
+
+  async function waitForBlockedSecretStatements(minimum: number, statement: "insert" | "update") {
+    for (let attempt = 0; attempt < 80; attempt += 1) {
+      const [waiting] = await db.execute<{ waiting: boolean }>(sql`
+        SELECT count(*) >= ${minimum} AS waiting
+          FROM pg_stat_activity
+          WHERE state = 'active'
+            AND wait_event_type = 'Lock'
+            AND query ILIKE '%company_secrets%'
+            AND query ILIKE ${`%${statement}%`}
+      `);
+      if (waiting?.waiting) return true;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    return false;
   }
 
   async function useRouterPool(multiMember = false) {
@@ -551,19 +568,19 @@ describePostgres("saved harness account preflight", () => {
     expect(allocate).toHaveBeenCalledTimes(2);
   });
 
-  it("reuses its own credential refresh but retries when a person rotates it in flight", async () => {
+  it("retries when a credential version changes during the probe without a refresh receipt", async () => {
     const [grant] = await db.select({ refs: connectionGrants.credentialSecretRefs }).from(connectionGrants)
       .where(eq(connectionGrants.id, account.grantId));
     const secretId = grant!.refs[0]!.secretId;
-    // The subscription refresh write-back keeps the AI session epoch.
     probe.mockImplementationOnce(async () => {
       await secretService(db).rotate(secretId, { value: "fixture-refreshed-key", preserveAiSessionEpoch: true }, { userId });
       return passed;
     });
+    await expect(verify()).resolves.toBe("pending");
+    expect((await db.select().from(agents).where(eq(agents.id, agent.id)))[0]!.harnessVerifiedDigest).toBeNull();
     await expect(verify()).resolves.toBe("complete");
-    await expect(verify()).resolves.toBe("complete");
-    expect(allocate).toHaveBeenCalledOnce();
-    // A person's rotation during the probe bumps the epoch: nothing is recorded.
+    expect(allocate).toHaveBeenCalledTimes(2);
+    // A person's rotation during the probe also remains uncredited.
     await db.update(agents).set({ harnessVerifiedDigest: null }).where(eq(agents.id, agent.id));
     probe.mockImplementationOnce(async () => {
       await secretService(db).rotate(secretId, { value: "fixture-person-rotated-key" }, { userId });
@@ -695,6 +712,206 @@ describePostgres("saved harness account preflight", () => {
     } finally {
       await worker.stop();
     }
+  });
+
+  it("keeps lifecycle held when an owner-scoped adapter secret rotates after the probe", async () => {
+    const definition = await secretService(db).createUserSecretDefinition(agent.companyId, {
+      key: `lifecycle_owner_secret_${randomUUID()}`,
+      name: "Lifecycle owner-scoped credential",
+      provider: "local_encrypted",
+    }, { userId });
+    const secret = await secretService(db).createCurrentUserSecretValue(agent.companyId, userId, {
+      definitionId: definition.id,
+      value: "fixture-owner-secret-v1",
+    }, { userId });
+    const candidate = await createAgentLifecycle(db).requestHire(agent.companyId, {
+      name: "Owner-scoped credential rotation race",
+      adapterType: "opencode_local",
+      adapterConfig: {
+        model: "openrouter/anthropic/claude-sonnet-4.5",
+        env: {
+          LIFECYCLE_OWNER_TOKEN: { type: "user_secret_ref", key: definition.key, version: "latest", required: true },
+        },
+      },
+      runtimeConfig: { aiConnection: binding, heartbeat: { enabled: false } },
+    }, { responsibleUserId: userId });
+    await secretService(db).syncUserSecretDeclarationsForTarget(agent.companyId,
+      { targetType: "agent", targetId: candidate.id }, [{
+        definitionKey: definition.key,
+        configPath: "env.LIFECYCLE_OWNER_TOKEN",
+        envKey: "LIFECYCLE_OWNER_TOKEN",
+        required: true,
+      }], { replaceAll: true });
+    probe.mockImplementationOnce(async (_adapterType, context) => {
+      expect(context.config.env).toMatchObject({ LIFECYCLE_OWNER_TOKEN: "fixture-owner-secret-v1" });
+      await secretService(db).rotateCurrentUserSecretValue(agent.companyId, userId, secret.id, {
+        value: "fixture-owner-secret-v2",
+      }, { userId });
+      return passed;
+    });
+
+    const verification = agentHarnessVerificationService(db, {} as PluginWorkerManager);
+    const onReady = vi.fn();
+    let verificationFailure: unknown;
+    const worker = configureAgentLifecycle(db, {
+      requiredPluginIds: async () => [],
+      runPlugin: async () => "complete" as const,
+      runHost: async lifecycleAgent => {
+        if (lifecycleAgent.lifecycleState !== "verifying") return "complete" as const;
+        try {
+          return await verification.verify(lifecycleAgent);
+        } catch (error) {
+          verificationFailure = error;
+          throw error;
+        }
+      },
+      onReady,
+    });
+    try {
+      await worker.process(candidate.id);
+      expect(verificationFailure, String(verificationFailure)).toBeUndefined();
+      expect(probe).toHaveBeenCalledOnce();
+      const [held] = await db.select().from(agents).where(eq(agents.id, candidate.id));
+      expect(held).toMatchObject({
+        lifecycleState: "verifying",
+        lifecycleOperation: { pendingReason: "host_step_pending", pendingPasses: 1 },
+        harnessVerifiedDigest: null,
+      });
+      expect(onReady).not.toHaveBeenCalled();
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, candidate.id))).toHaveLength(0);
+    } finally {
+      await worker.stop();
+    }
+  });
+
+  it("holds adapter and owner-scoped secret rows through setup-proof consumption", async () => {
+    const adapterSecret = await secretService(db).create(agent.companyId, {
+      name: "Setup adapter-config credential",
+      key: `setup_adapter_secret_${randomUUID()}`,
+      provider: "local_encrypted",
+      value: "fixture-setup-adapter-secret-v1",
+    }, { userId });
+    const definition = await secretService(db).createUserSecretDefinition(agent.companyId, {
+      key: `setup_owner_secret_${randomUUID()}`,
+      name: "Setup owner-scoped credential",
+      provider: "local_encrypted",
+    }, { userId });
+    const secret = await secretService(db).createCurrentUserSecretValue(agent.companyId, userId, {
+      definitionId: definition.id,
+      value: "fixture-setup-owner-secret-v1",
+    }, { userId });
+    const proofInput = {
+      companyId: agent.companyId,
+      setupAgentId: agent.id,
+      actorUserId: userId,
+      secretOwnerUserId: userId,
+      runnerChoice: "auto" as const,
+      adapterType: "proprio_runner",
+      adapterConfig: {
+        provider: "codex",
+        model: "gpt-5.6",
+        env: {
+          SETUP_ADAPTER_TOKEN: { type: "secret_ref", secretId: adapterSecret.id, version: "latest" },
+          SETUP_OWNER_TOKEN: { type: "user_secret_ref", key: definition.key, version: "latest", required: true },
+        },
+      },
+      accountBinding: null,
+      defaultEnvironmentId: null,
+      target: null,
+    };
+    const before = await createAgentSetupRunnerProofContext(db, proofInput);
+    expect(before).not.toBeNull();
+
+    let releaseConsumption!: () => void;
+    let signalConsumptionReady!: () => void;
+    const consumptionGate = new Promise<void>(resolve => { releaseConsumption = resolve; });
+    const consumptionReady = new Promise<void>(resolve => { signalConsumptionReady = resolve; });
+    const consumption = db.transaction(async tx => {
+      const locked = await createAgentSetupRunnerProofContext(
+        tx as unknown as Parameters<typeof createAgentSetupRunnerProofContext>[0],
+        { ...proofInput, lockDependencies: true },
+      );
+      expect(locked).not.toBeNull();
+      expect(sameAgentSetupRunnerProofContext(before!, locked!)).toBe(true);
+      signalConsumptionReady();
+      await consumptionGate;
+    });
+    await consumptionReady;
+    let adapterRotationFinished = false;
+    let ownerRotationFinished = false;
+    const adapterRotation = db.update(companySecrets).set({ updatedAt: new Date(Date.now() + 1_000) })
+      .where(eq(companySecrets.id, adapterSecret.id)).then(() => { adapterRotationFinished = true; });
+    const ownerRotation = db.update(companySecrets).set({ updatedAt: new Date(Date.now() + 2_000) })
+      .where(eq(companySecrets.id, secret.id)).then(() => { ownerRotationFinished = true; });
+    try {
+      expect(await waitForBlockedSecretStatements(2, "update")).toBe(true);
+      expect(adapterRotationFinished).toBe(false);
+      expect(ownerRotationFinished).toBe(false);
+    } finally {
+      releaseConsumption();
+    }
+    await consumption;
+    await Promise.all([adapterRotation, ownerRotation]);
+    expect(adapterRotationFinished).toBe(true);
+    expect(ownerRotationFinished).toBe(true);
+  });
+
+  it("fences a missing optional owner secret while consuming a setup proof", async () => {
+    const definition = await secretService(db).createUserSecretDefinition(agent.companyId, {
+      key: `setup_optional_owner_secret_${randomUUID()}`,
+      name: "Optional setup owner-scoped credential",
+      provider: "local_encrypted",
+    }, { userId });
+    const proofInput = {
+      companyId: agent.companyId,
+      setupAgentId: agent.id,
+      actorUserId: userId,
+      secretOwnerUserId: userId,
+      runnerChoice: "auto" as const,
+      adapterType: "proprio_runner",
+      adapterConfig: {
+        provider: "codex",
+        model: "gpt-5.6",
+        env: {
+          OPTIONAL_SETUP_TOKEN: { type: "user_secret_ref", key: definition.key, version: "latest", required: false },
+        },
+      },
+      accountBinding: null,
+      defaultEnvironmentId: null,
+      target: null,
+    };
+    const before = await createAgentSetupRunnerProofContext(db, proofInput);
+    expect(before).not.toBeNull();
+
+    let releaseConsumption!: () => void;
+    let signalConsumptionReady!: () => void;
+    const consumptionGate = new Promise<void>(resolve => { releaseConsumption = resolve; });
+    const consumptionReady = new Promise<void>(resolve => { signalConsumptionReady = resolve; });
+    const consumption = db.transaction(async tx => {
+      const locked = await createAgentSetupRunnerProofContext(
+        tx as unknown as Parameters<typeof createAgentSetupRunnerProofContext>[0],
+        { ...proofInput, lockDependencies: true },
+      );
+      expect(locked).not.toBeNull();
+      expect(sameAgentSetupRunnerProofContext(before!, locked!)).toBe(true);
+      signalConsumptionReady();
+      await consumptionGate;
+    });
+    await consumptionReady;
+    let valueCreated = false;
+    const valueCreation = secretService(db).createCurrentUserSecretValue(agent.companyId, userId, {
+      definitionId: definition.id,
+      value: "fixture-optional-owner-secret",
+    }, { userId }).then(() => { valueCreated = true; });
+    try {
+      expect(await waitForBlockedSecretStatements(1, "insert")).toBe(true);
+      expect(valueCreated).toBe(false);
+    } finally {
+      releaseConsumption();
+    }
+    await consumption;
+    await valueCreation;
+    expect(valueCreated).toBe(true);
   });
 
   it("records nothing when the probe tested a different account than the digest describes (A, then B, then A)", async () => {

@@ -47,10 +47,14 @@ export async function assertOnboardingAgentReady(db: Db, input: { companyId: str
   if (!binding && agent.harnessVerifiedDigest?.startsWith("v4-admission-only:")) {
     onboardingReadinessConflict("harness_unverified");
   }
+  const [company] = await db.select({ defaultResponsibleUserId: companies.defaultResponsibleUserId })
+    .from(companies).where(eq(companies.id, agent.companyId));
   const dependencies = await readHarnessVerificationDependencies(db, {
     companyId: agent.companyId, binding, environmentId: agent.defaultEnvironmentId, lockRows: true,
     agentId: agent.id,
     lifecycleTaskKey: agent.lifecycleOperation?.id ? `lifecycle:${agent.lifecycleOperation.id}` : undefined,
+    adapterConfig: agent.adapterConfig,
+    secretOwnerUserId: agent.lifecycleOperation?.responsibleUserId ?? company?.defaultResponsibleUserId ?? null,
   });
   if (!hasCurrentHarnessRouterSelection(dependencies)) onboardingReadinessConflict("harness_unverified");
   // Saved harness proofs bind immutable remote runner revisions. Local runner
@@ -61,8 +65,14 @@ export async function assertOnboardingAgentReady(db: Db, input: { companyId: str
   const currentRunnerRevisionHash = harnessRunnerRevisionHash(runnerRevision);
   const dependencyRevision = harnessVerificationDependencyRevision(dependencies);
   if (!hasCurrentHarnessVerificationProof(agent, currentRunnerRevisionHash, dependencyRevision)) onboardingReadinessConflict("harness_unverified");
-  const latestDependencyChange = [...dependencies.secrets, ...dependencies.grants, ...dependencies.connections,
-    ...dependencies.defaults, ...(dependencies.environment ? [dependencies.environment] : [])].map(row => row.updatedAt)
+  const latestDependencyChange = [
+    ...dependencies.secrets.map(row => row.updatedAt),
+    ...dependencies.grants.map(row => row.updatedAt),
+    ...dependencies.connections.map(row => row.updatedAt),
+    ...dependencies.defaults.map(row => row.updatedAt),
+    ...(dependencies.environment ? [dependencies.environment.updatedAt] : []),
+    ...dependencies.userSecrets.flatMap(row => [row.definition?.updatedAt, row.value?.updatedAt]),
+  ]
     .filter((value): value is Date => value instanceof Date)
     .reduce((latest, value) => value > latest ? value : latest, new Date(0));
   if (latestDependencyChange > agent.harnessVerifiedAt) onboardingReadinessConflict("harness_unverified");

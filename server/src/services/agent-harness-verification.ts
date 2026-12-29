@@ -2,8 +2,8 @@ import { connectionIntentService } from "./connection-intents.js";
 import { readAiConnectionConfigurationFailure } from "./ai-connection-configuration-failure.js";
 import { logger } from "../middleware/logger.js";
 import { createHash, createHmac } from "node:crypto";
-import { and, eq, inArray } from "drizzle-orm";
-import { agents, aiConnectionPools, aiConnectionTaskPins, aiProviderDefaults, companies, companySecrets, connectionGrants, environments as environmentRows, toolConnections, type Db } from "@groktopus/db";
+import { and, eq, inArray, isNull } from "drizzle-orm";
+import { agents, aiConnectionPools, aiConnectionTaskPins, aiProviderDefaults, companies, companySecrets, connectionGrants, environments as environmentRows, toolConnections, userSecretDefinitions, type Db } from "@groktopus/db";
 import type { AdapterEnvironmentTestResult } from "@groktopus/adapter-utils";
 import { ADAPTER_AUTH_MISSING_CHECK_CODE, agentHarnessType, aiRuntimeConnectionBindingSchema } from "@groktopus/shared";
 import { isForbiddenConfigEnvKey, parseObject } from "@groktopus/adapter-utils/server-utils";
@@ -79,6 +79,9 @@ export type HarnessVerificationDependencySnapshot = {
   connections: Array<{ id: string; updatedAt: Date; refs: unknown; config: unknown; externalCredential: unknown;
     connectionPurpose: string; credentialSource: string; credentialPolicy: string; enabled: boolean; status: string; healthStatus: string }>;
   secrets: Array<{ id: string; updatedAt: Date; latestVersion: number; aiSessionEpoch: number }>;
+  userSecrets: Array<{ ownerUserId: string | null; key: string;
+    definition: { id: string; status: string; updatedAt: Date } | null;
+    value: { id: string; status: string; latestVersion: number; aiSessionEpoch: number; updatedAt: Date } | null }>;
   defaults: Array<{ provider: string; userId: string; grantId: string | null; updatedAt: Date }>;
   environment: { id: string; driver: string; updatedAt: Date; config: unknown; envVars: unknown } | null;
   router: { poolId: string; revision: number; updatedAt: Date; config: unknown; selection: unknown; member: unknown; pinnedMember: unknown } | null;
@@ -94,11 +97,22 @@ function referencedSecretIds(value: unknown): string[] {
   ];
 }
 
+function referencedUserSecretKeys(value: unknown): string[] {
+  if (!value || typeof value !== "object") return [];
+  if (Array.isArray(value)) return value.flatMap(referencedUserSecretKeys);
+  const record = value as Record<string, unknown>;
+  return [
+    ...(record.type === "user_secret_ref" && typeof record.key === "string" ? [record.key] : []),
+    ...Object.values(record).flatMap(referencedUserSecretKeys),
+  ];
+}
+
 /** Read the persisted inputs used to admit onboarding chat. */
 export async function readHarnessVerificationDependencies(
   db: Db,
   input: { companyId: string; binding: Record<string, unknown> | null; environmentId: string | null; lockRows?: boolean;
-    routerSelection?: { poolId: string; memberId: string } | null; agentId?: string; lifecycleTaskKey?: string },
+    routerSelection?: { poolId: string; memberId: string } | null; agentId?: string; lifecycleTaskKey?: string;
+    adapterConfig?: unknown; secretOwnerUserId?: string | null; lockUserSecrets?: boolean },
 ): Promise<HarnessVerificationDependencySnapshot> {
   const routerPoolId = input.binding?.mode === "router" ? String(input.binding.connectionId ?? "") : "";
   const routerPoolQuery = routerPoolId
@@ -161,6 +175,7 @@ export async function readHarnessVerificationDependencies(
     ...[...grants, ...connections].flatMap(row =>
       (Array.isArray(row.refs) ? row.refs : []).flatMap(ref => ref && typeof ref === "object" && "secretId" in ref
         ? [String(ref.secretId)] : [])),
+    ...referencedSecretIds(input.adapterConfig),
     ...referencedSecretIds(environment?.config),
     ...referencedSecretIds(environment?.envVars),
   ])];
@@ -172,6 +187,66 @@ export async function readHarnessVerificationDependencies(
   const secrets = secretQuery
     ? input.lockRows ? await secretQuery.for("share") : await secretQuery
     : [];
+  const userSecretKeys = [...new Set([
+    ...referencedUserSecretKeys(input.adapterConfig),
+    ...referencedUserSecretKeys(environment?.envVars),
+  ])].sort();
+  const userSecretDefinitionQuery = userSecretKeys.length
+    ? db.select({
+      id: userSecretDefinitions.id,
+      key: userSecretDefinitions.key,
+      status: userSecretDefinitions.status,
+      updatedAt: userSecretDefinitions.updatedAt,
+    }).from(userSecretDefinitions).where(and(
+      eq(userSecretDefinitions.companyId, input.companyId),
+      inArray(userSecretDefinitions.key, userSecretKeys),
+      isNull(userSecretDefinitions.deletedAt),
+    ))
+    : null;
+  const lockUserSecretRows = input.lockUserSecrets ?? input.lockRows ?? false;
+  // Definition-before-value is the lock order for this snapshot. FOR UPDATE
+  // also blocks the FK key-share lock needed to insert an absent owner value.
+  const userSecretDefinitionsRows = userSecretDefinitionQuery
+    ? lockUserSecretRows && input.secretOwnerUserId
+      ? await userSecretDefinitionQuery.for("update")
+      : lockUserSecretRows ? await userSecretDefinitionQuery.for("share") : await userSecretDefinitionQuery
+    : [];
+  const definitionIds = userSecretDefinitionsRows.map(row => row.id);
+  const userSecretValueQuery = input.secretOwnerUserId && definitionIds.length
+    ? db.select({
+      id: companySecrets.id,
+      userSecretDefinitionId: companySecrets.userSecretDefinitionId,
+      status: companySecrets.status,
+      latestVersion: companySecrets.latestVersion,
+      aiSessionEpoch: companySecrets.aiSessionEpoch,
+      updatedAt: companySecrets.updatedAt,
+    }).from(companySecrets).where(and(
+      eq(companySecrets.companyId, input.companyId),
+      eq(companySecrets.scope, "user"),
+      eq(companySecrets.ownerUserId, input.secretOwnerUserId),
+      inArray(companySecrets.userSecretDefinitionId, definitionIds),
+      isNull(companySecrets.deletedAt),
+    ))
+    : null;
+  const userSecretValues = userSecretValueQuery
+    ? lockUserSecretRows ? await userSecretValueQuery.for("share") : await userSecretValueQuery
+    : [];
+  const userSecrets = userSecretKeys.map(key => {
+    const definition = userSecretDefinitionsRows.find(row => row.key === key);
+    const value = definition ? userSecretValues.find(row => row.userSecretDefinitionId === definition.id) : null;
+    return {
+      ownerUserId: input.secretOwnerUserId ?? null,
+      key,
+      definition: definition ? { id: definition.id, status: definition.status, updatedAt: definition.updatedAt } : null,
+      value: value ? {
+        id: value.id,
+        status: value.status,
+        latestVersion: value.latestVersion,
+        aiSessionEpoch: value.aiSessionEpoch,
+        updatedAt: value.updatedAt,
+      } : null,
+    };
+  });
   const pool = poolRows[0];
   const pin = pinRows[0];
   const selectedMemberId = input.routerSelection?.memberId
@@ -182,7 +257,7 @@ export async function readHarnessVerificationDependencies(
   const router = pool ? { poolId: pool.id, revision: pool.revision, updatedAt: pool.updatedAt, config: pool.config,
     selection: pin?.selection ?? input.routerSelection ?? null, member: member ?? (input.routerSelection || pin ? null : undefined),
     pinnedMember: pin?.member ?? null } : null;
-  return { grants, connections, secrets, defaults, environment: environment ?? null, router };
+  return { grants, connections, secrets, userSecrets, defaults, environment: environment ?? null, router };
 }
 
 export function harnessVerificationDependencyRevision(snapshot: HarnessVerificationDependencySnapshot): string {
@@ -190,6 +265,7 @@ export function harnessVerificationDependencyRevision(snapshot: HarnessVerificat
     grants: [...snapshot.grants].sort((a, b) => a.id.localeCompare(b.id)),
     connections: [...snapshot.connections].sort((a, b) => a.id.localeCompare(b.id)),
     secrets: [...snapshot.secrets].sort((a, b) => a.id.localeCompare(b.id)),
+    userSecrets: [...snapshot.userSecrets].sort((a, b) => a.key.localeCompare(b.key)),
     defaults: [...snapshot.defaults].sort((a, b) => a.provider.localeCompare(b.provider) || a.userId.localeCompare(b.userId)),
     environment: snapshot.environment,
     router: snapshot.router,
@@ -281,6 +357,7 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
       config = { ...config, ...selected.runtimeConfig };
     }
     if (binding) config = { ...config, env: stripAiAuthBindings(config.env) };
+    const dependencyAdapterConfig = config;
     config = (await secrets.resolveAdapterConfigForRuntime(agent.companyId, config, context, { adapterType: agent.adapterType })).config;
     let runner: Record<string, unknown> | null = providerApi ? { kind: "provider_api" } : { kind: "local", version: serverVersion };
     const environmentId = providerApi ? null : await tests.resolveAdapterTestEnvironmentId(agent.companyId, agent.defaultEnvironmentId, agent.adapterType === "proprio_runner" && config.provider === "acpx" && config.acpxAgent === "copilot");
@@ -347,6 +424,7 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
       binding: persistedBinding ? persistedBinding as unknown as Record<string, unknown> : null,
       environmentId,
       routerSelection, agentId: agent.id, lifecycleTaskKey: lifecycleTaskKey ?? undefined,
+      adapterConfig: dependencyAdapterConfig, secretOwnerUserId: responsibleUserId,
     });
     if (!hasCurrentHarnessRouterSelection(initialDependencies)) {
       throw Object.assign(new Error("The selected AI connection pool member changed"), { code: "ai_connection_router_selection_changed" });
@@ -409,6 +487,7 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
             binding: persistedBinding ? persistedBinding as unknown as Record<string, unknown> : null,
             environmentId,
             routerSelection, agentId: agent.id, lifecycleTaskKey: lifecycleTaskKey ?? undefined,
+            adapterConfig: dependencyAdapterConfig, secretOwnerUserId: responsibleUserId, lockUserSecrets: true,
           });
           if (!hasCurrentHarnessRouterSelection(dependencies)) return false;
           const latestRunnerRevision = dependencies.environment?.driver === "local" ? null
@@ -436,19 +515,17 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
             .sort((a, b) => a.id.localeCompare(b.id));
           const sameCredentialEpochs = currentVersions.length === credentialVersions.length && currentVersions.every((row, index) =>
             row.id === credentialVersions[index]!.id && row.aiSessionEpoch === credentialVersions[index]!.aiSessionEpoch);
-          const credentialIds = new Set(credentialSecretIds);
           const initialDependencySecrets = [...initialDependencies.secrets].sort((a, b) => a.id.localeCompare(b.id));
           const currentDependencySecrets = [...dependencies.secrets].sort((a, b) => a.id.localeCompare(b.id));
-          // A provider may refresh its own credential during a successful probe.
-          // Other referenced secret versions must remain exactly the ones the probe used.
           const sameDependencySecretRevisions = initialDependencySecrets.length === currentDependencySecrets.length
             && initialDependencySecrets.every((before, index) => {
               const current = currentDependencySecrets[index];
               return current?.id === before.id
                 && current.aiSessionEpoch === before.aiSessionEpoch
-                && (credentialIds.has(before.id) || current.latestVersion === before.latestVersion);
+                && current.latestVersion === before.latestVersion;
             });
-          if (!sameCredentialEpochs || !sameDependencySecretRevisions || !sameBindingRevision
+          const sameUserSecretRevisions = JSON.stringify(initialDependencies.userSecrets) === JSON.stringify(dependencies.userSecrets);
+          if (!sameCredentialEpochs || !sameDependencySecretRevisions || !sameUserSecretRevisions || !sameBindingRevision
             || !runnerStable || !environmentStable || !routerStable) return false;
 
           const dependencyRevision = harnessVerificationDependencyRevision(dependencies);
