@@ -9,8 +9,8 @@ import express from "express";
 import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agents, authUsers, companies, companyMemberships, companySecrets, connectionGrants, createDb, closeRegisteredClients, environments, heartbeatRuns, issues, plugins, principalPermissionGrants, toolConnections, toolConnectionInstalls } from "@groktopus/db";
-import { type AiConnectionBinding, type AiConnectionPoolMember, type ProprioPluginManifestV1 } from "@groktopus/shared";
+import { activityLog, agents, authUsers, companies, companyMemberships, companySecrets, connectionGrants, createDb, closeRegisteredClients, environmentCustomImageTemplates, environmentLeases, environments, heartbeatRuns, issues, plugins, principalPermissionGrants, toolConnections, toolConnectionInstalls } from "@groktopus/db";
+import { type AiConnectionBinding, type AiConnectionPoolMember, type ProprioPluginManifestV1, type SandboxEnvironmentConfig } from "@groktopus/shared";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { agentRoutes } from "../routes/agents.js";
 import { errorHandler } from "../middleware/index.js";
@@ -29,8 +29,9 @@ import { approvalService } from "../services/approvals.js";
 import * as environmentTests from "../services/agent-environment-test.js";
 import * as environmentRuntime from "../services/environment-runtime.js";
 import { environmentService } from "../services/environments.js";
-import { resolveAgentRunnerEnvironmentForCompany } from "../services/agent-runner-selection.js";
+import { agentRunnerTargetFingerprint, resolveAgentRunnerEnvironmentForCompany, resolveAgentRunnerTargetForCompany } from "../services/agent-runner-selection.js";
 import { sandboxBinding } from "../services/environment-probe.js";
+import { resolveActiveEnvironmentCustomImageTemplateForRuntime, SANDBOX_PLATFORM_PROBE_METADATA_KEY } from "../services/environment-custom-image-runtime.js";
 import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
 
 const captureRunFailure = vi.hoisted(() => vi.fn());
@@ -137,11 +138,14 @@ async function allowSetupApproval(f: Awaited<ReturnType<typeof fixture>>) {
   }).onConflictDoNothing();
 }
 
-async function qualifySyntheticSandbox(environmentId: string, companyId: string) {
+async function qualifySyntheticSandbox(
+  environmentId: string,
+  companyId: string,
+  image = "registry.example.test/proprio/runner@sha256:" + "a".repeat(64),
+) {
   const service = environmentService(db);
   const environment = await service.getById(environmentId);
   if (!environment) throw new Error(`Synthetic sandbox ${environmentId} was not found`);
-  const image = "registry.example.test/proprio/runner@sha256:" + "a".repeat(64);
   const config = { ...environment.config, image };
   await db.update(environments).set({ config }).where(eq(environments.id, environmentId));
   const updated = await service.getById(environmentId);
@@ -161,6 +165,93 @@ async function qualifySyntheticSandbox(environmentId: string, companyId: string)
     },
   });
   if (!recorded) throw new Error(`Synthetic sandbox ${environmentId} changed while qualifying`);
+}
+
+async function createCustomImageSandbox(f: Awaited<ReturnType<typeof fixture>>) {
+  const environmentId = randomUUID();
+  const oldTimestamp = new Date("2020-01-01T00:00:00.000Z");
+  const imageRef = (character: string) => `registry.example.test/proprio/custom@sha256:${character.repeat(64)}`;
+  const [environment] = await db.insert(environments).values({
+    id: environmentId,
+    name: `Custom image sandbox ${environmentId.slice(0, 8)}`,
+    driver: "sandbox",
+    status: "active",
+    config: { provider: "kubernetes", backend: "job", inCluster: true, image: imageRef("a") },
+    envVars: {},
+    metadata: { managedKubernetesSandbox: true },
+  }).returning();
+  const [template] = await db.insert(environmentCustomImageTemplates).values({
+    environmentId,
+    provider: "kubernetes",
+    templateKind: "image",
+    templateRef: imageRef("b"),
+    sourceEnvironmentConfigFingerprint: null,
+    status: "active",
+    capturedAt: oldTimestamp,
+    createdAt: oldTimestamp,
+    updatedAt: oldTimestamp,
+  }).returning();
+  await qualifySyntheticSandbox(environment!.id, f.companyId);
+  return { environment: environment!, template: template! };
+}
+
+async function replaceActiveCustomImageTemplate(environmentId: string, oldTemplateId: string) {
+  const newTemplateId = randomUUID();
+  const now = new Date();
+  const [replacement] = await db.transaction(async (tx) => {
+    await tx.select({ id: environments.id }).from(environments)
+      .where(eq(environments.id, environmentId)).for("update");
+    await tx.insert(environmentCustomImageTemplates).values({
+      id: newTemplateId,
+      environmentId,
+      provider: "kubernetes",
+      templateKind: "image",
+      templateRef: `registry.example.test/proprio/custom@sha256:${"c".repeat(64)}`,
+      sourceEnvironmentConfigFingerprint: null,
+      status: "superseded",
+      capturedAt: now,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await tx.update(environmentCustomImageTemplates).set({
+      status: "superseded",
+      supersededByTemplateId: newTemplateId,
+      updatedAt: now,
+    }).where(eq(environmentCustomImageTemplates.id, oldTemplateId));
+    return tx.update(environmentCustomImageTemplates).set({
+      status: "active",
+      supersededByTemplateId: null,
+      updatedAt: now,
+    }).where(eq(environmentCustomImageTemplates.id, newTemplateId)).returning();
+  });
+  return replacement!;
+}
+
+async function refreshSyntheticSandboxQualification(environmentId: string, companyId: string) {
+  const service = environmentService(db);
+  const environment = await service.getById(environmentId);
+  if (!environment) throw new Error(`Synthetic sandbox ${environmentId} was not found`);
+  const binding = await sandboxBinding(db, environment, companyId);
+  if (!binding || !("image" in binding)) throw new Error(`Synthetic sandbox ${environmentId} did not resolve an immutable image`);
+  const existingProofs = environment.metadata?.[SANDBOX_PLATFORM_PROBE_METADATA_KEY];
+  const proofs = existingProofs && typeof existingProofs === "object" && !Array.isArray(existingProofs)
+    ? existingProofs as Record<string, unknown> : {};
+  // Keep the environment revision unchanged so this fixture isolates template identity drift.
+  await db.update(environments).set({
+    metadata: {
+      ...(environment.metadata ?? {}),
+      [SANDBOX_PLATFORM_PROBE_METADATA_KEY]: {
+        ...proofs,
+        [companyId]: {
+          v: 1,
+          companyId,
+          ...binding,
+          facts: { platform: "linux", architecture: "x64", libc: "glibc", glibcVersion: "2.39" },
+          probedAt: new Date().toISOString(),
+        },
+      },
+    },
+  }).where(eq(environments.id, environmentId));
 }
 
 function installSyntheticSandboxRuntime() {
@@ -260,6 +351,27 @@ async function poolFixture(f: Awaited<ReturnType<typeof fixture>>, extraMembers:
 }
 
 describe("agent-created hires use managed AI connections", () => {
+  it.each(["auto", "legacy"] as const)("persists Claude's %s runner intent on a setup-only draft", async runner => {
+    const f = await fixture("openai");
+    const draft = await createAgentLifecycle(db).requestHire(f.companyId, {
+      name: "Claude setup choice",
+      adapterType: "claude_local",
+      adapterConfig: { model: "claude-sonnet-4-6" },
+      runtimeConfig: { heartbeat: { enabled: false } },
+    }, {
+      setupOnly: true,
+      setupRunnerChoice: runner,
+      runnerResolved: true,
+      createdByUserId: f.userId,
+      responsibleUserId: f.userId,
+    });
+    expect(draft).toMatchObject({
+      adapterType: "claude_local",
+      pauseReason: "setup",
+      metadata: { setupRunnerChoice: runner },
+    });
+  });
+
   it.each(["agent-hires", "agents"])("%s inherits a manager's pool without copying legacy credentials", async (endpoint) => {
     const f = await fixture("openai");
     const p = await poolFixture(f);
@@ -868,6 +980,354 @@ describe("agent-created hires use managed AI connections", () => {
         defaultEnvironmentId: testedEnvironment.id,
       });
       expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, draft.id))).toHaveLength(0);
+    } finally {
+      probe.serviceSpy.mockRestore();
+      sandboxRuntimeSpy.mockRestore();
+      await settings.update({ defaultEnvironmentId: previous.defaultEnvironmentId });
+      await settings.updateGeneral({ executionMode: previousGeneral.executionMode });
+      await settings.updateExperimental(previousExperimental);
+    }
+  });
+
+  it("rejects approval when the same environment's configuration changes after setup", async () => {
+    const f = await fixture("openai");
+    const settings = instanceSettingsService(db);
+    const previous = await settings.get();
+    const previousGeneral = await settings.getGeneral();
+    const previousExperimental = await settings.getExperimental();
+    const sandboxRuntimeSpy = installSyntheticSandboxRuntime();
+    const probe = stubManagedProbe();
+    try {
+      await allowSetupApproval(f);
+      await settings.update({ defaultEnvironmentId: null });
+      await settings.updateGeneral({ executionMode: "any" });
+      await settings.updateExperimental({
+        ...previousExperimental,
+        enableNativeRunner: true,
+        enableManagedSandboxOnly: false,
+      });
+      const environment = await environmentService(db).ensureKubernetesEnvironment(f.companyId, {
+        backend: "job",
+        inCluster: true,
+      });
+      await qualifySyntheticSandbox(environment.id, f.companyId);
+      await settings.update({ defaultEnvironmentId: environment.id });
+      const config = {
+        provider: "codex",
+        model: "gpt-5.6-sol",
+        lifecycleMode: "per_turn",
+        dangerouslyBypassApprovalsAndSandbox: true,
+      };
+      const draft = await createAgentLifecycle(db).requestHire(f.companyId, {
+        name: "Approval environment revision",
+        adapterType: "proprio_runner",
+        adapterConfig: config,
+        runtimeConfig: { aiConnection: f.binding, heartbeat: { enabled: false } },
+        defaultEnvironmentId: environment.id,
+      }, { setupOnly: true, runnerResolved: true, createdByUserId: f.userId, responsibleUserId: f.userId });
+      const app = boardApp(f);
+      const tested = await request(app).post(`/api/companies/${f.companyId}/adapters/proprio_runner/test-environment`).send({
+        agentId: draft.id,
+        runner: "proprio",
+        adapterConfig: config,
+        aiConnection: f.binding,
+        environmentId: environment.id,
+      });
+      expect(tested.status, JSON.stringify(tested.body)).toBe(200);
+      expect(tested.body.setupVerificationProof).toEqual(expect.any(String));
+      const hired = await request(app).post(`/api/companies/${f.companyId}/agent-hires`).send({
+        setupAgentId: draft.id,
+        name: "Approval environment revision",
+        adapterType: "proprio_runner",
+        runner: "proprio",
+        adapterConfig: config,
+        runtimeConfig: { aiConnection: f.binding, heartbeat: { enabled: false } },
+        defaultEnvironmentId: environment.id,
+        setupVerificationProof: tested.body.setupVerificationProof,
+      });
+      expect(hired.status, JSON.stringify(hired.body)).toBe(201);
+      expect(hired.body.agent.status).toBe("pending_approval");
+
+      const testedTarget = await resolveAgentRunnerTargetForCompany(db, f.companyId, environment.id);
+      const expectedFingerprint = agentRunnerTargetFingerprint({
+        effectiveEnvironmentId: environment.id,
+        target: testedTarget,
+      });
+      const [pendingAgent] = await db.select().from(agents).where(eq(agents.id, draft.id));
+      expect(pendingAgent?.lifecycleOperation?.setupRunnerTargetFingerprint).toBe(expectedFingerprint);
+
+      const changedImage = "registry.example.test/proprio/runner@sha256:" + "d".repeat(64);
+      await environmentService(db).update(environment.id, {
+        config: { ...environment.config, image: changedImage },
+      });
+      await qualifySyntheticSandbox(environment.id, f.companyId, changedImage);
+      const currentEnvironment = await environmentService(db).getById(environment.id);
+      const approvalTarget = await resolveAgentRunnerTargetForCompany(db, f.companyId, environment.id);
+      expect(currentEnvironment?.id).toBe(environment.id);
+      expect(approvalTarget).toMatchObject({
+        driver: testedTarget.driver,
+        platform: testedTarget.platform,
+        architecture: testedTarget.architecture,
+      });
+      expect(agentRunnerTargetFingerprint({
+        effectiveEnvironmentId: environment.id,
+        target: approvalTarget,
+      })).not.toBe(expectedFingerprint);
+
+      await expect(approvalService(db).approve(
+        hired.body.approval.id,
+        f.userId,
+        "Approved after environment config drift.",
+      )).rejects.toMatchObject({
+        status: 409,
+        details: expect.objectContaining({ code: "agent_setup_runner_target_stale" }),
+      });
+      expect(await approvalService(db).getById(hired.body.approval.id)).toMatchObject({ status: "pending" });
+      const [afterApproval] = await db.select().from(agents).where(eq(agents.id, draft.id));
+      expect(afterApproval).toMatchObject({
+        status: "pending_approval",
+        lifecycleState: "pending_approval",
+        defaultEnvironmentId: environment.id,
+      });
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, draft.id))).toHaveLength(0);
+    } finally {
+      probe.serviceSpy.mockRestore();
+      sandboxRuntimeSpy.mockRestore();
+      await settings.update({ defaultEnvironmentId: previous.defaultEnvironmentId });
+      await settings.updateGeneral({ executionMode: previousGeneral.executionMode });
+      await settings.updateExperimental(previousExperimental);
+    }
+  });
+
+  it("refuses a setup probe when the custom image changes before test lease acquisition", async () => {
+    const f = await fixture("openai");
+    const settings = instanceSettingsService(db);
+    const previous = await settings.get();
+    const previousGeneral = await settings.getGeneral();
+    const previousExperimental = await settings.getExperimental();
+    const sandboxRuntimeSpy = installSyntheticSandboxRuntime();
+    const probe = stubManagedProbe();
+    try {
+      await settings.update({ defaultEnvironmentId: null });
+      await settings.updateGeneral({ executionMode: "any" });
+      await settings.updateExperimental({
+        ...previousExperimental,
+        enableNativeRunner: true,
+        enableManagedSandboxOnly: false,
+      });
+      const { environment, template } = await createCustomImageSandbox(f);
+      await settings.update({ defaultEnvironmentId: environment.id });
+      const config = {
+        provider: "codex",
+        model: "gpt-5.6-sol",
+        lifecycleMode: "per_turn",
+        dangerouslyBypassApprovalsAndSandbox: true,
+      };
+      const draft = await createAgentLifecycle(db).requestHire(f.companyId, {
+        name: "Custom image lease race",
+        adapterType: "proprio_runner",
+        adapterConfig: config,
+        runtimeConfig: { aiConnection: f.binding, heartbeat: { enabled: false } },
+        defaultEnvironmentId: environment.id,
+      }, { setupOnly: true, runnerResolved: true, createdByUserId: f.userId, responsibleUserId: f.userId });
+      probe.serviceSpy.mockImplementation((database, manager) => {
+        const service = realAgentEnvironmentTestService(database, manager);
+        return {
+          ...service,
+          resolveAdapterTestExecutionContext: async (input) => {
+            await replaceActiveCustomImageTemplate(environment.id, template.id);
+            await refreshSyntheticSandboxQualification(environment.id, f.companyId);
+            return service.resolveAdapterTestExecutionContext(input);
+          },
+          testManagedEnvironment: probe.probe,
+        };
+      });
+      const app = boardApp(f);
+      const tested = await request(app).post(`/api/companies/${f.companyId}/adapters/proprio_runner/test-environment`).send({
+        agentId: draft.id,
+        runner: "proprio",
+        adapterConfig: config,
+        aiConnection: f.binding,
+        environmentId: environment.id,
+      });
+      expect(tested.status, JSON.stringify(tested.body)).toBe(200);
+      expect(tested.body.setupVerificationProof).toBeUndefined();
+      expect(tested.body.verification).toMatchObject({ outcome: "not_run" });
+      expect(tested.body.checks).toContainEqual(expect.objectContaining({
+        code: "environment_lease_acquire_failed",
+        detail: expect.stringContaining("custom image template changed"),
+      }));
+      expect(probe.probe).not.toHaveBeenCalled();
+      expect(await db.select().from(environmentLeases).where(eq(environmentLeases.environmentId, environment.id))).toHaveLength(0);
+    } finally {
+      probe.serviceSpy.mockRestore();
+      sandboxRuntimeSpy.mockRestore();
+      await settings.update({ defaultEnvironmentId: previous.defaultEnvironmentId });
+      await settings.updateGeneral({ executionMode: previousGeneral.executionMode });
+      await settings.updateExperimental(previousExperimental);
+    }
+  });
+
+  it("keeps setup held when the custom image changes after its successful test", async () => {
+    const f = await fixture("openai");
+    const settings = instanceSettingsService(db);
+    const previous = await settings.get();
+    const previousGeneral = await settings.getGeneral();
+    const previousExperimental = await settings.getExperimental();
+    const sandboxRuntimeSpy = installSyntheticSandboxRuntime();
+    const probe = stubManagedProbe();
+    try {
+      await settings.update({ defaultEnvironmentId: null });
+      await settings.updateGeneral({ executionMode: "any" });
+      await settings.updateExperimental({
+        ...previousExperimental,
+        enableNativeRunner: true,
+        enableManagedSandboxOnly: false,
+      });
+      const { environment, template } = await createCustomImageSandbox(f);
+      await settings.update({ defaultEnvironmentId: environment.id });
+      const config = {
+        provider: "codex",
+        model: "gpt-5.6-sol",
+        lifecycleMode: "per_turn",
+        dangerouslyBypassApprovalsAndSandbox: true,
+      };
+      const draft = await createAgentLifecycle(db).requestHire(f.companyId, {
+        name: "Custom image hire race",
+        adapterType: "proprio_runner",
+        adapterConfig: config,
+        runtimeConfig: { aiConnection: f.binding, heartbeat: { enabled: false } },
+        defaultEnvironmentId: environment.id,
+      }, { setupOnly: true, runnerResolved: true, createdByUserId: f.userId, responsibleUserId: f.userId });
+      const app = boardApp(f);
+      const tested = await request(app).post(`/api/companies/${f.companyId}/adapters/proprio_runner/test-environment`).send({
+        agentId: draft.id,
+        runner: "proprio",
+        adapterConfig: config,
+        aiConnection: f.binding,
+        environmentId: environment.id,
+      });
+      expect(tested.status, JSON.stringify(tested.body)).toBe(200);
+      expect(tested.body.setupVerificationProof).toEqual(expect.any(String));
+      expect(probe.probe).toHaveBeenCalledOnce();
+
+      await replaceActiveCustomImageTemplate(environment.id, template.id);
+      await refreshSyntheticSandboxQualification(environment.id, f.companyId);
+      const hired = await request(app).post(`/api/companies/${f.companyId}/agent-hires`).send({
+        setupAgentId: draft.id,
+        name: "Custom image hire race",
+        adapterType: "proprio_runner",
+        runner: "proprio",
+        adapterConfig: config,
+        runtimeConfig: { aiConnection: f.binding, heartbeat: { enabled: false } },
+        defaultEnvironmentId: environment.id,
+        setupVerificationProof: tested.body.setupVerificationProof,
+      });
+      expect(hired.status, JSON.stringify(hired.body)).toBe(409);
+      expect(hired.body.details?.code ?? hired.body.code).toBe("agent_setup_runner_verification_stale");
+      const [afterChange] = await db.select().from(agents).where(eq(agents.id, draft.id));
+      expect(afterChange).toMatchObject({
+        status: "paused",
+        lifecycleState: "paused",
+        harnessVerifiedDigest: null,
+      });
+      expect(afterChange?.lifecycleHolds).toContain("setup");
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, draft.id))).toHaveLength(0);
+    } finally {
+      probe.serviceSpy.mockRestore();
+      sandboxRuntimeSpy.mockRestore();
+      await settings.update({ defaultEnvironmentId: previous.defaultEnvironmentId });
+      await settings.updateGeneral({ executionMode: previousGeneral.executionMode });
+      await settings.updateExperimental(previousExperimental);
+    }
+  });
+
+  it("accepts stable custom image setup proof despite lease usage timestamp updates", async () => {
+    const f = await fixture("openai");
+    const settings = instanceSettingsService(db);
+    const previous = await settings.get();
+    const previousGeneral = await settings.getGeneral();
+    const previousExperimental = await settings.getExperimental();
+    const sandboxRuntimeSpy = installSyntheticSandboxRuntime();
+    const probe = stubManagedProbe();
+    try {
+      await settings.update({ defaultEnvironmentId: null });
+      await settings.updateGeneral({ executionMode: "any" });
+      await settings.updateExperimental({
+        ...previousExperimental,
+        enableNativeRunner: true,
+        enableManagedSandboxOnly: false,
+      });
+      const { environment, template } = await createCustomImageSandbox(f);
+      await settings.update({ defaultEnvironmentId: environment.id });
+      const targetBeforeTest = await resolveAgentRunnerTargetForCompany(db, f.companyId, environment.id);
+      const fingerprintBeforeTest = agentRunnerTargetFingerprint({
+        effectiveEnvironmentId: environment.id,
+        target: targetBeforeTest,
+      });
+      expect(targetBeforeTest, JSON.stringify(targetBeforeTest)).toMatchObject({ driver: "sandbox", platform: "linux" });
+      expect(targetBeforeTest.customImageTemplateIdentity).toMatchObject({ id: template.id });
+      const config = {
+        provider: "codex",
+        model: "gpt-5.6-sol",
+        lifecycleMode: "per_turn",
+        dangerouslyBypassApprovalsAndSandbox: true,
+      };
+      const draft = await createAgentLifecycle(db).requestHire(f.companyId, {
+        name: "Stable custom image setup",
+        adapterType: "proprio_runner",
+        adapterConfig: config,
+        runtimeConfig: { aiConnection: f.binding, heartbeat: { enabled: false } },
+        defaultEnvironmentId: environment.id,
+      }, { setupOnly: true, runnerResolved: true, createdByUserId: f.userId, responsibleUserId: f.userId });
+      probe.serviceSpy.mockImplementation((database, manager) => {
+        const service = realAgentEnvironmentTestService(database, manager);
+        return {
+          ...service,
+          resolveAdapterTestExecutionContext: async (input) => {
+            await resolveActiveEnvironmentCustomImageTemplateForRuntime(database, {
+              environmentId: environment.id,
+              baseConfig: environment.config as SandboxEnvironmentConfig,
+              runtimeConfig: environment.config as SandboxEnvironmentConfig,
+            });
+            return service.resolveAdapterTestExecutionContext(input);
+          },
+          testManagedEnvironment: probe.probe,
+        };
+      });
+      const app = boardApp(f);
+      const tested = await request(app).post(`/api/companies/${f.companyId}/adapters/proprio_runner/test-environment`).send({
+        agentId: draft.id,
+        runner: "proprio",
+        adapterConfig: config,
+        aiConnection: f.binding,
+        environmentId: environment.id,
+      });
+      expect(tested.status, JSON.stringify(tested.body)).toBe(200);
+      expect(tested.body.setupVerificationProof).toEqual(expect.any(String));
+      expect(probe.probe).toHaveBeenCalledOnce();
+      const [usedTemplate] = await db.select().from(environmentCustomImageTemplates)
+        .where(eq(environmentCustomImageTemplates.id, template.id));
+      expect(usedTemplate?.lastUsedAt).toBeInstanceOf(Date);
+      expect(usedTemplate?.updatedAt.getTime()).toBeGreaterThan(template.updatedAt.getTime());
+      const targetAfterTest = await resolveAgentRunnerTargetForCompany(db, f.companyId, environment.id);
+      expect(agentRunnerTargetFingerprint({
+        effectiveEnvironmentId: environment.id,
+        target: targetAfterTest,
+      })).toBe(fingerprintBeforeTest);
+
+      const hired = await request(app).post(`/api/companies/${f.companyId}/agent-hires`).send({
+        setupAgentId: draft.id,
+        name: "Stable custom image setup",
+        adapterType: "proprio_runner",
+        runner: "proprio",
+        adapterConfig: config,
+        runtimeConfig: { aiConnection: f.binding, heartbeat: { enabled: false } },
+        defaultEnvironmentId: environment.id,
+        setupVerificationProof: tested.body.setupVerificationProof,
+      });
+      expect(hired.status, JSON.stringify(hired.body)).toBe(201);
+      expect(hired.body.agent.lifecycleHolds).not.toContain("setup");
     } finally {
       probe.serviceSpy.mockRestore();
       sandboxRuntimeSpy.mockRestore();

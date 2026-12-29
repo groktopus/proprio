@@ -198,6 +198,10 @@ function hasSuccessfulInference(
     && nativeSelected;
   const nativeClaudeProbePassed = nativeClaudeSelected && result.checks.some((check) =>
     check.level === "info" && check.code === "claude_hello_probe_passed");
+  const nativeCodexProbePassed = result.adapterType === "proprio_runner"
+    && selectedHarness === "codex_local"
+    && nativeSelected
+    && result.checks.some((check) => check.level === "info" && check.code === "codex_hello_probe_passed");
   const acceptedPrefixes = nativeClaudeSelected
     ? []
     : result.adapterType === "proprio_runner" && nativeSelected
@@ -205,7 +209,7 @@ function hasSuccessfulInference(
     : result.adapterType === "proprio_runner"
       ? [selectedHarness, harnessProbePrefix]
     : [result.adapterType, result.adapterType.endsWith("_local") ? result.adapterType.slice(0, -"_local".length) : result.adapterType];
-  return result.status !== "fail" && (nativeClaudeProbePassed || (!nativeClaudeSelected && result.checks.some((check) =>
+  return result.status !== "fail" && (nativeClaudeProbePassed || nativeCodexProbePassed || (!nativeClaudeSelected && result.checks.some((check) =>
     check.level === "info" && acceptedPrefixes.some((prefix) =>
       check.code === `${prefix}_hello_probe_passed`))));
 }

@@ -19,6 +19,7 @@ import { ONBOARDING_CHAT_GREETING_REASON } from "../services/onboarding-chat-pro
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { environmentService } from "../services/environments.js";
 import { secretService } from "../services/secrets.js";
+import * as secretModule from "../services/secrets.js";
 import { readAiConnectionConfigurationFailure } from "../services/ai-connection-configuration-failure.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -32,6 +33,7 @@ import { registerServerAdapter, unregisterServerAdapter, type AdapterExecutionCo
 const support = await getEmbeddedPostgresTestSupport();
 const describePostgres = support.supported ? describe : describe.skip;
 const realEnvironmentTests = environmentTests.agentEnvironmentTestService;
+const realSecretService = secretService;
 
 describePostgres("saved harness account preflight", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -391,7 +393,7 @@ describePostgres("saved harness account preflight", () => {
     expect(verified!.harnessVerifiedDigest).toBeNull();
   });
 
-  it("does not admit a proof against a local-environment change at the proof-write boundary", async () => {
+  it("holds environment dependency rows through the lifecycle proof write", async () => {
     const environment = await localHarnessEnvironment();
     await db.update(environments).set({ envVars: { FIXTURE_VALUE: "before" } }).where(eq(environments.id, environment.id));
     vi.mocked(environmentTests.agentEnvironmentTestService).mockImplementation((database, manager) => ({
@@ -422,7 +424,7 @@ describePostgres("saved harness account preflight", () => {
     releaseProofWrite();
     await expect(verifying).resolves.toBe("complete");
     await environmentWrite;
-    expect(environmentWriteBeforeProof).toBe(true);
+    expect(environmentWriteBeforeProof).toBe(false);
 
     [agent] = await db.update(agents).set({ lifecycleState: "ready", status: "idle" }).where(eq(agents.id, agent.id)).returning();
     const [verified] = await db.select().from(agents).where(eq(agents.id, agent.id));
@@ -712,6 +714,59 @@ describePostgres("saved harness account preflight", () => {
     } finally {
       await worker.stop();
     }
+  });
+
+  it("does not credit a pass when an adapter secret rotates after input resolution", async () => {
+    const secret = await secretService(db).create(agent.companyId, {
+      name: "Lifecycle adapter credential",
+      key: "LIFECYCLE_ADAPTER_CREDENTIAL",
+      provider: "local_encrypted",
+      value: "fixture-adapter-secret-v1",
+    }, { userId });
+    await secretService(db).createBinding({
+      companyId: agent.companyId,
+      secretId: secret.id,
+      targetType: "agent",
+      targetId: agent.id,
+      configPath: "env.LIFECYCLE_ADAPTER_TOKEN",
+    });
+    [agent] = await db.update(agents).set({
+      adapterConfig: {
+        ...agent.adapterConfig,
+        env: { LIFECYCLE_ADAPTER_TOKEN: { type: "secret_ref", secretId: secret.id, version: "latest" } },
+      },
+    }).where(eq(agents.id, agent.id)).returning();
+
+    let rotatedAfterResolution = false;
+    vi.spyOn(secretModule, "secretService").mockImplementation(database => {
+      const service = realSecretService(database);
+      const resolve = service.resolveAdapterConfigForRuntime;
+      return {
+        ...service,
+        resolveAdapterConfigForRuntime: async (...args) => {
+          const resolved = await resolve(...args);
+          if (!rotatedAfterResolution) {
+            rotatedAfterResolution = true;
+            await realSecretService(db).rotate(secret.id, {
+              expectedLatestVersion: secret.latestVersion,
+              value: "fixture-adapter-secret-v2",
+            }, { userId });
+          }
+          return resolved;
+        },
+      };
+    });
+    probe.mockImplementationOnce(async (_adapterType, context) => {
+      expect(context.config.env).toMatchObject({ LIFECYCLE_ADAPTER_TOKEN: "fixture-adapter-secret-v1" });
+      return passed;
+    });
+
+    await expect(verify()).resolves.toBe("pending");
+    expect(rotatedAfterResolution).toBe(true);
+    expect(probe).toHaveBeenCalledOnce();
+    const [verified] = await db.select().from(agents).where(eq(agents.id, agent.id));
+    expect(verified!.harnessVerifiedDigest).toBeNull();
+    expect(verified!.harnessVerifiedAt).toBeNull();
   });
 
   it("keeps lifecycle held when an owner-scoped adapter secret rotates after the probe", async () => {

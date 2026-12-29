@@ -550,7 +550,7 @@ describe("server-owned Codex runner selection", () => {
     state.getEnvironment.mockResolvedValue({ id: "selected", driver: "ssh", status: "active", config: {} });
     state.ssh.mockResolvedValue({ stdout: "Linux\nx86_64\nglibc\nglibc 2.39\n" });
     const discoveredTarget = await resolveAgentRunnerTargetForCompany({} as never, "company", "selected");
-    expect(discoveredTarget).toEqual({ driver: "ssh" });
+    expect(discoveredTarget).toMatchObject({ driver: "ssh", environmentConfigFingerprint: expect.any(String) });
     expect(agentRunnerAvailability("codex_local", discoveredTarget)).toEqual({ supportedRunners: ["legacy"], defaultRunner: "legacy" });
     const saved = await resolveNewAgentRunnerForCompany({} as never, "company", { adapterType: "codex_local", defaultEnvironmentId: "selected" });
     expect(saved.adapterType).toBe("codex_local");
@@ -777,7 +777,7 @@ describe("Runner-only plugin environments", () => {
   });
   it("offers only Proprio Runner for Codex and Claude without a platform", async () => {
     const target = await resolveAgentRunnerTargetForCompany({} as never, "company", "computer");
-    expect(target).toEqual({ driver: "plugin", runnerTasks: true });
+    expect(target).toMatchObject({ driver: "plugin", environmentConfigFingerprint: expect.any(String), runnerTasks: true });
     expect(state.pluginByKey).toHaveBeenCalledWith("acme.computers");
     for (const harness of ["codex_local", "claude_local"]) {
       expect(agentRunnerAvailability(harness, target)).toEqual({ supportedRunners: ["proprio"], defaultRunner: "proprio" });
@@ -788,7 +788,7 @@ describe("Runner-only plugin environments", () => {
   it("carries warm task capability from the selected driver without provider gates", async () => {
     state.pluginByKey.mockResolvedValue(plugin({ supportsTasks: true, warmTaskVersion: 1 }));
     expect(await resolveAgentRunnerTargetForCompany({} as never, "company", "computer"))
-      .toEqual({ driver: "plugin", runnerTasks: true, warmTaskVersion: 1 });
+      .toMatchObject({ driver: "plugin", environmentConfigFingerprint: expect.any(String), runnerTasks: true, warmTaskVersion: 1 });
     expect(await resolveAgentRunnerTaskDriverForCompany({} as never, "company", "computer"))
       .toMatchObject({ driverKey: "tasks", supportsTasks: true, warmTaskVersion: 1 });
   });
@@ -817,12 +817,13 @@ describe("Runner-only plugin environments", () => {
   ])("keeps the existing plugin target for %s", async (_label, record) => {
     state.pluginByKey.mockResolvedValue(record);
     const target = await resolveAgentRunnerTargetForCompany({} as never, "company", "computer");
-    expect(target).toEqual({ driver: "plugin" });
+    expect(target).toMatchObject({ driver: "plugin", environmentConfigFingerprint: expect.any(String) });
     expect(agentRunnerAvailability("claude_local", target)).toEqual({ supportedRunners: ["legacy"], defaultRunner: "legacy" });
   });
   it("ignores a malformed plugin environment config", async () => {
     state.getEnvironment.mockResolvedValue({ ...pluginEnvironment, config: { pluginKey: "acme.computers" } });
-    expect(await resolveAgentRunnerTargetForCompany({} as never, "company", "computer")).toEqual({ driver: "plugin" });
+    expect(await resolveAgentRunnerTargetForCompany({} as never, "company", "computer"))
+      .toMatchObject({ driver: "plugin", environmentConfigFingerprint: expect.any(String) });
     expect(state.pluginByKey).not.toHaveBeenCalled();
   });
 });

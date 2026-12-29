@@ -24,6 +24,7 @@ import { probeCopilotExecutionTarget } from "./copilot-connection-probe.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { assertEnvironmentSelectionForCompany } from "./environment-selection.js";
 import { pluginEnvironmentRequiresAgent } from "./plugin-environment-driver.js";
+import type { SandboxTemplateIdentity } from "./sandbox-snapshot-qualification.js";
 import { resolveClaudeExecutionEngine } from "@groktopus/adapter-claude-local/server";
 const asRecord = (value: unknown): Record<string, unknown> | null => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 function finishManagedConnectionTest(adapterType: string, context: AdapterEnvironmentTestContext, result: AdapterEnvironmentTestResult): AdapterEnvironmentTestResult {
@@ -89,6 +90,7 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
     adapterType: string;
     environmentId: string | null;
     environmentSnapshot?: Awaited<ReturnType<typeof environmentsSvc.getById>>;
+    expectedCustomImageTemplateIdentity?: SandboxTemplateIdentity;
   }): Promise<{
     executionTarget: AdapterExecutionTarget | null;
     environmentName: string | null;
@@ -286,6 +288,8 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
         // matching what real agent runs use. Without this the test would
         // silently fall back to the base image.
         applyCustomImageTemplate: true,
+        ...(input.expectedCustomImageTemplateIdentity !== undefined
+          ? { expectedCustomImageTemplateIdentity: input.expectedCustomImageTemplateIdentity } : {}),
       });
     } catch (err) {
       return {

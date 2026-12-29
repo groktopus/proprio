@@ -838,6 +838,37 @@ describe("New agent setup", () => {
     await settle();
     expect(api.update).toHaveBeenCalledWith(id, expect.objectContaining({ adapterType: "codex_local", metadata: { setupAdapterPending: false } }), "company-1");
   });
+
+  it("restores persisted Claude Auto over a legacy Finish setup URL", async () => {
+    const id = "00000000-0000-4000-8000-000000000099";
+    state.params = new URLSearchParams({
+      name: "Atlas",
+      adapterType: "claude_local",
+      runner: "legacy",
+      setupAgentId: id,
+    });
+    api.get.mockResolvedValue({
+      id,
+      companyId: "company-1",
+      name: "Atlas",
+      adapterType: "claude_local",
+      adapterConfig: { model: "claude-sonnet-4-6" },
+      runtimeConfig: {},
+      metadata: { setupRunnerChoice: "auto" },
+      pauseReason: "setup",
+      status: "paused",
+    });
+
+    await renderCurrentParams();
+
+    const params = new URL(state.navigate.mock.calls.at(-1)![0], "http://local").searchParams;
+    expect(Object.fromEntries(params)).toMatchObject({
+      adapterType: "claude_local",
+      runnerProvider: "claude",
+      runner: "auto",
+      setupAgentId: id,
+    });
+  });
   it.each(["api_key", "subscription"] as const)("reviews pending Antigravity %s settings from the held Add agent draft without execution", async method => {
     const id = "00000000-0000-4000-8000-000000000091";
     state.params = new URLSearchParams({ name: "Atlas", adapterType: "proprio_runner", runnerProvider: "antigravity", setupAgentId: id });

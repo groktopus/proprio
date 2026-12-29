@@ -260,8 +260,13 @@ export async function readHarnessVerificationDependencies(
   return { grants, connections, secrets, userSecrets, defaults, environment: environment ?? null, router };
 }
 
+function canonicalHarnessVerificationValue(value: unknown): string {
+  return JSON.stringify(value, (_key, item: unknown) => item && typeof item === "object" && !Array.isArray(item) && !(item instanceof Date)
+    ? Object.fromEntries(Object.entries(item as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b))) : item) ?? "null";
+}
+
 export function harnessVerificationDependencyRevision(snapshot: HarnessVerificationDependencySnapshot): string {
-  const canonical = JSON.stringify({
+  const canonical = canonicalHarnessVerificationValue({
     grants: [...snapshot.grants].sort((a, b) => a.id.localeCompare(b.id)),
     connections: [...snapshot.connections].sort((a, b) => a.id.localeCompare(b.id)),
     secrets: [...snapshot.secrets].sort((a, b) => a.id.localeCompare(b.id)),
@@ -269,8 +274,7 @@ export function harnessVerificationDependencyRevision(snapshot: HarnessVerificat
     defaults: [...snapshot.defaults].sort((a, b) => a.provider.localeCompare(b.provider) || a.userId.localeCompare(b.userId)),
     environment: snapshot.environment,
     router: snapshot.router,
-  }, (_key, value: unknown) => value && typeof value === "object" && !Array.isArray(value) && !(value instanceof Date)
-    ? Object.fromEntries(Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b))) : value);
+  });
   return createHash("sha256").update(canonical).digest("hex");
 }
 
@@ -358,17 +362,24 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
     }
     if (binding) config = { ...config, env: stripAiAuthBindings(config.env) };
     const dependencyAdapterConfig = config;
+    const environmentId = providerApi ? null : await tests.resolveAdapterTestEnvironmentId(agent.companyId, agent.defaultEnvironmentId,
+      agent.adapterType === "proprio_runner" && dependencyAdapterConfig.provider === "acpx" && dependencyAdapterConfig.acpxAgent === "copilot");
+    const initialDependencies = await db.transaction(tx => readHarnessVerificationDependencies(tx as unknown as Db, {
+      companyId: agent.companyId,
+      binding: persistedBinding ? persistedBinding as unknown as Record<string, unknown> : null,
+      environmentId,
+      routerSelection, agentId: agent.id, lifecycleTaskKey: lifecycleTaskKey ?? undefined,
+      adapterConfig: dependencyAdapterConfig, secretOwnerUserId: responsibleUserId,
+    }), { isolationLevel: "repeatable read" });
+    const capturedEnvironment = initialDependencies.environment;
+    let resolvedEnvironmentRevision: Date | null = capturedEnvironment && capturedEnvironment.driver !== "local"
+      ? capturedEnvironment.updatedAt : null;
     config = (await secrets.resolveAdapterConfigForRuntime(agent.companyId, config, context, { adapterType: agent.adapterType })).config;
     let runner: Record<string, unknown> | null = providerApi ? { kind: "provider_api" } : { kind: "local", version: serverVersion };
-    const environmentId = providerApi ? null : await tests.resolveAdapterTestEnvironmentId(agent.companyId, agent.defaultEnvironmentId, agent.adapterType === "proprio_runner" && config.provider === "acpx" && config.acpxAgent === "copilot");
-    let resolvedEnvironmentRevision: Date | null = null;
-    let environmentRowRevision: string | null = null;
     if (environmentId) {
       await tests.assertAdapterTestEnvironmentForCompany(agent.companyId, environmentId, agent.adapterType);
       const environment = await environments.getById(environmentId);
-      environmentRowRevision = environment?.updatedAt.toISOString() ?? null;
       if (environment && environment.driver !== "local") {
-        resolvedEnvironmentRevision = environment.updatedAt;
         const image = environment.driver === "sandbox" ? await sandboxBinding(db, environment, agent.companyId).catch(() => null) : null;
         // Only an immutable image digest names the image a test ran in; a snapshot
         // name may be re-pointed without the allocation pinning it, so it never counts.
@@ -387,8 +398,6 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
       const resolved = await secrets.resolveEnvBindings(agent.companyId, env,
         { ...context, consumerType: "environment", consumerId: environmentId });
       config = { ...config, env: { ...resolved.env, ...parseObject(config.env) } };
-    } else {
-      resolvedEnvironmentRevision = null;
     }
     const selectAccount = () => aiConnectionService(db).select({
       companyId: agent.companyId, userId: responsibleUserId, agentId: agent.id,
@@ -419,13 +428,6 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
       credentialSecretRefs: credentialRefs, externalCredential: connection?.externalCredential ?? null,
       credentialVersions } : null;
     const credentialVersions = await readCredentialVersions();
-    const initialDependencies = await readHarnessVerificationDependencies(db, {
-      companyId: agent.companyId,
-      binding: persistedBinding ? persistedBinding as unknown as Record<string, unknown> : null,
-      environmentId,
-      routerSelection, agentId: agent.id, lifecycleTaskKey: lifecycleTaskKey ?? undefined,
-      adapterConfig: dependencyAdapterConfig, secretOwnerUserId: responsibleUserId,
-    });
     if (!hasCurrentHarnessRouterSelection(initialDependencies)) {
       throw Object.assign(new Error("The selected AI connection pool member changed"), { code: "ai_connection_router_selection_changed" });
     }
@@ -487,14 +489,14 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
             binding: persistedBinding ? persistedBinding as unknown as Record<string, unknown> : null,
             environmentId,
             routerSelection, agentId: agent.id, lifecycleTaskKey: lifecycleTaskKey ?? undefined,
-            adapterConfig: dependencyAdapterConfig, secretOwnerUserId: responsibleUserId, lockUserSecrets: true,
+            adapterConfig: dependencyAdapterConfig, secretOwnerUserId: responsibleUserId, lockRows: true, lockUserSecrets: true,
           });
           if (!hasCurrentHarnessRouterSelection(dependencies)) return false;
           const latestRunnerRevision = dependencies.environment?.driver === "local" ? null
             : dependencies.environment?.updatedAt.toISOString() ?? null;
           const runnerStable = runnerRevision === latestRunnerRevision;
-          const environmentStable = !environmentId || (environmentRowRevision !== null
-            && dependencies.environment?.updatedAt.toISOString() === environmentRowRevision);
+          const environmentStable = !environmentId
+            || canonicalHarnessVerificationValue(dependencies.environment) === canonicalHarnessVerificationValue(initialDependencies.environment);
           const routerStable = JSON.stringify(dependencies.router) === JSON.stringify(initialDependencies.router);
           const currentSelection = selected
             ? await aiConnectionService(tx as unknown as Db).select({

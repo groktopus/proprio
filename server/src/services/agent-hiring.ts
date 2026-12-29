@@ -118,6 +118,9 @@ export async function prepareAgentHire(db: Db, companyId: string, input: CreateA
     options?.setupOnly,
   );
   const prepared: CreateAgentData = { ...data, name: uniqueName,
+    ...(options?.setupOnly && adapterType === "claude_local" && options.setupRunnerChoice
+      ? { metadata: { ...(isPlainRecord(data.metadata) ? data.metadata : {}), setupRunnerChoice: options.setupRunnerChoice } }
+      : {}),
     appearance: data.appearance == null ? randomAgentAppearance() : agentAppearanceSchema.parse(data.appearance),
     role, adapterType, adapterConfig, permissions: normalizedPermissions, runtimeConfig };
   if (options?.setupRunnerVerification && options.setupAgentId) {

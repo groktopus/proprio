@@ -1202,6 +1202,32 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
       await act(async () => root.unmount());
     });
 
+    it("accepts the server's native Codex hello result from the selected native runner", async () => {
+      mockInstanceSettingsApi.getExperimental.mockResolvedValue({ enableNativeRunner: true, enableManagedSandboxOnly: false } as never);
+      mockAdaptersApi.list.mockResolvedValue(["claude_local", "codex_local"].map(type =>
+        setupAdapterInfo({ type, defaultRunner: "proprio", supportedRunners: ["proprio", "legacy"] }),
+      ));
+      mockAgentsApi.testEnvironment.mockResolvedValue({
+        adapterType: "proprio_runner",
+        status: "pass" as const,
+        checks: [{ code: "codex_hello_probe_passed", level: "info" as const, message: "The native Codex runtime completed a read-only hello turn with the selected model." }],
+        testedAt: new Date().toISOString(),
+      });
+      const { root, clickByText } = await openConnectStep({ runner: "auto", sourceLabel: "OpenAI" });
+
+      await clickByText((t) => isArcPrimary(t));
+
+      expect(mockAgentsApi.testEnvironment).toHaveBeenCalledWith(
+        "company-new",
+        "codex_local",
+        expect.not.objectContaining({ runner: "legacy" }),
+        expect.anything(),
+      );
+      expect(mockAgentsApi.hire).toHaveBeenCalled();
+
+      await act(async () => root.unmount());
+    });
+
     it.each([
       "proprio_runner_claude_local_hello_probe_passed",
       "proprio_runner_claude_hello_probe_passed",

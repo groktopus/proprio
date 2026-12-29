@@ -15,17 +15,22 @@ import { conflict, forbidden, unprocessable } from "../errors.js";
 import { parseEnvironmentDriverConfig, resolveSandboxProviderSecretRefPaths } from "./environment-config.js";
 import { localAgentRunnerTarget } from "../lib/agent-runner-platform.js";
 import { normalizeClaudeRunnerOptions, type AgentConfigurationWarning } from "@groktopus/shared";
-import { usesManagedCloudSandboxImage } from "./sandbox-snapshot-qualification.js";
-import { environmentCustomImageTemplateMatchesBaseConfig } from "./environment-custom-image-runtime.js";
+import { usesManagedCloudSandboxImage, type SandboxTemplateIdentity } from "./sandbox-snapshot-qualification.js";
+import {
+  environmentCustomImageTemplateMatchesBaseConfig,
+  resolveEnvironmentCustomImageRuntimeConfigBinding,
+} from "./environment-custom-image-runtime.js";
 import type { ExecutionPolicy } from "./execution-allowlist.js";
 import { pluginEnvironmentRunnerTaskDriver } from "./plugin-runner-ai-connection.js";
 import { signDecisionSpec } from "./decision-signing.js";
 
 export type RunnerTarget = {
   driver: string; platform?: string; architecture?: string; libc?: "glibc" | "musl" | "unknown"; glibcVersion?: string;
+  environmentConfigFingerprint?: string;
   /** A plugin environment whose driver declares Runner task execution. It runs agents only through Proprio Runner. */
   runnerTasks?: boolean;
   managedCloudImage?: boolean;
+  customImageTemplateIdentity?: SandboxTemplateIdentity;
   warmTaskVersion?: 1;
   executionMode?: ExecutionPolicy["executionMode"];
 };
@@ -512,7 +517,16 @@ export async function resolveAgentRunnerTargetForCompany(
   await waitForExternalAdapters();
   const { environment, driver, executionMode } = await resolveAgentRunnerEnvironmentForCompany(db, companyId, defaultEnvironmentId);
   onEffectiveEnvironmentId?.(environment?.id ?? null);
-  const withPolicy = (value: RunnerTarget): RunnerTarget => ({ ...value, ...(executionMode ? { executionMode } : {}) });
+  const withPolicy = (value: RunnerTarget): RunnerTarget => ({
+    ...value,
+    ...(environment ? {
+      environmentConfigFingerprint: signDecisionSpec({
+        driver: environment.driver,
+        config: environment.config,
+      }),
+    } : {}),
+    ...(executionMode ? { executionMode } : {}),
+  });
   let target: RunnerTarget = driver === "local" ? localAgentRunnerTarget()
     : { driver };
   if (driver === "plugin" && environment) {
@@ -520,27 +534,39 @@ export async function resolveAgentRunnerTargetForCompany(
     if (taskDriver) target = { driver, runnerTasks: true, ...(taskDriver.warmTaskVersion === 1 ? { warmTaskVersion: 1 as const } : {}) };
   }
   if (driver === "sandbox" && environment) {
-    if (usesManagedCloudSandboxImage(environment, null)) {
-      const { environmentCustomImageService } = await import("./environment-custom-images.js");
-      const template = await environmentCustomImageService(db).getActiveTemplate({
-        environmentId: environment.id,
-        provider: typeof environment.config.provider === "string" ? environment.config.provider : null,
-      });
-      if (!template?.templateRef) return withPolicy({ driver, managedCloudImage: true });
+    const { environmentCustomImageService } = await import("./environment-custom-images.js");
+    const template = await environmentCustomImageService(db).getActiveTemplate({
+      environmentId: environment.id,
+      provider: typeof environment.config.provider === "string" ? environment.config.provider : null,
+    });
+    let customImageTemplateIdentity: SandboxTemplateIdentity = null;
+    let templateResolutionFailed = false;
+    if (template?.templateRef) {
       try {
         const parsed = parseEnvironmentDriverConfig(environment);
-        if (parsed.driver === "sandbox" && !environmentCustomImageTemplateMatchesBaseConfig({
+        if (parsed.driver === "sandbox" && await environmentCustomImageTemplateMatchesBaseConfig({
           template,
           baseConfig: parsed.config,
           secretRefExcludePaths: await resolveSandboxProviderSecretRefPaths(db, template.provider),
-        })) return withPolicy({ driver, managedCloudImage: true });
+        })) {
+          customImageTemplateIdentity = {
+            id: template.id,
+            capturedAt: template.capturedAt ? new Date(template.capturedAt).toISOString() : null,
+            templateKind: template.templateKind,
+            bindingField: resolveEnvironmentCustomImageRuntimeConfigBinding(template).field,
+          };
+        }
       } catch {
-        return withPolicy({ driver });
+        templateResolutionFailed = true;
       }
+    }
+    if (templateResolutionFailed) return withPolicy({ driver, customImageTemplateIdentity: null });
+    if (usesManagedCloudSandboxImage(environment, customImageTemplateIdentity)) {
+      return withPolicy({ driver, managedCloudImage: true, customImageTemplateIdentity: null });
     }
     const { readSandboxPlatformQualification } = await import("./environment-probe.js");
     const qualified = await readSandboxPlatformQualification(db, environment, companyId);
-    if (qualified) target = { driver, ...qualified };
+    target = { driver, customImageTemplateIdentity, ...(qualified ?? {}) };
   }
   return withPolicy(target);
 }

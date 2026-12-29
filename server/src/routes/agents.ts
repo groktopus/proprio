@@ -3711,6 +3711,7 @@ export function agentRoutes(
             code: "agent_setup_runner_verification_stale",
           });
         }
+        const selectedRunnerTargetForTest = runnerTarget as RunnerTarget | null;
         const { executionTarget, environmentName, fallbackChecks, sandboxIdentityCheck, release } =
           await resolveAdapterTestExecutionContext({
             companyId,
@@ -3718,6 +3719,9 @@ export function agentRoutes(
             adapterType: type,
             environmentId: effectiveTestEnvironmentId,
             environmentSnapshot: effectiveTestEnvironment?.id === effectiveTestEnvironmentId ? effectiveTestEnvironment : undefined,
+            ...(selectedRunnerTargetForTest?.driver === "sandbox"
+              && selectedRunnerTargetForTest.customImageTemplateIdentity !== undefined
+              ? { expectedCustomImageTemplateIdentity: selectedRunnerTargetForTest.customImageTemplateIdentity } : {}),
           });
         releaseExecution = release;
         if (req.actor.type === "agent" && effectiveTestEnvironmentId && effectiveTestEnvironment?.driver !== "local" && !executionTarget) {
@@ -5392,7 +5396,7 @@ export function agentRoutes(
         lastHeartbeatAt: null,
       },
       {
-        ...(setupId ? { setupOnly: true } : {}),
+        ...(setupId ? { setupOnly: true, setupRunnerChoice: (createRunner ?? "auto") as AgentRunnerChoice } : {}),
         createdByUserId: req.actor.type === "board" ? req.actor.userId : null,
         createdByAgentId: req.actor.type === "agent" ? req.actor.agentId : null,
         interactionTexts: [JSON.stringify(req.body)],

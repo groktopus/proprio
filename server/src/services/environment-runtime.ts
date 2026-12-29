@@ -512,6 +512,8 @@ export interface EnvironmentDriverAcquireInput {
    * of the base image, matching what real agent runs do.
    */
   applyCustomImageTemplate?: boolean;
+  /** Fail before provider allocation when an operator Test resolves another template generation. */
+  expectedCustomImageTemplateIdentity?: SandboxTemplateIdentity;
   /**
    * The latest time the acquired lease may stay active. A caller with an
    * independent deadline (for example the setup-token login session) sets it,
@@ -1686,6 +1688,10 @@ function createSandboxEnvironmentDriver(
         applyCustomImageTemplate: input.applyCustomImageTemplate ?? false,
         onResolvedCustomImageTemplate: identity => { selectedTemplate.value = identity; },
       });
+      if (input.expectedCustomImageTemplateIdentity !== undefined
+        && stableStringify(selectedTemplate.value) !== stableStringify(input.expectedCustomImageTemplateIdentity)) {
+        throw new Error("The active custom image template changed before the test lease was acquired.");
+      }
       if (parsed.driver !== "sandbox" || storedParsed.driver !== "sandbox") {
         throw new Error(`Expected sandbox environment config for driver "${input.environment.driver}".`);
       }
@@ -4106,6 +4112,7 @@ export function environmentRuntimeService(
        * lease uses the operator-prepared custom image.
        */
       applyCustomImageTemplate?: boolean;
+      expectedCustomImageTemplateIdentity?: SandboxTemplateIdentity;
       /**
        * The latest time the acquired lease may stay active. The driver bounds
        * the persisted lease expiry to this time. Null or undefined keeps the
@@ -4131,6 +4138,24 @@ export function environmentRuntimeService(
         persistedExecutionWorkspace: input.persistedExecutionWorkspace,
       });
       const driver = requireDriver(input.environment);
+      if (input.expectedCustomImageTemplateIdentity !== undefined) {
+        const selectedTemplate: { value: SandboxTemplateIdentity } = { value: null };
+        await resolveEnvironmentDriverConfigForRuntime(
+          db,
+          input.companyId,
+          input.configuredEnvironment ?? input.environment,
+          {
+            issueId: input.issueId,
+            heartbeatRunId: input.heartbeatRunId,
+            applyCustomImageTemplate: true,
+            readOnlyCustomImageTemplate: true,
+            onResolvedCustomImageTemplate: identity => { selectedTemplate.value = identity; },
+          },
+        );
+        if (stableStringify(selectedTemplate.value) !== stableStringify(input.expectedCustomImageTemplateIdentity)) {
+          throw new Error("The active custom image template changed before the test lease was acquired.");
+        }
+      }
       const lease = await driver.acquireRunLease({
         companyId: input.companyId,
         environment: input.environment,
@@ -4149,6 +4174,7 @@ export function environmentRuntimeService(
         adapterType: input.adapterType ?? null,
         resolveSnapshotIdentity: input.resolveSnapshotIdentity,
         applyCustomImageTemplate: input.applyCustomImageTemplate ?? false,
+        expectedCustomImageTemplateIdentity: input.expectedCustomImageTemplateIdentity,
         requestedExpiresAt: input.requestedExpiresAt ?? null,
         assertCompanyBinding: input.assertCompanyBinding,
         ...(input.warmRunnerIdleTimeoutMs !== undefined ? { warmRunnerIdleTimeoutMs: input.warmRunnerIdleTimeoutMs } : {}),

@@ -250,7 +250,9 @@ function Setup({
   );
   const runnerSelectionPayload = runnerSelectionAdapters.has(adapterType);
   const savedSetupChoice = pendingAgentSetupChoice(created);
-  const resumeSavedChoice = savedSetupChoice && (adapterType !== savedSetupChoice.adapterType || runnerProvider !== savedSetupChoice.runnerProvider);
+  const resumeSavedChoice = savedSetupChoice && (adapterType !== savedSetupChoice.adapterType
+    || (savedSetupChoice.adapterType === "proprio_runner" && runnerProvider !== savedSetupChoice.runnerProvider)
+    || initialRunner !== savedSetupChoice.runner);
   useEffect(() => {
     if (!resumeSavedChoice || !created || !savedSetupChoice) return;
     navigate(`/agents/new?${new URLSearchParams({ name: created.name, setupAgentId: created.id, ...savedSetupChoice })}`, { replace: true });
@@ -744,7 +746,11 @@ function Setup({
         defaultEnvironmentId: nativeCursorCloud ? null : forced.forced
           ? forced.kubernetesEnvironment?.id ?? null : selectedEnvironment || defaultEnvironmentId,
         runtimeConfig: { ...created.runtimeConfig, ...(binding ? { aiConnection: binding } : {}) },
-        ...(antigravityCandidate ? { metadata: { ...created.metadata, setupAdapterPending: false, setupAdapterChoice: undefined } } : {}),
+        ...(antigravityCandidate
+          ? { metadata: { ...created.metadata, setupAdapterPending: false, setupAdapterChoice: undefined } }
+          : adapterType === "claude_local" && runnerSelectionPayload
+            ? { metadata: { ...created.metadata, setupRunnerChoice: runner } }
+            : {}),
         ...(nextConnection?.applyStoredClaudeLogin ? { applyStoredClaudeLogin: true } : {}),
       }, companyId);
       rememberCredentials();
