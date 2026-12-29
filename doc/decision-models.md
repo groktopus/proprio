@@ -1,8 +1,8 @@
 # Company decision models
 
-Decision model setup remains available in Company Settings → General when fast responses are off. Enabling **Experimental fast responses** in Company Settings → Experimental moves model setup to the Connections page. Company Settings → Connections → **Decision model** configures one shared API connection for optional Proprio features. New companies remain unconfigured. A connection manager selects or adds an OpenAI or OpenRouter connection, saves, and can run a small billed setup test. Test answers appear only in that session; request metadata and charges appear under Activity → Costs → Decisions.
+Configure the shared decision connection at **Company Settings → Connections → Decision model**. This location is the same whether **Experimental fast responses** is on or off; that setting controls the separate fast-response feature, not decision model setup. Use **Activity → Costs → Decisions** to inspect usage and charges. New companies start unconfigured. A connection manager can select or add a shared OpenAI or OpenRouter API connection and save it. With decisions enabled, they can run a billed setup test that sends a fixed synthetic support example with Boolean, choice, and score questions to the selected provider and checks its typed answers. The test does not send a user's task or workflow state. Answers appear in the current Settings view and are not saved.
 
-**Allow company-sponsored background decisions defaults on.** Saving authorizes internal background features to charge the selected connection without a responsible human. An explicit off setting survives later edits, including changing the connection or omitting the field from an update. Deleting the selected connection or grant preserves the setting and blocks calls until a valid replacement is selected. Disabling decisions prevents new calls. It does not cancel or erase calls already dispatched.
+**Allow company-sponsored background decisions defaults on.** This is the sponsorship gate for system-initiated background calls. A caller must be a registered background feature, decisions must be enabled with a usable selected connection, and normal authorization and budget checks still apply. Sponsorship does not start a feature by itself or turn human and agent calls into system calls. An explicit off setting survives later edits, including changing the connection or omitting the field from an update. Deleting the selected connection or grant preserves the setting and blocks calls until a valid replacement is selected. Disabling decisions prevents new calls. It does not cancel or erase calls already dispatched.
 
 V1 supports native OpenAI Decisions (`gpt-6-luna`) and OpenRouter Decisions (`typesafe/jev-1.13`). It accepts company-owned API keys only. Personal grants, subscription credentials, custom endpoints, fallback chains, images, and public agent/plugin execution tools are outside this version. Decision compatibility is separate from CLI-adapter compatibility.
 
@@ -28,7 +28,7 @@ const result = await service.decide(context, {
 });
 ```
 
-The setup test is the only product caller in this release. Future callers must supply the existing budget enforcement hooks, handle unavailable/failure outcomes, and select their own thresholds. Boolean answers are probabilities, choice answers select a category, and scores use the ordered criteria's zero-based positions. Available distributions and provider confidence are preserved in returned answers. `succeeded` and `failed` results include an invocation ID and usage with reported, estimated, or unknown cost. Refusals and invalid responses never become invented answers.
+The settings test is the only product caller today. It is a human-initiated test, not a background job. A future internal background feature must register for background use and pass the company sponsorship gate. Future callers must supply the existing budget enforcement hooks, handle unavailable/failure outcomes, and select their own thresholds. State, question instructions, and criteria supplied by a caller for inference are sent to the configured provider; choose that data with the provider's handling terms in mind. Boolean answers are probabilities, choice answers select a category, and scores use the ordered criteria's zero-based positions. Available distributions and provider confidence are preserved in returned answers. `succeeded` and `failed` results include an invocation ID and usage with reported, estimated, or unknown cost. Refusals and invalid responses never become invented answers.
 
 `availability` reads local configuration and permissions only. It does not decrypt credentials, contact a provider, or promise reachability/budget admission. `availabilityForRequest()` returns a memoizing function; keep that function and its context object within one request. Dispatch never trusts this cached authorization.
 
@@ -38,7 +38,7 @@ Credentials are resolved through the existing secret service immediately before 
 
 ## Accounting and privacy
 
-`decision_invocations` records feature, actor/responsible user, applicable task/project/agent/run and identity revision, connection/grant, provider/model, request ID, timing, status, question types/count, token counters, and a cost-ledger reference. It does not store state, question text, answers, or raw provider payloads. SDK input/output telemetry is disabled and provider errors are reduced to bounded codes. These are local database records, not first-party telemetry events.
+`decision_invocations` records the feature, actor type/ID and responsible-user ID, applicable task/project/agent/run and identity-context IDs, connection/grant, provider/model, provider request ID, timing, status/error code, question types, token counters, and a cost-event reference. The linked cost event retains billing details, including cost status, amount, and pricing provenance. These local records do not store state, question instructions or criteria, answers, or raw provider payloads. This describes Proprio's local records only; it makes no claim about provider-side processing or retention. SDK input/output telemetry is disabled and provider errors are reduced to bounded codes. These are local database records, not first-party telemetry events.
 
 Cost events have `usageKind: decision` and may have no agent. Agentless reporting uses **Proprio services**. The public agent cost-reporting API still requires an agent; only the internal service receipt path accepts agentless charges. Decision events snapshot responsible-user attribution; historical run costs continue to use their existing attribution rules. Decision events have no heartbeat receipt reference, so run receipt reconciliation cannot count them again.
 
@@ -48,7 +48,7 @@ OpenRouter's confirmed pre-inference 402 (insufficient credits or quota) and 413
 
 OpenRouter-reported USD costs are converted to fractional cents. OpenAI uses a dedicated, versioned Decisions rate snapshot: $0.10 per million input tokens for the bounded short requests at the native default endpoint. No chat-model price is substituted. Missing usage or an unsupported rate stays unknown; it is never displayed as a free request. The ledger retains seven decimal places in cents. Pricing provenance accompanies the cost event and remains available to accounting corrections.
 
-History follows company cost visibility and rechecks task access before returning task/run links. It shows the latest 100 requests in the selected date window. Input/output contents remain absent after refresh.
+History follows company cost visibility and rechecks task access before returning task/run links. It shows the latest 100 requests in the selected date window. State, question wording and criteria, and answers are not available in Proprio's history after refresh.
 
 ## HTTP surface
 
@@ -59,7 +59,7 @@ All paths are under `/api/companies/:companyId/decision-model`:
 | `GET /` | Board; returns manager capability and settings/compatible choices to connection managers |
 | `PUT /` | Connection manager; validates and audits configuration |
 | `GET /availability` | Authenticated company caller; local authorization check |
-| `POST /test` | Connection manager; fixed server-owned three-question sample, ignoring client prompts/identity |
+| `POST /test` | Connection manager; fixed synthetic three-question sample (Boolean, choice, score); ignores client prompts, model, identity, and background flag |
 | `GET /history` | Existing company cost-read rules; date bounds and limit up to 500 |
 
 There is no general HTTP decision execution endpoint.
