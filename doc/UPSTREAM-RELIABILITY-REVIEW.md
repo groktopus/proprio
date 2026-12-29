@@ -113,13 +113,15 @@ sampling rule above. Record each fresh search observation even when that rule
 skips an ID read.
 
 Use the backlog bucket only for item-by-ID retries eligible under the
-completion and sampling rule above, in saved inventory order. At the start of
-each pass, record the units used in each bucket and the next backlog source
-kind and ID when that bucket runs out. The next pass runs its fresh searches
-regardless of whether any backlog item remains unavailable, then continues
-eligible ID retries within the new backlog budget. Search failures and
-source-read failures remain separate records; neither is evidence that a lead
-is `fixed-on-base`.
+completion and sampling rule above. Initialize both counters at zero at pass
+start; count each search, item read, and retry against its bucket as it happens.
+Run the fresh searches first, then resume backlog at the saved next source kind
+and ID. After each item attempt, move any still-eligible failed or incomplete
+item behind IDs not yet attempted. Append newly eligible revisions at the
+tail. At pass end, save actual units used in each bucket and the next backlog
+source kind and ID. The next pass runs its fresh searches, then resumes at that
+saved backlog position. Search failures and source-read failures remain
+separate records; neither is evidence that a lead is `fixed-on-base`.
 
 For a failed source or metadata read, record its URL, UTC attempt date, method,
 status or error, and retry owner/date in the source's inventory row. Keep the
