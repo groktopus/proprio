@@ -937,12 +937,26 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     () => environments.find((environment) => environment.id === effectiveLoginEnvironmentId) ?? null,
     [environments, effectiveLoginEnvironmentId],
   );
+  const nativeRunnerBlockedBySsh = isRunnerHarness && harnessType !== "cursor_cloud" && effectiveLoginEnvironment?.driver === "ssh";
+  const staleNativeSetupSelection = nativeRunnerBlockedBySsh && runner === "proprio"
+    && (isCreate || props.agent.pauseReason === "setup");
+  useEffect(() => {
+    if (!staleNativeSetupSelection) return;
+    const fallbackRunner = runnerAvailability?.supportedRunners?.includes("legacy") === false ? "auto" : "legacy";
+    if (props.mode === "create") {
+      if (props.values.runner !== fallbackRunner) props.onChange({ runner: fallbackRunner });
+    } else {
+      setOverlay((prev) => prev.runner === fallbackRunner ? prev : { ...prev, runner: fallbackRunner });
+    }
+  }, [staleNativeSetupSelection, runnerAvailability?.supportedRunners, props.mode,
+    props.mode === "create" ? props.values.runner : undefined, props.mode === "create" ? props.onChange : undefined]);
   const nativeRunnerAvailability = runnerDiscovery.data?.find(item => item.type === "proprio_runner");
   const upgradeEnvironment = forcedKubernetes ? kubernetesEnvironment : effectiveLoginEnvironment;
   const upgradeEnvironmentId = upgradeEnvironment?.id ?? null;
   const upgradeEnvironmentChanged = !isCreate && !forcedKubernetes
     && effectiveLoginEnvironmentId !== savedLoginEnvironmentId;
   const canQualifyRunnerUpgrade = upgradeEnvironment?.status === "active"
+    && upgradeEnvironment?.driver !== "ssh"
     && canQualifyRunnerEnvironment(upgradeEnvironment)
     && Boolean(runnerAvailability && !runnerAvailability.disabled && !runnerAvailability.overriddenBuiltin)
     && Boolean(nativeRunnerAvailability && !nativeRunnerAvailability.disabled && !nativeRunnerAvailability.overriddenBuiltin);
@@ -956,6 +970,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     && ["codex_local", "claude_local", "grok_local"].includes(props.agent.adapterType)
     && adapterType === props.agent.adapterType
     && !(runnerDiscoveryView.kind === "error")
+    && !nativeRunnerBlockedBySsh
     && (runnerAvailability?.defaultRunner === "proprio" || canQualifyRunnerUpgrade);
   const upgradeRunner = async () => {
     if (isCreate || runnerUpgradePending || upgradeEnvironmentChanged) return;
@@ -1842,7 +1857,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                 value={isDotRunner ? "openai_dot" : isMuseRunner ? "muse" : isRunnerHarness ? harnessType : adapterType}
                 disabledTypes={adapterPickerDisabledTypes}
                 openAiDotEnabled={experimentalSettings?.enableOpenAiDot === true}
-                nativeRunnerEnabled={experimentalSettings?.enableNativeRunner === true}
+                nativeRunnerEnabled={experimentalSettings?.enableNativeRunner === true && !nativeRunnerBlockedBySsh}
                 museEnabled={experimentalSettings?.enableMuse === true && experimentalSettings?.enableNativeRunner === true}
                 onChange={(choice) => {
                   const dot = choice === "openai_dot";
@@ -1910,6 +1925,11 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                 }}
               />
             </Field>
+          )}
+          {nativeRunnerBlockedBySsh && (
+            <p role="status" className="text-xs text-muted-foreground">
+              SSH environments use the Legacy runner for new selections. Proprio Runner is unavailable until remote runtime readiness can be verified. Choose a non-SSH environment to select Proprio Runner.
+            </p>
           )}
 
           {isRunnerHarness && runnerDiscoveryView.kind === "error" && (

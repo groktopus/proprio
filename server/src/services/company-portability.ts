@@ -6,7 +6,7 @@ import { notifyAttentionRetentionWork } from "./retention-work-notifications.js"
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { createAgentLifecycle, requestAgentHireInTransaction, initializeImportedAgentConfigurationInTransaction, scheduleAgentLifecycle } from "./agent-lifecycle.js";
 import { agentAppearanceSchema, agentHarnessType, proprioRunnerProfileForHarness, agentRunner, type AgentRunnerChoice } from "@groktopus/shared";
-import { resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
+import { resolveAgentRunnerEnvironmentForCompany, resolveNewAgentRunner, resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { execFile } from "node:child_process";
@@ -3705,18 +3705,34 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       ? [manifestAgent, existingImportAgent].find((agent) => agent?.adapterType === "proprio_runner"
         && agentHarnessType(agent.adapterType, agent.adapterConfig) === selectedHarness)
       : undefined;
+    const retainedPersistedNative = runner === "proprio"
+      && existingImportAgent?.adapterType === "proprio_runner"
+      && agentHarnessType(existingImportAgent.adapterType, existingImportAgent.adapterConfig) === selectedHarness;
     if (retainedNative) {
       selectedAdapterType = "proprio_runner";
       for (const field of ["provider", "acpxAgent", "acpxMode"]) {
         if (retainedNative.adapterConfig[field] !== undefined) baseAdapterConfig[field] = retainedNative.adapterConfig[field];
       }
     }
-    const resolved = await resolveNewAgentRunnerForCompany(db, companyId, {
+    const runnerInput = {
       adapterType: selectedAdapterType,
       adapterConfig: baseAdapterConfig,
       runner,
       defaultEnvironmentId: existingImportAgent?.defaultEnvironmentId,
-    });
+    };
+    const nativeSshSelection = selectedAdapterType === "proprio_runner"
+      && !retainedPersistedNative
+      && runner !== "legacy";
+    const targetEnvironment = nativeSshSelection
+      ? await resolveAgentRunnerEnvironmentForCompany(db, companyId, runnerInput.defaultEnvironmentId)
+      : null;
+    const resolved = targetEnvironment?.driver === "ssh"
+      ? resolveNewAgentRunner({
+        ...runnerInput,
+        runner: runner ?? "auto",
+        target: { driver: "ssh", ...(targetEnvironment.executionMode ? { executionMode: targetEnvironment.executionMode } : {}) },
+      })
+      : await resolveNewAgentRunnerForCompany(db, companyId, runnerInput);
     const adapterType = assertKnownImportAdapterType(resolved.adapterType);
     if (mode === "agent_safe" && IMPORT_FORBIDDEN_ADAPTER_TYPES.has(adapterType)) {
       throw forbidden(`Adapter type "${adapterType}" is not allowed in safe imports`);

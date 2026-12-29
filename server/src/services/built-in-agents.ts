@@ -1780,6 +1780,7 @@ export function builtInAgentService(db: Db) {
           ? await resolveNewAgentRunnerForCompany(db, companyId, {
             adapterType: retainedNative ? existing.adapterType : adapterType,
             adapterConfig: resolvedAdapterConfig, runner,
+            requireTargetResolution: !retainedNative,
             defaultEnvironmentId: existing.defaultEnvironmentId,
           })
           : { adapterType, adapterConfig });

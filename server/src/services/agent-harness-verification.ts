@@ -379,15 +379,16 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
       // pass only for the account it actually tested.
       const sameAccount = !selected || (probed.account?.connectionId === selected.attribution.connectionId
         && probed.account?.grantId === selected.attribution.grantId);
+      let proofRecorded = false;
       if (!unboundHostProbe && sameAccount) {
         // Revalidate and persist one repeatable-read dependency snapshot. The
         // stored revision fingerprint catches any dependency change after this
         // snapshot, even if a caller supplied an older updatedAt value.
-        await db.transaction(async tx => {
+        proofRecorded = await db.transaction(async tx => {
           await lockAgentOnboardingReadiness(tx, agent.id);
           const [latestAgent] = await tx.select().from(agents)
             .where(and(eq(agents.id, agent.id), eq(agents.lifecycleVersion, snapshot.lifecycleVersion))).for("share");
-          if (!latestAgent || agentConfigurationRevision(latestAgent) !== configurationRevision) return;
+          if (!latestAgent || agentConfigurationRevision(latestAgent) !== configurationRevision) return false;
 
           const dependencies = await readHarnessVerificationDependencies(tx as unknown as Db, {
             companyId: agent.companyId,
@@ -395,7 +396,7 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
             environmentId,
             routerSelection, agentId: agent.id, lifecycleTaskKey: lifecycleTaskKey ?? undefined,
           });
-          if (!hasCurrentHarnessRouterSelection(dependencies)) return;
+          if (!hasCurrentHarnessRouterSelection(dependencies)) return false;
           const latestRunnerRevision = dependencies.environment?.driver === "local" ? null
             : dependencies.environment?.updatedAt.toISOString() ?? null;
           const runnerStable = runnerRevision === latestRunnerRevision;
@@ -421,7 +422,7 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
             .sort((a, b) => a.id.localeCompare(b.id));
           const sameEpochs = currentVersions.length === credentialVersions.length && currentVersions.every((row, index) =>
             row.id === credentialVersions[index]!.id && row.aiSessionEpoch === credentialVersions[index]!.aiSessionEpoch);
-          if (!sameEpochs || !sameBindingRevision || !runnerStable || !environmentStable || !routerStable) return;
+          if (!sameEpochs || !sameBindingRevision || !runnerStable || !environmentStable || !routerStable) return false;
 
           const dependencyRevision = harnessVerificationDependencyRevision(dependencies);
           const verifiedVersions = currentVersions.map(({ id, latestVersion, aiSessionEpoch }) => ({ id, latestVersion, aiSessionEpoch }));
@@ -430,18 +431,20 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
               account: accountWith(verifiedVersions), environmentId, runner, configurationRevision,
               runnerRevision, dependencyRevision })
             : harnessVerificationAdmissionReceipt(configurationRevision, runnerRevision, dependencyRevision);
-          if (!verifiedDigest) return;
+          if (!verifiedDigest) return false;
           await hooks.afterProofDependenciesValidated?.();
           // Record the pass before the lifecycle step completes, so a restart
           // in between reuses it instead of testing again.
-          await tx.update(agents).set({ harnessVerifiedDigest: verifiedDigest, harnessVerifiedAt: new Date() })
-            .where(and(eq(agents.id, agent.id), eq(agents.lifecycleVersion, snapshot.lifecycleVersion)));
+          const [stored] = await tx.update(agents).set({ harnessVerifiedDigest: verifiedDigest, harnessVerifiedAt: new Date() })
+            .where(and(eq(agents.id, agent.id), eq(agents.lifecycleVersion, snapshot.lifecycleVersion)))
+            .returning({ id: agents.id });
+          return Boolean(stored);
         }, { isolationLevel: "repeatable read" });
       }
       // A host-only CLI may have authenticated as any account and exposes no
       // persisted identity or rotation revision. Keep onboarding in verification
       // until it has a saved binding whose dependencies can be fenced.
-      return unboundHostProbe ? "waiting" : "complete";
+      return unboundHostProbe || !proofRecorded ? "waiting" : "complete";
     } finally { await target.release(status); }
   }
   return { async verify(snapshot: LifecycleAgent) {

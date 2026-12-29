@@ -6,6 +6,7 @@ import {
   readHarnessVerificationDependencies,
   type HarnessVerificationDependencySnapshot,
 } from "./agent-harness-verification.js";
+import { stripAiAuthBindings } from "./ai-connection-runtime.js";
 import { signDecisionSpec, verifyDecisionSpec } from "./decision-signing.js";
 import type { RunnerTarget } from "./agent-runner-selection.js";
 
@@ -46,6 +47,11 @@ export function normalizeAgentSetupRunnerProofInputs(input: {
   environment: { driver: string; config: unknown } | null;
 }): { adapterConfig: Record<string, unknown>; accountBinding: Record<string, unknown> | null } {
   const adapterConfig = { ...input.adapterConfig };
+  if (input.accountBinding) {
+    const effectiveEnv = stripAiAuthBindings(adapterConfig.env);
+    if (Object.keys(effectiveEnv).length > 0) adapterConfig.env = effectiveEnv;
+    else delete adapterConfig.env;
+  }
   const adapterEnv = adapterConfig.env;
   if (adapterEnv && typeof adapterEnv === "object" && !Array.isArray(adapterEnv) && Object.keys(adapterEnv).length === 0) {
     delete adapterConfig.env;

@@ -287,6 +287,23 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     expect(env.OPENCODE_CONFIG_CONTENT).toBeUndefined();
   });
 
+  it.each(["runner", "runnerChoice"] as const)("rejects %s when inheriting the caller runtime", async field => {
+    const companyId = await seedCompany();
+    const parent = await seedParentAgent(companyId, "proprio_runner", {});
+    await db.update(agents).set({ adapterConfig: {
+      provider: "opencode", model: "openrouter/deepseek/deepseek-v4.1-flash-1017", opencodePermissionMode: "allow",
+    } }).where(eq(agents.id, parent.id));
+
+    const res = await hire(agentActor(companyId, parent.id), companyId, {
+      name: "Inherited runtime conflict", role: "engineer", adapterType: "proprio_runner",
+      inheritRuntimeFrom: "caller", [field]: "proprio",
+    });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body.error).toContain("inheritRuntimeFrom=caller");
+    expect(await db.select().from(agents).where(eq(agents.companyId, companyId))).toHaveLength(1);
+  });
+
   it.each(["create", "hire"] as const)("blocks native Claude credential redirection before %s inheritance", async mode => {
     const companyId = await seedCompany();
     const secret = await createCompanySecret(companyId, "fixture-parent-credential");

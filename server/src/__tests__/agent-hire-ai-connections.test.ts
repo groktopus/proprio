@@ -25,8 +25,12 @@ import { toolAccessService } from "../services/tool-access.js";
 import { waitForPendingRunFailureReports } from "../services/run-failure-report.js";
 import { accessService } from "../services/access.js";
 import { configureAgentLifecycle, createAgentLifecycle } from "../services/agent-lifecycle.js";
+import { approvalService } from "../services/approvals.js";
+import * as environmentTests from "../services/agent-environment-test.js";
+import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
 
 const captureRunFailure = vi.hoisted(() => vi.fn());
+const realAgentEnvironmentTestService = environmentTests.agentEnvironmentTestService;
 vi.mock("../sentry.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("../sentry.js")>(),
   captureRunFailure,
@@ -215,6 +219,345 @@ describe("agent-created hires use managed AI connections", () => {
       expect(saved!.lifecycleState).not.toBe("ready");
       expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, draft.id))).toHaveLength(0);
     } finally {
+      await settings.updateExperimental(previousExperimental);
+    }
+  });
+
+  it("defers an agent-owned Computer test until hire approval, then verifies before readiness", async () => {
+    const f = await fixture("openai");
+    const settings = instanceSettingsService(db);
+    const previousExperimental = await settings.getExperimental();
+    await settings.updateExperimental({ enableNativeRunner: true });
+    const pluginKey = `fixture.approval-computer-${f.companyId}`;
+    const pluginId = randomUUID();
+    await db.insert(plugins).values({
+      id: pluginId,
+      pluginKey,
+      packageName: pluginKey,
+      version: "1.0.0",
+      status: "ready",
+      manifestJson: {
+        capabilities: ["environment.drivers.register"],
+        environmentDrivers: [{ driverKey: "tasks", requiresAgent: true, supportsTasks: true }],
+      } as never,
+    });
+    const [environment] = await db.insert(environments).values({
+      name: "Approval Computer",
+      driver: "plugin",
+      status: "active",
+      config: { pluginKey, driverKey: "tasks", driverConfig: {} },
+    }).returning();
+    await db.update(companies).set({ requireBoardApprovalForNewAgents: true }).where(eq(companies.id, f.companyId));
+    await db.insert(principalPermissionGrants).values({
+      companyId: f.companyId,
+      principalType: "user",
+      principalId: f.userId,
+      permissionKey: "agents:configure",
+    });
+
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = {
+        type: "board",
+        source: "session",
+        userId: f.userId,
+        companyIds: [f.companyId],
+        isInstanceAdmin: true,
+        memberships: [{ companyId: f.companyId, membershipRole: "owner", status: "active" }],
+      };
+      next();
+    });
+    app.use("/api", agentRoutes(db));
+    app.use(errorHandler);
+
+    const config = { provider: "codex", model: "gpt-5.6-sol", lifecycleMode: "per_turn" };
+    const setup = await createAgentLifecycle(db).requestHire(f.companyId, {
+      name: "Approval Computer setup",
+      adapterType: "proprio_runner",
+      adapterConfig: config,
+      runtimeConfig: { aiConnection: f.binding, heartbeat: { enabled: false } },
+      defaultEnvironmentId: environment!.id,
+    }, { setupOnly: true, runnerResolved: true, createdByUserId: f.userId, responsibleUserId: f.userId });
+
+    try {
+      const tested = await request(app).post(`/api/companies/${f.companyId}/adapters/proprio_runner/test-environment`).send({
+        agentId: setup.id,
+        runner: "proprio",
+        adapterConfig: config,
+        aiConnection: f.binding,
+        environmentId: environment!.id,
+      });
+      expect(tested.status, JSON.stringify(tested.body)).toBe(200);
+      expect(tested.body).toMatchObject({
+        verification: { performed: "environment_readiness", outcome: "not_run" },
+      });
+      expect(tested.body.checks).toContainEqual(expect.objectContaining({ code: "environment_agent_approval_required" }));
+      expect(tested.body.setupVerificationProof).toBeUndefined();
+
+      const hired = await request(app).post(`/api/companies/${f.companyId}/agent-hires`).send({
+        setupAgentId: setup.id,
+        name: "Approval Computer setup",
+        adapterType: "proprio_runner",
+        runner: "proprio",
+        adapterConfig: config,
+        runtimeConfig: { aiConnection: f.binding, heartbeat: { enabled: false } },
+        defaultEnvironmentId: environment!.id,
+      });
+      expect(hired.status, JSON.stringify(hired.body)).toBe(201);
+      expect(hired.body.agent.status).toBe("pending_approval");
+      expect(hired.body.approval.status).toBe("pending");
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, setup.id))).toHaveLength(0);
+
+      await approvalService(db).approve(hired.body.approval.id, f.userId, "Approved after setup test.");
+      expect((await db.select().from(agents).where(eq(agents.id, setup.id)))[0]).toMatchObject({
+        status: "paused",
+        lifecycleState: "preparing",
+      });
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, setup.id))).toHaveLength(0);
+
+      const passed = {
+        adapterType: "proprio_runner",
+        status: "pass" as const,
+        testedAt: new Date().toISOString(),
+        checks: [{ code: "proprio_runner_codex_hello_probe_passed", level: "info" as const, message: "Runner probe passed." }],
+      };
+      const environmentTestSpy = vi.spyOn(environmentTests, "agentEnvironmentTestService").mockImplementation((database, manager) => ({
+        ...realAgentEnvironmentTestService(database, manager),
+        resolveAdapterTestEnvironmentId: vi.fn().mockResolvedValue(environment!.id),
+        assertAdapterTestEnvironmentForCompany: vi.fn().mockResolvedValue(undefined),
+        resolveAdapterTestExecutionContext: vi.fn().mockResolvedValue({
+          executionTarget: null,
+          environmentName: environment!.name,
+          fallbackChecks: [],
+          release: vi.fn().mockResolvedValue(undefined),
+        }),
+        testManagedEnvironment: vi.fn().mockResolvedValue(passed),
+      }));
+      const worker = configureAgentLifecycle(db, createLifecycleDriver(db, {} as never));
+      try {
+        await worker.process(setup.id);
+        expect((await db.select().from(agents).where(eq(agents.id, setup.id)))[0]).toMatchObject({
+          status: "idle",
+          lifecycleState: "ready",
+          lifecycleHolds: [],
+        });
+        expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, setup.id))).toHaveLength(0);
+      } finally {
+        await worker.stop();
+        environmentTestSpy.mockRestore();
+      }
+    } finally {
+      await settings.updateExperimental(previousExperimental);
+    }
+  });
+
+  it("does not treat a preparing Computer warning as proof or an approval deferral", async () => {
+    const f = await fixture("openai");
+    const settings = instanceSettingsService(db);
+    const previousExperimental = await settings.getExperimental();
+    await settings.updateExperimental({ enableNativeRunner: true });
+    const pluginKey = `fixture.preparing-computer-${f.companyId}`;
+    const pluginId = randomUUID();
+    await db.insert(plugins).values({
+      id: pluginId,
+      pluginKey,
+      packageName: pluginKey,
+      version: "1.0.0",
+      status: "ready",
+      manifestJson: {
+        capabilities: ["environment.drivers.register"],
+        environmentDrivers: [{ driverKey: "tasks", requiresAgent: true, supportsTasks: true }],
+      } as never,
+    });
+    const [environment] = await db.insert(environments).values({
+      name: "Preparing Computer",
+      driver: "plugin",
+      status: "active",
+      config: { pluginKey, driverKey: "tasks", driverConfig: {} },
+    }).returning();
+    const config = { provider: "codex", model: "gpt-5.6-sol", lifecycleMode: "per_turn" };
+    const setup = await createAgentLifecycle(db).requestHire(f.companyId, {
+      name: "Preparing Computer setup",
+      adapterType: "proprio_runner",
+      adapterConfig: config,
+      runtimeConfig: { aiConnection: f.binding, heartbeat: { enabled: false } },
+      defaultEnvironmentId: environment!.id,
+    }, { setupOnly: true, runnerResolved: true, createdByUserId: f.userId, responsibleUserId: f.userId });
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = {
+        type: "board",
+        source: "session",
+        userId: f.userId,
+        companyIds: [f.companyId],
+        isInstanceAdmin: true,
+        memberships: [{ companyId: f.companyId, membershipRole: "owner", status: "active" }],
+      };
+      next();
+    });
+    app.use("/api", agentRoutes(db));
+    app.use(errorHandler);
+
+    try {
+      const tested = await request(app).post(`/api/companies/${f.companyId}/adapters/proprio_runner/test-environment`).send({
+        agentId: setup.id,
+        runner: "proprio",
+        adapterConfig: config,
+        aiConnection: f.binding,
+        environmentId: environment!.id,
+      });
+      expect(tested.status, JSON.stringify(tested.body)).toBe(200);
+      expect(tested.body.verification).toMatchObject({ performed: "environment_readiness", outcome: "not_run" });
+      expect(tested.body.checks).toContainEqual(expect.objectContaining({ code: "environment_agent_preparing" }));
+      expect(tested.body.setupVerificationProof).toBeUndefined();
+
+      const hired = await request(app).post(`/api/companies/${f.companyId}/agent-hires`).send({
+        setupAgentId: setup.id,
+        name: "Preparing Computer setup",
+        adapterType: "proprio_runner",
+        runner: "proprio",
+        adapterConfig: config,
+        runtimeConfig: { aiConnection: f.binding, heartbeat: { enabled: false } },
+        defaultEnvironmentId: environment!.id,
+      });
+      expect(hired.status, JSON.stringify(hired.body)).toBe(409);
+      expect(hired.body.code ?? hired.body.details?.code).toBe("agent_setup_runner_verification_stale");
+      expect((await db.select().from(agents).where(eq(agents.id, setup.id)))[0]!.lifecycleHolds).toContain("setup");
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, setup.id))).toHaveLength(0);
+    } finally {
+      await settings.updateExperimental(previousExperimental);
+    }
+  });
+
+  it("accepts a managed Pi setup proof when its persisted auth env is excluded from the effective test config", async () => {
+    const f = await fixture("openai");
+    const settings = instanceSettingsService(db);
+    const previousExperimental = await settings.getExperimental();
+    await settings.updateExperimental({ enableNativeRunner: true });
+    const pluginKey = `fixture.managed-pi-${f.companyId}`;
+    const pluginId = randomUUID();
+    await db.insert(plugins).values({
+      id: pluginId,
+      pluginKey,
+      packageName: pluginKey,
+      version: "1.0.0",
+      status: "ready",
+      manifestJson: {
+        capabilities: ["environment.drivers.register"],
+        environmentDrivers: [{ driverKey: "tasks", requiresAgent: true, supportsTasks: true }],
+      } as never,
+    });
+    const [environment] = await db.insert(environments).values({
+      name: "Managed Pi Computer",
+      driver: "plugin",
+      status: "active",
+      config: { pluginKey, driverKey: "tasks", driverConfig: {} },
+    }).returning();
+    const obsoleteSecret = await secretService(db).create(f.companyId, {
+      name: "Legacy Pi override",
+      provider: "local_encrypted",
+      value: "fixture-obsolete-openrouter-key",
+    });
+    const account = await aiConnectionService(db).save(f.companyId, f.userId, {
+      provider: "openrouter",
+      method: "api_key",
+      name: "Managed Pi connection",
+      ownership: "personal",
+      apiKey: "fixture-managed-openrouter-key",
+      allAgents: true,
+      agentIds: [],
+    }, "fixture-managed-openrouter-key");
+    await aiConnectionService(db).setDefault(f.companyId, f.userId, account.grantId);
+    const binding = { provider: "openrouter", method: "api_key", mode: "responsible_user" } as const;
+    const config = {
+      provider: "acpx",
+      acpxAgent: "pi",
+      model: "openrouter/anthropic/claude-sonnet-4.5",
+      env: { OPENROUTER_API_KEY: { type: "secret_ref", secretId: obsoleteSecret.id } },
+    };
+    const passed = {
+      adapterType: "proprio_runner",
+      status: "pass" as const,
+      testedAt: new Date().toISOString(),
+      checks: [{ code: "pi_managed_account_probe_passed", level: "info" as const, message: "Managed Pi probe passed." }],
+    };
+    const target = {
+      kind: "remote",
+      transport: "sandbox",
+      environmentId: environment!.id,
+      remoteCwd: "/fixture",
+    };
+    const managedProbe = vi.fn<ReturnType<typeof realAgentEnvironmentTestService>["testManagedEnvironment"]>()
+      .mockResolvedValue(passed);
+    const environmentTestSpy = vi.spyOn(environmentTests, "agentEnvironmentTestService").mockImplementation((database, manager) => ({
+      ...realAgentEnvironmentTestService(database, manager),
+      resolveAdapterTestExecutionContext: vi.fn().mockResolvedValue({
+        executionTarget: target as never,
+        environmentName: environment!.name,
+        fallbackChecks: [],
+        release: vi.fn().mockResolvedValue(undefined),
+      }),
+      testManagedEnvironment: managedProbe,
+    }));
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = {
+        type: "board",
+        source: "session",
+        userId: f.userId,
+        companyIds: [f.companyId],
+        isInstanceAdmin: true,
+        memberships: [{ companyId: f.companyId, membershipRole: "owner", status: "active" }],
+      };
+      next();
+    });
+    app.use("/api", agentRoutes(db));
+    app.use(errorHandler);
+
+    try {
+      const setup = await createAgentLifecycle(db).requestHire(f.companyId, {
+        name: "Managed Pi setup",
+        adapterType: "proprio_runner",
+        adapterConfig: config,
+        runtimeConfig: { aiConnection: binding, heartbeat: { enabled: false } },
+        defaultEnvironmentId: environment!.id,
+      }, { setupOnly: true, runnerResolved: true, createdByUserId: f.userId, responsibleUserId: f.userId });
+      const tested = await request(app).post(`/api/companies/${f.companyId}/adapters/proprio_runner/test-environment`).send({
+        agentId: setup.id,
+        runner: "proprio",
+        adapterConfig: config,
+        aiConnection: binding,
+        environmentId: environment!.id,
+      });
+      expect(tested.status, JSON.stringify(tested.body)).toBe(200);
+      expect(tested.body.verification).toMatchObject({ performed: "account_model", outcome: "passed" });
+      expect(tested.body.setupVerificationProof).toEqual(expect.any(String));
+      expect(managedProbe).toHaveBeenCalledOnce();
+      const managedProbeConfig = managedProbe.mock.calls[0]![1].config as { env: Record<string, unknown> };
+      expect(managedProbeConfig.env.OPENROUTER_API_KEY).toBe("fixture-managed-openrouter-key");
+      expect(managedProbeConfig.env.OPENROUTER_API_KEY).not.toBe("fixture-obsolete-openrouter-key");
+
+      const hired = await request(app).post(`/api/companies/${f.companyId}/agent-hires`).send({
+        setupAgentId: setup.id,
+        name: "Managed Pi setup",
+        adapterType: "proprio_runner",
+        runner: "proprio",
+        adapterConfig: config,
+        runtimeConfig: { aiConnection: binding, heartbeat: { enabled: false } },
+        defaultEnvironmentId: environment!.id,
+        setupVerificationProof: tested.body.setupVerificationProof,
+      });
+      expect(hired.status, JSON.stringify(hired.body)).toBe(201);
+      expect(hired.body.agent.adapterConfig).toMatchObject({
+        provider: "acpx",
+        acpxAgent: "pi",
+        model: config.model,
+      });
+    } finally {
+      environmentTestSpy.mockRestore();
       await settings.updateExperimental(previousExperimental);
     }
   });

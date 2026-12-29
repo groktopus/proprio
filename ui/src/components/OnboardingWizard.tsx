@@ -1107,7 +1107,8 @@ function OnboardingWizardInner({
   // silently falls back to legacy on Windows, keeping the same onboarding UI.
   // When Windows native execution is qualified, enable it in
   // proprioRunnerSupportsPlatform so Windows onboarding defaults to native too.
-  const needsRunnerDiscovery = ["codex_local", "claude_local", "opencode_local", "pi_local"].includes(adapterType) && runner === "auto";
+  const needsRunnerDiscovery = ["codex_local", "claude_local", "opencode_local", "pi_local"].includes(adapterType)
+    && (runner === "auto" || runner === "proprio");
   const discoveredAdapter = runnerDiscovery.data?.find(item => item.type === adapterType);
   const resolvedRunner = runner === "auto"
     ? discoveredAdapter?.defaultRunner
@@ -1129,6 +1130,11 @@ function OnboardingWizardInner({
     : needsRunnerDiscovery && runnerDiscovery.isSuccess && resolvedRunner === undefined
       ? "Runner availability is missing for this harness. Retry setup."
       : null;
+  const sshNativeRunnerUnavailable = ["codex_local", "claude_local", "opencode_local", "pi_local"].includes(adapterType)
+    && loginEnvironmentList.some(environment => environment.id === resolvedLoginEnvironmentId && environment.driver === "ssh");
+  useEffect(() => {
+    if (sshNativeRunnerUnavailable && runner === "proprio") setRunner("legacy");
+  }, [sshNativeRunnerUnavailable, runner]);
   async function retryRunnerAvailability() {
     if (!loginEnvironmentSettingsReady) {
       await Promise.all([refetchLoginEnvironments(), refetchLoginSettings(), refetchLoginPolicy()]);
@@ -2274,6 +2280,9 @@ function OnboardingWizardInner({
     }
     const selection = adapterSetupSelectionRef.current;
     const savedAgent = existingAgent ?? restoredSetup;
+    const testAgentId = savedAgent?.companyId === createdCompanyId
+      ? savedAgent.id
+      : createdAgentId ?? setupAgentId ?? undefined;
     let testedResolvedRunner = resolvedRunner;
     const testRunner = existingAgent && runner === "auto" && agentHarnessType(existingAgent.adapterType, existingAgent.adapterConfig) === adapterType
       ? agentRunner(existingAgent.adapterType) : runner;
@@ -2399,7 +2408,7 @@ function OnboardingWizardInner({
           adapterType,
           {
             adapterConfig: testedConfig,
-            ...(savedAgent?.companyId === createdCompanyId ? { agentId: savedAgent.id } : {}),
+            ...(testAgentId ? { agentId: testAgentId } : {}),
             ...(["codex_local", "claude_local", "opencode_local", "pi_local"].includes(adapterType) && testRunner !== "auto" ? { runner: testRunner } : {}),
             ...(managedBindingForStep() ? { aiConnection: managedBindingForStep() } : {}),
             environmentId,
@@ -2496,6 +2505,7 @@ function OnboardingWizardInner({
     setError(null);
     let qualifiedDiscovery: { adapters: AdapterInfo[]; environmentId: string | null } | undefined;
     let testedResolvedRunner = resolvedRunner;
+    let setupVerificationProof: string | undefined;
     try {
       if (adapterType === "opencode_local") {
         const selectedModelId = model.trim();
@@ -2634,6 +2644,7 @@ function OnboardingWizardInner({
               if (runner === "auto") testedResolvedRunner = resolvedRunner ?? testedResolvedRunner;
             }));
         if (!result || !isCurrent()) return;
+        setupVerificationProof = result.setupVerificationProof;
         // A successful status alone can mean the CLI or credentials were
         // detected without ever making an inference request. Require the
         // adapter's positive hello-probe check for this exact tested config.
@@ -2703,6 +2714,7 @@ function OnboardingWizardInner({
       if (!isCurrent()) return;
       const hire = await agentsApi.hire(createdCompanyId, {
         ...(setupAgentId ? { setupAgentId } : {}),
+        ...(setupVerificationProof !== undefined ? { setupVerificationProof } : {}),
         // The name is optional; an agent that reaches here without one is
         // named for the job it was hired to do rather than left blank.
         name: hireName,
@@ -3468,6 +3480,12 @@ function OnboardingWizardInner({
                   )}
 
                   {/* Conditional adapter fields */}
+
+                  {isLocalAdapter && sshNativeRunnerUnavailable && (
+                    <p role="status" className="text-xs text-muted-foreground">
+                      SSH environments use the Legacy runner for new selections. Proprio Runner is unavailable until remote runtime readiness can be verified. Choose a non-SSH environment to select Proprio Runner.
+                    </p>
+                  )}
 
                   {/* Progress is shown above; failed checks remain actionable here. */}
                   {/* Not while the hire is in flight. The probe's result lands

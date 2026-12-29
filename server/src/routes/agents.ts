@@ -168,7 +168,7 @@ import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { environmentService } from "../services/environments.js";
 
 import { environmentRuntimeService } from "../services/environment-runtime.js";
-import { pluginSupportsLoginPty, resolvePluginEnvironmentDriver, resolvePluginSandboxProviderDriverByKey } from "../services/plugin-environment-driver.js";
+import { pluginEnvironmentRequiresAgent, pluginSupportsLoginPty, resolvePluginEnvironmentDriver, resolvePluginSandboxProviderDriverByKey } from "../services/plugin-environment-driver.js";
 import type { AdapterExecutionTarget } from "@groktopus/adapter-utils/execution-target";
 import type {
   AdapterEnvironmentCheck,
@@ -3539,6 +3539,7 @@ export function agentRoutes(
           adapterType: type, adapterConfig: adapterConfigForTest,
           runner: testRunner,
           defaultEnvironmentId: requestedEnvironmentId,
+          requireTargetResolution: !retainsSavedExecution,
           onRunnerTarget: target => { runnerTarget = target; },
         });
       type = selection.adapterType;
@@ -3681,7 +3682,11 @@ export function agentRoutes(
           await respondWithTestResult({ adapterType: type, status, testedAt: new Date().toISOString(), checks }, "environment_readiness", "not_run");
           return;
         }
-        assertAdapterProbeExecutionAuthorized(req, type, adapterConfigForTest, companyId, executionTarget, adapter);
+        // A readiness result with no execution target will return below without
+        // running a probe, so it needs no authority to start a host process.
+        if (!(requestedEnvironmentId && !executionTarget && fallbackChecks.length > 0)) {
+          assertAdapterProbeExecutionAuthorized(req, type, adapterConfigForTest, companyId, executionTarget, adapter);
+        }
         const normalizedAdapterConfig = await secretsSvc.normalizeAdapterConfigForPersistence(
           companyId,
           adapterConfigForTest,
@@ -4834,10 +4839,13 @@ export function agentRoutes(
       hireInput.adapterConfig = inheritNativeRunnerAdapterConfig(caller.adapterConfig);
       hireInput.defaultEnvironmentId = caller.defaultEnvironmentId ?? null;
     }
-    if (inheritRuntimeFrom === "caller" && hireRunner !== undefined) throw unprocessable("inheritRuntimeFrom=caller cannot be combined with runner");
+    if (inheritRuntimeFrom === "caller" && (hireRunner !== undefined || hireRunnerChoice !== undefined)) {
+      throw unprocessable("inheritRuntimeFrom=caller cannot be combined with a runner selection");
+    }
     let configurationWarnings: AgentConfigurationWarning[] = [];
     let hireRunnerTarget: RunnerTarget | null = null;
     Object.assign(hireInput, await resolveNewAgentRunnerForCompany(db, companyId, { ...hireInput, runner: requestedRunnerChoice,
+      requireTargetResolution: Boolean(setupAgentId) || hireInput.adapterType === "proprio_runner" || requestedRunnerChoice !== undefined,
       onRunnerTarget: target => { hireRunnerTarget = target; },
       onConfigurationWarnings: warnings => { configurationWarnings = warnings; } }));
     hireInput.adapterType = await assertSelectableAdapterType(hireInput.adapterType, hireInput.adapterConfig, companyId);
@@ -4913,6 +4921,14 @@ export function agentRoutes(
       const verificationEnvironmentId = providerApiHire
         ? null
         : await resolveAdapterTestEnvironmentId(companyId, hireInput.defaultEnvironmentId);
+      const verificationEnvironment = setupAgent && verificationEnvironmentId
+        && setupAgent.lifecycleState === "paused"
+        && setupAgent.pauseReason === "setup"
+        && company.requireBoardApprovalForNewAgents
+        ? await environmentsSvc.getById(verificationEnvironmentId)
+        : null;
+      const approvalDeferredEnvironment = Boolean(setupAgent && verificationEnvironment?.driver === "plugin"
+        && await pluginEnvironmentRequiresAgent(db, verificationEnvironment));
       const proofContext = setupAgent && req.actor.userId
         ? await createAgentSetupRunnerProofContext(db, {
           companyId,
@@ -4931,10 +4947,11 @@ export function agentRoutes(
       const setupProofSupplied = setupVerificationProof !== undefined;
       const lifecycleVerifiesBeforeReady = Boolean(setupAgent && (
         requestedRuntimeBinding?.mode === "router" || providerApiHire?.kind === "provider_api"
-      ));
+      )) || approvalDeferredEnvironment;
       // Pools need lifecycle to choose and test a concrete member. Cursor Cloud's
-      // account-only setup test also cannot attest the effective model. Both
-      // paths stay held until the lifecycle verifier establishes readiness.
+      // account-only setup test also cannot attest the effective model. An
+      // approval-gated plugin computer cannot run its test before activation.
+      // These paths stay held until the lifecycle verifier establishes readiness.
       if (setupProofSupplied ? !setupProofValid : !lifecycleVerifiesBeforeReady) {
         throw conflict("This setup's runner test is missing or stale. Keep the draft, then run Test again before hiring.", {
           code: "agent_setup_runner_verification_stale",
@@ -5209,6 +5226,7 @@ export function agentRoutes(
     assertExternalInstructionsAdmin(req, { id: agentId, companyId, name: createInput.name, adapterConfig: requestedCreateConfig });
     let configurationWarnings: AgentConfigurationWarning[] = [];
     Object.assign(createInput, await resolveNewAgentRunnerForCompany(db, companyId, { ...createInput, runner: createRunner, setupOnly: Boolean(setupId),
+      requireTargetResolution: true,
       onConfigurationWarnings: warnings => { configurationWarnings = warnings; } }));
     createInput.adapterType = await assertSelectableAdapterType(createInput.adapterType, createInput.adapterConfig, companyId);
     const rawCreateAdapterConfig = (createInput.adapterConfig ?? {}) as Record<string, unknown>;
@@ -5946,6 +5964,7 @@ export function agentRoutes(
       Object.assign(patchData, await resolveNewAgentRunnerForCompany(db, existing.companyId, {
         adapterType: convertingPi || convertingGrok ? existing.adapterType : typeof patchData.adapterType === "string" ? patchData.adapterType : existing.adapterType,
         adapterConfig: config, runner: runner ?? "proprio", setupOnly: existing.lifecycleHolds?.includes("setup"),
+        requireTargetResolution: true,
         onConfigurationWarnings: warnings => { configurationWarnings = warnings; },
         defaultEnvironmentId: hasOwn(patchData, "defaultEnvironmentId") ? patchData.defaultEnvironmentId as string | null : existing.defaultEnvironmentId,
       }));

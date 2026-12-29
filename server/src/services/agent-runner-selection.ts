@@ -11,8 +11,7 @@ import { listServerAdapters } from "../adapters/registry.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
 import { claudeRunnerUnsupportedSettings, ProprioRunnerProviderProfileError, resolveProprioRunnerNativeProviderInput } from "./native-runtime/provider-profile.js";
 import { forbidden, unprocessable } from "../errors.js";
-import { runSshCommand } from "@groktopus/adapter-utils/ssh";
-import { parseEnvironmentDriverConfig, resolveEnvironmentDriverConfigForRuntime, resolveSandboxProviderSecretRefPaths } from "./environment-config.js";
+import { parseEnvironmentDriverConfig, resolveSandboxProviderSecretRefPaths } from "./environment-config.js";
 import { localAgentRunnerTarget } from "../lib/agent-runner-platform.js";
 import { normalizeClaudeRunnerOptions, type AgentConfigurationWarning } from "@groktopus/shared";
 import { usesManagedCloudSandboxImage } from "./sandbox-snapshot-qualification.js";
@@ -28,7 +27,6 @@ export type RunnerTarget = {
   warmTaskVersion?: 1;
   executionMode?: ExecutionPolicy["executionMode"];
 };
-export const AGENT_RUNNER_SSH_PLATFORM_COMMAND = "uname -s; uname -m; if proprio_glibc_version=$(getconf GNU_LIBC_VERSION 2>/dev/null) && [ -n \"$proprio_glibc_version\" ]; then printf 'glibc\\n%s\\n' \"$proprio_glibc_version\"; else case \"$(ldd --version 2>&1)\" in *musl*) printf 'musl\\n' ;; *) printf 'unknown\\n' ;; esac; fi";
 export interface AgentRunnerSelection {
   adapterType?: string | null;
   disabledTypes?: string[];
@@ -36,6 +34,8 @@ export interface AgentRunnerSelection {
   runner?: AgentRunnerChoice;
   target?: RunnerTarget;
   onRunnerTarget?: (target: RunnerTarget) => void;
+  /** New setup paths resolve the selected target even when the stored adapter is already native. */
+  requireTargetResolution?: boolean;
   /** Server-owned inactive setup drafts may precede model selection. Never use for a hire or run. */
   setupOnly?: boolean;
   onConfigurationWarnings?: (warnings: AgentConfigurationWarning[]) => void;
@@ -66,6 +66,7 @@ export function agentRunnerAvailability(harness: string, target: RunnerTarget = 
       defaultRunner: legacy || !supported ? "legacy" : "proprio" };
   }
   if (target.driver === "unavailable") return { supportedRunners: [], defaultRunner: "legacy" };
+  if (target.driver === "ssh") return { supportedRunners: ["legacy"], defaultRunner: "legacy" };
   if (target.runnerTasks || target.managedCloudImage) {
     return runnerAdaptersAvailable(harness, target.driver, disabledTypes)
       ? { supportedRunners: target.runnerTasks ? ["proprio"] : ["proprio", "legacy"], defaultRunner: "proprio" }
@@ -194,8 +195,15 @@ function resolveAgentRunner(input: AgentRunnerSelection): { adapterType: string;
   const disabledTypes = input.disabledTypes ?? localDisabledTypes();
   const harness = agentHarnessType(adapterType, config);
   const native = adapterType === "proprio_runner";
+  const nativeRunnerUnavailableForSsh = input.target?.driver === "ssh"
+    && harness !== "cursor_cloud"
+    && Boolean(proprioRunnerProfileForHarness(harness));
   if (proprioRunnerProfileForHarness(adapterType) && disabledTypes.includes(adapterType)) throw unprocessable(`${adapterType === "grok_local" ? "Grok Build" : adapterType === "pi_local" ? "Pi" : adapterType === "opencode_local" ? "OpenCode" : adapterType === "claude_local" ? "Claude" : "Codex"} is disabled on this instance. Enable its adapter or choose another harness.`, { code: "agent_runner_unavailable" });
-  if (native && (input.runner === undefined || input.runner === "proprio" || (harness !== "codex_local" && input.runner !== "legacy"))) return { adapterType, adapterConfig: normalizeLegacyRunnerProvider(config) };
+  if (nativeRunnerUnavailableForSsh && input.runner === "proprio") throw unprocessable(
+    "Proprio Runner is unavailable for SSH environments until remote runtime readiness can be verified. Choose Legacy Runner or a supported non-SSH environment.",
+    { code: "agent_runner_unavailable" },
+  );
+  if (native && !nativeRunnerUnavailableForSsh && (input.runner === undefined || input.runner === "proprio" || (harness !== "codex_local" && input.runner !== "legacy"))) return { adapterType, adapterConfig: normalizeLegacyRunnerProvider(config) };
   const availability = agentRunnerAvailability(harness, input.target, disabledTypes);
   const choice = input.runner ?? "auto";
   const useNative = choice === "proprio" || (choice === "auto" && harness !== "cursor_cloud" && availability.defaultRunner === "proprio");
@@ -263,7 +271,9 @@ function resolveAgentRunner(input: AgentRunnerSelection): { adapterType: string;
     return { adapterType: "codex_local", adapterConfig: { ...config, dangerouslyBypassApprovalsAndSandbox: config.dangerouslyBypassApprovalsAndSandbox ?? true } };
   }
   if (native && harness !== "codex_local" && choice === "proprio") return { adapterType, adapterConfig: normalizeLegacyRunnerProvider(config) };
-  if (!availability.supportedRunners.includes("proprio")) throw unprocessable(input.target?.driver === "sandbox"
+  if (!availability.supportedRunners.includes("proprio")) throw unprocessable(input.target?.driver === "ssh"
+    ? "Proprio Runner is unavailable for SSH environments until remote runtime readiness can be verified. Choose Legacy Runner or a supported non-SSH environment."
+    : input.target?.driver === "sandbox"
     ? "Proprio Runner is unavailable for this sandbox. Choose an immutable OCI image digest and run its environment connection probe to qualify the OS, architecture and libc."
     : "Proprio Runner is unavailable for this harness and environment. Choose a supported harness or environment.", { code: "agent_runner_unavailable" });
   if (native) return { adapterType, adapterConfig: normalizeLegacyRunnerProvider(config) };
@@ -410,7 +420,8 @@ export async function resolveNewAgentRunnerForCompany(db: Db, companyId: string,
     }
   }
   if (!proprioRunnerProfileForHarness(agentHarnessType(input.adapterType ?? "process", input.adapterConfig))
-    || input.runner === "legacy" || (input.adapterType === "proprio_runner" && (input.runner === undefined || input.runner === "proprio"))) return resolveNewAgentRunner(input);
+    || input.runner === "legacy" || (input.adapterType === "proprio_runner" && !input.requireTargetResolution
+      && (input.runner === undefined || input.runner === "proprio"))) return resolveNewAgentRunner(input);
   const target = await resolveAgentRunnerTargetForCompany(db, companyId, input.defaultEnvironmentId, input.disabledTypes);
   input.onRunnerTarget?.(target);
   return resolveNewAgentRunner({ ...input, target });
@@ -448,17 +459,6 @@ export async function resolveAgentRunnerTargetForCompany(db: Db, companyId: stri
     const { readSandboxPlatformQualification } = await import("./environment-probe.js");
     const qualified = await readSandboxPlatformQualification(db, environment, companyId);
     if (qualified) target = { driver, ...qualified };
-  }
-  const disabledForSsh = driver === "ssh" && environment
-    ? disabledTypes ?? await adapterSettingsService(db).getDisabledTypes() : [];
-  if (driver === "ssh" && environment && ["codex_local", "claude_local", "opencode_local", "pi_local", "grok_local"].some(harness => runnerAdaptersAvailable(harness, driver, disabledForSsh))) {
-    const parsed = await resolveEnvironmentDriverConfigForRuntime(db, companyId, environment);
-    if (parsed.driver !== "ssh") throw unprocessable("The selected SSH environment is unavailable.");
-    let output: string;
-    try { output = (await runSshCommand(parsed.config, AGENT_RUNNER_SSH_PLATFORM_COMMAND, { timeoutMs: 10_000 })).stdout; }
-    catch { throw unprocessable("Could not check the SSH host's platform. Check its connection and retry.", { code: "agent_runner_platform_probe_failed" }); }
-    const [os = "", arch = "", libc, glibcVersion] = output.trim().split(/\r?\n/);
-    target = { driver, platform: os === "Linux" ? "linux" : os === "Darwin" ? "darwin" : "unknown", architecture: arch === "x86_64" ? "x64" : ["aarch64", "arm64"].includes(arch) ? "arm64" : arch, ...(os === "Linux" && libc !== undefined ? { libc: libc === "glibc" || libc === "musl" ? libc : "unknown", ...(libc === "glibc" && glibcVersion !== undefined ? { glibcVersion } : {}) } : {}) };
   }
   return withPolicy(target);
 }

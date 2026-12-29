@@ -18,7 +18,7 @@ vi.mock("./environment-config.js", async () => ({
 }));
 vi.mock("./plugin-registry.js", () => ({ pluginRegistryService: () => ({ getByKey: state.pluginByKey }) }));
 vi.mock("@groktopus/adapter-utils/ssh", () => ({ runSshCommand: state.ssh }));
-import { AGENT_RUNNER_SSH_PLATFORM_COMMAND, agentRunnerAvailability, resolveAgentRunnerTaskDriverForCompany, resolveAgentRunnerTargetForCompany, resolveNewAgentRunner, resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
+import { agentRunnerAvailability, resolveAgentRunnerTaskDriverForCompany, resolveAgentRunnerTargetForCompany, resolveNewAgentRunner, resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
 import { buildCodexAcpConfig, resolveCodexExecutionEngine } from "@groktopus/adapter-codex-local/server";
 import { secretService } from "./secrets.js";
 import * as localPlatform from "../lib/agent-runner-platform.js";
@@ -66,6 +66,17 @@ describe("server-owned Codex runner selection", () => {
     expect(config).toEqual({ model: "caller-model", repoUrl: "https://github.com/acme/repo" });
     expect(agentRunnerAvailability("cursor_cloud", { ...target, driver: "ssh" })).toEqual({ supportedRunners: ["proprio"], defaultRunner: "proprio" });
     expect(resolveNewAgentRunner({ adapterType: "cursor_cloud", adapterConfig: config, runner: "proprio", target: { ...target, driver: "ssh" } })).toMatchObject({ adapterType: "proprio_runner", adapterConfig: { provider: "cursor_cloud" } });
+  });
+  it("does not qualify native Runner from an SSH host platform", () => {
+    const sshTarget = { driver: "ssh", platform: "linux", architecture: "x64", libc: "glibc", glibcVersion: "2.39" } as const;
+    expect(agentRunnerAvailability("codex_local", sshTarget)).toEqual({ supportedRunners: ["legacy"], defaultRunner: "legacy" });
+    expect(resolveNewAgentRunner({ adapterType: "codex_local", runner: "auto", target: sshTarget }).adapterType).toBe("codex_local");
+    expect(() => resolveNewAgentRunner({ adapterType: "codex_local", runner: "proprio", target: sshTarget }))
+      .toThrow(expect.objectContaining({ status: 422, details: { code: "agent_runner_unavailable" } }));
+    expect(agentRunnerAvailability("cursor_cloud", sshTarget).supportedRunners).toContain("proprio");
+    expect(resolveNewAgentRunner({ adapterType: "cursor_cloud", runner: "proprio", target: sshTarget,
+      adapterConfig: { model: "caller-model", repoUrl: "https://github.com/example/repo" } }))
+      .toMatchObject({ adapterType: "proprio_runner", adapterConfig: { provider: "cursor_cloud" } });
   });
   it("saves native Cursor Cloud without probing or binding a managed Computer", async () => {
     state.settings = { defaultEnvironmentId: "managed", experimental: { enableManagedSandboxOnly: true } };
@@ -526,40 +537,38 @@ describe("server-owned Codex runner selection", () => {
     await expect(resolveNewAgentRunnerForCompany({} as never, "company", { adapterType: "codex_local", defaultEnvironmentId: "foreign" })).rejects.toMatchObject({ status: 403, details: { code: "environment_company_mismatch" } });
     expect(state.resolveEnvironment).not.toHaveBeenCalled(); expect(state.ssh).not.toHaveBeenCalled();
   });
-  it("uses dispatch's instance default for a null agent override and checks the selected SSH platform", async () => {
+  it("uses dispatch's instance default for a null agent override without probing an SSH host", async () => {
     state.settings = { defaultEnvironmentId: "default" };
     state.getEnvironment.mockResolvedValue({ id: "default", driver: "ssh", status: "active", config: {} });
     state.ssh.mockResolvedValue({ stdout: "Linux\naarch64\n" });
     const result = await resolveNewAgentRunnerForCompany({} as never, "company", { adapterType: "codex_local", defaultEnvironmentId: null });
     expect(state.getEnvironment).toHaveBeenCalledWith("default"); expect(state.bindings).toHaveBeenCalledWith("default");
-    expect(result.adapterType).toBe("proprio_runner");
+    expect(result.adapterType).toBe("codex_local");
+    expect(state.ssh).not.toHaveBeenCalled();
   });
-  it.each([
-    ["Linux\nx86_64\n", "proprio", "proprio_runner"],
-    ["Darwin\narm64\n", "proprio", "proprio_runner"],
-    ["Darwin\nx86_64\n", "proprio", "proprio_runner"],
-    ["Linux\naarch64\n", "proprio", "proprio_runner"],
-    ["Linux\narm64\n", "proprio", "proprio_runner"],
-    ["Linux\nx86_64\nglibc\n", "proprio", "proprio_runner"],
-    ["Linux\naarch64\nglibc\n", "proprio", "proprio_runner"],
-    ["Linux\nx86_64\nglibc\nglibc 2.38\n", "legacy", "codex_local"],
-    ["Linux\naarch64\nglibc\nglibc 2.38\n", "legacy", "codex_local"],
-    ["Linux\nx86_64\nglibc\nglibc 2.39\n", "proprio", "proprio_runner"],
-    ["Linux\naarch64\nglibc\nglibc 3.0\n", "proprio", "proprio_runner"],
-    ["Linux\nx86_64\nglibc\nmalformed\n", "legacy", "codex_local"],
-    ["Linux\nx86_64\nmusl\n", "legacy", "codex_local"],
-    ["Linux\naarch64\nmusl\n", "legacy", "codex_local"],
-    ["Linux\nx86_64\nunknown\n", "legacy", "codex_local"],
-    ["Linux\narmv7l\n", "legacy", "codex_local"],
-  ])("uses the same selected SSH target for discovery and saving (%s)", async (stdout, expectedRunner, expectedAdapter) => {
+  it("keeps SSH discovery and Auto selection on Legacy even when a host looks compatible", async () => {
     state.getEnvironment.mockResolvedValue({ id: "selected", driver: "ssh", status: "active", config: {} });
-    state.ssh.mockResolvedValue({ stdout });
+    state.ssh.mockResolvedValue({ stdout: "Linux\nx86_64\nglibc\nglibc 2.39\n" });
     const discoveredTarget = await resolveAgentRunnerTargetForCompany({} as never, "company", "selected");
-    expect(agentRunnerAvailability("codex_local", discoveredTarget).defaultRunner).toBe(expectedRunner);
+    expect(discoveredTarget).toEqual({ driver: "ssh" });
+    expect(agentRunnerAvailability("codex_local", discoveredTarget)).toEqual({ supportedRunners: ["legacy"], defaultRunner: "legacy" });
     const saved = await resolveNewAgentRunnerForCompany({} as never, "company", { adapterType: "codex_local", defaultEnvironmentId: "selected" });
-    expect(saved.adapterType).toBe(expectedAdapter);
-    expect(state.ssh).toHaveBeenCalledTimes(2);
-    expect(state.ssh).toHaveBeenCalledWith({}, AGENT_RUNNER_SSH_PLATFORM_COMMAND, { timeoutMs: 10_000 });
+    expect(saved.adapterType).toBe("codex_local");
+    expect(state.ssh).not.toHaveBeenCalled();
+  });
+  it("checks a new native SSH draft against availability while preserving an explicit Legacy choice", async () => {
+    const adapterConfig = { provider: "codex", model: "gpt-5.6-sol" };
+    state.getEnvironment.mockResolvedValue({ id: "selected", driver: "ssh", status: "active", config: {} });
+    const base = { adapterType: "proprio_runner", adapterConfig, defaultEnvironmentId: "selected", requireTargetResolution: true };
+    for (const runner of [undefined, "auto"] as const) {
+      const selected = await resolveNewAgentRunnerForCompany({} as never, "company", { ...base, runner });
+      expect(selected).toEqual({ adapterType: "codex_local", adapterConfig: { model: adapterConfig.model, dangerouslyBypassApprovalsAndSandbox: true } });
+    }
+    await expect(resolveNewAgentRunnerForCompany({} as never, "company", { ...base, runner: "proprio" }))
+      .rejects.toMatchObject({ status: 422, details: { code: "agent_runner_unavailable" } });
+    expect(await resolveNewAgentRunnerForCompany({} as never, "company", { ...base, runner: "legacy" }))
+      .toEqual({ adapterType: "codex_local", adapterConfig: { model: adapterConfig.model, dangerouslyBypassApprovalsAndSandbox: true } });
+    expect(state.ssh).not.toHaveBeenCalled();
   });
   it("preserves recorded explicit native execution without rechecking creation defaults", async () => {
     const recorded = { adapterType: "proprio_runner", adapterConfig: { provider: "codex", model: "gpt-5.6-sol" }, runner: "proprio" as const };
@@ -808,13 +817,13 @@ describe("Claude runner defaults", () => {
   });
   it.each(["x64", "arm64"])("keeps Darwin SSH %s automatic selection Legacy while preserving explicit assets", architecture => {
     const target = { driver: "ssh", platform: "darwin", architecture };
-    expect(agentRunnerAvailability("claude_local", target)).toEqual({ supportedRunners: ["proprio", "legacy"], defaultRunner: "legacy" });
+    expect(agentRunnerAvailability("claude_local", target)).toEqual({ supportedRunners: ["legacy"], defaultRunner: "legacy" });
     const config = { model: "custom-model", dangerouslySkipPermissions: false };
     expect(resolveNewAgentRunner({ adapterType: "claude_local", target, adapterConfig: config })).toEqual({ adapterType: "claude_local", adapterConfig: config });
     const assets = { runnerRemoteProviderPackPath: "/operator/mac-pack", runnerRemoteBinaryPath: "/operator/mac-daemon" };
-    expect(resolveNewAgentRunner({ adapterType: "claude_local", target, runner: "proprio", adapterConfig: assets }))
-      .toMatchObject({ adapterType: "proprio_runner", adapterConfig: { ...assets, provider: "acpx", acpxAgent: "claude" } });
-    const saved = { adapterType: "proprio_runner", adapterConfig: { ...assets, provider: "acpx", acpxAgent: "claude" }, target };
+    expect(() => resolveNewAgentRunner({ adapterType: "claude_local", target, runner: "proprio", adapterConfig: assets }))
+      .toThrow(expect.objectContaining({ status: 422, details: { code: "agent_runner_unavailable" } }));
+    const saved = { adapterType: "proprio_runner", adapterConfig: { ...assets, provider: "acpx", acpxAgent: "claude" } };
     expect(resolveNewAgentRunner(saved)).toEqual({ adapterType: saved.adapterType, adapterConfig: saved.adapterConfig });
   });
   it.each(["x64", "arm64"])("keeps incompatible Linux Claude %s targets legacy", architecture => {

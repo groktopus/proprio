@@ -48,6 +48,37 @@ describe("agent setup runner proof", () => {
     }).adapterConfig).toEqual({ env: { ANTHROPIC_BASE_URL: "https://gateway.example" } });
   });
 
+  it("fingerprints the managed AI config after removing saved auth environment overrides", () => {
+    const input = {
+      adapterType: "proprio_runner",
+      accountBinding: { provider: "openrouter", method: "api_key", mode: "responsible_user" },
+      environment: null,
+    };
+    const adapterConfig = {
+      provider: "acpx",
+      acpxAgent: "pi",
+      model: "openrouter/anthropic/claude-sonnet-4.5",
+      env: {
+        OPENROUTER_API_KEY: { type: "secret_ref", secretId: "stale-local-key" },
+        ANTHROPIC_BASE_URL: "https://gateway.example",
+      },
+    };
+
+    const persisted = normalizeAgentSetupRunnerProofInputs({ ...input, adapterConfig });
+    const probe = normalizeAgentSetupRunnerProofInputs({
+      ...input,
+      adapterConfig: { ...adapterConfig, env: { ANTHROPIC_BASE_URL: "https://gateway.example" } },
+    });
+
+    expect(persisted).toEqual(probe);
+    expect(persisted.adapterConfig).toEqual({
+      provider: "acpx",
+      acpxAgent: "pi",
+      model: "openrouter/anthropic/claude-sonnet-4.5",
+      env: { ANTHROPIC_BASE_URL: "https://gateway.example" },
+    });
+  });
+
   it.each([
     {
       useHostAuth: true,

@@ -1077,6 +1077,60 @@ describe("AgentConfigForm environment selector", () => {
     expect(result.onSave.mock.calls[0][0].runner).toBeUndefined();
   });
 
+  it("does not offer Proprio Runner for SSH and explains the supported choice", async () => {
+    const environment = makeEnvironment({ id: "ssh-1", name: "Remote SSH", driver: "ssh" });
+    mockInstanceSettingsApi.getExperimental.mockResolvedValue({ enableNativeRunner: true });
+    mockAdaptersApi.list.mockResolvedValue([
+      { type: "claude_local", supportedRunners: ["legacy"], defaultRunner: "legacy" },
+      { type: "proprio_runner", supportedRunners: ["legacy"], defaultRunner: "legacy" },
+    ]);
+    const result = await renderForm([environment], {
+      adapterType: "claude_local",
+      defaultEnvironmentId: environment.id,
+      adapterConfig: { model: "claude-sonnet-5" },
+    }, { showAdapterTypeField: true });
+    roots.push(result.root);
+
+    expect(result.container.querySelector('[role="status"]')?.textContent).toContain("remote runtime readiness");
+    expect(result.container.textContent).not.toContain("Upgrade to Proprio Runner");
+    await clickElement(result.container.querySelector('[aria-label="Harness"]'));
+    const options = document.querySelector('[role="listbox"][aria-label="Harness"]');
+    expect(options).not.toBeNull();
+    expect(Array.from(options!.querySelectorAll('[role="option"]'), option => option.getAttribute("data-value")))
+      .not.toContain("proprio_runner");
+  });
+
+  it("downgrades a stale native create selection to Legacy on SSH", async () => {
+    const environment = makeEnvironment({ id: "ssh-1", name: "Remote SSH", driver: "ssh" });
+    mockAdaptersApi.list.mockResolvedValue([{ type: "claude_local", supportedRunners: ["legacy"], defaultRunner: "legacy" }]);
+    const values = { ...defaultCreateValues, adapterType: "claude_local", runner: "proprio" as const, defaultEnvironmentId: environment.id };
+    const result = await renderCreateForm([environment], values);
+    roots.push(result.root);
+    await flushReact();
+
+    const resolved = result.onChange.mock.calls.reduce((current, [patch]) => ({ ...current, ...patch }), values);
+    expect(resolved.runner).toBe("legacy");
+  });
+
+  it("downgrades a setup agent's stale native selection to Legacy on SSH", async () => {
+    const environment = makeEnvironment({ id: "ssh-1", name: "Remote SSH", driver: "ssh" });
+    mockAdaptersApi.list.mockResolvedValue([
+      { type: "codex_local", supportedRunners: ["legacy"], defaultRunner: "legacy" },
+      { type: "proprio_runner", supportedRunners: ["legacy"], defaultRunner: "legacy" },
+    ]);
+    const result = await renderForm([environment], {
+      adapterType: "proprio_runner",
+      adapterConfig: { provider: "codex", model: "gpt-5.6-sol" },
+      defaultEnvironmentId: environment.id,
+      pauseReason: "setup",
+    }, { showAdapterTypeField: true });
+    roots.push(result.root);
+    await flushReact();
+    await clickByText(result.container, "Save");
+
+    expect(result.onSave).toHaveBeenCalledWith(expect.objectContaining({ runner: "legacy" }));
+  });
+
   it("preserves Claude's saved runner without runner or legacy command controls when the experimental gate is off", async () => {
     mockInstanceSettingsApi.getExperimental.mockResolvedValue({ enableNativeRunner: false });
     const result = await renderForm([], { adapterType: "proprio_runner", adapterConfig: { provider: "acpx", acpxAgent: "claude", model: "claude-opus-5-5", modelReasoningEffort: "high" } }, { showAdapterTypeField: true });

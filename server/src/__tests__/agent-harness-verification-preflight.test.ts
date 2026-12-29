@@ -24,6 +24,7 @@ import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { agentConfigurationRevision } from "../lib/agent-configuration-revision.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { configureAgentLifecycle, createAgentLifecycle } from "../services/agent-lifecycle.js";
 import { registerServerAdapter, unregisterServerAdapter, type AdapterExecutionContext } from "../adapters/index.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -328,7 +329,7 @@ describePostgres("saved harness account preflight", () => {
     await db.update(environments).set({ envVars: { FIXTURE_VALUE: "after" }, updatedAt: new Date(Date.now() + 60_000) })
       .where(eq(environments.id, environment.id));
     releaseProbe();
-    await expect(verifying).resolves.toBe("complete");
+    await expect(verifying).resolves.toBe("waiting");
     const [verified] = await db.select().from(agents).where(eq(agents.id, agent.id));
     expect(verified!.harnessVerifiedDigest).toBeNull();
   });
@@ -440,7 +441,7 @@ describePostgres("saved harness account preflight", () => {
       await db.update(environments).set({ updatedAt: new Date(Date.now() + 60_000) }).where(eq(environments.id, environment.id));
       return passed;
     });
-    await expect(verify()).resolves.toBe("complete");
+    await expect(verify()).resolves.toBe("waiting");
     expect((await db.select().from(agents).where(eq(agents.id, agent.id)))[0]!.harnessVerifiedDigest).toBeNull();
   });
 
@@ -461,7 +462,7 @@ describePostgres("saved harness account preflight", () => {
       updatedAt: new Date(Date.now() + 60_000),
     }).where(eq(connectionGrants.id, account.grantId));
     releaseProbe();
-    await expect(verifying).resolves.toBe("complete");
+    await expect(verifying).resolves.toBe("waiting");
     const [verified] = await db.select().from(agents).where(eq(agents.id, agent.id));
     expect(verified!.harnessVerifiedDigest).toBeNull();
   });
@@ -510,7 +511,7 @@ describePostgres("saved harness account preflight", () => {
     expect(allocate).toHaveBeenCalledTimes(2);
   });
 
-  it("keeps a pass whose probe refreshed its own credential, never one rotated by a person meanwhile", async () => {
+  it("reuses its own credential refresh but waits when a person rotates it in flight", async () => {
     const [grant] = await db.select({ refs: connectionGrants.credentialSecretRefs }).from(connectionGrants)
       .where(eq(connectionGrants.id, account.grantId));
     const secretId = grant!.refs[0]!.secretId;
@@ -528,8 +529,55 @@ describePostgres("saved harness account preflight", () => {
       await secretService(db).rotate(secretId, { value: "fixture-person-rotated-key" }, { userId });
       return passed;
     });
-    await expect(verify()).resolves.toBe("complete");
+    await expect(verify()).resolves.toBe("waiting");
     expect((await db.select().from(agents).where(eq(agents.id, agent.id)))[0]!.harnessVerifiedDigest).toBeNull();
+  });
+
+  it("keeps lifecycle verification held and does not dispatch after an in-flight credential rotation", async () => {
+    const [grant] = await db.select({ refs: connectionGrants.credentialSecretRefs }).from(connectionGrants)
+      .where(eq(connectionGrants.id, account.grantId));
+    const secretId = grant!.refs[0]!.secretId;
+    const candidate = await createAgentLifecycle(db).requestHire(agent.companyId, {
+      name: "Lifecycle rotation race",
+      adapterType: "opencode_local",
+      adapterConfig: { model: "openrouter/anthropic/claude-sonnet-4.5" },
+      runtimeConfig: { aiConnection: binding, heartbeat: { enabled: false } },
+    }, { responsibleUserId: userId });
+    probe.mockImplementationOnce(async () => {
+      await secretService(db).rotate(secretId, { value: "fixture-lifecycle-rotated-key" }, { userId });
+      return passed;
+    });
+    const verification = agentHarnessVerificationService(db, {} as PluginWorkerManager);
+    const onReady = vi.fn();
+    let verificationFailure: unknown;
+    const worker = configureAgentLifecycle(db, {
+      requiredPluginIds: async () => [],
+      runPlugin: async () => "complete" as const,
+      runHost: async lifecycleAgent => {
+        if (lifecycleAgent.lifecycleState !== "verifying") return "complete" as const;
+        try {
+          return await verification.verify(lifecycleAgent);
+        } catch (error) {
+          verificationFailure = error;
+          throw error;
+        }
+      },
+      onReady,
+    });
+    try {
+      await worker.process(candidate.id);
+      expect(verificationFailure, String(verificationFailure)).toBeUndefined();
+      const [held] = await db.select().from(agents).where(eq(agents.id, candidate.id));
+      expect(held).toMatchObject({
+        lifecycleState: "verifying",
+        lifecycleOperation: { waitingForSignal: true },
+        harnessVerifiedDigest: null,
+      });
+      expect(onReady).not.toHaveBeenCalled();
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, candidate.id))).toHaveLength(0);
+    } finally {
+      await worker.stop();
+    }
   });
 
   it("records nothing when the probe tested a different account than the digest describes (A, then B, then A)", async () => {
@@ -547,7 +595,7 @@ describePostgres("saved harness account preflight", () => {
       await aiConnectionService(db).setDefault(agent.companyId, userId, account.grantId);
       return passed;
     });
-    await expect(verify()).resolves.toBe("complete");
+    await expect(verify()).resolves.toBe("waiting");
     expect((await db.select().from(agents).where(eq(agents.id, agent.id)))[0]!.harnessVerifiedDigest).toBeNull();
   });
 
