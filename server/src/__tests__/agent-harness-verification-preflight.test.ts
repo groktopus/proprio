@@ -72,6 +72,7 @@ describePostgres("saved harness account preflight", () => {
       executionTarget: null, environmentName: "Fixture execution target", fallbackChecks: [], release,
     });
     probe.mockReset().mockResolvedValue(passed);
+    await instanceSettingsService(db).updateExperimental({ enableManagedSandboxOnly: false });
     vi.spyOn(environmentTests, "agentEnvironmentTestService").mockImplementation((database, manager) => ({
       ...realEnvironmentTests(database, manager),
       resolveAdapterTestEnvironmentId: vi.fn().mockResolvedValue(null),
@@ -103,7 +104,11 @@ describePostgres("saved harness account preflight", () => {
     return environment;
   }
 
-  async function customImageHarnessEnvironment() {
+  async function customImageHarnessEnvironment(options: {
+    managedByProprio?: boolean;
+    selectedEnvironmentId?: string;
+    resolveEffectiveSelection?: boolean;
+  } = {}) {
     const environmentId = randomUUID();
     customEnvironmentUnderTestId = environmentId;
     const imageRef = (character: string) => `registry.example.test/proprio/custom@sha256:${character.repeat(64)}`;
@@ -115,7 +120,7 @@ describePostgres("saved harness account preflight", () => {
       status: "active",
       config: { provider: "kubernetes", backend: "job", inCluster: true, image: imageRef("a") },
       envVars: {},
-      metadata: { managedKubernetesSandbox: true },
+      metadata: options.managedByProprio ? { managedByProprio: true } : { managedKubernetesSandbox: true },
     }).returning();
     const [template] = await db.insert(environmentCustomImageTemplates).values({
       environmentId,
@@ -128,15 +133,27 @@ describePostgres("saved harness account preflight", () => {
       createdAt: capturedAt,
       updatedAt: capturedAt,
     }).returning();
-    [agent] = await db.update(agents).set({ defaultEnvironmentId: environmentId }).where(eq(agents.id, agent.id)).returning();
+    [agent] = await db.update(agents).set({ defaultEnvironmentId: options.selectedEnvironmentId ?? environmentId })
+      .where(eq(agents.id, agent.id)).returning();
     vi.mocked(environmentTests.agentEnvironmentTestService).mockImplementation((database, manager) => ({
       ...realEnvironmentTests(database, manager),
-      resolveAdapterTestEnvironmentId: vi.fn().mockResolvedValue(environmentId),
+      ...(!options.resolveEffectiveSelection ? { resolveAdapterTestEnvironmentId: vi.fn().mockResolvedValue(environmentId) } : {}),
       assertAdapterTestEnvironmentForCompany: vi.fn().mockResolvedValue(undefined),
       resolveAdapterTestExecutionContext: allocate,
       testManagedEnvironment: probe,
     }));
     return { environment: environment!, template: template! };
+  }
+
+  async function managedSandboxOnlyLocalOverrideHarnessEnvironment() {
+    const localEnvironment = await localHarnessEnvironment();
+    const fixture = await customImageHarnessEnvironment({
+      managedByProprio: true,
+      selectedEnvironmentId: localEnvironment.id,
+      resolveEffectiveSelection: true,
+    });
+    await instanceSettingsService(db).updateExperimental({ enableManagedSandboxOnly: true });
+    return { ...fixture, localEnvironment };
   }
 
   async function promoteCustomImageTemplate(environmentId: string, oldTemplateId: string, imageCharacter: string) {
@@ -340,6 +357,77 @@ describePostgres("saved harness account preflight", () => {
     await expect(verifying).resolves.toBe("pending");
     const [verified] = await db.select().from(agents).where(eq(agents.id, agent.id));
     expect(verified!.harnessVerifiedDigest).toBeNull();
+  });
+
+  it("binds a managed-only Local override to the stable managed sandbox image", async () => {
+    const { environment, template, localEnvironment } = await managedSandboxOnlyLocalOverrideHarnessEnvironment();
+    const expectedIdentity = {
+      id: template.id,
+      capturedAt: template.capturedAt!.toISOString(),
+      templateKind: "image",
+      bindingField: "image",
+    };
+
+    await expect(verify()).resolves.toBe("complete");
+
+    expect(agent.defaultEnvironmentId).toBe(localEnvironment.id);
+    expect(allocate).toHaveBeenCalledWith(expect.objectContaining({
+      environmentId: environment.id,
+      expectedCustomImageTemplateIdentity: expectedIdentity,
+    }));
+    [agent] = await db.update(agents).set({ lifecycleState: "ready", status: "idle" }).where(eq(agents.id, agent.id)).returning();
+    await expect(assertOnboardingAgentReady(db, { companyId: agent.companyId, agentId: agent.id })).resolves.toBeDefined();
+  });
+
+  it("does not credit a managed-only Local override when the effective image is promoted during the probe", async () => {
+    const { environment, template } = await managedSandboxOnlyLocalOverrideHarnessEnvironment();
+    let enterProbe!: () => void;
+    let releaseProbe!: () => void;
+    const probeEntered = new Promise<void>(resolve => { enterProbe = resolve; });
+    const probeBarrier = new Promise<void>(resolve => { releaseProbe = resolve; });
+    probe.mockImplementationOnce(async () => {
+      enterProbe();
+      await probeBarrier;
+      return passed;
+    });
+
+    const verifying = verify();
+    await probeEntered;
+    await promoteCustomImageTemplate(environment.id, template.id, "c");
+    releaseProbe();
+
+    await expect(verifying).resolves.toBe("pending");
+    expect(allocate).toHaveBeenCalledWith(expect.objectContaining({
+      environmentId: environment.id,
+      expectedCustomImageTemplateIdentity: expect.objectContaining({ id: template.id }),
+    }));
+    const [verified] = await db.select().from(agents).where(eq(agents.id, agent.id));
+    expect(verified!.harnessVerifiedDigest).toBeNull();
+  });
+
+  it("does not record proof when managed-only policy changes the effective Local override during the probe", async () => {
+    const { environment } = await managedSandboxOnlyLocalOverrideHarnessEnvironment();
+    probe.mockImplementationOnce(async () => {
+      await instanceSettingsService(db).updateExperimental({ enableManagedSandboxOnly: false });
+      return passed;
+    });
+
+    await expect(verify()).resolves.toBe("pending");
+
+    expect(allocate).toHaveBeenCalledWith(expect.objectContaining({ environmentId: environment.id }));
+    const [verified] = await db.select().from(agents).where(eq(agents.id, agent.id));
+    expect(verified!.harnessVerifiedDigest).toBeNull();
+  });
+
+  it("rejects onboarding admission after a managed-only Local override's image proof is promoted", async () => {
+    const { environment, template } = await managedSandboxOnlyLocalOverrideHarnessEnvironment();
+    await expect(verify()).resolves.toBe("complete");
+    [agent] = await db.update(agents).set({ lifecycleState: "ready", status: "idle" }).where(eq(agents.id, agent.id)).returning();
+    await expect(assertOnboardingAgentReady(db, { companyId: agent.companyId, agentId: agent.id })).resolves.toBeDefined();
+
+    await promoteCustomImageTemplate(environment.id, template.id, "c");
+    await expect(assertOnboardingAgentReady(db, { companyId: agent.companyId, agentId: agent.id }))
+      .rejects.toMatchObject({ details: { reason: "harness_unverified" } });
   });
 
   it("does not treat an SSH private-key rotation as an allowed managed account refresh", async () => {

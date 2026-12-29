@@ -3,7 +3,7 @@ import { readAiConnectionConfigurationFailure } from "./ai-connection-configurat
 import { logger } from "../middleware/logger.js";
 import { createHash, createHmac } from "node:crypto";
 import { and, eq, inArray, isNull } from "drizzle-orm";
-import { agents, aiConnectionPools, aiConnectionTaskPins, aiProviderDefaults, companies, companySecrets, connectionGrants, environments as environmentRows, toolConnections, userSecretDefinitions, type Db } from "@groktopus/db";
+import { agents, aiConnectionPools, aiConnectionTaskPins, aiProviderDefaults, companies, companySecrets, connectionGrants, environments as environmentRows, instanceSettings, toolConnections, userSecretDefinitions, type Db } from "@groktopus/db";
 import type { AdapterEnvironmentTestResult } from "@groktopus/adapter-utils";
 import { ADAPTER_AUTH_MISSING_CHECK_CODE, agentHarnessType, aiRuntimeConnectionBindingSchema } from "@groktopus/shared";
 import { isForbiddenConfigEnvKey, parseObject } from "@groktopus/adapter-utils/server-utils";
@@ -504,6 +504,18 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
           const [latestAgent] = await tx.select().from(agents)
             .where(and(eq(agents.id, agent.id), eq(agents.lifecycleVersion, snapshot.lifecycleVersion))).for("share");
           if (!latestAgent || agentConfigurationRevision(latestAgent) !== configurationRevision) return false;
+
+          if (!providerApi) {
+            const txDb = tx as unknown as Db;
+            await instanceSettingsService(txDb).get();
+            await tx.select({ id: instanceSettings.id }).from(instanceSettings)
+              .where(eq(instanceSettings.singletonKey, "default")).for("share");
+            const currentEnvironmentId = await agentEnvironmentTestService(txDb, manager)
+              .resolveAdapterTestEnvironmentId(agent.companyId, agent.defaultEnvironmentId,
+                agent.adapterType === "proprio_runner" && dependencyAdapterConfig.provider === "acpx"
+                  && dependencyAdapterConfig.acpxAgent === "copilot");
+            if (currentEnvironmentId !== environmentId) return false;
+          }
 
           const dependencies = await readHarnessVerificationDependencies(tx as unknown as Db, {
             companyId: agent.companyId,

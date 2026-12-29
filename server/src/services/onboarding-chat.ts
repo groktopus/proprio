@@ -1,5 +1,5 @@
 import { and, eq, isNull, ne, sql } from "drizzle-orm";
-import { agentWakeupRequests, agents, companies, companyOnboardingSeeds, goals, heartbeatRuns, issueComments, issues, withDedicatedDbConnection, type Db } from "@groktopus/db";
+import { agentWakeupRequests, agents, companies, companyOnboardingSeeds, goals, heartbeatRuns, instanceSettings, issueComments, issues, withDedicatedDbConnection, type Db } from "@groktopus/db";
 import { ONBOARDING_CHAT_ORIGIN_KIND } from "@groktopus/shared";
 import { conflict } from "../errors.js";
 import { evaluateAgentInvokabilityFromDb } from "./agent-invokability.js";
@@ -8,6 +8,8 @@ import { logActivity } from "./activity-log.js";
 import { harnessRunnerRevisionHash, harnessVerificationDependencyRevision, hasCurrentHarnessRouterSelection, hasCurrentHarnessVerificationProof,
   readHarnessVerificationDependencies } from "./agent-harness-verification.js";
 import { lockAgentOnboardingReadiness } from "../lib/agent-onboarding-readiness-lock.js";
+import { agentEnvironmentTestService } from "./agent-environment-test.js";
+import { instanceSettingsService } from "./instance-settings.js";
 import type { heartbeatService } from "./heartbeat.js";
 import { ONBOARDING_CHAT_GREETING_REASON } from "./onboarding-chat-prompt.js";
 
@@ -49,8 +51,16 @@ export async function assertOnboardingAgentReady(db: Db, input: { companyId: str
   }
   const [company] = await db.select({ defaultResponsibleUserId: companies.defaultResponsibleUserId })
     .from(companies).where(eq(companies.id, agent.companyId));
+  await instanceSettingsService(db).get();
+  await db.select({ id: instanceSettings.id }).from(instanceSettings)
+    .where(eq(instanceSettings.singletonKey, "default")).for("share");
+  const environmentId = await agentEnvironmentTestService(db).resolveAdapterTestEnvironmentId(
+    agent.companyId,
+    agent.defaultEnvironmentId,
+    agent.adapterType === "proprio_runner" && agent.adapterConfig.provider === "acpx" && agent.adapterConfig.acpxAgent === "copilot",
+  );
   const dependencies = await readHarnessVerificationDependencies(db, {
-    companyId: agent.companyId, binding, environmentId: agent.defaultEnvironmentId, lockRows: true,
+    companyId: agent.companyId, binding, environmentId, lockRows: true,
     agentId: agent.id,
     lifecycleTaskKey: agent.lifecycleOperation?.id ? `lifecycle:${agent.lifecycleOperation.id}` : undefined,
     adapterConfig: agent.adapterConfig,
