@@ -7,6 +7,8 @@ export type AgentLifecycleState = typeof AGENT_LIFECYCLE_STATES[number];
 
 export interface AgentLifecycleOperation {
   id: string;
+  /** Binds a setup-tested Runner target until board approval activates the hire. */
+  setupRunnerTargetFingerprint?: string;
   resumeState?: "preparing" | "verifying" | "ready";
   hostComplete: boolean;
   completedPluginIds: string[];

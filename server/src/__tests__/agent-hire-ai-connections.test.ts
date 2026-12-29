@@ -441,6 +441,246 @@ describe("agent-created hires use managed AI connections", () => {
     }
   });
 
+  it("persists a PATCH runner selection when its effective target stays stable", async () => {
+    const f = await fixture("openai");
+    const settings = instanceSettingsService(db);
+    const previous = await settings.get();
+    const previousGeneral = await settings.getGeneral();
+    const previousExperimental = await settings.getExperimental();
+    try {
+      await allowSetupApproval(f);
+      await settings.update({ defaultEnvironmentId: null });
+      await settings.updateGeneral({ executionMode: "any" });
+      await settings.updateExperimental({
+        ...previousExperimental,
+        enableNativeRunner: true,
+        enableManagedSandboxOnly: false,
+      });
+      const draft = await createAgentLifecycle(db).requestHire(f.companyId, {
+        name: "Stable PATCH target",
+        adapterType: f.adapterType,
+        adapterConfig: { model: "gpt-5.6-sol" },
+        runtimeConfig: { aiConnection: f.binding, heartbeat: { enabled: false } },
+        defaultEnvironmentId: null,
+      }, { setupOnly: true, runnerResolved: true, createdByUserId: f.userId, responsibleUserId: f.userId });
+      const response = await request(boardApp(f)).patch(`/api/agents/${draft.id}`).send({
+        adapterType: "proprio_runner",
+        adapterConfig: { provider: "codex", model: "gpt-5.6-sol" },
+        runner: "proprio",
+      });
+
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(response.body.agent ?? response.body).toMatchObject({
+        adapterType: "proprio_runner",
+        defaultEnvironmentId: null,
+        lifecycleHolds: ["setup"],
+      });
+      const [saved] = await db.select().from(agents).where(eq(agents.id, draft.id));
+      expect(saved).toMatchObject({ adapterType: "proprio_runner", defaultEnvironmentId: null });
+    } finally {
+      await settings.update({ defaultEnvironmentId: previous.defaultEnvironmentId });
+      await settings.updateGeneral({ executionMode: previousGeneral.executionMode });
+      await settings.updateExperimental(previousExperimental);
+    }
+  });
+
+  it("rejects a PATCH runner selection when instance policy drifts before persistence", async () => {
+    const f = await fixture("openai");
+    const settings = instanceSettingsService(db);
+    const previous = await settings.get();
+    const previousGeneral = await settings.getGeneral();
+    const previousExperimental = await settings.getExperimental();
+    const sandboxRuntimeSpy = installSyntheticSandboxRuntime();
+    const preflightReached = deferred();
+    const releasePreflight = deferred();
+    let selectionSpy: ReturnType<typeof vi.spyOn> | undefined;
+    try {
+      await allowSetupApproval(f);
+      await settings.update({ defaultEnvironmentId: null });
+      await settings.updateGeneral({ executionMode: "any" });
+      await settings.updateExperimental({
+        ...previousExperimental,
+        enableNativeRunner: true,
+        enableManagedSandboxOnly: false,
+      });
+      const draft = await createAgentLifecycle(db).requestHire(f.companyId, {
+        name: "Drifting PATCH target",
+        adapterType: f.adapterType,
+        adapterConfig: { model: "gpt-5.6-sol" },
+        runtimeConfig: { aiConnection: f.binding, heartbeat: { enabled: false } },
+        defaultEnvironmentId: null,
+      }, { setupOnly: true, runnerResolved: true, createdByUserId: f.userId, responsibleUserId: f.userId });
+      const alternate = await environmentService(db).ensureKubernetesEnvironment(f.companyId, {
+        backend: "job",
+        inCluster: true,
+      });
+      await qualifySyntheticSandbox(alternate.id, f.companyId);
+      const selection = await import("../services/agent-runner-selection.js");
+      const resolveOriginal = selection.resolveNewAgentRunnerForCompany;
+      selectionSpy = vi.spyOn(selection, "resolveNewAgentRunnerForCompany").mockImplementation(async (database, companyId, input) => {
+        const resolved = await resolveOriginal(database, companyId, input);
+        if (input.adapterType === "proprio_runner" && input.runner === "proprio" && input.requireTargetResolution) {
+          preflightReached.resolve();
+          await releasePreflight.promise;
+        }
+        return resolved;
+      });
+      const patchPromise = request(boardApp(f)).patch(`/api/agents/${draft.id}`).send({
+        adapterType: "proprio_runner",
+        adapterConfig: { provider: "codex", model: "gpt-5.6-sol" },
+        runner: "proprio",
+      }).then(response => response);
+
+      await preflightReached.promise;
+      await settings.update({ defaultEnvironmentId: alternate.id });
+      releasePreflight.resolve();
+      const response = await patchPromise;
+
+      expect(response.status, JSON.stringify(response.body)).toBe(409);
+      expect(response.body.details?.code).toBe("agent_runner_target_changed");
+      const [saved] = await db.select().from(agents).where(eq(agents.id, draft.id));
+      expect(saved).toMatchObject({
+        adapterType: f.adapterType,
+        defaultEnvironmentId: null,
+        lifecycleHolds: ["setup"],
+      });
+    } finally {
+      releasePreflight.resolve();
+      selectionSpy?.mockRestore();
+      sandboxRuntimeSpy.mockRestore();
+      await settings.update({ defaultEnvironmentId: previous.defaultEnvironmentId });
+      await settings.updateGeneral({ executionMode: previousGeneral.executionMode });
+      await settings.updateExperimental(previousExperimental);
+    }
+  });
+
+  it("keeps a stable persisted native SSH target when PATCH repeats its selection", async () => {
+    const f = await fixture("openai");
+    const settings = instanceSettingsService(db);
+    const previous = await settings.get();
+    const previousGeneral = await settings.getGeneral();
+    const previousExperimental = await settings.getExperimental();
+    try {
+      await allowSetupApproval(f);
+      const [ssh] = await db.insert(environments).values({
+        name: "Stable persisted native SSH target",
+        driver: "ssh",
+        status: "active",
+        config: {
+          host: "fixture.invalid",
+          port: 22,
+          username: "fixture",
+          useHostAuth: false,
+          privateKey: null,
+          privateKeySecretRef: null,
+          knownHosts: null,
+          strictHostKeyChecking: false,
+          remoteWorkspacePath: "/fixture",
+        },
+      }).returning();
+      await settings.update({ defaultEnvironmentId: null });
+      await settings.updateGeneral({ executionMode: "any" });
+      await settings.updateExperimental({
+        ...previousExperimental,
+        enableNativeRunner: true,
+        enableManagedSandboxOnly: false,
+      });
+      const draft = await createAgentLifecycle(db).requestHire(f.companyId, {
+        name: "Stable persisted native SSH",
+        adapterType: "proprio_runner",
+        adapterConfig: { provider: "codex", model: "gpt-5.6-sol" },
+        runtimeConfig: { aiConnection: f.binding, heartbeat: { enabled: false } },
+        defaultEnvironmentId: ssh!.id,
+      }, { setupOnly: true, runnerResolved: true, createdByUserId: f.userId, responsibleUserId: f.userId });
+      const response = await request(boardApp(f)).patch(`/api/agents/${draft.id}`).send({
+        adapterType: "proprio_runner",
+        adapterConfig: { provider: "codex", model: "gpt-5.6-sol" },
+        runner: "proprio",
+      });
+
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(response.body.agent ?? response.body).toMatchObject({
+        adapterType: "proprio_runner",
+        defaultEnvironmentId: ssh!.id,
+        lifecycleHolds: ["setup"],
+      });
+    } finally {
+      await settings.update({ defaultEnvironmentId: previous.defaultEnvironmentId });
+      await settings.updateGeneral({ executionMode: previousGeneral.executionMode });
+      await settings.updateExperimental(previousExperimental);
+    }
+  });
+
+  it("fences an explicit native PATCH selection when instance policy drifts before persistence", async () => {
+    const f = await fixture("openai");
+    const settings = instanceSettingsService(db);
+    const previous = await settings.get();
+    const previousGeneral = await settings.getGeneral();
+    const previousExperimental = await settings.getExperimental();
+    const sandboxRuntimeSpy = installSyntheticSandboxRuntime();
+    const preflightReached = deferred();
+    const releasePreflight = deferred();
+    let selectionSpy: ReturnType<typeof vi.spyOn> | undefined;
+    try {
+      await allowSetupApproval(f);
+      await settings.update({ defaultEnvironmentId: null });
+      await settings.updateGeneral({ executionMode: "any" });
+      await settings.updateExperimental({
+        ...previousExperimental,
+        enableNativeRunner: true,
+        enableManagedSandboxOnly: false,
+      });
+      const draft = await createAgentLifecycle(db).requestHire(f.companyId, {
+        name: "Drifting existing native target",
+        adapterType: "proprio_runner",
+        adapterConfig: { provider: "codex", model: "gpt-5.6-sol" },
+        runtimeConfig: { aiConnection: f.binding, heartbeat: { enabled: false } },
+        defaultEnvironmentId: null,
+      }, { setupOnly: true, runnerResolved: true, createdByUserId: f.userId, responsibleUserId: f.userId });
+      const alternate = await environmentService(db).ensureKubernetesEnvironment(f.companyId, {
+        backend: "job",
+        inCluster: true,
+      });
+      await qualifySyntheticSandbox(alternate.id, f.companyId);
+      const selection = await import("../services/agent-runner-selection.js");
+      const resolveOriginal = selection.resolveNewAgentRunnerForCompany;
+      selectionSpy = vi.spyOn(selection, "resolveNewAgentRunnerForCompany").mockImplementation(async (database, companyId, input) => {
+        const resolved = await resolveOriginal(database, companyId, input);
+        if (input.adapterType === "proprio_runner" && input.runner === "proprio" && input.requireTargetResolution) {
+          preflightReached.resolve();
+          await releasePreflight.promise;
+        }
+        return resolved;
+      });
+      const patchPromise = request(boardApp(f)).patch(`/api/agents/${draft.id}`).send({
+        adapterType: "proprio_runner",
+        adapterConfig: { provider: "codex", model: "gpt-5.6-sol" },
+        runner: "proprio",
+      }).then(response => response);
+
+      await preflightReached.promise;
+      await settings.update({ defaultEnvironmentId: alternate.id });
+      releasePreflight.resolve();
+      const response = await patchPromise;
+
+      expect(response.status, JSON.stringify(response.body)).toBe(409);
+      expect(response.body.details?.code).toBe("agent_runner_target_changed");
+      const [saved] = await db.select().from(agents).where(eq(agents.id, draft.id));
+      expect(saved).toMatchObject({
+        adapterType: "proprio_runner",
+        defaultEnvironmentId: null,
+        lifecycleHolds: ["setup"],
+      });
+    } finally {
+      releasePreflight.resolve();
+      selectionSpy?.mockRestore();
+      sandboxRuntimeSpy.mockRestore();
+      await settings.update({ defaultEnvironmentId: previous.defaultEnvironmentId });
+      await settings.updateGeneral({ executionMode: previousGeneral.executionMode });
+      await settings.updateExperimental(previousExperimental);
+    }
+  });
+
   it("uses the managed sandbox for a saved Local override under managed-only policy", async () => {
     const f = await fixture("openai");
     const settings = instanceSettingsService(db);
@@ -513,6 +753,14 @@ describe("agent-created hires use managed AI connections", () => {
       );
       expect(effectiveAfterHire.environment?.id).toBe(managed.id);
       expect(hired.body.agent.defaultEnvironmentId).toBe(local.id);
+      const [pendingAgent] = await db.select().from(agents).where(eq(agents.id, draft.id));
+      expect(pendingAgent?.lifecycleOperation?.setupRunnerTargetFingerprint).toEqual(expect.any(String));
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, draft.id))).toHaveLength(0);
+
+      await approvalService(db).approve(hired.body.approval.id, f.userId, "Approved without target drift.");
+      expect(await approvalService(db).getById(hired.body.approval.id)).toMatchObject({ status: "approved" });
+      const [approvedAgent] = await db.select().from(agents).where(eq(agents.id, draft.id));
+      expect(approvedAgent).toMatchObject({ status: "paused", lifecycleState: "preparing" });
       expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, draft.id))).toHaveLength(0);
     } finally {
       probe.serviceSpy.mockRestore();
@@ -586,6 +834,8 @@ describe("agent-created hires use managed AI connections", () => {
       });
       expect(hired.status, JSON.stringify(hired.body)).toBe(201);
       expect(hired.body.agent.status).toBe("pending_approval");
+      const [pendingAgent] = await db.select().from(agents).where(eq(agents.id, draft.id));
+      expect(pendingAgent?.lifecycleOperation?.setupRunnerTargetFingerprint).toEqual(expect.any(String));
 
       const alternateImage = "registry.example.test/proprio/runner@sha256:" + "b".repeat(64);
       const [alternate] = await db.insert(environments).values({
@@ -605,9 +855,18 @@ describe("agent-created hires use managed AI connections", () => {
       );
       expect(resolvedAfterDrift.environment?.id).toBe(alternate!.id);
 
-      await approvalService(db).approve(hired.body.approval.id, f.userId, "Approved after target drift.");
+      await expect(approvalService(db).approve(hired.body.approval.id, f.userId, "Approved after target drift."))
+        .rejects.toMatchObject({
+          status: 409,
+          details: expect.objectContaining({ code: "agent_setup_runner_target_stale" }),
+        });
+      expect(await approvalService(db).getById(hired.body.approval.id)).toMatchObject({ status: "pending" });
       const [afterApproval] = await db.select().from(agents).where(eq(agents.id, draft.id));
-      expect(afterApproval?.lifecycleState).not.toBe("ready");
+      expect(afterApproval).toMatchObject({
+        status: "pending_approval",
+        lifecycleState: "pending_approval",
+        defaultEnvironmentId: testedEnvironment.id,
+      });
       expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, draft.id))).toHaveLength(0);
     } finally {
       probe.serviceSpy.mockRestore();

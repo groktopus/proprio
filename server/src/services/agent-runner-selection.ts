@@ -1,5 +1,6 @@
 import { assertProviderApiPlacementPolicy, managedCursorApiDefaultEnabled, resolveProviderApiPlacement } from "./native-runtime/provider-api-placement.js";
-import type { Db } from "@groktopus/db";
+import { eq } from "drizzle-orm";
+import { environments, instanceSettings, type Db } from "@groktopus/db";
 import { agentHarnessType, proprioRunnerProfileForHarness, isEnvironmentDriverSupportedForAdapter, proprioRunnerSupportsPlatform, type AgentRunnerChoice, type AgentRunnerAvailability } from "@groktopus/shared";
 import { normalizeLegacyRunnerProvider, PROPRIO_RUNNER_DEFAULT_MODELS } from "@groktopus/adapter-utils";
 import { resolveClaudeModel } from "@groktopus/adapter-claude-local";
@@ -10,7 +11,7 @@ import { adapterSettingsService, effectiveDisabledAdapterTypes } from "./adapter
 import { listServerAdapters } from "../adapters/registry.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
 import { claudeRunnerUnsupportedSettings, ProprioRunnerProviderProfileError, resolveProprioRunnerNativeProviderInput } from "./native-runtime/provider-profile.js";
-import { forbidden, unprocessable } from "../errors.js";
+import { conflict, forbidden, unprocessable } from "../errors.js";
 import { parseEnvironmentDriverConfig, resolveSandboxProviderSecretRefPaths } from "./environment-config.js";
 import { localAgentRunnerTarget } from "../lib/agent-runner-platform.js";
 import { normalizeClaudeRunnerOptions, type AgentConfigurationWarning } from "@groktopus/shared";
@@ -18,6 +19,7 @@ import { usesManagedCloudSandboxImage } from "./sandbox-snapshot-qualification.j
 import { environmentCustomImageTemplateMatchesBaseConfig } from "./environment-custom-image-runtime.js";
 import type { ExecutionPolicy } from "./execution-allowlist.js";
 import { pluginEnvironmentRunnerTaskDriver } from "./plugin-runner-ai-connection.js";
+import { signDecisionSpec } from "./decision-signing.js";
 
 export type RunnerTarget = {
   driver: string; platform?: string; architecture?: string; libc?: "glibc" | "musl" | "unknown"; glibcVersion?: string;
@@ -27,6 +29,9 @@ export type RunnerTarget = {
   warmTaskVersion?: 1;
   executionMode?: ExecutionPolicy["executionMode"];
 };
+export function agentRunnerTargetFingerprint(input: { effectiveEnvironmentId: string | null; target: RunnerTarget }) {
+  return signDecisionSpec({ effectiveEnvironmentId: input.effectiveEnvironmentId, target: input.target });
+}
 export interface AgentRunnerSelection {
   adapterType?: string | null;
   disabledTypes?: string[];
@@ -40,6 +45,8 @@ export interface AgentRunnerSelection {
   onEffectiveEnvironmentId?: (environmentId: string | null) => void;
   /** Existing agents keep their persisted native choice; this is not a new selection. */
   preservePersistedNative?: boolean;
+  /** Lock the policy and selected environment rows before resolving at a write boundary. */
+  lockTargetInputs?: boolean;
   /** Server-owned inactive setup drafts may precede model selection. Never use for a hire or run. */
   setupOnly?: boolean;
   onConfigurationWarnings?: (warnings: AgentConfigurationWarning[]) => void;
@@ -406,6 +413,7 @@ function resolveAgentRunner(input: AgentRunnerSelection): { adapterType: string;
 }
 
 export async function resolveNewAgentRunnerForCompany(db: Db, companyId: string, input: AgentRunnerSelection & { defaultEnvironmentId?: string | null }) {
+  if (input.lockTargetInputs) await lockRunnerTargetPolicy(db);
   const disabledTypes = await adapterSettingsService(db).getDisabledTypes();
   input = { ...input, disabledTypes };
   const cursor = agentHarnessType(input.adapterType ?? "process", input.adapterConfig) === "cursor_cloud";
@@ -439,17 +447,59 @@ export async function resolveNewAgentRunnerForCompany(db: Db, companyId: string,
   const native = input.adapterType === "proprio_runner";
   const preservingNative = native && input.preservePersistedNative === true;
   const newNativeChoice = native && input.runner !== "legacy";
-  if (preservingNative || (input.runner === "legacy" && !input.requireTargetResolution)
+  if ((preservingNative && !input.requireTargetResolution) || (input.runner === "legacy" && !input.requireTargetResolution)
     || (!input.requireTargetResolution && !newNativeChoice
       && !proprioRunnerProfileForHarness(agentHarnessType(input.adapterType ?? "process", input.adapterConfig)))) {
     return resolveNewAgentRunner(input);
   }
-  let effectiveEnvironmentId: string | null = null;
-  const target = await resolveAgentRunnerTargetForCompany(db, companyId, input.defaultEnvironmentId, input.disabledTypes,
-    environmentId => { effectiveEnvironmentId = environmentId; });
+  const resolvedTarget = input.lockTargetInputs
+    ? await resolveLockedRunnerTargetForCompany(db, companyId, input.defaultEnvironmentId, input.disabledTypes)
+    : await resolveRunnerTarget(db, companyId, input.defaultEnvironmentId, input.disabledTypes);
+  const { target, effectiveEnvironmentId } = resolvedTarget;
   input.onEffectiveEnvironmentId?.(effectiveEnvironmentId);
   input.onRunnerTarget?.(target);
   return resolveNewAgentRunner({ ...input, target });
+}
+
+async function lockRunnerTargetPolicy(db: Db) {
+  if (!("nestedIndex" in db)) throw new Error("Runner target write fences require a database transaction");
+  const { instanceSettingsService } = await import("./instance-settings.js");
+  await instanceSettingsService(db).get();
+  const [settings] = await db.select({ id: instanceSettings.id }).from(instanceSettings)
+    .where(eq(instanceSettings.singletonKey, "default")).for("share");
+  if (!settings) throw new Error("Runner target policy row is unavailable");
+}
+
+async function resolveRunnerTarget(
+  db: Db,
+  companyId: string,
+  defaultEnvironmentId?: string | null,
+  disabledTypes?: string[],
+) {
+  let effectiveEnvironmentId: string | null = null;
+  const target = await resolveAgentRunnerTargetForCompany(db, companyId, defaultEnvironmentId, disabledTypes,
+    environmentId => { effectiveEnvironmentId = environmentId; });
+  return { target, effectiveEnvironmentId };
+}
+
+async function resolveLockedRunnerTargetForCompany(
+  db: Db,
+  companyId: string,
+  defaultEnvironmentId?: string | null,
+  disabledTypes?: string[],
+) {
+  let resolved = await resolveRunnerTarget(db, companyId, defaultEnvironmentId, disabledTypes);
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const environmentId = resolved.effectiveEnvironmentId;
+    if (!environmentId) return resolved;
+    await db.select({ id: environments.id }).from(environments).where(eq(environments.id, environmentId)).for("share");
+    const current = await resolveRunnerTarget(db, companyId, defaultEnvironmentId, disabledTypes);
+    if (current.effectiveEnvironmentId === environmentId) return current;
+    resolved = current;
+  }
+  throw conflict("The runner target changed while saving. Refresh the selection and retry.", {
+    code: "agent_runner_target_changed",
+  });
 }
 
 export async function resolveAgentRunnerTargetForCompany(

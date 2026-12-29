@@ -77,6 +77,16 @@ export interface ClaudeLoginContext {
 export interface UpdateAgentOptions {
   expectedConfigurationRevision?: string;
   expectedConfiguration?: Pick<AgentConfigurationRecord, "adapterType" | "adapterConfig" | "runtimeConfig" | "defaultEnvironmentId">;
+  expectedRunnerTarget?: {
+    selection: {
+      adapterType: string;
+      adapterConfig: Record<string, unknown>;
+      runner: AgentRunnerChoice;
+      defaultEnvironmentId: string | null;
+      preservePersistedNative?: boolean;
+    };
+    fingerprint: string;
+  };
   recordRevision?: RevisionMetadata;
   allowBuiltInAgentMetadata?: boolean;
   allowPendingApprovalConfigUpdate?: boolean;
@@ -87,7 +97,7 @@ export type CreateAgentData = Omit<typeof agents.$inferInsert, "companyId" | "li
 export type AgentConfigurationRecord = typeof agents.$inferSelect;
 export const AGENT_CONFIGURATION_FIELDS = [...CONFIG_REVISION_FIELDS, "permissions"] as const;
 export type AgentConfigurationPatch = Partial<Pick<typeof agents.$inferInsert, typeof AGENT_CONFIGURATION_FIELDS[number]>>;
-export type AgentHireRecord = Pick<typeof agents.$inferSelect, "id" | "companyId" | "adapterType" | "adapterConfig" | "runtimeConfig" | "defaultEnvironmentId" | "permissions" | "metadata" | "status">;
+export type AgentHireRecord = Pick<typeof agents.$inferSelect, "id" | "companyId" | "adapterType" | "adapterConfig" | "runtimeConfig" | "defaultEnvironmentId" | "permissions" | "metadata" | "status" | "lifecycleOperation">;
 
 export interface CreateAgentOptions {
   createdByAgentId?: string | null;
@@ -97,6 +107,7 @@ export interface CreateAgentOptions {
   setupOnly?: boolean;
   setupAgentId?: string;
   setupRunnerChoice?: AgentRunnerChoice;
+  setupRunnerTargetFingerprint?: string;
   runnerResolved?: boolean;
   responsibleUserId?: string | null;
   createdByUserId?: string | null;

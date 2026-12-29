@@ -15,7 +15,7 @@ import { connectionManagementGuard, connectionRequestContext, connectionRequestU
 import { cancellationRequestId } from "../services/native-runtime/native-cancellation-request.js";
 import { NATIVE_CLEANUP_SETTLING_MESSAGE } from "../services/native-runtime/completed-turn-cleanup.js";
 import { agentHarnessType, isEnvironmentDriverSupportedForAdapter, normalizeClaudeRunnerOptions, proprioRunnerProfileForHarness, type AgentConfigurationWarning, type AgentRunnerChoice } from "@groktopus/shared";
-import { resolveNewAgentRunnerForCompany, type RunnerTarget } from "../services/agent-runner-selection.js";
+import { agentRunnerTargetFingerprint, resolveNewAgentRunnerForCompany, type RunnerTarget } from "../services/agent-runner-selection.js";
 import {
   adapterSetupVerification,
   createAgentSetupRunnerProofContext,
@@ -6072,15 +6072,27 @@ export function agentRoutes(
       && existing.adapterType === "proprio_runner"
       && selectedHarness === existingHarness
       && runner !== "legacy" && runner !== "auto";
-    if (runner !== undefined || convertingPi || convertingGrok || selectingNativeRunner) {
+    const runnerSelectionRequired = runner !== undefined || convertingPi || convertingGrok || selectingNativeRunner;
+    const selectedRunnerDefaultEnvironmentId = hasOwn(patchData, "defaultEnvironmentId")
+      ? patchData.defaultEnvironmentId as string | null : existing.defaultEnvironmentId;
+    const selectedRunnerChoice = runner ?? "proprio";
+    let selectedRunnerTarget: RunnerTarget | null = null;
+    let selectedEffectiveEnvironmentId: string | null = null;
+    let selectedEffectiveEnvironmentResolved = false;
+    if (runnerSelectionRequired) {
       await assertCanConfigureAgentSetup(req, existing);
       Object.assign(patchData, await resolveNewAgentRunnerForCompany(db, existing.companyId, {
         adapterType: requestedSelectionAdapterType,
-        adapterConfig: selectionAdapterConfig, runner: runner ?? "proprio", setupOnly: existing.lifecycleHolds?.includes("setup"),
+        adapterConfig: selectionAdapterConfig, runner: selectedRunnerChoice, setupOnly: existing.lifecycleHolds?.includes("setup"),
         preservePersistedNative,
         requireTargetResolution: true,
+        onRunnerTarget: target => { selectedRunnerTarget = target; },
+        onEffectiveEnvironmentId: environmentId => {
+          selectedEffectiveEnvironmentId = environmentId;
+          selectedEffectiveEnvironmentResolved = true;
+        },
         onConfigurationWarnings: warnings => { configurationWarnings = warnings; },
-        defaultEnvironmentId: hasOwn(patchData, "defaultEnvironmentId") ? patchData.defaultEnvironmentId as string | null : existing.defaultEnvironmentId,
+        defaultEnvironmentId: selectedRunnerDefaultEnvironmentId,
       }));
     }
     const nextAdapterType = hasOwn(patchData, "adapterType")
@@ -6291,8 +6303,24 @@ export function agentRoutes(
     }
 
     const actor = getActorInfo(req);
+    const expectedRunnerTarget = selectedRunnerTarget && selectedEffectiveEnvironmentResolved
+      ? {
+        selection: {
+          adapterType: requestedSelectionAdapterType,
+          adapterConfig: selectionAdapterConfig,
+          runner: selectedRunnerChoice,
+          defaultEnvironmentId: selectedRunnerDefaultEnvironmentId,
+          preservePersistedNative,
+        },
+        fingerprint: agentRunnerTargetFingerprint({
+          effectiveEnvironmentId: selectedEffectiveEnvironmentId,
+          target: selectedRunnerTarget,
+        }),
+      }
+      : undefined;
     const updateOptions = {
       expectedConfigurationRevision,
+      ...(expectedRunnerTarget ? { expectedRunnerTarget } : {}),
       ...(runtimeSettings ? { expectedConfiguration: {
         adapterType: existing.adapterType, adapterConfig: existing.adapterConfig,
         runtimeConfig: existing.runtimeConfig, defaultEnvironmentId: existing.defaultEnvironmentId,

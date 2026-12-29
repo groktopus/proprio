@@ -18,8 +18,7 @@ import { secretService, assertClaudeOAuthBindingInvariant } from "./secrets.js";
 import { agentCredentialService } from "./agent-credentials.js";
 import { agentIdentityService } from "./agent-identity.js";
 import { initializePrimaryAgent } from "./primary-agent.js";
-import { resolveAgentRunnerTaskDriverForCompany, resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
-import type { RunnerTarget } from "./agent-runner-selection.js";
+import { agentRunnerTargetFingerprint, resolveAgentRunnerTaskDriverForCompany, resolveNewAgentRunnerForCompany, type RunnerTarget } from "./agent-runner-selection.js";
 import { createAgentSetupRunnerProofContext, verifyAgentSetupRunnerProof } from "./agent-setup-runner-verification.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { assertProviderApiPlacementPolicy, isProviderApiSetupDraft, resolveProviderApiPlacement } from "./native-runtime/provider-api-placement.js";
@@ -61,6 +60,7 @@ export async function prepareAgentHire(db: Db, companyId: string, input: CreateA
         adapterConfig: isPlainRecord(data.adapterConfig) ? data.adapterConfig : {},
         runner: setupRunnerChoice ?? runner,
         requireTargetResolution: revalidateSetupSelection,
+        lockTargetInputs: Boolean(options?.setupRunnerVerification) && revalidateSetupSelection,
         ...(revalidateSetupSelection ? {
           onRunnerTarget: target => { setupRunnerTarget = target; },
           onEffectiveEnvironmentId: environmentId => {
@@ -141,6 +141,12 @@ export async function prepareAgentHire(db: Db, companyId: string, input: CreateA
         code: "agent_setup_runner_verification_stale",
       });
     }
+    if (setupRunnerTarget && setupEffectiveEnvironmentResolved) {
+      options.setupRunnerTargetFingerprint = agentRunnerTargetFingerprint({
+        effectiveEnvironmentId: setupEffectiveEnvironmentId,
+        target: setupRunnerTarget,
+      });
+    }
   }
   const profile = { adapterType, adapterConfig };
   const providerApiDraft = options?.setupOnly === true && isProviderApiSetupDraft(profile);
@@ -196,18 +202,39 @@ export async function prepareAgentHireApproval(txDb: Db, existing: AgentHireReco
   const effectiveAdapterType = typeof patch.adapterType === "string" ? patch.adapterType : existing.adapterType;
   const effectiveAdapterConfig = isPlainRecord(patch.adapterConfig) ? patch.adapterConfig
     : isPlainRecord(existing.adapterConfig) ? existing.adapterConfig : {};
-  if (effectiveAdapterType === "proprio_runner") {
+  const expectedRunnerTargetFingerprint = existing.lifecycleOperation?.setupRunnerTargetFingerprint;
+  if (effectiveAdapterType === "proprio_runner" || expectedRunnerTargetFingerprint) {
+    let approvalRunnerTarget: RunnerTarget | null = null;
+    let approvalEffectiveEnvironmentId: string | null = null;
+    let approvalEffectiveEnvironmentResolved = false;
     const selection = await resolveNewAgentRunnerForCompany(txDb, existing.companyId, {
       adapterType: effectiveAdapterType,
       adapterConfig: effectiveAdapterConfig,
-      runner: "proprio",
+      runner: effectiveAdapterType === "proprio_runner" ? "proprio" : "legacy",
       defaultEnvironmentId: patch.defaultEnvironmentId === undefined
         ? existing.defaultEnvironmentId : patch.defaultEnvironmentId,
       requireTargetResolution: true,
+      lockTargetInputs: Boolean(expectedRunnerTargetFingerprint),
+      onRunnerTarget: target => { approvalRunnerTarget = target; },
+      onEffectiveEnvironmentId: environmentId => {
+        approvalEffectiveEnvironmentId = environmentId;
+        approvalEffectiveEnvironmentResolved = true;
+      },
     });
-    patch.adapterType = selection.adapterType;
-    patch.adapterConfig = selection.adapterConfig;
-    if ("defaultEnvironmentId" in selection) patch.defaultEnvironmentId = selection.defaultEnvironmentId;
+    if (expectedRunnerTargetFingerprint && (!approvalRunnerTarget || !approvalEffectiveEnvironmentResolved
+      || agentRunnerTargetFingerprint({
+        effectiveEnvironmentId: approvalEffectiveEnvironmentId,
+        target: approvalRunnerTarget,
+      }) !== expectedRunnerTargetFingerprint)) {
+      throw conflict("The runner target verified during setup changed before approval. Keep the hire pending, restore the tested target, and retry approval.", {
+        code: "agent_setup_runner_target_stale",
+      });
+    }
+    if (effectiveAdapterType === "proprio_runner") {
+      patch.adapterType = selection.adapterType;
+      patch.adapterConfig = selection.adapterConfig;
+      if ("defaultEnvironmentId" in selection) patch.defaultEnvironmentId = selection.defaultEnvironmentId;
+    }
   }
   const hasApprovedAdapterConfig = Object.prototype.hasOwnProperty.call(patch, "adapterConfig") && isPlainRecord(patch.adapterConfig);
   if (
