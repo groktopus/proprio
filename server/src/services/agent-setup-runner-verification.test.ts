@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   normalizeAgentSetupRunnerProofInputs,
+  isExactPiHelloSetupWarning,
+  sameAgentSetupRunnerProofContextAfterManagedRefresh,
   signAgentSetupRunnerProof,
   verifyAgentSetupRunnerProof,
   type AgentSetupRunnerProofContext,
@@ -22,12 +24,37 @@ const context: AgentSetupRunnerProofContext = {
   accountFingerprint: "v1.hmac-sha256:account",
   qualificationFingerprint: "v1.hmac-sha256:target",
   dependencyFingerprint: "v1.hmac-sha256:dependencies",
+  stableDependencyFingerprint: "v1.hmac-sha256:stable-dependencies",
 };
 
 beforeEach(() => vi.stubEnv("PROPRIO_DECISION_SIGNING_SECRET", "setup-runner-proof-test-key-0123456789"));
 afterEach(() => vi.unstubAllEnvs());
 
 describe("agent setup runner proof", () => {
+  it("grants Pi proof authority only for an exact-model hello with model discovery as the sole warning", () => {
+    const config = { provider: "acpx", acpxAgent: "pi", model: "openrouter/anthropic/claude-sonnet-4.5" };
+    const exact = {
+      adapterType: "proprio_runner",
+      status: "warn" as const,
+      testedAt: "now",
+      checks: [
+        { code: "pi_model_configured", level: "info" as const, message: `Configured model: ${config.model}` },
+        { code: "pi_hello_probe_passed", level: "info" as const, message: "Pi hello probe succeeded." },
+        { code: "pi_models_discovery_failed", level: "warn" as const, message: "Model discovery failed." },
+      ],
+    };
+    expect(isExactPiHelloSetupWarning("proprio_runner", config, exact)).toBe(true);
+    expect(isExactPiHelloSetupWarning("proprio_runner", config, {
+      ...exact,
+      checks: [...exact.checks, { code: "other_warning", level: "warn" as const, message: "Incomplete check." }],
+    })).toBe(false);
+    expect(isExactPiHelloSetupWarning("proprio_runner", config, {
+      ...exact,
+      checks: exact.checks.map(check => check.code === "pi_model_configured"
+        ? { ...check, message: "Configured model: openrouter/other/model" } : check),
+    })).toBe(false);
+  });
+
   it("treats an empty managed environment override as omitted", () => {
     const input = {
       adapterType: "claude_local",
@@ -153,6 +180,17 @@ describe("agent setup runner proof", () => {
     });
 
     expect(verifyAgentSetupRunnerProof(proof, context)).toBe(false);
+  });
+
+  it("accepts only an observed managed secret refresh with the same session epoch", () => {
+    const refreshed = { ...context, dependencyFingerprint: "v1.hmac-sha256:refreshed" };
+    expect(sameAgentSetupRunnerProofContextAfterManagedRefresh(context, refreshed)).toBe(true);
+    expect(sameAgentSetupRunnerProofContextAfterManagedRefresh(context, {
+      ...refreshed, stableDependencyFingerprint: "v1.hmac-sha256:external-rotation",
+    })).toBe(false);
+    expect(sameAgentSetupRunnerProofContextAfterManagedRefresh(context, {
+      ...refreshed, model: "changed-model",
+    })).toBe(false);
   });
 
   it.each([

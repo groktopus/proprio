@@ -479,9 +479,13 @@ describe("agent-created hires use managed AI connections", () => {
     };
     const passed = {
       adapterType: "proprio_runner",
-      status: "pass" as const,
+      status: "warn" as const,
       testedAt: new Date().toISOString(),
-      checks: [{ code: "pi_managed_account_probe_passed", level: "info" as const, message: "Managed Pi probe passed." }],
+      checks: [
+        { code: "pi_model_configured", level: "info" as const, message: `Configured model: ${config.model}` },
+        { code: "pi_hello_probe_passed", level: "info" as const, message: "Pi hello probe succeeded." },
+        { code: "pi_models_discovery_failed", level: "warn" as const, message: "Pi model discovery failed." },
+      ],
     };
     const target = {
       kind: "remote",

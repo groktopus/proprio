@@ -1132,9 +1132,16 @@ function OnboardingWizardInner({
       : null;
   const sshNativeRunnerUnavailable = ["codex_local", "claude_local", "opencode_local", "pi_local"].includes(adapterType)
     && loginEnvironmentList.some(environment => environment.id === resolvedLoginEnvironmentId && environment.driver === "ssh");
+  const restoredNativeSshDraft = Boolean(
+    setupAgentId
+    && restoredSetup?.id === setupAgentId
+    && restoredSetup.pauseReason === "setup"
+    && restoredSetup.adapterType === "proprio_runner"
+    && agentHarnessType(restoredSetup.adapterType, restoredSetup.adapterConfig) === adapterType,
+  );
   useEffect(() => {
-    if (sshNativeRunnerUnavailable && runner === "proprio") setRunner("legacy");
-  }, [sshNativeRunnerUnavailable, runner]);
+    if (sshNativeRunnerUnavailable && runner === "proprio" && setupPrepared && !createdAgentId && !restoredNativeSshDraft) setRunner("legacy");
+  }, [sshNativeRunnerUnavailable, runner, setupPrepared, createdAgentId, restoredNativeSshDraft]);
   async function retryRunnerAvailability() {
     if (!loginEnvironmentSettingsReady) {
       await Promise.all([refetchLoginEnvironments(), refetchLoginSettings(), refetchLoginPolicy()]);
@@ -2758,7 +2765,21 @@ function OnboardingWizardInner({
       setStep(5);
     } catch (err) {
       if (!isCurrent()) return;
-      setError(err instanceof Error ? err.message : "Failed to create agent");
+      const staleRunnerProof = err instanceof ApiError
+        && (err.code === "agent_setup_runner_verification_stale"
+          || (err.body && typeof err.body === "object"
+            && "details" in err.body
+            && err.body.details && typeof err.body.details === "object"
+            && "code" in err.body.details
+            && err.body.details.code === "agent_setup_runner_verification_stale"));
+      if (staleRunnerProof) {
+        setAdapterEnvResult(null);
+        adapterEnvResultSelectionKeyRef.current = null;
+        adapterEnvResultAppliedStoredLoginRef.current = false;
+        setError("The runner selection changed since the test. Connect again to verify the current settings.");
+      } else {
+        setError(err instanceof Error ? err.message : "Failed to create agent");
+      }
     } finally {
       if (hiringAgentRef.current === attempt) hiringAgentRef.current = null;
       if (activeClaudeQualification.current?.attempt === attempt) activeClaudeQualification.current = null;
@@ -3482,9 +3503,26 @@ function OnboardingWizardInner({
                   {/* Conditional adapter fields */}
 
                   {isLocalAdapter && sshNativeRunnerUnavailable && (
-                    <p role="status" className="text-xs text-muted-foreground">
-                      SSH environments use the Legacy runner for new selections. Proprio Runner is unavailable until remote runtime readiness can be verified. Choose a non-SSH environment to select Proprio Runner.
-                    </p>
+                    <div role="status" className="flex flex-wrap items-center justify-between gap-3 text-xs text-muted-foreground">
+                      <p className="min-w-0 flex-1">
+                        {restoredNativeSshDraft && runner === "proprio"
+                          ? "This saved setup still uses Proprio Runner on SSH. Switch it to Legacy to continue, or choose a non-SSH environment."
+                          : createdAgentId && runner === "proprio"
+                            ? "This existing agent keeps its saved Proprio Runner selection."
+                            : "SSH environments use the Legacy runner for new selections. Proprio Runner is unavailable until remote runtime readiness can be verified."}
+                      </p>
+                      {restoredNativeSshDraft && runner === "proprio" && (
+                        <Button type="button" variant="outline" onClick={() => {
+                          setRunner("legacy");
+                          setAdapterEnvResult(null);
+                          adapterEnvResultSelectionKeyRef.current = null;
+                          adapterEnvResultAppliedStoredLoginRef.current = false;
+                          setError(null);
+                        }}>
+                          Use Legacy runner
+                        </Button>
+                      )}
+                    </div>
                   )}
 
                   {/* Progress is shown above; failed checks remain actionable here. */}

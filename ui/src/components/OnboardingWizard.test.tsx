@@ -4882,6 +4882,71 @@ describe("OnboardingWizard restore-gate (stale localStorage across accounts)", (
         } finally { await act(async () => root.unmount()); }
       });
 
+      it("clears setup evidence after a stale proof rejection before retrying", async () => {
+        mockAdapterBuild.buildAdapterConfig.mockImplementation(values => buildClaudeLocalConfig(values!));
+        mockAgentsApi.testEnvironment.mockResolvedValue({
+          ...passedFor("claude_local", "legacy"),
+          setupVerificationProof: "stale-setup-proof",
+        });
+        mockAgentsApi.hire.mockRejectedValueOnce(new ApiError("Stale setup proof", 409, {
+          details: { code: "agent_setup_runner_verification_stale" },
+        }));
+        const { root, queryClient } = await openStep4({ adapterType: "claude_local", runner: "legacy" });
+        try {
+          await act(async () => queryClient.setQueryData(["ai-connections", "company-new"], {
+            currentUserId: "user-1",
+            connections: [{ id: "saved", grantId: "grant", companyId: "company-new", provider: "anthropic",
+              method: "subscription", ownership: "personal", ownerUserId: "user-1", status: "connected", isDefault: true }],
+          }));
+          await pickSource(/Claude/);
+          await settle();
+          expect(mockAgentsApi.testEnvironment).toHaveBeenCalledTimes(1);
+          const hired = mockAgentsApi.hire.mock.calls[0] as unknown as [string, Record<string, unknown>];
+          expect(hired[1].setupVerificationProof).toBe("stale-setup-proof");
+          expect(document.body.textContent).toContain("The runner selection changed since the test. Connect again to verify the current settings.");
+
+          await click("Connect");
+          expect(mockAgentsApi.testEnvironment).toHaveBeenCalledTimes(2);
+          expect(mockAgentsApi.hire).toHaveBeenCalledTimes(2);
+        } finally { await act(async () => root.unmount()); }
+      });
+
+      it("keeps a restored native SSH setup until Legacy recovery is chosen", async () => {
+        const setupId = "00000000-0000-4000-8000-000000000099";
+        const ssh = { id: "ssh-setup", name: "Remote SSH", driver: "ssh", status: "active", config: { host: "ssh.example.test" } };
+        mockEnvironmentsApi.list.mockResolvedValue([ssh]);
+        mockInstanceSettingsApi.get.mockResolvedValue({ defaultEnvironmentId: ssh.id });
+        mockAgentsApi.create.mockResolvedValueOnce({
+          id: setupId, companyId: "company-new", name: "Ada", role: "general", adapterType: "proprio_runner",
+          adapterConfig: { provider: "codex", model: "gpt-5.6" }, runtimeConfig: {}, pauseReason: "setup",
+          defaultEnvironmentId: ssh.id, status: "paused",
+        } as never);
+        const { root } = await openStep4({ adapterType: "codex_local", runner: "proprio", setupAgentId: setupId });
+        try {
+          await settle();
+          expect(document.body.textContent).toContain("This saved setup still uses Proprio Runner on SSH.");
+          expect(button("Use Legacy runner")).toBeTruthy();
+          expect(mockAgentsApi.testEnvironment).not.toHaveBeenCalled();
+          await click("Use Legacy runner");
+          expect(document.body.textContent).not.toContain("This saved setup still uses Proprio Runner on SSH.");
+          expect(document.body.textContent).toContain("SSH environments use the Legacy runner for new selections.");
+        } finally { await act(async () => root.unmount()); }
+      });
+
+      it("keeps an existing native agent selection on SSH without changing it", async () => {
+        const agentId = "00000000-0000-4000-8000-000000000100";
+        const ssh = { id: "ssh-existing", name: "Remote SSH", driver: "ssh", status: "active", config: { host: "ssh.example.test" } };
+        mockEnvironmentsApi.list.mockResolvedValue([ssh]);
+        mockInstanceSettingsApi.get.mockResolvedValue({ defaultEnvironmentId: ssh.id });
+        const { root } = await openStep4({ adapterType: "codex_local", runner: "proprio", createdAgentId: agentId });
+        try {
+          await settle();
+          expect(document.body.textContent).toContain("This existing agent keeps its saved Proprio Runner selection.");
+          expect([...document.body.querySelectorAll("button")].some(candidate => candidate.textContent?.trim() === "Use Legacy runner")).toBe(false);
+          expect(mockAgentsApi.testEnvironment).not.toHaveBeenCalled();
+        } finally { await act(async () => root.unmount()); }
+      });
+
       it.each(["claude_local", "codex_local"])("clears a stale Claude model when choosing an OpenAI subscription from %s", async adapterType => {
         mockAdapterBuild.buildAdapterConfig.mockImplementation(values => buildCodexRunnerConfig(values!));
         managedApi.list.mockResolvedValue({ currentUserId: "user-1", connections: [{

@@ -496,6 +496,39 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     }
   });
 
+  it("blocks a saved agent's native harness switch on its selected SSH company environment", async () => {
+    const environmentId = randomUUID();
+    await db.insert(environments).values({
+      id: environmentId, name: "SSH runner selection", driver: "ssh", status: "active", config: {},
+    });
+    const [agent] = await db.insert(agents).values({
+      companyId,
+      name: "Legacy Codex",
+      adapterType: "codex_local",
+      adapterConfig: { model: "gpt-5.6-luna" },
+      defaultEnvironmentId: environmentId,
+    }).returning();
+    const app = express(); app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = { type: "board", source: "local_implicit", userId: "board", companyIds: [companyId] };
+      next();
+    });
+    app.use("/api", agentRoutes(db)); app.use(errorHandler);
+
+    const response = await request(app).patch(`/api/agents/${agent!.id}`).send({
+      adapterType: "proprio_runner",
+      replaceAdapterConfig: true,
+      adapterConfig: { provider: "codex", model: "gpt-5.6-luna" },
+    });
+    expect(response.status, JSON.stringify(response.body)).toBe(422);
+    expect(response.body.details?.code ?? response.body.code).toBe("agent_runner_unavailable");
+    expect(await current(agent!.id)).toMatchObject({
+      adapterType: "codex_local",
+      defaultEnvironmentId: environmentId,
+      adapterConfig: { model: "gpt-5.6-luna" },
+    });
+  });
+
   it("holds an incomplete Copilot setup but still requires a model at final hire", async () => {
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "board", membershipRole: "owner" });
     const app = express(); app.use(express.json());

@@ -169,8 +169,8 @@ describe("server-owned Codex runner selection", () => {
       expect(resolveNewAgentRunner(input)).toEqual({ adapterType: input.adapterType, adapterConfig: input.adapterConfig });
       expect(() => resolveNewAgentRunner({ ...input, runner: "proprio" })).toThrow("unavailable");
       const saved = { adapterType: "proprio_runner", adapterConfig: { provider: "codex", model: "gpt-5.6-sol" }, target };
-      expect(resolveNewAgentRunner(saved)).toEqual({ adapterType: saved.adapterType, adapterConfig: saved.adapterConfig });
-      expect(resolveNewAgentRunner({ ...saved, runner: "proprio" })).toEqual({ adapterType: saved.adapterType, adapterConfig: saved.adapterConfig });
+      expect(resolveNewAgentRunner({ ...saved, preservePersistedNative: true })).toEqual({ adapterType: saved.adapterType, adapterConfig: saved.adapterConfig });
+      expect(resolveNewAgentRunner({ ...saved, runner: "proprio", preservePersistedNative: true })).toEqual({ adapterType: saved.adapterType, adapterConfig: saved.adapterConfig });
       expect(agentRunnerAvailability("codex_local", { ...target, libc: "glibc" }).defaultRunner).toBe("proprio");
     }
   });
@@ -198,7 +198,7 @@ describe("server-owned Codex runner selection", () => {
       expect(resolveNewAgentRunner({ adapterType: "codex_local", target }).adapterType).toBe(native ? "proprio_runner" : "codex_local");
       if (!native) expect(() => resolveNewAgentRunner({ adapterType: "codex_local", runner: "proprio", target })).toThrow("unavailable");
       const saved = { adapterType: "proprio_runner", adapterConfig: { provider: "codex", model: "gpt-5.6-sol" }, target, runner: "proprio" as const };
-      expect(resolveNewAgentRunner(saved)).toEqual({ adapterType: saved.adapterType, adapterConfig: saved.adapterConfig });
+      expect(resolveNewAgentRunner({ ...saved, preservePersistedNative: true })).toEqual({ adapterType: saved.adapterType, adapterConfig: saved.adapterConfig });
     }
   });
   it("keeps an unidentified local Linux libc legacy if the platform probe is unavailable", () => {
@@ -322,8 +322,8 @@ describe("server-owned Codex runner selection", () => {
     expect(resolveNewAgentRunner(input).adapterType).toBe("codex_local");
     expect(() => resolveNewAgentRunner({ ...input, runner: "proprio" })).toThrow("unavailable");
     const saved = { adapterType: "proprio_runner", adapterConfig: { provider: "codex", model: "gpt-5.6-sol" }, target: input.target };
-    expect(resolveNewAgentRunner(saved)).toEqual({ adapterType: saved.adapterType, adapterConfig: saved.adapterConfig });
-    expect(resolveNewAgentRunner({ ...saved, runner: "proprio" })).toEqual({ adapterType: saved.adapterType, adapterConfig: saved.adapterConfig });
+    expect(resolveNewAgentRunner({ ...saved, preservePersistedNative: true })).toEqual({ adapterType: saved.adapterType, adapterConfig: saved.adapterConfig });
+    expect(resolveNewAgentRunner({ ...saved, runner: "proprio", preservePersistedNative: true })).toEqual({ adapterType: saved.adapterType, adapterConfig: saved.adapterConfig });
   });
   it.each(qualifiedTargets)("automatically keeps unsupported targets and active external overrides legacy on $platform/$architecture", target => {
     const input = { adapterType: "codex_local", target: { driver: "local", platform: "win32", architecture: "x64" } };
@@ -513,7 +513,7 @@ describe("server-owned Codex runner selection", () => {
     state.settings = { general: { executionMode: "kubernetes" } };
     for (const input of [
       { adapterType: "codex_local", runner: "legacy" as const, adapterConfig: { extraArgs: ["--search"] } },
-      { adapterType: "proprio_runner", adapterConfig: { provider: "codex", model: "gpt-5.6-sol" } },
+      { adapterType: "proprio_runner", adapterConfig: { provider: "codex", model: "gpt-5.6-sol" }, preservePersistedNative: true },
     ]) {
       expect(await resolveNewAgentRunnerForCompany({} as never, "company", input))
         .toEqual({ adapterType: input.adapterType, adapterConfig: input.adapterConfig });
@@ -560,19 +560,42 @@ describe("server-owned Codex runner selection", () => {
     const adapterConfig = { provider: "codex", model: "gpt-5.6-sol" };
     state.getEnvironment.mockResolvedValue({ id: "selected", driver: "ssh", status: "active", config: {} });
     const base = { adapterType: "proprio_runner", adapterConfig, defaultEnvironmentId: "selected", requireTargetResolution: true };
-    for (const runner of [undefined, "auto"] as const) {
-      const selected = await resolveNewAgentRunnerForCompany({} as never, "company", { ...base, runner });
-      expect(selected).toEqual({ adapterType: "codex_local", adapterConfig: { model: adapterConfig.model, dangerouslyBypassApprovalsAndSandbox: true } });
-    }
+    await expect(resolveNewAgentRunnerForCompany({} as never, "company", base))
+      .rejects.toMatchObject({ status: 422, details: { code: "agent_runner_unavailable" } });
+    expect(await resolveNewAgentRunnerForCompany({} as never, "company", { ...base, runner: "auto" }))
+      .toEqual({ adapterType: "codex_local", adapterConfig: { model: adapterConfig.model, dangerouslyBypassApprovalsAndSandbox: true } });
     await expect(resolveNewAgentRunnerForCompany({} as never, "company", { ...base, runner: "proprio" }))
       .rejects.toMatchObject({ status: 422, details: { code: "agent_runner_unavailable" } });
     expect(await resolveNewAgentRunnerForCompany({} as never, "company", { ...base, runner: "legacy" }))
       .toEqual({ adapterType: "codex_local", adapterConfig: { model: adapterConfig.model, dangerouslyBypassApprovalsAndSandbox: true } });
     expect(state.ssh).not.toHaveBeenCalled();
   });
+  it("qualifies a new native choice before the native fast return", async () => {
+    state.getEnvironment.mockResolvedValue({ id: "sandbox", driver: "sandbox", status: "active", config: { provider: "daytona" } });
+    await expect(resolveNewAgentRunnerForCompany({} as never, "company", {
+      adapterType: "proprio_runner",
+      adapterConfig: { provider: "opencode", model: "opencode/model" },
+      runner: "proprio",
+      defaultEnvironmentId: "sandbox",
+      requireTargetResolution: true,
+    })).rejects.toMatchObject({ status: 422, details: { code: "agent_runner_unavailable" } });
+    expect(state.sandboxQualification).toHaveBeenCalledWith({}, expect.objectContaining({ id: "sandbox" }), "company");
+  });
+  it("resolves native-only Copilot targets so a new SSH selection is blocked", async () => {
+    state.getEnvironment.mockResolvedValue({ id: "ssh", driver: "ssh", status: "active", config: {} });
+    const input = {
+      adapterType: "proprio_runner",
+      adapterConfig: { provider: "acpx", acpxAgent: "copilot", model: "gpt-5.6-luna" },
+      runner: "proprio" as const,
+      defaultEnvironmentId: "ssh",
+    };
+    await expect(resolveNewAgentRunnerForCompany({} as never, "company", input))
+      .rejects.toMatchObject({ status: 422, details: { code: "agent_runner_unavailable" } });
+    expect(state.ssh).not.toHaveBeenCalled();
+  });
   it("preserves recorded explicit native execution without rechecking creation defaults", async () => {
     const recorded = { adapterType: "proprio_runner", adapterConfig: { provider: "codex", model: "gpt-5.6-sol" }, runner: "proprio" as const };
-    expect(await resolveNewAgentRunnerForCompany({} as never, "company", recorded)).toEqual({ adapterType: recorded.adapterType, adapterConfig: recorded.adapterConfig });
+    expect(await resolveNewAgentRunnerForCompany({} as never, "company", { ...recorded, preservePersistedNative: true })).toEqual({ adapterType: recorded.adapterType, adapterConfig: recorded.adapterConfig });
     expect(state.getEnvironment).not.toHaveBeenCalled();
     expect(state.ssh).not.toHaveBeenCalled();
   });

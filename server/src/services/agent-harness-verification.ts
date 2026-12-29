@@ -84,6 +84,16 @@ export type HarnessVerificationDependencySnapshot = {
   router: { poolId: string; revision: number; updatedAt: Date; config: unknown; selection: unknown; member: unknown; pinnedMember: unknown } | null;
 };
 
+function referencedSecretIds(value: unknown): string[] {
+  if (!value || typeof value !== "object") return [];
+  if (Array.isArray(value)) return value.flatMap(referencedSecretIds);
+  const record = value as Record<string, unknown>;
+  return [
+    ...(record.type === "secret_ref" && typeof record.secretId === "string" ? [record.secretId] : []),
+    ...Object.values(record).flatMap(referencedSecretIds),
+  ];
+}
+
 /** Read the persisted inputs used to admit onboarding chat. */
 export async function readHarnessVerificationDependencies(
   db: Db,
@@ -147,9 +157,13 @@ export async function readHarnessVerificationDependencies(
       : Promise.resolve(null),
     routerPinQuery ? (input.lockRows ? routerPinQuery.for("share") : routerPinQuery) : Promise.resolve([]),
   ]);
-  const secretIds = [...new Set([...grants, ...connections].flatMap(row =>
-    (Array.isArray(row.refs) ? row.refs : []).flatMap(ref => ref && typeof ref === "object" && "secretId" in ref
-      ? [String(ref.secretId)] : [])))];
+  const secretIds = [...new Set([
+    ...[...grants, ...connections].flatMap(row =>
+      (Array.isArray(row.refs) ? row.refs : []).flatMap(ref => ref && typeof ref === "object" && "secretId" in ref
+        ? [String(ref.secretId)] : [])),
+    ...referencedSecretIds(environment?.config),
+    ...referencedSecretIds(environment?.envVars),
+  ])];
   const secretQuery = secretIds.length
     ? db.select({ id: companySecrets.id, updatedAt: companySecrets.updatedAt,
       latestVersion: companySecrets.latestVersion, aiSessionEpoch: companySecrets.aiSessionEpoch })
@@ -444,7 +458,8 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
       // A host-only CLI may have authenticated as any account and exposes no
       // persisted identity or rotation revision. Keep onboarding in verification
       // until it has a saved binding whose dependencies can be fenced.
-      return unboundHostProbe || !proofRecorded ? "waiting" : "complete";
+      if (unboundHostProbe) return "waiting";
+      return proofRecorded ? "complete" : "pending";
     } finally { await target.release(status); }
   }
   return { async verify(snapshot: LifecycleAgent) {

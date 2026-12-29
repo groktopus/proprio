@@ -20,8 +20,7 @@ vi.mock("../services/agent-runner-selection.js", async (importOriginal) => {
     ...actual,
     resolveAgentRunnerEnvironmentForCompany: vi.fn(async () => ({ environment: null, driver: runnerTarget.driver })),
     resolveNewAgentRunnerForCompany: vi.fn(async (...[_db, _companyId, input]: Parameters<typeof actual.resolveNewAgentRunnerForCompany>) => {
-      const preservesNative = input.adapterType === "proprio_runner" && !input.requireTargetResolution
-        && (input.runner === undefined || input.runner === "proprio");
+      const preservesNative = input.preservePersistedNative === true;
       return actual.resolveNewAgentRunner(preservesNative ? input : { ...input, target: runnerTarget });
     }),
   };

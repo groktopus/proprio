@@ -42,16 +42,52 @@ describe("New agent setup", () => {
     await click(`${provider}Subscription`);
     await click("Use saved subscription");
     expect(container.textContent).toContain("Configure your agent");
-    expect(api.testEnvironment).toHaveBeenCalledExactlyOnceWith("company-1", adapter, expect.objectContaining({ agentId: id, environmentId: "remote" }));
+    expect(api.testEnvironment).toHaveBeenCalledExactlyOnceWith("company-1", "proprio_runner", expect.objectContaining({
+      agentId: id,
+      environmentId: "remote",
+      runner: "proprio",
+      runnerChoice: "proprio",
+      adapterConfig: expect.objectContaining({ provider: adapter === "claude_local" ? "acpx" : "codex" }),
+    }));
     await click("Finish setup");
     expect(api.hire).toHaveBeenCalledExactlyOnceWith("company-1", expect.objectContaining({ setupAgentId: id, defaultEnvironmentId: "remote" }));
     expect(api.create).not.toHaveBeenCalled();
   });
 
+  it("tests and hires a saved setup against forced Kubernetes instead of its stale saved environment", async () => {
+    const id = "00000000-0000-4000-8000-000000000098";
+    const binding = { provider: "openai", method: "api_key", mode: "responsible_user" };
+    const draft = {
+      id, companyId: "company-1", name: "Atlas", role: "general", adapterType: "proprio_runner",
+      adapterConfig: { provider: "codex", model: "gpt-5.6" },
+      runtimeConfig: { aiConnection: binding }, lifecycleState: "paused", pauseReason: "setup",
+      defaultEnvironmentId: "old-daytona", status: "paused",
+    };
+    state.params = new URLSearchParams({ name: "Atlas", adapterType: "codex_local", runner: "proprio", setupAgentId: id });
+    api.get.mockResolvedValue(draft);
+    settings.get.mockResolvedValue({ defaultEnvironmentId: "old-daytona" });
+    settings.getGeneral.mockResolvedValue({ executionMode: "kubernetes" });
+    envApi.list.mockResolvedValue([
+      { id: "old-daytona", name: "Old computer", driver: "sandbox", status: "active",
+        config: { provider: "daytona", snapshot: "old-snapshot" } },
+      { id: "forced-kubernetes", name: "Kubernetes computer", driver: "sandbox", status: "active",
+        config: { provider: "kubernetes", image: `example.test/runner@sha256:${"a".repeat(64)}` } },
+    ]);
+    await renderCurrentParams();
+    expect((container.querySelector('[aria-label="Environment"]') as HTMLSelectElement).value).toBe("forced-kubernetes");
+    await click("Finish setup");
+    expect(api.testEnvironment).toHaveBeenCalledWith("company-1", "proprio_runner",
+      expect.objectContaining({ agentId: id, environmentId: "forced-kubernetes" }));
+    expect(api.hire).toHaveBeenCalledWith("company-1",
+      expect.objectContaining({ setupAgentId: id, defaultEnvironmentId: "forced-kubernetes" }));
+  });
+
   it("retains the selected account while a company requires approval before preparing the computer", async () => {
     settings.get.mockResolvedValue({ defaultEnvironmentId: "computer" });
     envApi.list.mockResolvedValue([{ id: "computer", name: "Agent computer", status: "active", driver: "plugin", config: {} }]);
-    api.testEnvironment.mockResolvedValue({ ...pass, status: "warn", setupVerificationProof: "synthetic-setup-runner-proof", checks: [{
+    api.testEnvironment.mockResolvedValue({ ...pass, adapterType: "proprio_runner", status: "warn",
+      verification: { performed: "environment_readiness", backend: "proprio", outcome: "not_run" },
+      checks: [{
       code: "environment_agent_approval_required", level: "warn", message: "Verification follows hire approval",
     }] });
     await render("codex_local");
@@ -64,8 +100,53 @@ describe("New agent setup", () => {
       setupAgentId: api.create.mock.calls[0][1].setupId,
       runtimeConfig: expect.objectContaining({ aiConnection: expect.objectContaining({ provider: "openai" }) }),
     }));
+    expect(api.hire.mock.calls[0][1]).not.toHaveProperty("setupVerificationProof");
     expect(api.testEnvironment).toHaveBeenCalledTimes(1);
     expect(envApi.probe).not.toHaveBeenCalled();
+  });
+
+  it("does not let an approval-deferred warning hide a second incomplete check", async () => {
+    settings.get.mockResolvedValue({ defaultEnvironmentId: "computer" });
+    envApi.list.mockResolvedValue([{ id: "computer", name: "Agent computer", status: "active", driver: "plugin", config: {} }]);
+    api.testEnvironment.mockResolvedValue({ ...pass, adapterType: "proprio_runner", status: "warn",
+      verification: { performed: "environment_readiness", backend: "proprio", outcome: "not_run" },
+      checks: [
+        { code: "environment_agent_approval_required", level: "warn", message: "Verification follows hire approval" },
+        { code: "extra_warning", level: "warn", message: "Another check is incomplete" },
+      ] });
+    await render("codex_local");
+    await click("OpenAIAPI key");
+    await fill("API key", "setup-test-key");
+    await click("Connect");
+    expect(api.hire).not.toHaveBeenCalled();
+  });
+
+  it("offers explicit Legacy recovery for a saved native SSH setup draft", async () => {
+    const id = "00000000-0000-4000-8000-000000000097";
+    const draft = {
+      id, companyId: "company-1", name: "Atlas", role: "general",
+      adapterType: "proprio_runner", adapterConfig: { provider: "codex", model: "gpt-5.6-sol" },
+      runtimeConfig: {}, lifecycleState: "paused", pauseReason: "setup",
+      defaultEnvironmentId: "linux-ssh", status: "paused",
+    };
+    state.params = new URLSearchParams({ name: "Atlas", adapterType: "codex_local", runner: "proprio", setupAgentId: id });
+    api.get.mockResolvedValue(draft);
+    settings.get.mockResolvedValue({ defaultEnvironmentId: "linux-ssh" });
+    envApi.list.mockResolvedValue([
+      { id: "local-1", name: "Local", driver: "local", status: "active", config: {} },
+      { id: "linux-ssh", name: "Remote SSH", driver: "ssh", status: "active", config: {} },
+    ]);
+    await renderCurrentParams();
+    expect(container.textContent).toContain("This saved setup uses Proprio Runner on SSH.");
+    expect(api.testEnvironment).not.toHaveBeenCalled();
+    await click("Use Legacy runner");
+    expect(container.querySelector('button[aria-label="Use Legacy runner"]')).toBeNull();
+    expect(container.textContent).not.toContain("This saved setup uses Proprio Runner on SSH.");
+    await click("OpenAIAPI key");
+    await fill("API key", "setup-test-key");
+    await click("Connect");
+    expect(api.testEnvironment).toHaveBeenCalledWith("company-1", "codex_local",
+      expect.objectContaining({ agentId: id, environmentId: "linux-ssh", runner: "legacy" }));
   });
 
   it("keeps the account on an environment save failure and blocks probes until the selection is saved", async () => {
@@ -420,11 +501,10 @@ describe("New agent setup", () => {
     await act(async () => finish({ defaultEnvironmentId: "local-1" }));
     await settle();
     await connect("Claude");
-    await click("Finish setup");
-    expect(api.testEnvironment).toHaveBeenCalledTimes(1);
-    expect(api.testEnvironment.mock.calls[0][2].environmentId).toBe("local-1");
-    expect(api.testEnvironment.mock.calls[0][2]).not.toHaveProperty("runner");
-    expect(api.hire.mock.calls[0][1].adapterConfig).not.toHaveProperty("maxTurnsPerRun");
+    expect(api.getAdapterAuthSignal).toHaveBeenCalledWith("company-1", "claude_local", "local-1");
+    expect(container.textContent).toContain("This environment does not support browser sign-in.");
+    expect(api.testEnvironment).not.toHaveBeenCalled();
+    expect(api.hire).not.toHaveBeenCalled();
   });
 
   it("keeps the API key draft while waiting for refreshed discovery", async () => {

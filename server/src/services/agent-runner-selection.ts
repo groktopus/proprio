@@ -36,6 +36,8 @@ export interface AgentRunnerSelection {
   onRunnerTarget?: (target: RunnerTarget) => void;
   /** New setup paths resolve the selected target even when the stored adapter is already native. */
   requireTargetResolution?: boolean;
+  /** Existing agents keep their persisted native choice; this is not a new selection. */
+  preservePersistedNative?: boolean;
   /** Server-owned inactive setup drafts may precede model selection. Never use for a hire or run. */
   setupOnly?: boolean;
   onConfigurationWarnings?: (warnings: AgentConfigurationWarning[]) => void;
@@ -195,17 +197,30 @@ function resolveAgentRunner(input: AgentRunnerSelection): { adapterType: string;
   const disabledTypes = input.disabledTypes ?? localDisabledTypes();
   const harness = agentHarnessType(adapterType, config);
   const native = adapterType === "proprio_runner";
-  const nativeRunnerUnavailableForSsh = input.target?.driver === "ssh"
+  const profile = proprioRunnerProfileForHarness(harness);
+  const preservingNative = native && input.preservePersistedNative === true;
+  const nativeRunnerUnavailableForSsh = !preservingNative && input.target?.driver === "ssh"
     && harness !== "cursor_cloud"
-    && Boolean(proprioRunnerProfileForHarness(harness));
-  if (proprioRunnerProfileForHarness(adapterType) && disabledTypes.includes(adapterType)) throw unprocessable(`${adapterType === "grok_local" ? "Grok Build" : adapterType === "pi_local" ? "Pi" : adapterType === "opencode_local" ? "OpenCode" : adapterType === "claude_local" ? "Claude" : "Codex"} is disabled on this instance. Enable its adapter or choose another harness.`, { code: "agent_runner_unavailable" });
-  if (nativeRunnerUnavailableForSsh && input.runner === "proprio") throw unprocessable(
+    && (native || input.runner === "proprio");
+  const nativeChoiceOnSsh = input.runner === "proprio"
+    || (native && input.runner === undefined)
+    || (native && !profile && input.runner === "auto");
+  if (profile && disabledTypes.includes(harness)) throw unprocessable(`${harness === "grok_local" ? "Grok Build" : harness === "pi_local" ? "Pi" : harness === "opencode_local" ? "OpenCode" : harness === "claude_local" ? "Claude" : "Codex"} is disabled on this instance. Enable its adapter or choose another harness.`, { code: "agent_runner_unavailable" });
+  if (native && !preservingNative && disabledTypes.includes("proprio_runner")) throw unprocessable("Proprio Runner is disabled on this instance. Choose another runner.", { code: "agent_runner_unavailable" });
+  if (nativeRunnerUnavailableForSsh && nativeChoiceOnSsh) throw unprocessable(
     "Proprio Runner is unavailable for SSH environments until remote runtime readiness can be verified. Choose Legacy Runner or a supported non-SSH environment.",
     { code: "agent_runner_unavailable" },
   );
-  if (native && !nativeRunnerUnavailableForSsh && (input.runner === undefined || input.runner === "proprio" || (harness !== "codex_local" && input.runner !== "legacy"))) return { adapterType, adapterConfig: normalizeLegacyRunnerProvider(config) };
+  if (preservingNative) return { adapterType, adapterConfig: normalizeLegacyRunnerProvider(config) };
+  if (native && input.target === undefined && input.runner === undefined) {
+    return { adapterType, adapterConfig: normalizeLegacyRunnerProvider(config) };
+  }
+  // ACPX-native-only harnesses (for example Copilot) have no legacy profile
+  // mapping. Resolve their environment first, then preserve their native form
+  // only on non-SSH targets.
+  if (native && !profile && input.runner !== "legacy") return { adapterType, adapterConfig: normalizeLegacyRunnerProvider(config) };
   const availability = agentRunnerAvailability(harness, input.target, disabledTypes);
-  const choice = input.runner ?? "auto";
+  const choice = input.runner ?? (native ? "proprio" : "auto");
   const useNative = choice === "proprio" || (choice === "auto" && harness !== "cursor_cloud" && availability.defaultRunner === "proprio");
   if (!useNative) {
     if (harness === "cursor_cloud") {
@@ -270,7 +285,6 @@ function resolveAgentRunner(input: AgentRunnerSelection): { adapterType: string;
     for (const key of ["provider", "codexPermissionMode", "opencodePermissionMode", "acpxPermissionMode", "lifecycleMode", "idleTimeoutMs"]) delete config[key];
     return { adapterType: "codex_local", adapterConfig: { ...config, dangerouslyBypassApprovalsAndSandbox: config.dangerouslyBypassApprovalsAndSandbox ?? true } };
   }
-  if (native && harness !== "codex_local" && choice === "proprio") return { adapterType, adapterConfig: normalizeLegacyRunnerProvider(config) };
   if (!availability.supportedRunners.includes("proprio")) throw unprocessable(input.target?.driver === "ssh"
     ? "Proprio Runner is unavailable for SSH environments until remote runtime readiness can be verified. Choose Legacy Runner or a supported non-SSH environment."
     : input.target?.driver === "sandbox"
@@ -419,9 +433,14 @@ export async function resolveNewAgentRunnerForCompany(db: Db, companyId: string,
       return { ...selected, defaultEnvironmentId: null };
     }
   }
-  if (!proprioRunnerProfileForHarness(agentHarnessType(input.adapterType ?? "process", input.adapterConfig))
-    || input.runner === "legacy" || (input.adapterType === "proprio_runner" && !input.requireTargetResolution
-      && (input.runner === undefined || input.runner === "proprio"))) return resolveNewAgentRunner(input);
+  const native = input.adapterType === "proprio_runner";
+  const preservingNative = native && input.preservePersistedNative === true;
+  const newNativeChoice = native && input.runner !== "legacy";
+  if (preservingNative || (input.runner === "legacy" && !input.requireTargetResolution)
+    || (!input.requireTargetResolution && !newNativeChoice
+      && !proprioRunnerProfileForHarness(agentHarnessType(input.adapterType ?? "process", input.adapterConfig)))) {
+    return resolveNewAgentRunner(input);
+  }
   const target = await resolveAgentRunnerTargetForCompany(db, companyId, input.defaultEnvironmentId, input.disabledTypes);
   input.onRunnerTarget?.(target);
   return resolveNewAgentRunner({ ...input, target });

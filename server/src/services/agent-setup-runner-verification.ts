@@ -1,6 +1,6 @@
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import { companySecrets, userSecretDefinitions, type Db } from "@groktopus/db";
-import { agentHarnessType, type AgentRunnerChoice, type AdapterEnvironmentTestStatus } from "@groktopus/shared";
+import { agentHarnessType, type AgentRunnerChoice, type AdapterEnvironmentTestResult, type AdapterEnvironmentTestStatus } from "@groktopus/shared";
 import {
   harnessVerificationDependencyRevision,
   readHarnessVerificationDependencies,
@@ -38,6 +38,7 @@ export type AgentSetupRunnerProofContext = {
   accountFingerprint: string;
   qualificationFingerprint: string;
   dependencyFingerprint: string;
+  stableDependencyFingerprint: string;
 };
 
 export function normalizeAgentSetupRunnerProofInputs(input: {
@@ -135,6 +136,23 @@ export function isAuthoritativeAgentSetupVerification(verification: AgentSetupVe
     && (verification.performed === "account_model" || verification.performed === "runner_test");
 }
 
+export function isExactPiHelloSetupWarning(
+  adapterType: string,
+  adapterConfig: Record<string, unknown>,
+  result: AdapterEnvironmentTestResult,
+): boolean {
+  const model = typeof adapterConfig.model === "string" ? adapterConfig.model.trim() : "";
+  const warnings = result.checks.filter(check => check.level === "warn");
+  return agentHarnessType(adapterType, adapterConfig) === "pi_local"
+    && model.length > 0
+    && result.status === "warn"
+    && warnings.length === 1
+    && warnings[0]?.code === "pi_models_discovery_failed"
+    && result.checks.every(check => check.level !== "error")
+    && result.checks.some(check => check.code === "pi_model_configured" && check.message === `Configured model: ${model}`)
+    && result.checks.some(check => check.code === "pi_hello_probe_passed" && check.level === "info");
+}
+
 export async function createAgentSetupRunnerProofContext(
   db: Db,
   input: {
@@ -149,6 +167,7 @@ export async function createAgentSetupRunnerProofContext(
     target: RunnerTarget | null;
     secretOwnerUserId?: string | null;
     environmentSnapshot?: HarnessVerificationDependencySnapshot["environment"] | null;
+    lockDependencies?: boolean;
   },
 ): Promise<AgentSetupRunnerProofContext | null> {
   const dependencies = await readHarnessVerificationDependencies(db, {
@@ -156,6 +175,7 @@ export async function createAgentSetupRunnerProofContext(
     binding: input.accountBinding,
     environmentId: input.defaultEnvironmentId,
     agentId: input.setupAgentId,
+    lockRows: input.lockDependencies,
   });
   if (input.environmentSnapshot !== undefined
     && signDecisionSpec(input.environmentSnapshot) !== signDecisionSpec(dependencies.environment)) return null;
@@ -167,6 +187,7 @@ export async function createAgentSetupRunnerProofContext(
   });
   const secretIds = new Set<string>();
   collectSecretIds(effective.adapterConfig, secretIds);
+  collectSecretIds(dependencies.environment?.config, secretIds);
   collectSecretIds(dependencies.environment?.envVars, secretIds);
   const extraSecretVersions = secretIds.size
     ? await db.select({
@@ -225,6 +246,16 @@ export async function createAgentSetupRunnerProofContext(
       } : null,
     };
   });
+  const stableDependencies = {
+    dependencies: {
+      ...dependencies,
+      secrets: dependencies.secrets.map(({ id, aiSessionEpoch }) => ({ id, aiSessionEpoch })),
+    },
+    extraSecretVersions,
+    userSecretRevisions,
+  };
+  // Convert database Date instances before signing; signDecisionSpec's canonical form is for JSON values.
+  const stableDependencyFingerprint = signDecisionSpec(JSON.parse(JSON.stringify(stableDependencies)) as unknown);
   const model = input.adapterConfig.model;
   return {
     version: 1,
@@ -239,12 +270,13 @@ export async function createAgentSetupRunnerProofContext(
     defaultEnvironmentId: input.defaultEnvironmentId,
     adapterConfigFingerprint: signDecisionSpec({ adapterType: input.adapterType, adapterConfig: effective.adapterConfig }),
     accountFingerprint: signDecisionSpec(effective.accountBinding),
-    qualificationFingerprint: signDecisionSpec(input.target),
+    qualificationFingerprint: signDecisionSpec(input.runnerChoice === "legacy" ? null : input.target),
     dependencyFingerprint: signDecisionSpec({
       revision: harnessVerificationDependencyRevision(dependencies),
       extraSecretVersions,
       userSecretRevisions,
     }),
+    stableDependencyFingerprint,
   };
 }
 
@@ -254,6 +286,17 @@ export function sameAgentSetupRunnerProofContext(
 ): boolean {
   return signDecisionSpec({ domain: `${PROOF_DOMAIN}:context`, context: left })
     === signDecisionSpec({ domain: `${PROOF_DOMAIN}:context`, context: right });
+}
+
+export function sameAgentSetupRunnerProofContextAfterManagedRefresh(
+  left: AgentSetupRunnerProofContext,
+  right: AgentSetupRunnerProofContext,
+): boolean {
+  if (left.stableDependencyFingerprint !== right.stableDependencyFingerprint) return false;
+  const { dependencyFingerprint: _leftDependency, ...leftStable } = left;
+  const { dependencyFingerprint: _rightDependency, ...rightStable } = right;
+  return signDecisionSpec({ domain: `${PROOF_DOMAIN}:context`, context: leftStable })
+    === signDecisionSpec({ domain: `${PROOF_DOMAIN}:context`, context: rightStable });
 }
 
 export function signAgentSetupRunnerProof(

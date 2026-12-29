@@ -2959,10 +2959,18 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     const probe = vi.spyOn(requireServerAdapter("claude_local"), "testEnvironment");
     const providerRequest = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 200 }));
     const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    const [connectionBeforeProbe] = await db.select({ updatedAt: toolConnections.updatedAt })
+      .from(toolConnections).where(eq(toolConnections.id, account.connectionId));
     let mutateDuringProbe = true;
     try {
       const saved = await request(app).patch(`/api/agents/${setupId}`).send({ runtimeConfig: { aiConnection: selected } });
       expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+      const proofContextInput = {
+        companyId, setupAgentId: setupId, actorUserId: "alice", runnerChoice: "legacy" as const,
+        adapterType: "claude_local", adapterConfig: {}, accountBinding: selected,
+        defaultEnvironmentId: null, target: null,
+      };
+      const proofContextBeforeProbe = await createAgentSetupRunnerProofContext(db, proofContextInput);
       Object.defineProperty(process, "platform", { ...originalPlatform, value: "linux" });
       probe.mockImplementation(async () => {
         if (mutateDuringProbe) {
@@ -2982,6 +2990,12 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
         agentId: setupId, runner: "legacy", adapterConfig: {}, aiConnection: selected,
       });
       expect(tested.status, JSON.stringify(tested.body)).toBe(200);
+      const [connectionAfterProbe] = await db.select({ updatedAt: toolConnections.updatedAt })
+        .from(toolConnections).where(eq(toolConnections.id, account.connectionId));
+      expect(connectionAfterProbe?.updatedAt).not.toEqual(connectionBeforeProbe?.updatedAt);
+      const proofContextAfterProbe = await createAgentSetupRunnerProofContext(db, proofContextInput);
+      expect(proofContextAfterProbe?.stableDependencyFingerprint)
+        .not.toEqual(proofContextBeforeProbe?.stableDependencyFingerprint);
       expect(tested.body.setupVerificationProof).toBeUndefined();
 
       const stale = await request(app).post(`/api/companies/${companyId}/agent-hires`).send({

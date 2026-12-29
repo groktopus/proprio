@@ -23,6 +23,7 @@ import { readAiConnectionConfigurationFailure } from "../services/ai-connection-
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { agentConfigurationRevision } from "../lib/agent-configuration-revision.js";
+import { createAgentSetupRunnerProofContext, sameAgentSetupRunnerProofContextAfterManagedRefresh } from "../services/agent-setup-runner-verification.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { configureAgentLifecycle, createAgentLifecycle } from "../services/agent-lifecycle.js";
 import { registerServerAdapter, unregisterServerAdapter, type AdapterExecutionContext } from "../adapters/index.js";
@@ -203,6 +204,45 @@ describePostgres("saved harness account preflight", () => {
     );
   });
 
+  it("does not treat an SSH private-key rotation as an allowed managed account refresh", async () => {
+    const secret = await secretService(db).create(agent.companyId, {
+      name: "SSH private key for proof fixture",
+      key: "SSH_PRIVATE_KEY_FOR_PROOF_FIXTURE",
+      provider: "local_encrypted",
+      value: "fixture-ssh-private-key-v1",
+    }, { userId });
+    const [environment] = await db.insert(environments).values({
+      name: "SSH proof fixture",
+      driver: "ssh",
+      status: "active",
+      config: {
+        host: "fixture.example.test",
+        username: "fixture",
+        privateKeySecretRef: { type: "secret_ref", secretId: secret.id, version: "latest" },
+      },
+    }).returning();
+    const proofInput = {
+      companyId: agent.companyId,
+      setupAgentId: agent.id,
+      actorUserId: userId,
+      runnerChoice: "proprio" as const,
+      adapterType: "proprio_runner",
+      adapterConfig: { provider: "codex", model: "gpt-5.6", homeMode: "isolated" },
+      accountBinding: null,
+      defaultEnvironmentId: environment!.id,
+      target: { driver: "ssh" },
+    };
+    const before = await createAgentSetupRunnerProofContext(db, proofInput);
+    expect(before).not.toBeNull();
+    await secretService(db).rotate(secret.id, {
+      expectedLatestVersion: secret.latestVersion,
+      value: "fixture-ssh-private-key-v2",
+    }, { userId });
+    const after = await createAgentSetupRunnerProofContext(db, proofInput);
+    expect(after).not.toBeNull();
+    expect(sameAgentSetupRunnerProofContextAfterManagedRefresh(before!, after!)).toBe(false);
+  });
+
   it("fingerprints router pool config changes independently of revision and updatedAt", async () => {
     const { pool } = await useRouterPool();
     await expect(verify()).resolves.toBe("complete");
@@ -329,7 +369,7 @@ describePostgres("saved harness account preflight", () => {
     await db.update(environments).set({ envVars: { FIXTURE_VALUE: "after" }, updatedAt: new Date(Date.now() + 60_000) })
       .where(eq(environments.id, environment.id));
     releaseProbe();
-    await expect(verifying).resolves.toBe("waiting");
+    await expect(verifying).resolves.toBe("pending");
     const [verified] = await db.select().from(agents).where(eq(agents.id, agent.id));
     expect(verified!.harnessVerifiedDigest).toBeNull();
   });
@@ -441,7 +481,7 @@ describePostgres("saved harness account preflight", () => {
       await db.update(environments).set({ updatedAt: new Date(Date.now() + 60_000) }).where(eq(environments.id, environment.id));
       return passed;
     });
-    await expect(verify()).resolves.toBe("waiting");
+    await expect(verify()).resolves.toBe("pending");
     expect((await db.select().from(agents).where(eq(agents.id, agent.id)))[0]!.harnessVerifiedDigest).toBeNull();
   });
 
@@ -462,7 +502,7 @@ describePostgres("saved harness account preflight", () => {
       updatedAt: new Date(Date.now() + 60_000),
     }).where(eq(connectionGrants.id, account.grantId));
     releaseProbe();
-    await expect(verifying).resolves.toBe("waiting");
+    await expect(verifying).resolves.toBe("pending");
     const [verified] = await db.select().from(agents).where(eq(agents.id, agent.id));
     expect(verified!.harnessVerifiedDigest).toBeNull();
   });
@@ -511,7 +551,7 @@ describePostgres("saved harness account preflight", () => {
     expect(allocate).toHaveBeenCalledTimes(2);
   });
 
-  it("reuses its own credential refresh but waits when a person rotates it in flight", async () => {
+  it("reuses its own credential refresh but retries when a person rotates it in flight", async () => {
     const [grant] = await db.select({ refs: connectionGrants.credentialSecretRefs }).from(connectionGrants)
       .where(eq(connectionGrants.id, account.grantId));
     const secretId = grant!.refs[0]!.secretId;
@@ -529,7 +569,7 @@ describePostgres("saved harness account preflight", () => {
       await secretService(db).rotate(secretId, { value: "fixture-person-rotated-key" }, { userId });
       return passed;
     });
-    await expect(verify()).resolves.toBe("waiting");
+    await expect(verify()).resolves.toBe("pending");
     expect((await db.select().from(agents).where(eq(agents.id, agent.id)))[0]!.harnessVerifiedDigest).toBeNull();
   });
 
@@ -570,7 +610,7 @@ describePostgres("saved harness account preflight", () => {
       const [held] = await db.select().from(agents).where(eq(agents.id, candidate.id));
       expect(held).toMatchObject({
         lifecycleState: "verifying",
-        lifecycleOperation: { waitingForSignal: true },
+        lifecycleOperation: { pendingReason: "host_step_pending", pendingPasses: 1 },
         harnessVerifiedDigest: null,
       });
       expect(onReady).not.toHaveBeenCalled();
@@ -595,7 +635,7 @@ describePostgres("saved harness account preflight", () => {
       await aiConnectionService(db).setDefault(agent.companyId, userId, account.grantId);
       return passed;
     });
-    await expect(verify()).resolves.toBe("waiting");
+    await expect(verify()).resolves.toBe("pending");
     expect((await db.select().from(agents).where(eq(agents.id, agent.id)))[0]!.harnessVerifiedDigest).toBeNull();
   });
 

@@ -20,7 +20,9 @@ import {
   adapterSetupVerification,
   createAgentSetupRunnerProofContext,
   isAuthoritativeAgentSetupVerification,
+  isExactPiHelloSetupWarning,
   sameAgentSetupRunnerProofContext,
+  sameAgentSetupRunnerProofContextAfterManagedRefresh,
   signAgentSetupRunnerProof,
   verifyAgentSetupRunnerProof,
   type AgentSetupRunnerProofContext,
@@ -3543,11 +3545,11 @@ export function agentRoutes(
           onRunnerTarget: target => { runnerTarget = target; },
         });
       type = selection.adapterType;
-      const selectedAdapterConfigForVerification = selection.adapterConfig;
+      const selectedAdapterConfigForVerification = normalizeProprioRunnerAdapterConfig(type, selection.adapterConfig);
       const selectedEnvironmentId = "defaultEnvironmentId" in selection
         ? typeof selection.defaultEnvironmentId === "string" ? selection.defaultEnvironmentId : null
         : requestedEnvironmentId;
-      adapterConfigForTest = { ...selection.adapterConfig,
+      adapterConfigForTest = { ...selectedAdapterConfigForVerification,
         ...(type === "proprio_runner" && requestedEnvironment?.driver === "ssh" ? { homeMode: requestedEnvironment.config.useHostAuth === false ? "isolated" : "preconfigured" } : {}) };
       const setupProofEligible = Boolean(testingSetup && savedAgent && req.actor.userId
         && proprioRunnerProfileForHarness(agentHarnessType(type, selectedAdapterConfigForVerification))
@@ -3580,12 +3582,14 @@ export function agentRoutes(
         performed: AgentSetupVerificationPerformed,
         outcomeOverride?: "passed" | "warning" | "failed" | "not_run",
       ) => {
-        const verification = adapterSetupVerification(performed, type, result.status, outcomeOverride);
+        const verification = adapterSetupVerification(performed, type, result.status,
+          outcomeOverride ?? (isExactPiHelloSetupWarning(type, selectedAdapterConfigForVerification, result) ? "passed" : undefined));
         let setupVerificationProof: string | undefined;
         if (setupProofContextAtProbeStart && isAuthoritativeAgentSetupVerification(verification)) {
           const currentProofContext = await getSetupProofContext();
-          if (currentProofContext && sameAgentSetupRunnerProofContext(setupProofContextAtProbeStart, currentProofContext)) {
-            setupVerificationProof = signAgentSetupRunnerProof(setupProofContextAtProbeStart, verification);
+          if (currentProofContext && (sameAgentSetupRunnerProofContext(setupProofContextAtProbeStart, currentProofContext)
+            || sameAgentSetupRunnerProofContextAfterManagedRefresh(setupProofContextAtProbeStart, currentProofContext))) {
+            setupVerificationProof = signAgentSetupRunnerProof(currentProofContext, verification);
           }
         }
         res.json({
@@ -4906,21 +4910,35 @@ export function agentRoutes(
       adapterConfig: desiredSkillAssignment.adapterConfig,
     });
     const normalizedRuntimeConfig = await normalizeCreatedAgentRuntimeConfig(req, companyId, hireInput.adapterType, normalizedAdapterConfig, hireInput.runtimeConfig);
+    const setupAgent = setupAgentId ? await svc.getById(setupAgentId) : null;
+    if (setupAgent?.runtimeConfig?.aiConnection && !normalizedRuntimeConfig.aiConnection) {
+      normalizedRuntimeConfig.aiConnection = setupAgent.runtimeConfig.aiConnection;
+    }
+    const requestedRuntimeBinding = asRecord(normalizedRuntimeConfig.aiConnection)
+      ?? asRecord(setupAgent?.runtimeConfig?.aiConnection);
+    const providerApiHire = resolveProviderApiPlacement({
+      agent: { adapterType: hireInput.adapterType, adapterConfig: rawHireAdapterConfig },
+    });
+    const verificationEnvironmentId = setupAgentId
+      ? providerApiHire
+        ? null
+        : await resolveAdapterTestEnvironmentId(companyId, hireInput.defaultEnvironmentId, requestedRuntimeBinding?.provider === "github")
+      : null;
+    if (setupAgentId && hireInput.defaultEnvironmentId == null && verificationEnvironmentId) {
+      hireInput.defaultEnvironmentId = verificationEnvironmentId;
+    }
     const normalizedHireInput = {
       ...hireInput,
       adapterConfig: normalizedAdapterConfig,
       runtimeConfig: normalizedRuntimeConfig,
     };
+    let setupRunnerVerificationForConsumption: {
+      proof: string;
+      actorUserId: string;
+      runnerChoice: AgentRunnerChoice;
+      secretOwnerUserId: string | null;
+    } | undefined;
     if (setupAgentId && proprioRunnerProfileForHarness(agentHarnessType(hireInput.adapterType, rawHireAdapterConfig))) {
-      const setupAgent = await svc.getById(setupAgentId);
-      const requestedRuntimeBinding = asRecord(asRecord(hireInput.runtimeConfig)?.aiConnection)
-        ?? asRecord(setupAgent?.runtimeConfig?.aiConnection);
-      const providerApiHire = resolveProviderApiPlacement({
-        agent: { adapterType: hireInput.adapterType, adapterConfig: rawHireAdapterConfig },
-      });
-      const verificationEnvironmentId = providerApiHire
-        ? null
-        : await resolveAdapterTestEnvironmentId(companyId, hireInput.defaultEnvironmentId);
       const verificationEnvironment = setupAgent && verificationEnvironmentId
         && setupAgent.lifecycleState === "paused"
         && setupAgent.pauseReason === "setup"
@@ -4936,9 +4954,10 @@ export function agentRoutes(
           actorUserId: req.actor.userId,
           runnerChoice: (hireRunnerChoice ?? hireRunner ?? "auto") as AgentRunnerChoice,
           adapterType: hireInput.adapterType,
-          adapterConfig: rawHireAdapterConfig,
+          adapterConfig: normalizedAdapterConfig,
           accountBinding: requestedRuntimeBinding,
-          defaultEnvironmentId: verificationEnvironmentId,
+          defaultEnvironmentId: typeof normalizedHireInput.defaultEnvironmentId === "string"
+            ? normalizedHireInput.defaultEnvironmentId : null,
           target: hireRunnerTarget,
           secretOwnerUserId: responsibleUserForAiRequest(req),
         })
@@ -4956,6 +4975,14 @@ export function agentRoutes(
         throw conflict("This setup's runner test is missing or stale. Keep the draft, then run Test again before hiring.", {
           code: "agent_setup_runner_verification_stale",
         });
+      }
+      if (setupProofValid && typeof setupVerificationProof === "string" && req.actor.userId) {
+        setupRunnerVerificationForConsumption = {
+          proof: setupVerificationProof,
+          actorUserId: req.actor.userId,
+          runnerChoice: (hireRunnerChoice ?? hireRunner ?? "auto") as AgentRunnerChoice,
+          secretOwnerUserId: responsibleUserForAiRequest(req),
+        };
       }
     }
     await assertAgentEnvironmentSelection(companyId, hireInput.adapterType, hireInput.defaultEnvironmentId);
@@ -5020,6 +5047,8 @@ export function agentRoutes(
           interactionTexts: [JSON.stringify(req.body)],
           ...(req.actor.type === "board" && req.body.budgetMonthlyCents > 0 ? { initialBudgetPolicyUserId: getActorInfo(req).actorId } : {}),
           runnerResolved: true,
+          ...(setupAgentId ? { setupRunnerChoice: (hireRunnerChoice ?? hireRunner ?? "auto") as AgentRunnerChoice } : {}),
+          ...(setupRunnerVerificationForConsumption ? { setupRunnerVerification: setupRunnerVerificationForConsumption } : {}),
           responsibleUserId: responsibleUserForAiRequest(req),
           aiConnectionInstall: managedHireConnection ? { ...managedHireConnection, createdByUserId: responsibleUserForAiRequest(req) } : undefined,
           claudeLogin: {
@@ -5958,12 +5987,35 @@ export function agentRoutes(
     const convertingGrok = existing.adapterType === "grok_local" && patchData.adapterType === "proprio_runner"
       && [undefined, "acpx"].includes(requestedRunnerConfig.provider as string | undefined)
       && [undefined, "grok"].includes(requestedRunnerConfig.acpxAgent as string | undefined);
-    if (runner !== undefined || convertingPi || convertingGrok) {
+    const requestedSelectionAdapterType = convertingPi || convertingGrok
+      ? existing.adapterType
+      : typeof patchData.adapterType === "string" ? patchData.adapterType : existing.adapterType;
+    const requestedSelectionAdapterConfig = hasOwn(patchData, "adapterConfig")
+      ? { ...(replaceAdapterConfig ? {} : existing.adapterConfig), ...asRecord(patchData.adapterConfig) }
+      : existing.adapterConfig;
+    const selectionAdapterConfig = requestedSelectionAdapterType === "proprio_runner"
+      && existing.adapterType !== "proprio_runner"
+      ? resolveProprioRunnerAdapterTransition({
+        previousAdapterType: existing.adapterType,
+        nextAdapterType: requestedSelectionAdapterType,
+        previousAdapterConfig: asRecord(existing.adapterConfig) ?? {},
+        nextAdapterConfig: requestedSelectionAdapterConfig,
+      })
+      : requestedSelectionAdapterConfig;
+    const selectedHarness = agentHarnessType(requestedSelectionAdapterType, selectionAdapterConfig);
+    const existingHarness = agentHarnessType(existing.adapterType, existing.adapterConfig);
+    const selectingNativeRunner = requestedSelectionAdapterType === "proprio_runner"
+      && (existing.adapterType !== "proprio_runner" || selectedHarness !== existingHarness);
+    const preservePersistedNative = requestedSelectionAdapterType === "proprio_runner"
+      && existing.adapterType === "proprio_runner"
+      && selectedHarness === existingHarness
+      && runner !== "legacy" && runner !== "auto";
+    if (runner !== undefined || convertingPi || convertingGrok || selectingNativeRunner) {
       await assertCanConfigureAgentSetup(req, existing);
-      const config = hasOwn(patchData, "adapterConfig") ? { ...(replaceAdapterConfig ? {} : existing.adapterConfig), ...asRecord(patchData.adapterConfig) } : existing.adapterConfig;
       Object.assign(patchData, await resolveNewAgentRunnerForCompany(db, existing.companyId, {
-        adapterType: convertingPi || convertingGrok ? existing.adapterType : typeof patchData.adapterType === "string" ? patchData.adapterType : existing.adapterType,
-        adapterConfig: config, runner: runner ?? "proprio", setupOnly: existing.lifecycleHolds?.includes("setup"),
+        adapterType: requestedSelectionAdapterType,
+        adapterConfig: selectionAdapterConfig, runner: runner ?? "proprio", setupOnly: existing.lifecycleHolds?.includes("setup"),
+        preservePersistedNative,
         requireTargetResolution: true,
         onConfigurationWarnings: warnings => { configurationWarnings = warnings; },
         defaultEnvironmentId: hasOwn(patchData, "defaultEnvironmentId") ? patchData.defaultEnvironmentId as string | null : existing.defaultEnvironmentId,

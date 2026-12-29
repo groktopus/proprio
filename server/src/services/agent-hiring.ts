@@ -8,7 +8,7 @@ import { agentAppearanceSchema, randomAgentAppearance } from "@groktopus/shared"
 import { normalizeProprioRunnerAdapterConfig } from "@groktopus/adapter-utils/server-utils";
 import { agents, toolConnectionInstalls, principalPermissionGrants, type Db } from "@groktopus/db";
 import { eq } from "drizzle-orm";
-import { unprocessable } from "../errors.js";
+import { conflict, unprocessable } from "../errors.js";
 import { agentRecordQueries, isPlainRecord, configPatchFromApprovalPayload, normalizeRuntimeConfigForNewAgent,
   deduplicateAgentName, type CreateAgentData, type CreateAgentOptions, type AgentConfigurationPatch, type AgentHireRecord } from "../lib/agent-records.js";
 import { CEO_HIRING_DENIAL_KEY, normalizeAgentPermissions, permissionsImplyLowTrust, NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS,
@@ -19,6 +19,8 @@ import { agentCredentialService } from "./agent-credentials.js";
 import { agentIdentityService } from "./agent-identity.js";
 import { initializePrimaryAgent } from "./primary-agent.js";
 import { resolveAgentRunnerTaskDriverForCompany, resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
+import type { RunnerTarget } from "./agent-runner-selection.js";
+import { createAgentSetupRunnerProofContext, verifyAgentSetupRunnerProof } from "./agent-setup-runner-verification.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { assertProviderApiPlacementPolicy, isProviderApiSetupDraft, resolveProviderApiPlacement } from "./native-runtime/provider-api-placement.js";
 
@@ -28,12 +30,29 @@ export async function prepareAgentHire(db: Db, companyId: string, input: CreateA
     operation: "mention", texts: [JSON.stringify(input), ...(options?.interactionTexts ?? [])], lock: "update" });
   await notifyAttentionRetentionWork(db, { companyId });
   const { runner, ...data } = input;
-  const selection = options?.runnerResolved
+  let setupRunnerTarget: RunnerTarget | null = null;
+  const setupRunnerChoice = options?.setupRunnerVerification?.runnerChoice ?? options?.setupRunnerChoice;
+  const revalidateSetupSelection = Boolean(options?.setupAgentId);
+  const selection = options?.runnerResolved && !revalidateSetupSelection
     ? { adapterType: data.adapterType ?? "process", adapterConfig: isPlainRecord(data.adapterConfig) ? data.adapterConfig : {} }
     : await resolveNewAgentRunnerForCompany(db, companyId, {
-        ...data, adapterConfig: isPlainRecord(data.adapterConfig) ? data.adapterConfig : {}, runner,
-        requireTargetResolution: true,
+        ...data,
+        adapterConfig: isPlainRecord(data.adapterConfig) ? data.adapterConfig : {},
+        runner: setupRunnerChoice ?? runner,
+        requireTargetResolution: revalidateSetupSelection,
+        ...(revalidateSetupSelection ? { onRunnerTarget: target => { setupRunnerTarget = target; } } : {}),
       });
+  if (options?.setupRunnerVerification) {
+    if (!options.setupAgentId) throw conflict("This setup's runner test is missing or stale. Keep the draft, then run Test again before hiring.", {
+      code: "agent_setup_runner_verification_stale",
+    });
+    if (setupRunnerChoice !== options.setupRunnerVerification.runnerChoice
+      || !revalidateSetupSelection || !setupRunnerTarget) {
+      throw conflict("This setup's runner test is missing or stale. Keep the draft, then run Test again before hiring.", {
+        code: "agent_setup_runner_verification_stale",
+      });
+    }
+  }
   data.adapterType = selection.adapterType;
   data.adapterConfig = selection.adapterConfig;
   const { ensureManager, assertBuiltInAgentMetadataMutationAllowed } = agentRecordQueries(db);
@@ -60,6 +79,29 @@ export async function prepareAgentHire(db: Db, companyId: string, input: CreateA
     ? await secretService(db).normalizeAdapterConfigForPersistence(companyId, data.adapterConfig, { adapterType })
     : {};
   const adapterConfig = normalizeProprioRunnerAdapterConfig(adapterType, rawAdapterConfig);
+  const prepared: CreateAgentData = { ...data, name: uniqueName,
+    appearance: data.appearance == null ? randomAgentAppearance() : agentAppearanceSchema.parse(data.appearance),
+    role, adapterType, adapterConfig, permissions: normalizedPermissions, runtimeConfig };
+  if (options?.setupRunnerVerification && options.setupAgentId) {
+    const context = await createAgentSetupRunnerProofContext(db, {
+      companyId,
+      setupAgentId: options.setupAgentId,
+      actorUserId: options.setupRunnerVerification.actorUserId,
+      runnerChoice: options.setupRunnerVerification.runnerChoice,
+      adapterType,
+      adapterConfig,
+      accountBinding: isPlainRecord(runtimeConfig.aiConnection) ? runtimeConfig.aiConnection : null,
+      defaultEnvironmentId: typeof prepared.defaultEnvironmentId === "string" ? prepared.defaultEnvironmentId : null,
+      target: setupRunnerTarget,
+      secretOwnerUserId: options.setupRunnerVerification.secretOwnerUserId,
+      lockDependencies: true,
+    });
+    if (!context || !verifyAgentSetupRunnerProof(options.setupRunnerVerification.proof, context)) {
+      throw conflict("This setup's runner test is missing or stale. Keep the draft, then run Test again before hiring.", {
+        code: "agent_setup_runner_verification_stale",
+      });
+    }
+  }
   const profile = { adapterType, adapterConfig };
   const providerApiDraft = options?.setupOnly === true && isProviderApiSetupDraft(profile);
   const providerApi = providerApiDraft ? null : resolveProviderApiPlacement({ agent: profile });
@@ -74,9 +116,7 @@ export async function prepareAgentHire(db: Db, companyId: string, input: CreateA
     decision: assertClaudeOAuthBindingInvariant({ adapterType, nextConfig: adapterConfig }),
   });
   if (options?.setupAgentId) await notifySkillVersionRetention(db, companyId);
-  return { ...data, name: uniqueName,
-    appearance: data.appearance == null ? randomAgentAppearance() : agentAppearanceSchema.parse(data.appearance),
-    role, adapterType, adapterConfig, permissions: normalizedPermissions, runtimeConfig };
+  return prepared;
 }
 
 export async function initializeAgentHire(txDb: Db, created: AgentHireRecord, options?: CreateAgentOptions) {
@@ -117,6 +157,22 @@ export async function initializeAgentHire(txDb: Db, created: AgentHireRecord, op
 export async function prepareAgentHireApproval(txDb: Db, existing: AgentHireRecord, approvedPayload?: Record<string, unknown> | null): Promise<AgentConfigurationPatch> {
   const approvedPatch = approvedPayload ? configPatchFromApprovalPayload(approvedPayload) : {};
   const patch = { ...approvedPatch } as AgentConfigurationPatch;
+  const effectiveAdapterType = typeof patch.adapterType === "string" ? patch.adapterType : existing.adapterType;
+  const effectiveAdapterConfig = isPlainRecord(patch.adapterConfig) ? patch.adapterConfig
+    : isPlainRecord(existing.adapterConfig) ? existing.adapterConfig : {};
+  if (effectiveAdapterType === "proprio_runner") {
+    const selection = await resolveNewAgentRunnerForCompany(txDb, existing.companyId, {
+      adapterType: effectiveAdapterType,
+      adapterConfig: effectiveAdapterConfig,
+      runner: "proprio",
+      defaultEnvironmentId: patch.defaultEnvironmentId === undefined
+        ? existing.defaultEnvironmentId : patch.defaultEnvironmentId,
+      requireTargetResolution: true,
+    });
+    patch.adapterType = selection.adapterType;
+    patch.adapterConfig = selection.adapterConfig;
+    if ("defaultEnvironmentId" in selection) patch.defaultEnvironmentId = selection.defaultEnvironmentId;
+  }
   const hasApprovedAdapterConfig = Object.prototype.hasOwnProperty.call(patch, "adapterConfig") && isPlainRecord(patch.adapterConfig);
   if (
     Object.prototype.hasOwnProperty.call(patch, "adapterConfig") &&
