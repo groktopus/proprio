@@ -24,6 +24,7 @@ import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import type { LifecycleAgent } from "../modules/agent-lifecycle/index.js";
 import { resolveDecisionSigningSecret } from "./decision-signing.js";
 import { sandboxBinding } from "./environment-probe.js";
+import type { SandboxTemplateIdentity } from "./sandbox-snapshot-qualification.js";
 import { serverVersion } from "../version.js";
 import { agentConfigurationRevision } from "../lib/agent-configuration-revision.js";
 import { lockAgentOnboardingReadiness } from "../lib/agent-onboarding-readiness-lock.js";
@@ -84,6 +85,8 @@ export type HarnessVerificationDependencySnapshot = {
     value: { id: string; status: string; latestVersion: number; aiSessionEpoch: number; updatedAt: Date } | null }>;
   defaults: Array<{ provider: string; userId: string; grantId: string | null; updatedAt: Date }>;
   environment: { id: string; driver: string; updatedAt: Date; config: unknown; envVars: unknown } | null;
+  sandboxBinding: Awaited<ReturnType<typeof sandboxBinding>>;
+  customImageTemplateIdentity: SandboxTemplateIdentity;
   router: { poolId: string; revision: number; updatedAt: Date; config: unknown; selection: unknown; member: unknown; pinnedMember: unknown } | null;
 };
 
@@ -247,6 +250,14 @@ export async function readHarnessVerificationDependencies(
       } : null,
     };
   });
+  const sandboxEnvironment = environment?.driver === "sandbox"
+    ? await environmentService(db).getById(environment.id)
+    : null;
+  let customImageTemplateIdentity: SandboxTemplateIdentity = null;
+  const sandboxImageBinding = sandboxEnvironment
+    ? await sandboxBinding(db, sandboxEnvironment, input.companyId, identity => { customImageTemplateIdentity = identity; })
+      .catch(() => null)
+    : null;
   const pool = poolRows[0];
   const pin = pinRows[0];
   const selectedMemberId = input.routerSelection?.memberId
@@ -257,7 +268,10 @@ export async function readHarnessVerificationDependencies(
   const router = pool ? { poolId: pool.id, revision: pool.revision, updatedAt: pool.updatedAt, config: pool.config,
     selection: pin?.selection ?? input.routerSelection ?? null, member: member ?? (input.routerSelection || pin ? null : undefined),
     pinnedMember: pin?.member ?? null } : null;
-  return { grants, connections, secrets, userSecrets, defaults, environment: environment ?? null, router };
+  return {
+    grants, connections, secrets, userSecrets, defaults, environment: environment ?? null,
+    sandboxBinding: sandboxImageBinding, customImageTemplateIdentity, router,
+  };
 }
 
 function canonicalHarnessVerificationValue(value: unknown): string {
@@ -273,6 +287,8 @@ export function harnessVerificationDependencyRevision(snapshot: HarnessVerificat
     userSecrets: [...snapshot.userSecrets].sort((a, b) => a.key.localeCompare(b.key)),
     defaults: [...snapshot.defaults].sort((a, b) => a.provider.localeCompare(b.provider) || a.userId.localeCompare(b.userId)),
     environment: snapshot.environment,
+    sandboxBinding: snapshot.sandboxBinding,
+    customImageTemplateIdentity: snapshot.customImageTemplateIdentity,
     router: snapshot.router,
   });
   return createHash("sha256").update(canonical).digest("hex");
@@ -380,7 +396,7 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
       await tests.assertAdapterTestEnvironmentForCompany(agent.companyId, environmentId, agent.adapterType);
       const environment = await environments.getById(environmentId);
       if (environment && environment.driver !== "local") {
-        const image = environment.driver === "sandbox" ? await sandboxBinding(db, environment, agent.companyId).catch(() => null) : null;
+        const image = environment.driver === "sandbox" ? initialDependencies.sandboxBinding : null;
         // Only an immutable image digest names the image a test ran in; a snapshot
         // name may be re-pointed without the allocation pinning it, so it never counts.
         const immutable = image && "image" in image;
@@ -448,7 +464,12 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
     if (digest && agent.harnessVerifiedDigest === digest) return "complete";
     const target = providerApi
       ? { executionTarget: null, environmentName: null, fallbackChecks: [], release: async (_status?: "released" | "failed") => {} }
-      : await tests.resolveAdapterTestExecutionContext({ agentId: agent.id, companyId: agent.companyId, adapterType: agent.adapterType, environmentId });
+      : await tests.resolveAdapterTestExecutionContext({
+        agentId: agent.id, companyId: agent.companyId, adapterType: agent.adapterType, environmentId,
+        ...(capturedEnvironment?.driver === "sandbox"
+          ? { expectedCustomImageTemplateIdentity: initialDependencies.customImageTemplateIdentity }
+          : {}),
+      });
     let status: "released" | "failed" = "failed";
     // A holder, so the account the probe callback records survives control-flow narrowing.
     const probed: { account: { connectionId: string; grantId: string } | null } = { account: null };
@@ -475,9 +496,9 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
         && probed.account?.grantId === selected.attribution.grantId);
       let proofRecorded = false;
       if (!unboundHostProbe && sameAccount) {
-        // Revalidate and persist one repeatable-read dependency snapshot. The
-        // stored revision fingerprint catches any dependency change after this
-        // snapshot, even if a caller supplied an older updatedAt value.
+        // Revalidate and persist one locked dependency snapshot. The stored
+        // revision fingerprint catches a dependency change even if a caller
+        // supplied an older updatedAt value.
         proofRecorded = await db.transaction(async tx => {
           await lockAgentOnboardingReadiness(tx, agent.id);
           const [latestAgent] = await tx.select().from(agents)
@@ -495,6 +516,10 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
           const latestRunnerRevision = dependencies.environment?.driver === "local" ? null
             : dependencies.environment?.updatedAt.toISOString() ?? null;
           const runnerStable = runnerRevision === latestRunnerRevision;
+          const sandboxBindingStable = canonicalHarnessVerificationValue(dependencies.sandboxBinding)
+              === canonicalHarnessVerificationValue(initialDependencies.sandboxBinding)
+            && canonicalHarnessVerificationValue(dependencies.customImageTemplateIdentity)
+              === canonicalHarnessVerificationValue(initialDependencies.customImageTemplateIdentity);
           const environmentStable = !environmentId
             || canonicalHarnessVerificationValue(dependencies.environment) === canonicalHarnessVerificationValue(initialDependencies.environment);
           const routerStable = JSON.stringify(dependencies.router) === JSON.stringify(initialDependencies.router);
@@ -528,7 +553,7 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
             });
           const sameUserSecretRevisions = JSON.stringify(initialDependencies.userSecrets) === JSON.stringify(dependencies.userSecrets);
           if (!sameCredentialEpochs || !sameDependencySecretRevisions || !sameUserSecretRevisions || !sameBindingRevision
-            || !runnerStable || !environmentStable || !routerStable) return false;
+            || !runnerStable || !sandboxBindingStable || !environmentStable || !routerStable) return false;
 
           const dependencyRevision = harnessVerificationDependencyRevision(dependencies);
           const verifiedVersions = currentVersions.map(({ id, latestVersion, aiSessionEpoch }) => ({ id, latestVersion, aiSessionEpoch }));
@@ -545,7 +570,10 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
             .where(and(eq(agents.id, agent.id), eq(agents.lifecycleVersion, snapshot.lifecycleVersion)))
             .returning({ id: agents.id });
           return Boolean(stored);
-        }, { isolationLevel: "repeatable read" });
+        // Template promotion locks the environment row but does not update it.
+        // READ COMMITTED lets the post-lock binding read see a promotion that
+        // completed while this transaction waited for that row.
+        }, { isolationLevel: "read committed" });
       }
       // A host-only CLI may have authenticated as any account and exposes no
       // persisted identity or rotation revision. Keep onboarding in verification

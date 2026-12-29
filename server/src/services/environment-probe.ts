@@ -43,11 +43,19 @@ export function parseSandboxPlatformFacts(output: string): PlatformFacts {
     ...(libc === "glibc" ? { glibcVersion: version?.trim() ?? "unknown" } : {}) };
 }
 /** The immutable runner image or snapshot identity of a sandbox environment, or null. */
-export async function sandboxBinding(db: Db, environment: Environment, companyId: string) {
+export async function sandboxBinding(
+  db: Db,
+  environment: Environment,
+  companyId: string,
+  onResolvedCustomImageTemplate?: (identity: SandboxTemplateIdentity) => void,
+) {
   const selectedTemplate: { value: SandboxTemplateIdentity } = { value: null };
   const parsed = await resolveEnvironmentDriverConfigForRuntime(db, companyId, environment, {
     applyCustomImageTemplate: true, readOnlyCustomImageTemplate: true,
-    onResolvedCustomImageTemplate: identity => { selectedTemplate.value = identity; },
+    onResolvedCustomImageTemplate: identity => {
+      selectedTemplate.value = identity;
+      onResolvedCustomImageTemplate?.(identity);
+    },
   });
   if (parsed.driver !== "sandbox") return null;
   const image = parsed.config.image;

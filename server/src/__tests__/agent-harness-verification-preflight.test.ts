@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
-import { agents, agentWakeupRequests, aiConnectionPools, aiProviderDefaults, authUsers, companies, companyMemberships, companySecrets, connectionGrants, createDb, environments, heartbeatRuns, issues, plugins, toolConnections } from "@groktopus/db";
+import { agents, agentWakeupRequests, aiConnectionPools, aiProviderDefaults, authUsers, companies, companyMemberships, companySecrets, connectionGrants, createDb, environmentCustomImageTemplates, environments, heartbeatRuns, issues, plugins, toolConnections } from "@groktopus/db";
 import type { AiConnectionPoolMember } from "@groktopus/shared";
 import type { AdapterEnvironmentTestResult } from "@groktopus/adapter-utils";
 import { agentHarnessVerificationService, harnessRunnerRevisionHash, harnessVerificationDependencyRevision,
@@ -42,6 +42,7 @@ describePostgres("saved harness account preflight", () => {
   let agent: typeof agents.$inferSelect;
   let userId: string;
   let account: { connectionId: string; grantId: string };
+  let customEnvironmentUnderTestId: string | null = null;
   let localEnvironmentBeforeTest: typeof environments.$inferSelect | null = null;
   let localEnvironmentUnderTestId: string | null = null;
   let fixtureNumber = 0;
@@ -102,6 +103,72 @@ describePostgres("saved harness account preflight", () => {
     return environment;
   }
 
+  async function customImageHarnessEnvironment() {
+    const environmentId = randomUUID();
+    customEnvironmentUnderTestId = environmentId;
+    const imageRef = (character: string) => `registry.example.test/proprio/custom@sha256:${character.repeat(64)}`;
+    const capturedAt = new Date("2020-01-01T00:00:00.000Z");
+    const [environment] = await db.insert(environments).values({
+      id: environmentId,
+      name: `Custom image harness ${environmentId.slice(0, 8)}`,
+      driver: "sandbox",
+      status: "active",
+      config: { provider: "kubernetes", backend: "job", inCluster: true, image: imageRef("a") },
+      envVars: {},
+      metadata: { managedKubernetesSandbox: true },
+    }).returning();
+    const [template] = await db.insert(environmentCustomImageTemplates).values({
+      environmentId,
+      provider: "kubernetes",
+      templateKind: "image",
+      templateRef: imageRef("b"),
+      sourceEnvironmentConfigFingerprint: null,
+      status: "active",
+      capturedAt,
+      createdAt: capturedAt,
+      updatedAt: capturedAt,
+    }).returning();
+    [agent] = await db.update(agents).set({ defaultEnvironmentId: environmentId }).where(eq(agents.id, agent.id)).returning();
+    vi.mocked(environmentTests.agentEnvironmentTestService).mockImplementation((database, manager) => ({
+      ...realEnvironmentTests(database, manager),
+      resolveAdapterTestEnvironmentId: vi.fn().mockResolvedValue(environmentId),
+      assertAdapterTestEnvironmentForCompany: vi.fn().mockResolvedValue(undefined),
+      resolveAdapterTestExecutionContext: allocate,
+      testManagedEnvironment: probe,
+    }));
+    return { environment: environment!, template: template! };
+  }
+
+  async function promoteCustomImageTemplate(environmentId: string, oldTemplateId: string, imageCharacter: string) {
+    const newTemplateId = randomUUID();
+    const now = new Date();
+    await db.transaction(async tx => {
+      await tx.select({ id: environments.id }).from(environments).where(eq(environments.id, environmentId)).for("update");
+      await tx.insert(environmentCustomImageTemplates).values({
+        id: newTemplateId,
+        environmentId,
+        provider: "kubernetes",
+        templateKind: "image",
+        templateRef: `registry.example.test/proprio/custom@sha256:${imageCharacter.repeat(64)}`,
+        sourceEnvironmentConfigFingerprint: null,
+        status: "superseded",
+        capturedAt: now,
+        createdAt: now,
+        updatedAt: now,
+      });
+      await tx.update(environmentCustomImageTemplates).set({
+        status: "superseded",
+        supersededByTemplateId: newTemplateId,
+        updatedAt: now,
+      }).where(eq(environmentCustomImageTemplates.id, oldTemplateId));
+      await tx.update(environmentCustomImageTemplates).set({
+        status: "active",
+        supersededByTemplateId: null,
+        updatedAt: now,
+      }).where(eq(environmentCustomImageTemplates.id, newTemplateId));
+    });
+  }
+
   async function waitForBlockedSecretStatements(minimum: number, statement: "insert" | "update") {
     for (let attempt = 0; attempt < 80; attempt += 1) {
       const [waiting] = await db.execute<{ waiting: boolean }>(sql`
@@ -155,6 +222,10 @@ describePostgres("saved harness account preflight", () => {
 
   afterEach(async () => {
     vi.restoreAllMocks();
+    if (customEnvironmentUnderTestId) {
+      await db.delete(environments).where(eq(environments.id, customEnvironmentUnderTestId));
+    }
+    customEnvironmentUnderTestId = null;
     if (localEnvironmentUnderTestId) {
       if (localEnvironmentBeforeTest) {
         await db.update(environments).set({ envVars: localEnvironmentBeforeTest.envVars, metadata: localEnvironmentBeforeTest.metadata,
@@ -221,6 +292,54 @@ describePostgres("saved harness account preflight", () => {
     expect(verified!.harnessVerifiedDigest).toMatch(
       new RegExp(`^v4:hmac-sha256:${agentConfigurationRevision(verified!)}:${harnessRunnerRevisionHash(null)}:[a-f0-9]{64}:[a-f0-9]{64}$`),
     );
+  });
+
+  it("binds a stable custom-image identity through the lease", async () => {
+    const { template } = await customImageHarnessEnvironment();
+    const expectedIdentity = {
+      id: template.id,
+      capturedAt: template.capturedAt!.toISOString(),
+      templateKind: "image",
+      bindingField: "image",
+    };
+
+    await expect(verify()).resolves.toBe("complete");
+    expect(allocate).toHaveBeenCalledWith(expect.objectContaining({
+      expectedCustomImageTemplateIdentity: expectedIdentity,
+    }));
+  });
+
+  it("rejects onboarding admission after a successful custom-image proof is promoted", async () => {
+    const { environment, template } = await customImageHarnessEnvironment();
+    await expect(verify()).resolves.toBe("complete");
+    [agent] = await db.update(agents).set({ lifecycleState: "ready", status: "idle" }).where(eq(agents.id, agent.id)).returning();
+    await expect(assertOnboardingAgentReady(db, { companyId: agent.companyId, agentId: agent.id })).resolves.toBeDefined();
+
+    await promoteCustomImageTemplate(environment.id, template.id, "c");
+    await expect(assertOnboardingAgentReady(db, { companyId: agent.companyId, agentId: agent.id }))
+      .rejects.toMatchObject({ details: { reason: "harness_unverified" } });
+  });
+
+  it("does not record lifecycle proof when the custom image is promoted during the probe", async () => {
+    const { environment, template } = await customImageHarnessEnvironment();
+    let enterProbe!: () => void;
+    let releaseProbe!: () => void;
+    const probeEntered = new Promise<void>(resolve => { enterProbe = resolve; });
+    const probeBarrier = new Promise<void>(resolve => { releaseProbe = resolve; });
+    probe.mockImplementationOnce(async () => {
+      enterProbe();
+      await probeBarrier;
+      return passed;
+    });
+
+    const verifying = verify();
+    await probeEntered;
+    await promoteCustomImageTemplate(environment.id, template.id, "c");
+    releaseProbe();
+
+    await expect(verifying).resolves.toBe("pending");
+    const [verified] = await db.select().from(agents).where(eq(agents.id, agent.id));
+    expect(verified!.harnessVerifiedDigest).toBeNull();
   });
 
   it("does not treat an SSH private-key rotation as an allowed managed account refresh", async () => {
