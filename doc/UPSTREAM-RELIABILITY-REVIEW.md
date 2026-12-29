@@ -13,17 +13,19 @@ Run one bounded pass for every self-hosted recovery qualification, before the
 release maintainer records candidate go/no-go. This is part of the existing
 release process, not a scheduled job.
 
-Keep the `last review date` and `coverage cutoff` separate. The last review
-date is the date of the most recent pass, even when it left search pages
-unreviewed. The coverage cutoff is the latest date through which every
-required query result was reviewed or an explicit sampling decision was
-recorded. Do not describe a sampled interval as fully covered.
+Record the `last review date` as the date of the most recent bounded pass.
+Each pass observes only its exact queries and returned IDs. A capped `updated:`
+search is not a complete history and never establishes that all results in its
+date range were reviewed. Report the exact query/date buckets, source revisions
+checked, and any overflow left `unreviewed` or explicitly `sampled`; do not
+claim full coverage of a date range from a capped search.
 
-If a review window is missed, record the date gap and its exact queries as
-backlog. Before the next candidate decision, run a fresh search from the last
-review date, inclusive, and resume older backlog. A pass may advance the last
-review date while backlog remains; it must not advance the coverage cutoff
-past that backlog.
+If a review window is missed, record the date gap and its exact query families.
+Before the next candidate decision, run a fresh bounded search from the last
+review date, inclusive, through the current review date, then process known
+unresolved source IDs from a separate backlog. An unavailable source never
+blocks the fresh search. Keep each query/date record unchanged; a later search
+is a new observation, not a continuation of an older result page.
 
 ## Review method
 
@@ -44,95 +46,80 @@ source kind (`issue` or `pull_request`) and ID. Record its exact UTC
 and result; evidence status; review status; lead disposition; and next action.
 A result-list entry or metadata-only lookup is not a completed disposition.
 Keep `review_status=open` until source evidence is checked and a disposition
-is recorded. An explicit sampling decision sets `review_status=sampled` and
-marks the parent window `sampled`, not complete. Record the exact source kind,
-ID, and query window sampled; that decision does not become a reusable
-deduplication record for later windows.
+is recorded. An explicit sampling decision sets `review_status=sampled`.
+Record the exact source kind, ID, query bucket, and sampling reason; that
+decision does not become a reusable deduplication record for later revisions.
 
-Use an item-by-ID lookup for every source whose timestamp is unknown or
-changed, or whose evidence or disposition is incomplete. Do this independently
-of the moving `updated:` search, so an older item does not disappear from
-follow-up when its last update predates the next date window. For an upstream
-issue, use `gh api repos/paperclipai/paperclip/issues/<number>`; for a pull
-request, use `gh api repos/paperclipai/paperclip/pulls/<number>`. Retrieve and
-review the source evidence, then record the new timestamp and result. Skip a
-source only when its current `updatedAt` is known, matches the stored value,
-and its evidence review has a completed disposition. A metadata-only or
+Queue an item-by-ID lookup for each source whose timestamp is unknown or
+changed, or whose evidence or disposition is incomplete. Process these in
+saved inventory order up to the per-pass backlog budget; carry unattempted IDs
+forward. Do this independently of the fresh `updated:` searches, so an older
+item does not disappear from follow-up when its last update predates the next
+date window. For an upstream issue, use
+`gh api repos/paperclipai/paperclip/issues/<number>`; for a pull request, use
+`gh api repos/paperclipai/paperclip/pulls/<number>`. Retrieve and review the
+source evidence, then record the new timestamp and result. Reuse a completed
+disposition only when source kind, ID, and current `updatedAt` match the
+inventory and the evidence review is complete. A metadata-only or
 `read-unavailable` item remains open even if a provisional lead disposition
 was recorded. If a point lookup or content read fails, retain the item as open
-and queue another item-by-ID retry; only an explicit sampling decision can
-drop it.
+and queue another item-by-ID retry; it does not hold the fresh search open and
+cannot support `fixed-on-base`.
 
 Then follow links between a report and its proposed or merged fix. Compare
 candidate fixes with the exact Proprio source and existing regression evidence;
 do not infer applicability from a title, report, or upstream merge alone.
 
-Keep each pass bounded to at most 10 results per exact query. Record the fixed
-date window, exact query, total match count, returned IDs, `hasNextPage`,
-`endCursor`, and the next cursor. If a window has more than 10 matches, split
-it at the midpoint into non-overlapping, day-aligned date subwindows. The
-earlier subwindow ends the day before the later one starts. Split each
-overflowing subwindow again until its result count fits in one page. Record
-each exact subwindow and its result count in the backlog. If a one-day
-subwindow still has more than 10 matches, use cursor pagination and record the
-next cursor.
+### Bounded searches and hard pass budget
 
-### Hard pass budget and checkpoints
+Treat each exact query/date bucket as one bounded observation. Limit each
+search to 10 returned IDs. Record the fixed UTC date range, exact query, total
+match count, returned IDs, returned `updatedAt` values when available, and
+whether the response indicates more results. Search results sorted by
+`updatedAt` can change membership or order between requests. Never save or
+resume a cursor across passes, and do not infer complete coverage from a
+returned page, `hasNextPage`, or an empty later page. Do not recursively split
+or paginate an over-cap query to exhaust upstream history.
 
-Each pass has a hard budget of 24 upstream request units: at most 12 for new
-activity and at most 12 for open backlog. One unit is one upstream search-page
-request (including discovery queries), cursor-page request, or item-by-ID
-metadata/content read attempt. Count each separate request and retry again.
-Item reads for results discovered by a new search use the new-activity budget.
-Do not transfer unused units between buckets.
+When the match count exceeds the returned IDs, mark the unreturned portion
+`unreviewed`. If the release maintainer chooses a sample, record the sample
+rule, the IDs actually inspected, and mark that query bucket `sampled`. In
+either case, do not say the unreturned results were reviewed or that the date
+range is fully covered. Keep each observation unchanged; a rerun is a new
+observation of the same query/date bucket. Deduplicate source evidence by
+source kind, ID, and `updatedAt` revision. Reuse a completed disposition only
+when all three match the inventory; changed or unknown revisions require a
+point lookup and evidence review.
 
-Spend the new-activity bucket in the listed query-family order, then in
-returned-ID order, including the source reads needed to disposition those
-items. Spend the backlog bucket first on open item inventory rows with unknown
-timestamps, incomplete evidence, or no completed disposition, in saved
-inventory order, using item-by-ID lookup. Then resume historical query windows,
-child subwindows, and cursors in their saved order. Every root/subwindow
-first-page request and every cursor-page request consumes a unit; do not widen
-a window or start another subwindow request after its bucket is exhausted.
+Each pass has a hard budget of 24 upstream request units: at most 12 for fresh
+activity and at most 12 for the open per-ID backlog. One unit is one search
+request or one item-by-ID metadata/content read attempt; count each separate
+request and retry. Do not transfer unused units between buckets.
 
-At the start of a pass, number the remaining operations in an ordered
-checkpoint ledger. Each checkpoint records its bucket, exact fixed query and
-date window plus cursor, or source kind and ID, units spent, latest attempt
-date/result, and exact next action. Save the next uncompleted operation when a
-bucket is exhausted. The next pass resumes that checkpoint before starting a
-new window in that bucket. If the fresh window remains open when its budget is
-exhausted, keep its original end date and do not advance the last review date.
-Advance that date only after the fresh window is complete or explicitly
-sampled. Do not advance the coverage cutoff past any open query window or
-incomplete item.
+Use the fresh-activity bucket first for one first-page request for each of the
+six source-kind/topic query families (issue and pull request searches for
+wake, stop, and restart), in that order. Use at most the remaining six units
+for ID reads of sources returned by those searches, in returned-ID order.
+Record a failed search and continue with the remaining query families. A
+failed source read becomes an open per-ID backlog item and does not prevent
+fresh searches from running.
 
-Keep a parent window open until every child subwindow is complete. A subwindow
-is complete only when all returned IDs have an evidence status and completed
-disposition (or an explicit sampling decision), and `hasNextPage` is false.
-Metadata-only and `read-unavailable` items are incomplete. Do not move a cursor
-or coverage cutoff past unreviewed results. If no cursor was saved, or a cursor
-no longer works, rerun the exact query from the first page and skip only IDs
-whose known current `updatedAt` matches the inventory and whose evidence has a
-completed disposition. Do not replace an open backlog window with a newer
-window. Keep the original window open until its results are exhausted or
-explicitly sampled.
+Use the backlog bucket only for item-by-ID retries of known open inventory
+items with unknown timestamps, incomplete evidence, or no completed
+disposition, in saved inventory order. At the start of each pass, record the
+units used in each bucket and the next backlog source kind and ID when that
+bucket runs out. The next pass runs its fresh searches regardless of whether
+any backlog item remains unavailable, then continues those ID retries within
+the new backlog budget. Search failures and source-read failures remain
+separate records; neither is evidence that a lead is `fixed-on-base`.
 
-If a source or metadata read fails, record its URL, UTC attempt date, method,
-status or error, query window, and retry owner/date in the source's inventory
-row. Keep the source and its page in backlog with evidence status
-`read-unavailable`. Retry with an item-by-ID lookup before closing the page;
-do not wait for the source to reappear in a later `updated:` search. If the
-retry also fails, retain `read-unavailable`; it is not a reviewed result and
-does not advance the coverage cutoff. Keep this evidence status separate from
-the lead disposition. A window may close with an unavailable result only after
-an explicit sampling decision says that result is dropped.
-
-For sampling, record the exact source kind and ID of each dropped result, its
-query window, and why it is sampled out. Mark that window `sampled`, not fully
-covered. A sampling decision closes only the item in that exact window; it
-does not create a reusable skip for a later window. Advancing the coverage
-cutoff after sampling means those results will not be reviewed later unless
-they appear in a new window.
+For a failed source or metadata read, record its URL, UTC attempt date, method,
+status or error, and retry owner/date in the source's inventory row. Keep the
+item open with evidence status `read-unavailable`, separate from its lead
+disposition. A failed lookup does not hold a query bucket open. For source-level
+sampling, record the exact source kind and ID, its query window, and why it is
+sampled out; set `review_status=sampled` for that item. Sampling a known item
+does not create a reusable skip for a later revision.
 
 Deduplicate by symptom and affected execution path. Keep all upstream links on
 one Proprio lead when they describe the same demonstrated cause. Keep records
@@ -160,7 +147,10 @@ can hold or approve a candidate, using evidence for that exact candidate and
 the existing gates in [RELEASE-CHECKLIST.md](RELEASE-CHECKLIST.md). A public
 upstream report or a `needs-base-recheck` disposition is not by itself a hold.
 When a behavior is verified on Proprio, link one owning issue or focused check,
-its owner, and the candidate SHA before considering a release impact.
+its owner, and the candidate SHA before considering a release impact. A
+metadata-only or `read-unavailable` upstream source cannot support
+`fixed-on-base`; that disposition requires source-path evidence at the exact
+inspected Proprio SHA.
 
 ## Suspected security issues
 
@@ -173,9 +163,10 @@ maintainers aim to acknowledge within seven calendar days.
 
 ## First-pass inventory: reviewed 2026-12-28; query window 2026-09-29 through 2026-12-28
 
-The last review date is 2026-12-28. No coverage cutoff is established because
-the six date-bounded queries below were not exhausted and no sampling decision
-was recorded. The inspected Core revision was
+The last review date is 2026-12-28. The six date-bounded queries below are
+bounded first-page observations; their counts exceed the 10-result cap, so
+their unreturned results are `unreviewed`. This record makes no claim of
+complete chronological coverage. The inspected Core revision was
 [`6ffc50c27059076b136efd66fa39b6377fbc3b73`](https://github.com/groktopus/proprio/commit/6ffc50c27059076b136efd66fa39b6377fbc3b73),
 the fetched `origin/main` head. The date range is the upstream
 `updated:` qualifier, not a claim that every report was created in this range.
@@ -205,15 +196,16 @@ page was intentionally truncated.
 | `pull_request` | Stop | `repo:paperclipai/paperclip is:pr updated:2026-09-29..2026-12-28 stop in:title sort:updated-desc` | 534; #19907, #24542, #22508, #24598, #27658, #21459, #22978, #27574, #27572, #27571 |
 | `pull_request` | Restart | `repo:paperclipai/paperclip is:pr updated:2026-09-29..2026-12-28 restart in:title sort:updated-desc` | 239; #21928, #26048, #19804, #21019, #26935, #27354, #26952, #24577, #26219, #24593 |
 
-All six date-bounded queries remain open backlog. These returned-ID lists are
-the first-page inventory, not a completed disposition list. The source kind is
-shown for each set; every ID is an item keyed by that kind and ID. Although
+The six date-bounded queries are first-page observations, not an exhaustive
+backlog to resume with cursors. All six counts exceed the 10-result cap, so
+each query's unreturned remainder is `unreviewed`. The source kind is shown
+for each set; every returned ID is an item keyed by that kind and ID. Although
 the search responses included `updatedAt`, this record retained per-ID values
 only for the five selected issues below. Treat the saved timestamp as
-`unknown` for every other listed ID. The first 10 IDs in each row were checked
-for metadata; the remaining results were not reviewed. Listing an ID or
-checking its title/metadata does not complete its evidence review or
-disposition. For every other first-page ID not expanded in the selected-issue
+`unknown` for every other returned ID. The first 10 IDs in each row were
+checked for metadata; the unreturned results were not reviewed. Listing an ID
+or checking its title/metadata does not complete its evidence review or
+disposition. For every other returned ID not expanded in the selected-issue
 and failed-read rows below, the saved inventory values are:
 
 - `last_lookup`: GraphQL search on 2026-12-28
@@ -224,29 +216,23 @@ and failed-read rows below, the saved inventory values are:
 - `next_action`: point lookup by the recorded source kind and ID
 
 On the next pass, create or update one inventory row per unique source kind
-and ID, preserving every query window in which it appeared. Record the known
-timestamp or `unknown`, latest dated lookup result, evidence/review status,
-disposition, and exact next action. Point-lookup every unknown, unavailable,
-or otherwise incomplete item by source kind and ID independently of the new
-date search. Rerun each exact historical query with the same root date window;
-skip an item only when its current timestamp is known, unchanged, and its
-evidence has a completed disposition. The original pass did not save GraphQL
-pagination cursors or subwindow counts, so preserve each root query as open and
-rebuild its ordered child-window/cursor checkpoints under the pass budget.
-Keep each root open until every item and subwindow is complete or an explicit
-sampling decision records which unsampled results are dropped. Search new
-activity from 2026-12-28 through the current review date, inclusive, even
-while this backlog remains. This one-day overlap is a new query window; it
-does not replace item-by-ID retries or change the historical root window.
+and ID, preserving the query/date buckets in which it appeared. Record the
+known timestamp or `unknown`, latest dated lookup result, evidence/review
+status, disposition, and exact next action. Queue every unknown, unavailable,
+or otherwise incomplete item for point lookup by source kind and ID, separate
+from the fresh date searches. Process queued IDs in saved order under the
+12-unit backlog cap and carry unattempted items forward. Reuse a disposition
+only when the current source kind, ID, and `updatedAt` match the inventory and
+its evidence has a completed disposition. The original pass did not save a
+complete request-unit ledger; do not reconstruct one or claim it met the new
+budget retroactively.
 
-The reproducible seed split for each root query is
-`2026-09-29..2026-11-12` and `2026-11-13..2026-12-28`. These inclusive
-subwindows do not overlap and cover the full root date window. Apply the same
-title term and `is:issue` or `is:pr` filter from the root query to each
-subwindow. Record each new count; split any subwindow above 10 at its midpoint
-until it fits one page, or paginate a one-day subwindow with a saved cursor.
-Keep the historical root queries above unchanged. The next fresh query starts
-at 2026-12-28, the last review date, to overlap that UTC day.
+Keep the six historical root queries and their exact date range above
+unchanged. A new fresh pass runs the six query families from 2026-12-28, the
+last review date, through its current review date, inclusive. If a later pass
+repeats a historical query/date bucket, rerun it from the first page and append
+the returned IDs and revisions as a new observation; never resume a saved
+cursor or replace the earlier record.
 
 Minimal GitHub API metadata reads on 2026-12-28 used
 `gh api repos/paperclipai/paperclip/issues/<number>` with the field filter
@@ -271,10 +257,10 @@ body-read attempt was recorded. It remains open for an item-by-ID source read.
 
 | Source | Link | Query window | Failure record | Next action |
 | --- | --- | --- | --- | --- |
-| #18315 | [Upstream issue](https://github.com/paperclipai/paperclip/issues/18315) | Issues, wake; 2026-09-29..2026-12-28 | `FetchUrl` returned HTTP 400; attempt date 2026-12-28, exact time not retained. | `read-unavailable`; release maintainer point-looks up `issue #18315` and retries the source read by ID before candidate go/no-go. Keep open until read or explicitly sampled. |
-| #18679 | [Upstream issue](https://github.com/paperclipai/paperclip/issues/18679) | Issues, wake; 2026-09-29..2026-12-28; also linked from #513 | `FetchUrl` returned HTTP 400; attempt date 2026-12-28, exact time not retained. | `read-unavailable`; release maintainer point-looks up `issue #18679` and retries the source read by ID before candidate go/no-go. Keep open until read or explicitly sampled. |
-| #20801 | [Upstream issue](https://github.com/paperclipai/paperclip/issues/20801) | Issues, Stop; 2026-09-29..2026-12-28 | HTTP 400 reported in the independent review; attempt date 2026-12-28, exact time and method not retained. | `read-unavailable`; release maintainer point-looks up `issue #20801` and retries the source read by ID before candidate go/no-go. Keep open until read or explicitly sampled. |
-| #27478 | [Upstream issue](https://github.com/paperclipai/paperclip/issues/27478) | Issues, Stop and restart; 2026-09-29..2026-12-28 | HTTP 400 reported in the independent review; attempt date 2026-12-28, exact time and method not retained. | `read-unavailable`; release maintainer point-looks up `issue #27478` and retries the source read by ID before candidate go/no-go. Keep open until read or explicitly sampled. |
+| #18315 | [Upstream issue](https://github.com/paperclipai/paperclip/issues/18315) | Issues, wake; 2026-09-29..2026-12-28 | `FetchUrl` returned HTTP 400; attempt date 2026-12-28, exact time not retained. | `read-unavailable`; retry by ID within the per-pass backlog budget or explicitly sample. Carry it forward if the budget runs out; the unavailable source alone is not a release hold. |
+| #18679 | [Upstream issue](https://github.com/paperclipai/paperclip/issues/18679) | Issues, wake; 2026-09-29..2026-12-28; also linked from #513 | `FetchUrl` returned HTTP 400; attempt date 2026-12-28, exact time not retained. | `read-unavailable`; retry by ID within the per-pass backlog budget or explicitly sample. Carry it forward if the budget runs out; the unavailable source alone is not a release hold. |
+| #20801 | [Upstream issue](https://github.com/paperclipai/paperclip/issues/20801) | Issues, Stop; 2026-09-29..2026-12-28 | HTTP 400 reported in the independent review; attempt date 2026-12-28, exact time and method not retained. | `read-unavailable`; retry by ID within the per-pass backlog budget or explicitly sample. Carry it forward if the budget runs out; the unavailable source alone is not a release hold. |
+| #27478 | [Upstream issue](https://github.com/paperclipai/paperclip/issues/27478) | Issues, Stop and restart; 2026-09-29..2026-12-28 | HTTP 400 reported in the independent review; attempt date 2026-12-28, exact time and method not retained. | `read-unavailable`; retry by ID within the per-pass backlog budget or explicitly sample. Carry it forward if the budget runs out; the unavailable source alone is not a release hold. |
 
 | Area | Sources and evidence | Disposition |
 | --- | --- | --- |
@@ -287,19 +273,25 @@ The `fixed-on-base` disposition in the #513 row applies only to the Proprio
 symptom; it does not complete upstream inventory items #18315 or #18679. Both
 remain `read-unavailable` and open for point lookup and retry.
 
-### Resume example: older item and exhausted budget
+### Example: fresh intake and an older failed read
 
 The saved inventory for `issue #18679` has `updatedAt=2026-11-17` and a
 source-read failure dated 2026-12-28. A later fresh query beginning
 `updated:2026-12-28..2026-12-29` will not return it because its timestamp is
-older. The backlog checkpoint still names `issue #18679`, so the next item
-operation is a point lookup by ID, for example
-`gh api repos/paperclipai/paperclip/issues/18679`; do not wait for a new date
-search to surface it. If the 12-unit backlog budget is exhausted while
-`issue #18679` is the next item, save its exact lookup/read as the next
-checkpoint in order. Keep it `read-unavailable`, leave the window open, and do
-not advance the coverage cutoff. The next pass resumes the saved checkpoints
-in order within its new backlog budget.
+older. The six fresh query requests still run from the new-activity budget;
+they do not wait for the #18679 read. The separate backlog budget retries the
+known ID, for example with
+`gh api repos/paperclipai/paperclip/issues/18679`. If the 12-unit backlog
+budget ends while #18679 is next, record the next source kind, ID, and exact
+lookup action. Keep it `read-unavailable` and open; its missing source
+evidence cannot mark a lead `fixed-on-base`.
+
+For a query with 534 matches and 10 returned IDs, record the first-page IDs as
+the observed sample and mark the unreturned remainder `unreviewed`, unless the
+release maintainer records a deliberate query-level sample and its rule. A
+later observation starts from the first page and compares source kind, ID, and
+`updatedAt` revision. It does not continue a cursor or claim that the mutable
+search returned every matching source.
 
 This is first-pass discovery and metadata triage, not full review of all search
 matches, an upstream code audit, or release qualification. The first pass did
@@ -307,10 +299,9 @@ not retrieve issue-page content or comments; the table above records each
 failed read, its link and available date, and the required retry. The
 first-page caps leave the other matches untriaged, and this pass did not retain
 a complete request-unit ledger. Do not claim it met the 24-unit budget
-retroactively. The next pass searches new
-activity from 2026-12-28 through its review date, rechecks the carried leads,
-retries all unknown, unavailable, or undispositioned inventory items by ID,
-and resumes all six open query windows under the hard pass budget. The one-day
-overlap does not replace these point lookups or the historical query windows.
-The coverage cutoff stays unset until every result is reviewed or explicitly
-sampled with the unsampled results recorded as dropped.
+retroactively. The next pass searches fresh activity from 2026-12-28 through
+its review date, then retries unknown, unavailable, or undispositioned
+inventory items by ID under the separate backlog budget. The one-day overlap
+does not replace these point lookups or rewrite the historical query records.
+Keep each query's unreturned results explicitly `unreviewed` or `sampled`;
+never describe this bounded procedure as exhaustive chronological coverage.
