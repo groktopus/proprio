@@ -22,7 +22,8 @@ disposable file as the only external effect.
    board identity that can read the run. Verify the expected result is
    visible and correct. Compare all expected artifacts with the fixture and
    count durable effect receipts across attempts. For this workload exactly
-   one effect must exist. Missing or uncertain proof cannot be good.
+   one effect must exist. Omit elapsedMs if timing is unknown. This counts
+   as a bad outcome. A supplied duration must be a nonnegative integer.
 4. Freeze cohort membership by start time. Assign ordinals 1 through eligible
    before joining observations. Count an overdue unresolved assignment once
    in backlog. Keep missing observations in the denominator. Reconcile the

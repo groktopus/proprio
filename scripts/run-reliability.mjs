@@ -18,8 +18,9 @@ function evaluate({ eligible, targetBps, deadlineMs, observations }) {
       throw new Error("invalid sequence");
     }
     seen.add(row.sequence);
+    const elapsedMs = row.elapsedMs === undefined ? null : count(row.elapsedMs);
     if (row.visibleSuccess === true && row.artifactsIntact === true &&
-        row.effects === 1 && count(row.elapsedMs) <= deadlineMs) good++;
+        row.effects === 1 && elapsedMs !== null && elapsedMs <= deadlineMs) good++;
   }
   const missing = eligible - seen.size;
   const breached = !eligible || missing > 0 || BigInt(good) * 10000n < BigInt(targetBps) * BigInt(eligible);

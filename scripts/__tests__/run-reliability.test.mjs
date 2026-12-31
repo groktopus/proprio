@@ -57,3 +57,13 @@ test("compare exact basis points and isolate recovery probes", () => {
   evaluate({ scope: "probe" }, 0);
   evaluate({ scope: "private-data" }, 2);
 });
+
+test("missing timing is bad evidence and malformed timing always invalidates input", () => {
+  const accepted = (change) => ({ ...window, observations: [{ ...good, ...change }] });
+  const report = evaluate({ accepted: accepted({ elapsedMs: undefined }) }, 1);
+  assert.equal(report.accepted.good, 0);
+  assert.equal(report.accepted.eligible, 1);
+  for (const elapsedMs of [-1, null, "100", 0.5]) {
+    evaluate({ accepted: accepted({ elapsedMs, visibleSuccess: false }) }, 2);
+  }
+});
