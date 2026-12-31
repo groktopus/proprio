@@ -40,7 +40,10 @@ storage layout, key custody or worker recovery behavior.
    Record the latest restorable point and the full available interval at
    loss. Compare backup lag then against the RPO. If T is still pending,
    count the wait against RTO. A later successful restore cannot erase a
-   failure at loss. Stop on an expired point or an exceeded time bound.
+   failure at loss. For a hard-loss claim require proof that all recovery
+   data through T was durable outside the failed source at cutoff.
+   Without this evidence mark hard loss incomplete and report delayed
+   restoration separately. Stop on an expired point or exceeded time bound.
 
 ## Restore and verify
 
@@ -128,8 +131,11 @@ storage layout, key custody or worker recovery behavior.
    post-T work against independent receipts after outstanding attempts
    have settled. Leave every uncertain delivery fenced on the restored
    deployment. If this cannot be enforced, keep dispatch disabled.
-   Verify one authoritative database and
-   storage set before moving traffic. Reopen admission gradually and
+   Repeat deletion reconciliation through the actual cutover fence,
+   including changes after validation. Apply the same coverage and
+   quarantine rules. Verify denied reads and downloads through all
+   paths. Confirm one authoritative database and storage set before
+   moving traffic. Reopen admission gradually and
    observe backlog and delivery. On regression close ingress, stop
    writers and preserve new writes before choosing a recovery point.
    Never switch back to a stale writable copy. In this drill leave real
