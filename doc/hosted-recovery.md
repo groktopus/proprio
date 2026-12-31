@@ -1,0 +1,118 @@
+# Isolated hosted recovery and load gates
+
+Use this procedure for the [ECS, RDS and EFS profile](../docs/deploy/aws-ecs.md)
+in [plan 06](https://github.com/groktopus/proprio/issues/224). It contains
+no hosted results. Keep the source deployment unchanged. Use a separate
+disposable QA source seeded with synthetic data, a separate restore target
+and a separate load fixture. Never reuse production credentials or routes.
+
+## Prepare the recovery set
+
+The deployment owner records the approved environment, exact source and
+image digest, database version, encryption and storage configuration,
+incident clock, maximum data loss (RPO), maximum time to useful service
+(RTO), retention, cost limit and cleanup owner before the drill. Repeat
+before qualifying a new profile and after changing the backup engine,
+storage layout, key custody or worker recovery behavior.
+
+1. Start with no real provider access. In the QA fixture create a task,
+   a completed run, an attachment with known bytes, an encrypted test
+   secret and an observable external effect against a stub with its own
+   receipt ledger. Include an uncertain publication where the stub accepted
+   a send but the application lacks its acknowledgement.
+2. Drain and fence writers and schedulers across all QA replicas. Hold
+   credentials and deny provider egress. Keep the stub ledger outside
+   the rollback boundary. Record task history, object versions, content
+   digests, workspace files, configuration version and key references in
+   a restricted manifest. Retain separate recovery copies of the storage
+   and keys. Test that the recovery identity can access them.
+3. With only the fixture marker writer active, commit marker A in a
+   dedicated QA table. Record a database UTC clock sample after commit.
+   Choose a later whole UTC second T. Keep the database otherwise quiet.
+   Wait until the database clock is strictly past T, then commit B.
+   Retain both commit brackets and verify both markers on the fixture.
+   Make no further changes to that source. Verify T lies inside the
+   provider's restorable interval before declaring the simulated loss.
+
+## Restore and verify
+
+1. Start the recovery timer at the declared loss. Ask the database owner
+   to restore the QA instance to T under a new isolated identifier. Verify
+   the endpoint and immutable resource identity differ from the source.
+   Query A and B before migrations. Require A present and B absent. A
+   bracket establishes an interval. Record provider-reported replay time
+   separately, or mark exact replay time unknown. Compare the age of the
+   last proven durable data at loss with the RPO. Hold on insufficient
+   precision.
+2. Restore EFS and other objects to new storage from the matching frozen
+   set. Restore configuration and key versions through the recovery
+   identity. Replace every database, listener, storage and callback
+   destination with its isolated equivalent. Check roles and grants,
+   direct migration access, certificate verification and runtime identity.
+   Validate the manifest and apply outstanding deletion obligations
+   before opening access. Quarantine inconsistent or unexpected files.
+3. Before any application startup, follow the
+   [offline publication hold](database-backups.md#restoring-a-database-with-outbound-slack-publications)
+   for every restored Slack connection. Verify both sides are offline.
+   Compare unresolved sends with the independent stub ledger. Preserve
+   uncertain state when evidence is insufficient. A matching message
+   body cannot establish identity. Require one observed publication after
+   recovery. Never replay to find out whether a send succeeded.
+4. Reconcile queued agents, interrupted runs, missed schedules and
+   background deliveries offline. Do not start a controller that could
+   dispatch unrelated work. If isolation cannot be enforced, stop here.
+   Run migrations on the target and start the pinned build privately.
+   Check readiness, task history, run artifacts, attachment bytes and
+   decryption without logging plaintext. Admit one synthetic assignment,
+   verify one durable receipt, then read the result back through the API.
+   Record this time separately from first readiness. Compare time from
+   loss through verified result with RTO.
+5. In a real cutover, the deployment owner fences old writers, reconciles
+   any accepted work after T and verifies one authoritative database and
+   storage set before moving traffic. Reopen admission gradually and
+   observe backlog and delivery. On regression close ingress, stop
+   writers and preserve new writes before choosing a recovery point.
+   Never switch back to a stale writable copy. In this drill leave real
+   traffic untouched and remove only inventoried disposable resources.
+
+## Restart and capacity evidence
+
+Keep these trials separate from restore timing.
+
+- For [#621](https://github.com/groktopus/proprio/issues/621), extend the
+  [deployed audit exercise](../.github/workflows/deployed-audit-reconstruction.yml)
+  in isolated staging. Record the accepted effect before shutdown. Hold
+  one late worker through its deadline, require the named timeout and
+  bounded exit, then verify readiness, durable receipts, unresolved work
+  and a single effect after restart. Ordinary graceful restart alone
+  leaves this gate open.
+- For [#180](https://github.com/groktopus/proprio/issues/180), review
+  each plan independently. The default ramp exceeds this scope. These
+  commands exercise only the planner on loopback.
+
+  ```sh
+  node scripts/scale-agents-ramp.ts --dry-run --target-kind local --base-url http://127.0.0.1:34871 --steps 10
+  node scripts/scale-agents-ramp.ts --dry-run --target-kind local --base-url http://127.0.0.1:34871 --steps 50
+  ```
+
+  For an approved hosted run, validate the target guard, workload, agent,
+  budget and stop rules. Supply the instance-admin metrics URL ending in
+  /api/instance/server-metrics via PROPRIO_SCALE_METRICS_URL and the
+  approved credential via PROPRIO_SCALE_METRICS_TOKEN. Verify the sample
+  source covers every serving process. Keep credentials out of evidence.
+  Save offered and completed tasks, retries, event lateness, pre-handler
+  and board latency, main-thread CPU, lease misses, spend and cleanup.
+  Stop on a failed criterion, uncontrolled backlog, lease miss or connection
+  exhaustion. Drain and verify recovery. Missing metrics and an untested
+  process-kill criterion remain incomplete. Require a reviewed result
+  before 50. A 200-agent test needs a new decision.
+- For [#189](https://github.com/groktopus/proprio/issues/189), record
+  steady, mixed release and post-drain backend peaks, reservations,
+  migration activity, dedicated waits, over-limit admissions, lock waits
+  and the first headroom alert and clearance. Separate pooler clients
+  from server backends. Check continuity on both sides of the rollout.
+
+Publish a sanitized record per trial with date, operator, revision,
+topology, predeclared limits, actual timings, control and treatment counts,
+observed gaps, cleanup result and evidence links. Record pass, fail or
+incomplete for each gate and identify who owns any remaining condition.

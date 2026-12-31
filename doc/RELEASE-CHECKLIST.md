@@ -60,3 +60,5 @@ promotion lane below; do not treat source qualification as image qualification.
   [upstream reliability review](UPSTREAM-RELIABILITY-REVIEW.md). Treat upstream
   reports as leads; record any release hold only against evidence for the exact
   candidate and the existing gates.
+- For hosted PostgreSQL, use the [isolated recovery and load gates](hosted-recovery.md)
+  before recording a recovery point or increasing offered load.
