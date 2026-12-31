@@ -5,22 +5,22 @@ import { test } from "node:test";
 // "hint" identifies a head, never the trusted conclusion.
 // Expected projection reads and virtual detection delay for each trace.
 const cases = [
-  ["missing dispatch", 1, [0], [], [[300, "a", "owner", "investigate"]]],
-  ["healthy", 3, [], [[20, { hint: "a" }], [200, { hint: "a" }]], []],
-  ["old head", 3, [0], [
+  ["missing dispatch", [300], [0], [], [[300, "a", "owner", "investigate"]]],
+  ["healthy", [20, 200, 300], [], [[20, { hint: "a" }], [200, { hint: "a" }]], []],
+  ["old head", [10, 90, 300], [0], [
     [10, { head: "b", hint: "b" }], [20, { hint: "a" }],
     [90, { checks: ["fail"], hint: "b" }],
   ], [[90, "b", "owner", "repair"]]],
-  ["overlap", 4, [0], [
+  ["overlap", [18, 19, 20, 300], [0], [
     [18, { checks: ["pass", "running"], hint: "a" }],
     [19, { checks: ["pass", "pass"], hint: "a" }], [20, { hint: "a" }],
   ], [[19, "a", "owner", "review"]]],
-  ["lost hint", 1, [230], [[70, { checks: ["fail"] }]], [[70, "a", "owner", "repair"]]],
-  ["revocation", 3, [0], [
+  ["lost hint", [300], [230], [[70, { checks: ["fail"] }]], [[70, "a", "owner", "repair"]]],
+  ["revocation", [15, 25, 300], [0], [
     [15, { owner: null, checks: ["fail"], hint: "a" }],
     [25, { owner: "replacement", hint: "a" }],
   ], [[25, "a", "replacement", "repair"]]],
-  ["restart", 6, [2, 0, 0], [
+  ["restart", [12, 14, 17, 80, 99, 300], [2, 0, 0], [
     [12, { checks: ["fail"], hint: "a", crash: true }],
     [14, { restart: true }], [17, { hint: "a" }],
     [80, { checks: ["pass"], hint: "a" }],
@@ -76,7 +76,7 @@ for (const [name, projectionReads, projectionDelays, events, expected] of cases)
       assert.deepEqual(actions, observed);
       assert(reads.every(at => at < 330));
       if (mode === "operator") assert.deepEqual(reads, [60, 120, 180, 240, 300]);
-      else assert.equal(reads.length, projectionReads);
+      else assert.deepEqual(reads, projectionReads);
     }
   });
 }
