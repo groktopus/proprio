@@ -16,8 +16,9 @@ disposable file as the only external effect.
    observed interruption, including a provider exit before delivery. Link
    successor attempts to that record. Each newly admitted run also enters the
    accepted ledger. Measure through verified recovery, including manual delay.
-   Exclude a confirmed intentional operator Stop from both cohorts and report
-   it separately. Never infer Stop from a cancelled status alone.
+   Exclude an intentional operator Stop only if it caused the interruption.
+   Record it separately. Retain failures and stalls observed before a
+   later Stop in both applicable ledgers. Never infer Stop from a cancelled status alone.
 3. Check the company run history and GET /api/heartbeat-runs/{id} with a
    board identity that can read the run. Verify the expected result is
    visible and correct. Compare all expected artifacts with the fixture and
@@ -41,7 +42,8 @@ within five minutes for recovery. The owner sets these parameters, poll
 interval, probe frequency and destination. Use separate scheduled recovery
 probes when interruptions are rare. Do not inject faults into customer work.
 
-Run `node scripts/run-reliability.mjs < window.json` with this input shape.
+Run `node scripts/run-reliability.mjs < window.json` with this synthetic
+example. Its elapsed time illustrates a verified outcome.
 
 ```json
 {
@@ -49,7 +51,7 @@ Run `node scripts/run-reliability.mjs < window.json` with this input shape.
   "accepted": {
     "reconciled": true, "eligible": 2, "deadlineMs": 45000, "targetBps": 9900,
     "observations": [
-      {"sequence": 1, "visibleSuccess": true, "effects": 1, "artifactsIntact": true, "elapsedMs": 669},
+      {"sequence": 1, "visibleSuccess": true, "effects": 1, "artifactsIntact": true, "elapsedMs": 800},
       {"sequence": 2, "visibleSuccess": false}
     ]
   },
@@ -124,34 +126,36 @@ Never route the exercise to a production receiver.
 
 - Follow the process agent and wakeup calls in
   [Linux qualification](../scripts/ci/linux-source-qualification.mjs).
-  Measure from before POST through the terminal API read. The first agent
-  appended one verified line in 669 ms.
-- Give a second agent a separate receipt. Before append, exit 75 if a
-  fixture hold file exists. Create the file and wake once. Failure appeared
-  after 229 ms with no receipt. Feed the example above to the evaluator,
-  redirect stdout to the inbox and read it back. The alarm showed 1/2 good
-  admissions and 0/1 recoveries observed. One assignment was unresolved
-  but still inside its five-minute deadline. The initial exercise counted
-  it as backlog too early. Replaying with zero overdue assignments still
-  produced the alarm.
-- Confirm only the two terminal runs exist and the second receipt is absent.
-  Verify worker exit and no replacement before retry. Move the hold file aside and wake the second agent once. It succeeded
-  in 246 ms. Recovery took 26,604 ms from recording failure. After two
-  more seconds the API showed three terminal runs, zero pending and one
-  line in the recovered receipt. Evaluate the new admission and completed
-  recovery under scope "probe" with one good observation each, their
-  measured times and zero backlog. The initial local exercise used an
-  unkeyed inbox. Replay both on the same isolated probe key in order.
-  The successful probe can clear only a prior probe alert.
-- Preserve the first report and alarm at 1/2. Its window starts just
-  before the first submission and ends at the failure observation,
-  before the retry. Never change this denominator. For the cumulative
-  drill result open a separate window from that original start through
-  the final read after recovery. Keep this analysis offline under a new
-  evaluation ID, outside the alert delivery stream. This second
-  window includes all three admissions, one completed recovery and zero
-  overdue assignments. It also breaches the target at 2/3. Do not sum
-  the overlapping windows or treat this probe as a production cohort.
+  Record terminal latency separately. For the journey timer start before
+  POST and stop only after the board result, artifacts and authoritative
+  effect count are all verified. The first terminal read took 669 ms.
+  The single correct line was verified immediately afterwards, without a
+  separate timestamp. Omit elapsedMs for that historical admission.
+- Give a second agent a separate receipt. Have it exit 75 before append
+  while a fixture hold file exists. Failure appeared after 229 ms with no
+  receipt. Close the first probe window at this observation. Preserve
+  its denominator of two and the alarm. One run succeeded, but neither
+  has a verified on-time success. Recovery was unresolved within its
+  five-minute deadline, so the corrected overdue count is zero.
+- Verify both attempts are terminal, the worker has exited, no replacement
+  is pending and the second receipt is absent. Remove the hold and wake
+  once. The retry reached terminal success in 246 ms. The probe clock
+  from recording the failure through checking the retry's one correct
+  line measured 26,604 ms. This also bounds the retry's verified duration
+  from above because its submission followed the failure. Two seconds
+  later the API showed three terminal runs, zero pending and the recovered
+  receipt still contained one line.
+- Replay the failed report and a fresh recovery probe on the same private
+  probe key. For the latter use 26,604 ms for recovery and as a conservative
+  upper bound for the retry. Require an alarm then a clear, and confirm
+  receipt of both. The historical inbox had no delivery keys and initially
+  used terminal times and counted the pending assignment as overdue.
+  Retain that history separately from the corrected replay.
+- For offline analysis assign a new evaluation ID and a wider window
+  from the original start through the final read. Two of three admissions
+  succeeded. Only the retry has a proven deadline bound, so the corrected
+  admission score is 1/3. Recovery met its deadline in 1/1 cases.
+  Do not combine overlapping windows or route this analysis to a pager.
 
 This is a small operator-assisted drill. It establishes neither automatic
 restart recovery nor a production rate. For shutdown recovery see
