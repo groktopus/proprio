@@ -125,15 +125,16 @@ manifest's `minReports`; values above five are enforced as announced. It emits
 no report IDs or row-level
 values. The output includes the denominator, outcome and intervention counts
 when complementary suppression permits them, completion rate when available,
-coarse median and 90th percentile timing bands, terminal-stage counts, and
-optional-path coverage. When either outcome count is 1–4, suppress both
-outcome totals, the completion rate, and the timing bands. Suppress optional
-path counts when their complement could reveal a count from 1–4; report zero
-coverage as zero. If any terminal-stage count is 1–4, suppress the whole stage
-breakdown. These rules prevent subtraction from recovering small counts.
-Timing summaries use broad bands
-(`<5m`, `5–15m`,
-`15–30m`, `30–60m`, `60m+`), not observed order-statistic values. Keep the
+coarse timing-band distribution, stalled-stage counts, and optional-path
+coverage. When either outcome count is 1–4, suppress both outcome totals, the
+completion rate, and the timing distribution. Suppress optional-path counts
+when their complement could reveal a count from 1–4; report zero coverage as
+zero. If any stalled-stage count is 1–4, suppress the whole stalled-stage
+breakdown. Also suppress stalled-stage counts when outcome counts are
+suppressed. Suppress the whole timing distribution if any populated band or
+its complement has a count from 1–4. These rules prevent subtraction from
+recovering small counts. Timing uses broad bands (`<5m`, `5–15m`, `15–30m`,
+`30–60m`, `60m+`), not observed order-statistic values. Keep the
 cohort label, exact candidate SHA,
 profile, adapter and observation window with the aggregate; do not merge
 different contexts to reach the minimum.
@@ -144,21 +145,25 @@ Close the cohort at its announced end date. Stop accepting reports into that
 cohort and freeze its manifest and sanitized inputs. Publish one aggregate
 snapshot only after the closed cohort meets its minimum. Keep interim
 aggregates private. A late report belongs to a later cohort, not a replacement
-snapshot. Before publishing any correction, compare it with the earlier public
-snapshot and assess whether the difference could reveal an individual report;
-do not publish a correction that creates that disclosure.
+snapshot. Exclude reports submitted after the close. Do not reassign them to a
+later cohort because their recorded timestamps and manifest belong to the
+closed window; a later cohort needs new attempts within its own window. Before
+publishing any correction, compare it with the earlier public snapshot and
+assess whether the difference could reveal an individual report. Do not
+publish a correction that creates that disclosure.
 
 In the published snapshot, state the denominator explicitly and include
-completed, stalled and
-maintainer-intervention attempts. Report elapsed times only for attempts with
-a persisted first result; do not omit failed attempts from the denominator.
-Use the tool's timing bands and suppression rules. Do not publish exact
-durations.
-Describe the most common unsuppressed terminal stages, and state which
+completed, stalled and maintainer-intervention counts when the tool publishes
+them. Keep its suppression markers when it withholds a count. The timing
+distribution covers only attempts with a persisted first result; failed
+attempts remain in the denominator. Do not publish exact durations.
+Describe the most common unsuppressed stalled terminal stage, when available.
+The measures do not record per-stage time or intervention location, so the
+highest-friction step may be **not identifiable from these measures** at any
+sample size. State which
 optional paths are unobserved or suppressed. These may include restore, remote
 database setup, and alternate adapters; absence of a report is not evidence
-that a path is reliable. Identify the highest-friction step and its owner, or
-state that the sample is too small to prioritize one. Do not publish
+that a path is reliable. Do not publish
 individual reports, tiny breakdowns, or qualitative details that could
 identify an operator.
 

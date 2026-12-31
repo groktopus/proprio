@@ -46,15 +46,15 @@ test('uses complementary suppression when totals could reveal a small outcome or
   assert.deepEqual(aggregate.completed, { suppressed: true });
   assert.deepEqual(aggregate.stalled, { suppressed: true });
   assert.deepEqual(aggregate.completionRate, { suppressed: true });
-  assert.deepEqual(aggregate.completedElapsedBands, { suppressed: true });
+  assert.deepEqual(aggregate.completedElapsedBandCounts, { suppressed: true });
   assert.deepEqual(aggregate.maintainerIntervened, { suppressed: true });
-  assert.equal(aggregate.terminalStageCounts.suppressed, true);
+  assert.equal(aggregate.stalledStageCounts.suppressed, true);
   assert.deepEqual(aggregate.optionalPathCoverage.restore, { suppressed: true });
   assert.equal(aggregate.optionalPathCoverage.remote_database, 0);
   assert.equal(JSON.stringify(aggregate).includes('reportId'), false);
 });
 
-test('publishes only coarse elapsed-time bands, including for completed assisted attempts', () => {
+test('suppresses the full elapsed-time distribution when one band has small support', () => {
   const durations = [10, 15, 20, 30, 60];
   const reports = durations.map((minute, index) => report({
     reportId: randomUUID(),
@@ -62,11 +62,27 @@ test('publishes only coarse elapsed-time bands, including for completed assisted
     maintainerIntervened: index === 0,
   }));
   const aggregate = aggregateReports(reports, cohort());
-  assert.deepEqual(aggregate.completedElapsedBands, { median: '15–30m', p90: '60m+' });
-  assert.equal('completedElapsedSeconds' in aggregate, false);
-  for (const seconds of [600, 900, 1200, 1800, 3600]) {
-    assert.equal(JSON.stringify(aggregate).includes(String(seconds)), false);
-  }
+  assert.deepEqual(aggregate.completedElapsedBandCounts, { suppressed: true });
+});
+
+test('publishes a coarse elapsed-time distribution only when every band and complement has support', () => {
+  const durations = [...Array(5).fill(10), ...Array(5).fill(60)];
+  const reports = durations.map((minute, index) => report({
+    reportId: randomUUID(),
+    endedAt: new Date(Date.parse('2027-01-02T09:00:00Z') + minute * 60_000).toISOString(),
+    maintainerIntervened: index === 0,
+  }));
+  const aggregate = aggregateReports(reports, cohort());
+  assert.deepEqual(aggregate.completedElapsedBandCounts, { '5–15m': 5, '60m+': 5 });
+});
+
+test('suppresses a timing band when its complementary elapsed band has small support', () => {
+  const durations = [...Array(5).fill(10), 60];
+  const reports = durations.map((minute) => report({
+    reportId: randomUUID(),
+    endedAt: new Date(Date.parse('2027-01-02T09:00:00Z') + minute * 60_000).toISOString(),
+  }));
+  assert.deepEqual(aggregateReports(reports, cohort()).completedElapsedBandCounts, { suppressed: true });
 });
 
 test('publishes completion rates for all-completed and all-stalled cohorts', () => {
@@ -77,7 +93,9 @@ test('publishes completion rates for all-completed and all-stalled cohorts', () 
     outcome: 'stalled',
     terminalStage: 'onboarding',
   }));
-  assert.equal(aggregateReports(stalled, cohort()).completionRate, 0);
+  const stalledAggregate = aggregateReports(stalled, cohort());
+  assert.equal(stalledAggregate.completionRate, 0);
+  assert.deepEqual(stalledAggregate.stalledStageCounts, { onboarding: 5 });
 });
 
 test('rejects normalized calendar dates in cohort windows and report timestamps', () => {

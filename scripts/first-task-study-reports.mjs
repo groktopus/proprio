@@ -18,6 +18,7 @@ const stages = new Set([
   'task_submission', 'agent_run', 'persisted_first_result',
 ]);
 const optionalPaths = new Set(['restore', 'remote_database', 'alternate_adapter']);
+const elapsedBands = ['<5m', '5–15m', '15–30m', '30–60m', '60m+'];
 const MIN_PUBLISHABLE = 5;
 
 function isRealUtcDate(value) {
@@ -176,12 +177,6 @@ async function loadCohort(file) {
   return parsed;
 }
 
-function percentile(sorted, percentile) {
-  if (!sorted.length) return null;
-  const index = Math.ceil(percentile * sorted.length) - 1;
-  return sorted[Math.max(0, index)];
-}
-
 function privacyCount(count, complement) {
   if ((count > 0 && count < MIN_PUBLISHABLE) || (complement > 0 && complement < MIN_PUBLISHABLE)) {
     return { suppressed: true };
@@ -221,17 +216,28 @@ export function aggregateReports(reports, cohort) {
 
   const completed = reports.filter((r) => r.outcome === 'completed');
   const elapsed = completed.map((r) => (Date.parse(r.endedAt) - Date.parse(r.startedAt)) / 1000).sort((a, b) => a - b);
-  const stageCounts = new Map();
+  const elapsedBandCounts = new Map();
+  const stalled = reports.filter((r) => r.outcome === 'stalled');
+  const stalledStageCounts = new Map();
   const optionalCounts = new Map();
   for (const report of reports) {
-    stageCounts.set(report.terminalStage, (stageCounts.get(report.terminalStage) ?? 0) + 1);
     for (const path of report.optionalPathsExercised) optionalCounts.set(path, (optionalCounts.get(path) ?? 0) + 1);
+  }
+  for (const seconds of elapsed) {
+    const band = elapsedBand(seconds);
+    elapsedBandCounts.set(band, (elapsedBandCounts.get(band) ?? 0) + 1);
+  }
+  for (const report of stalled) {
+    stalledStageCounts.set(report.terminalStage, (stalledStageCounts.get(report.terminalStage) ?? 0) + 1);
   }
   const metadata = reports[0];
   const completedCount = completed.length;
   const stalledCount = reports.length - completedCount;
   const interventionCount = reports.filter((r) => r.maintainerIntervened).length;
-  const stageHasSmallCell = [...stageCounts.values()].some((count) => count > 0 && count < MIN_PUBLISHABLE);
+  const stageHasSmallCell = [...stalledStageCounts.values()].some((count) => count < MIN_PUBLISHABLE);
+  const timingHasSmallCell = [...elapsedBandCounts.values()].some((count) =>
+    (count > 0 && count < MIN_PUBLISHABLE)
+      || (elapsed.length - count > 0 && elapsed.length - count < MIN_PUBLISHABLE));
   const completedPublic = privacyCount(completedCount, stalledCount);
   const stalledPublic = privacyCount(stalledCount, completedCount);
   const outcomeCountsArePublic = typeof completedPublic === 'number' && typeof stalledPublic === 'number';
@@ -249,18 +255,17 @@ export function aggregateReports(reports, cohort) {
       : { suppressed: true },
     stalled: stalledPublic,
     maintainerIntervened: privacyCount(interventionCount, reports.length - interventionCount),
-    completedElapsedBands: outcomeCountsArePublic && elapsed.length >= MIN_PUBLISHABLE ? {
-      median: elapsedBand(percentile(elapsed, 0.5)),
-      p90: elapsedBand(percentile(elapsed, 0.9)),
-    } : { suppressed: true },
-    terminalStageCounts: stageHasSmallCell
+    completedElapsedBandCounts: outcomeCountsArePublic && !timingHasSmallCell
+      ? Object.fromEntries([...elapsedBandCounts.entries()].sort(([a], [b]) => elapsedBands.indexOf(a) - elapsedBands.indexOf(b)).map(([band, count]) => [band, count]))
+      : { suppressed: true },
+    stalledStageCounts: !outcomeCountsArePublic || stageHasSmallCell
       ? { suppressed: true, reason: 'complementary suppression for small stage counts' }
-      : Object.fromEntries([...stageCounts.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([key, count]) => [key, { count }])),
+      : Object.fromEntries([...stalledStageCounts.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([key, count]) => [key, count])),
     optionalPathCoverage: Object.fromEntries([...optionalPaths].sort().map((path) => {
       const count = optionalCounts.get(path) ?? 0;
       return [path, privacyCount(count, reports.length - count)];
     })),
-    privacy: `No report-level values emitted. Outcome and intervention counts use safe ranges when either side is below ${MIN_PUBLISHABLE}; stage breakdowns are withheld when any stage has a small count; duration summaries use coarse bands.`,
+    privacy: `No report-level values emitted. Outcome and intervention counts use safe suppression when either side is below ${MIN_PUBLISHABLE}; stall-stage and elapsed-band distributions are withheld when a small cell or complement could be recovered.`,
   };
 }
 
