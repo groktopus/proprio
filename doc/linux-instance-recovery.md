@@ -105,7 +105,7 @@ work after reopening. Ambiguous publications remain held.
 | Item | Result |
 | --- | --- |
 | Revision | Proprio base `cc7b4ed4758715f8dea1b0a041a59772e5fb27df`. The instance drill source SHA-256 was `d143b4c0133b102550c8e9441c854899dea82016aed9bb318ae5c8846a427acc`. |
-| Topology | Ubuntu 24.04 x86-64, Node 24.22.1, two disposable PostgreSQL 18.1 clusters, separate primary, custody and recovery directories on one Linux host. A restore owner and a separate non-owner runtime login test the target grants. |
+| Topology | Ubuntu 24.04 x86-64, Node 24.24.0, two disposable PostgreSQL 18.1 clusters, separate primary, custody and recovery directories on one Linux host. A restore owner and a separate non-owner runtime login test the target grants. |
 | Backup and restore | Native `pg_dump` and `psql` 18.7. The archive reported `pg_dump` and a null fallback reason. |
 | Backup age | 13 ms from archive publication to simulated loss. |
 | Recovery point | 230 ms from the last recovered checkpoint to simulated loss. The post-capture comment was absent after restore. |
