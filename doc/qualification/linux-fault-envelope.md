@@ -28,7 +28,14 @@ Use disposable data only. Never introduce the lock below on a shared database.
    the final terminal read. Require one receipt per successful ID. Stop on
    failure, missing or duplicate effect, admission or queue over two seconds
    or wave over five seconds. Reconcile against the full company run list
-   after any early stop.
+   after any early stop. The original client capped each request at five
+   seconds. For repeats, abort each POST at two seconds and cap every
+   request including body reads at the remaining wave or fault deadline.
+   On timeout, stop submissions. Allow one separate ten-second window to
+   reconcile all runs for the reserved fixture agents against the pre-wave
+   list and receipts. A timed-out POST can still have been admitted.
+   Leave ambiguous work fenced for investigation. Never retry it on the
+   basis of a missing response or an empty first poll.
 3. Sample server RSS and active database sessions including the observer
    about every 50 ms. Divide process user plus system CPU time by elapsed
    wave time. One fully occupied core is 100%. These are sampled peaks
@@ -61,22 +68,22 @@ finish. Across all 37 admissions there were 34 successes with 34 distinct
 matching receipts, three failures without receipts and zero unfinished runs.
 Investigate workspace setup before expanding the envelope.
 
-| Fault | Max admission | Max queue | Wave | CPU % | RSS MiB | Active DB | Lock waiters | Recovery to drain |
+| Fault | Max admission | Max queue | Wave | CPU % | RSS MiB | Active DB | Lock waiters | Measured interval (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Process timeout | 292 | 15 | 1530 | 78 | 807 | 4 | 1 | 605 |
-| PostgreSQL blocking | 1585 | 42 | 2040 | 18 | 859 | 11 | 10 | 538 |
+| Process timeout | 292 | 15 | 1530 | 78 | 807 | 4 | 1 | Retry submission to success 605 |
+| PostgreSQL blocking | 1585 | 42 | 2040 | 18 | 859 | 11 | 10 | Unlock to drain 538 |
 
 - Delay the first process for four seconds before append. Both requests
   were admitted. One timed out without an effect, the peer succeeded.
   Remove the delay after verifying the original is terminal and absent
   from the receipt file. One manual wake succeeded in 605 ms including
-  54 ms admission and 29 ms queue. It used 55% CPU and 841 MiB RSS.
+  54 ms admission and 29 ms queue. The time spent verifying the failure
+  and removing the fault was outside this interval. It used 55% CPU and 841 MiB RSS.
 - Verify the database data directory matches the disposable home. On a
   dedicated PostgreSQL 18 connection set a five-second session
   transaction_timeout before BEGIN and a three-second statement_timeout
   for acquisition. Roll back on errors and always close the connection
-  in a finally block. Acquire
-  ACCESS EXCLUSIVE on heartbeat_runs, start both wakes, then commit after
+  in a finally block. Acquire ACCESS EXCLUSIVE on heartbeat_runs, start both wakes, then commit after
   1.5 seconds. The first exercise only set the statement timeout. The
   repeat below also enforced the transaction deadline. Both succeeded within 538 ms of release. Most delay was
   before admission, which queue age alone would miss.
