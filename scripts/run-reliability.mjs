@@ -47,7 +47,12 @@ function evaluate(window, allowEmpty = false) {
 }
 
 try {
-  const input = JSON.parse(readFileSync(0, "utf8"));
+  const raw = readFileSync(0, "utf8");
+  const input = JSON.parse(raw);
+  // The schema admits only fixed ASCII names and scope strings without
+  // whitespace, booleans and unsigned integers. Round-trip the wire format
+  // to reject duplicate fields and numeric tokens rounded by JSON.parse.
+  if (JSON.stringify(input) !== raw.replace(/[ \t\r\n]/g, "")) throw new Error("ambiguous input");
   fields(input, ["scope", "accepted", "interrupted", "backlog"]);
   const { scope } = input;
   if (scope !== "cohort" && scope !== "probe") throw new Error("invalid scope");

@@ -77,6 +77,9 @@ outcomes are unknown. Exit 1 reports a breach, backlog or incomplete coverage.
 An empty reconciled interruption cohort is not_applicable. Empty admissions,
 empty probe windows, missing rows and unreconciled ledgers stay incomplete.
 Use only the shown fields, boolean flags and nonnegative integer counts.
+Use literal ASCII field names and scopes and plain decimal integer tokens.
+Indentation is allowed. Repeated keys, escapes, fractions, negative zero
+and exponential notation invalidate the report.
 Exit 2 indicates invalid input. Treat missing output, failed delivery or a
 stale ledger as monitoring outages. Keep the last alarm open. The evaluator
 cannot verify the source ledger, receiver or scheduler.

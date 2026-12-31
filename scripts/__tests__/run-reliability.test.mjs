@@ -86,3 +86,16 @@ test("only a reconciled cohort can report no recovery demand", () => {
   evaluate({ interrupted: { ...window, reconciled: false } }, 1);
   evaluate({ interrupted: { ...empty, reconciled: "yes" } }, 2);
 });
+
+test("ambiguous raw input cannot clear an incident", () => {
+  const raw = JSON.stringify({ scope: "cohort", accepted: window, interrupted: window, backlog: 0 });
+  for (const input of [
+    raw.replace('"backlog":0', '"backlog":1,"backlog":0'),
+    raw.replace('"effects":1', '"effects":2,"effects":1'),
+    raw.replace('"effects":1', '"effects":1.00000000000000001'),
+  ]) {
+    const result = spawnSync(process.execPath, [script], { input, encoding: "utf8" });
+    assert.equal(result.status, 2);
+    assert.deepEqual(JSON.parse(result.stdout), { alert: true, invalidInput: true });
+  }
+});
