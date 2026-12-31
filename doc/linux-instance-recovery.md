@@ -41,6 +41,8 @@ time objective (RTO), and the maximum interval between usable recovery sets.
    compatible, empty PostgreSQL database. Provision the recorded owner and
    runtime roles, the migration role if used, and role memberships before
    restore. Block provider egress and public ingress until cutover approval.
+   Keep normal agent workers, schedulers and other background jobs paused.
+   An ingress or egress block alone does not stop local job execution.
 2. Retrieve the selected set and verify the manifest. Use the designated owner
    for the restore so it owns the restored objects. Reapply the recorded grants
    and default privileges for the owner, runtime and migration identities as
@@ -56,10 +58,16 @@ time objective (RTO), and the maximum interval between usable recovery sets.
    obligations that an older archive can revive. Follow the
    [offline Slack publication cutover](database-backups.md#restoring-a-database-with-outbound-slack-publications)
    when applicable. Check each enabled connector and its separate outboxes.
+   Review pending agent runs, missed schedules and durable background jobs.
+   Identify the owner and disposition for each unresolved item before the
+   deployment can resume processing it.
 4. Validate a historical task and its comments, download and verify an
    attachment, read saved workspace or run data, and resolve a test secret
-   without exposing its value. Run one controlled agent on the target and
-   confirm its successful status and persisted output after the run finishes.
+   without exposing its value. Keep normal queues and schedules paused while
+   you run only the designated validation agent. If the deployment cannot
+   isolate that execution from other background jobs, use a separate isolated
+   validation copy. Confirm the designated run's successful status and
+   persisted output after it finishes.
 5. Record the latest recovered checkpoint, recovery time, missing work and
    discrepancies. Keep the source fenced through cutover. Release target ingress
    and connector egress only after the deployment owner accepts the result.
@@ -88,9 +96,10 @@ Run the drill without deployment environment overrides or credentials. The
 instance fixture uses disposable data and separate loopback PostgreSQL
 clusters. It stops the source cluster and removes the original instance
 files before it starts recovery. The retained archive, configuration, local
-objects, workspace file and master key supply all restored data. The process
-adapter runs a fixture program that reads the restored workspace and emits its
-contents. The heartbeat service persists both the terminal status and the log.
+objects, workspace file and master key supply all restored data. The fixture
+verifies the archived agent command, arguments and working directory. It rebinds
+the working directory to the target and runs the restored command. The
+program reads the restored workspace and emits its contents. The heartbeat service persists both the terminal status and the log.
 
 The separate Slack fixture backs up a pending publication, delivers it to a fake
 provider and restores the older database. The provider ledger survives that
@@ -104,12 +113,12 @@ work after reopening. Ambiguous publications remain held.
 
 | Item | Result |
 | --- | --- |
-| Revision | Proprio base `cc7b4ed4758715f8dea1b0a041a59772e5fb27df`. The instance drill source SHA-256 was `d143b4c0133b102550c8e9441c854899dea82016aed9bb318ae5c8846a427acc`. |
+| Revision | Proprio base `cc7b4ed4758715f8dea1b0a041a59772e5fb27df`. The instance drill source SHA-256 was `6a0b00efdb553b80aeb0a845ef20de8df465b93aef280357b38bbee96337b3a5`. |
 | Topology | Ubuntu 24.04 x86-64, Node 24.24.0, two disposable PostgreSQL 18.1 clusters, separate primary, custody and recovery directories on one Linux host. A restore owner and a separate non-owner runtime login test the target grants. |
 | Backup and restore | Native `pg_dump` and `psql` 18.7. The archive reported `pg_dump` and a null fallback reason. |
-| Backup age | 13 ms from archive publication to simulated loss. |
-| Recovery point | 230 ms from the last recovered checkpoint to simulated loss. The post-capture comment was absent after restore. |
-| Recovery time | 3.990 s from simulated loss through source teardown, clean target preparation, restore and persisted output from a new agent run. |
+| Backup age | 30 ms from archive publication to simulated loss. |
+| Recovery point | 238 ms from the last recovered checkpoint to simulated loss. The post-capture comment was absent after restore. |
+| Recovery time | 3.731 s from simulated loss through source teardown, clean target preparation, restore and persisted output from a new agent run. |
 | Comparison | The fixture met the exercise targets of a 1-minute RPO and a 5-minute RTO. These pilot targets were chosen for the disposable topology. |
 | Discrepancies | The process agent logged that connection tools could not be delivered. The fixture uses no live connection or provider credentials. It exercises the Proprio service entry points with a local process and fake Slack transport. Independent backup custody, live network cutover, full service startup and deployment-owned RPO and RTO measurements remain open. |
 | Owner and cadence | Linux deployment owner. Repeat quarterly and after changes to recovery inputs or topology. |

@@ -80,8 +80,14 @@ it.skipIf(process.env.PROPRIO_LINUX_RECOVERY_DRILL !== "1")("recovers an isolate
     await db.insert(companyMemberships).values({
       companyId: company.id, principalType: "user", principalId: userId, status: "active", membershipRole: "owner",
     });
+    const adapterConfig = {
+      command: process.execPath,
+      cwd: join(primary, "workspace"),
+      args: ["-e", "console.log(require('node:fs').readFileSync(process.argv[1], 'utf8'))", "input.txt"],
+    };
     const [agent] = await db.insert(agents).values({
       companyId: company.id, name: "Recovery process agent", role: "engineer", status: "idle", adapterType: "process",
+      adapterConfig,
     }).returning();
     const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Recover task history" }).returning();
     const [comment] = await db.insert(issueComments).values({
@@ -161,11 +167,11 @@ it.skipIf(process.env.PROPRIO_LINUX_RECOVERY_DRILL !== "1")("recovers an isolate
 
     const workspaceInput = join(restoredHome, "workspace", "input.txt");
     expect(await readFile(workspaceInput, "utf8")).toBe(workspaceMarker);
-    await recovered.update(agents).set({ adapterConfig: {
-      command: process.execPath,
-      cwd: join(restoredHome, "workspace"),
-      args: ["-e", "console.log(require('node:fs').readFileSync(process.argv[1], 'utf8'))", workspaceInput],
-    } }).where(eq(agents.id, agent.id));
+    const [restoredAgent] = await recovered.select().from(agents).where(eq(agents.id, agent.id));
+    expect(restoredAgent).toMatchObject({ companyId: company.id, adapterType: "process", adapterConfig });
+    await recovered.update(agents).set({
+      adapterConfig: { ...restoredAgent.adapterConfig, cwd: join(restoredHome, "workspace") },
+    }).where(eq(agents.id, agent.id));
     heartbeat = heartbeatService(recovered);
     const run = await heartbeat.invoke(agent.id, "on_demand", {}, "manual");
     if (!run) throw new Error("Recovery agent run was not queued");
