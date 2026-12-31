@@ -72,34 +72,56 @@ The direct reference profile uses three connection settings:
 | `DATABASE_MIGRATION_URL` | `proprio_migrate` | Server startup schema checks, Core migrations, and plugin namespace migrations |
 | `PROPRIO_DATABASE_LISTEN_URL` | `proprio_runtime` | Direct session-bound deployment notifications for volume-free servers |
 
-Use a dedicated database. Ask the provisioning administrator to create independent
-login roles `proprio_migrate` and `proprio_runtime`, each with its own secret.
+Use a dedicated database. Keep provisioning credentials outside Proprio and use
+password prompts for provisioning. Save the provider CA bundle locally. Use the
+direct DNS endpoint and verify both the certificate and hostname on every
+provisioning connection. Set this connection string in the provisioning shell.
+It contains no credentials. See the
+[PostgreSQL TLS documentation](https://www.postgresql.org/docs/current/libpq-ssl.html).
+
+```sh
+proprio_psql_connection='host=db.example.com port=5432 dbname=proprio gssencmode=disable sslmode=verify-full sslrootcert=/etc/proprio/postgres/provider-ca.pem'
+psql -X -W -U proprio_admin "$proprio_psql_connection"
+```
+
+Create independent `proprio_migrate` and `proprio_runtime` logins in that session.
 Neither role needs superuser, role creation, database creation, replication, or
-membership in the other role. Keep the provisioning credentials outside Proprio.
-For example, create the roles and set their passwords from a provisioning
-`psql` session:
+membership in the other role. Use `\password` prompts for the two separate
+passwords and keep them in your secret store.
 
 ```sql
 CREATE ROLE proprio_migrate LOGIN;
 CREATE ROLE proprio_runtime LOGIN;
 \password proprio_migrate
 \password proprio_runtime
+\q
 ```
 
-1. Connect as the administrator to the dedicated `proprio` database. Apply the
-   [provisioning grants](examples/hosted-postgres-roles.sql). Run SQL files with
-   `psql -X -v ON_ERROR_STOP=1 --single-transaction -f <path>` against the
-   intended database and role. The administrator installs `pg_trgm` and
-   `fuzzystrmatch` in `public`. The script stops if a required extension is in
-   another schema. Ask the database administrator to review dependencies and
-   provision the required extension location before using this profile.
-2. Connect as `proprio_migrate` and apply the
-   [migration role's default grants](examples/hosted-postgres-migration-grants.sql).
+1. Confirm that `public` is trusted before installing extensions. For an
+   existing database, inspect its schema owner and role memberships, review
+   objects already in `public`, and remove untrusted `CREATE` grants. Use a
+   clean dedicated database if you cannot establish that the schema is trusted.
+   The [provisioning grants](examples/hosted-postgres-roles.sql) revoke public
+   creation before installing `pg_trgm` and `fuzzystrmatch`. The script stops
+   on an unexpected explicit schema creation grant or an extension in the
+   wrong schema. Ask the database administrator to review extension dependencies
+   and provision the required extension location before using this profile.
+
+   ```sh
+   psql -X -W -U proprio_admin -v ON_ERROR_STOP=1 --single-transaction \
+     -f doc/examples/hosted-postgres-roles.sql "$proprio_psql_connection"
+   ```
+2. Apply the [migration role's default grants](examples/hosted-postgres-migration-grants.sql).
    This gives the runtime role table DML and sequence usage for new objects
    created by migrations. The migration role owns the tables, indexes, and
    migration journal it creates and can create temporary tables for data
    migrations. The runtime role can use the application schema. It cannot create
    objects in it or access the journal.
+
+   ```sh
+   psql -X -W -U proprio_migrate -v ON_ERROR_STOP=1 --single-transaction \
+     -f doc/examples/hosted-postgres-migration-grants.sql "$proprio_psql_connection"
+   ```
 
    Run `DATABASE_URL="$DATABASE_MIGRATION_URL" pnpm db:migrate` with the provider
    CA configured as shown below. The standalone command reads `DATABASE_URL`.
@@ -110,13 +132,20 @@ CREATE ROLE proprio_runtime LOGIN;
    application and plugin schemas before switching.
 3. Before installing a database-backed plugin, determine its exact
    [derived namespace](../server/src/services/plugin-database.ts) from the plugin
-   ID and manifest. Connect as the migration role and apply the
-   [plugin namespace grants](examples/hosted-postgres-plugin-grants.sql) to that
-   schema. Then install or activate the plugin through Proprio. Its migration
-   will register the namespace and create the tables. Runtime grants are scoped
-   to that namespace, including future objects created by the migration role.
-   Existing plugin schemas and objects need to be owned by the migration role.
-   Keep the migration credentials configured wherever Proprio applies plugin migrations.
+   ID and manifest. Copy the [plugin namespace grants](examples/hosted-postgres-plugin-grants.sql)
+   to a local file named `proprio-plugin-grants.sql`. Substitute the exact schema
+   name, then run the file with the migration role on the same verified connection.
+
+   ```sh
+   psql -X -W -U proprio_migrate -v ON_ERROR_STOP=1 --single-transaction \
+     -f proprio-plugin-grants.sql "$proprio_psql_connection"
+   ```
+
+   Install or activate the plugin through Proprio. Its migration registers the
+   namespace and creates the tables. Runtime grants apply to that namespace and
+   future objects created by the migration role there. Existing plugin schemas
+   and objects need to be owned by the migration role. Keep the migration
+   credentials configured wherever Proprio applies plugin migrations.
 
 ### Verified TLS
 
@@ -124,7 +153,9 @@ Obtain the current CA bundle from the database provider. Mount it read-only in t
 application and migration environments and set `NODE_EXTRA_CA_CERTS` before
 starting Node. Use the direct DNS endpoint listed by the provider and set
 `sslmode=verify-full` on every URL. Percent-encode credentials in the URL.
-Set the database provider to require TLS.
+Set the database provider to require TLS. Put the complete URLs in your deployment
+secret store. The following values show the environment that the application and
+migration process receive.
 
 ```sh
 export NODE_EXTRA_CA_CERTS=/etc/proprio/postgres/provider-ca.pem

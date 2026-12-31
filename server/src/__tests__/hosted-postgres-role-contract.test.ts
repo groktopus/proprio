@@ -103,6 +103,9 @@ it.skipIf(!support.supported)("uses a TLS-verified direct runtime and listener r
     await provision.$client.unsafe("CREATE ROLE proprio_migrate LOGIN; CREATE ROLE proprio_runtime LOGIN;");
     await provision.$client.unsafe(`ALTER ROLE proprio_migrate PASSWORD '${passwords.proprio_migrate}'; ALTER ROLE proprio_runtime PASSWORD '${passwords.proprio_runtime}';`);
     const grants = await readFile(new URL("../../../doc/examples/hosted-postgres-roles.sql", import.meta.url), "utf8");
+    await provision.$client.unsafe("CREATE ROLE fixture_untrusted; GRANT CREATE ON SCHEMA public TO fixture_untrusted;");
+    await expect(provision.$client.unsafe(grants)).rejects.toThrow(/Unexpected CREATE grant on public to fixture_untrusted/);
+    await provision.$client.unsafe("REVOKE CREATE ON SCHEMA public FROM fixture_untrusted;");
     await provision.$client.unsafe("CREATE SCHEMA fixture_extensions; CREATE EXTENSION pg_trgm WITH SCHEMA fixture_extensions;");
     await expect(provision.$client.unsafe(grants)).rejects.toThrow(/pg_trgm is installed in fixture_extensions/);
     await provision.$client.unsafe("ALTER EXTENSION pg_trgm SET SCHEMA public; DROP SCHEMA fixture_extensions;");
