@@ -27,7 +27,8 @@ storage layout, key custody or worker recovery behavior.
    a restricted manifest. Retain separate recovery copies of the storage
    and keys. Test that the recovery identity can access them.
 3. With only the fixture marker writer active, commit marker A in a
-   dedicated QA table. Record a database UTC clock sample after commit.
+   dedicated QA table. Bracket each commit with database UTC clock
+   samples immediately before and after it.
    Choose a later whole UTC second T. Keep the database otherwise quiet.
    Wait until the database clock is strictly past T, then commit B.
    Retain both commit brackets and verify both markers on the fixture.
@@ -46,9 +47,11 @@ storage layout, key custody or worker recovery behavior.
    the endpoint and immutable resource identity differ from the source.
    Query A and B before migrations. Require A present and B absent. A
    bracket establishes an interval. Record provider-reported replay time
-   separately, or mark exact replay time unknown. Compare the age of the
-   last proven durable data at loss with the RPO. Hold on insufficient
-   precision.
+   separately, or mark exact replay time unknown. For the target RPO
+   check subtract the lower bound of the verified A commit bracket from
+   declared loss time. Use this conservative upper bound on data age,
+   independently of provider lag. Exclude B and any unverified later
+   commits. Hold if clock uncertainty could change the decision.
 2. Restore EFS and other objects to new storage from the matching frozen
    set. Restore configuration and key versions through the recovery
    identity. Before any target build process or worker starts, verify
@@ -57,8 +60,7 @@ storage layout, key custody or worker recovery behavior.
    controlled unlisted endpoint and confirm no live provider credentials
    are accessible through configuration, restored secrets or workload
    identity. Stop if any check fails. Replace every database, listener,
-   storage and callback
-   destination with its isolated equivalent. Check roles and grants,
+   storage and callback destination with its isolated equivalent. Check roles and grants,
    direct migration access, certificate verification and runtime identity.
    Validate the manifest and apply outstanding deletion obligations
    before opening access. Quarantine inconsistent or unexpected files.
@@ -67,8 +69,9 @@ storage layout, key custody or worker recovery behavior.
    for every restored Slack connection. Verify both sides are offline.
    Compare unresolved sends with the independent stub ledger. Preserve
    uncertain state when evidence is insufficient. A matching message
-   body cannot establish identity. Require one observed publication after
-   recovery. Never replay to find out whether a send succeeded.
+   body cannot establish identity. Before startup, record the independent
+   ledger count for the pre-loss send (exactly one) and a fresh test ID
+   (zero). Never replay to find out whether a send succeeded.
 4. Reconcile queued agents, interrupted runs, missed schedules and
    background deliveries offline. Do not start a controller that could
    dispatch unrelated work. If isolation cannot be enforced, stop here.
@@ -76,6 +79,11 @@ storage layout, key custody or worker recovery behavior.
    Check readiness, task history, run artifacts, attachment bytes and
    decryption without logging plaintext. Admit one synthetic assignment,
    verify one durable receipt, then read the result back through the API.
+   Use the fresh ID for its publication. After all validation attempts
+   settle, read the independent ledger again. Require exactly one receipt
+   each for the fresh ID and the pre-loss ID. Any duplicate fails the
+   drill. If the ledger cannot distinguish the two or outstanding attempts
+   could still act, mark the result incomplete and keep delivery fenced.
    Record this time separately from first readiness. Compare time from
    loss through verified result with RTO.
 5. In a real cutover, the deployment owner fences old writers, reconciles
