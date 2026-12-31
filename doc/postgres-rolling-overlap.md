@@ -24,11 +24,12 @@ It then uses the database migration entry point to apply the migration again.
 An outgoing transaction holds a conflicting lock so the diagnostic sample can
 observe the migration wait and the separate migration backend.
 
-The fixture exercises the connection alert with a floor derived from the
-steady sample. It forces a dedicated-client waiter over its configured limit,
-opens the incoming pools, and checks that headroom drops below the floor. It
-checks that the alert clears after the outgoing owner's main and private pools
-close. Both process agents complete and persist their output.
+The fixture checks threshold crossing and recovery with a floor derived from
+the steady sample. It forces a dedicated-client waiter over its configured
+limit and opens the incoming pools. Headroom drops below the floor, then
+returns to it after the outgoing owner's main and private pools close. Both
+process agents complete and persist their output. Alert delivery needs separate
+verification through the deployment's monitoring system.
 
 This is connection overlap between real database owners plus a real schema
 migration. Both owners use one Proprio source revision in one test process.
@@ -96,7 +97,7 @@ release.
 Ubuntu 24.04 x86-64, Node 24, PostgreSQL 18.1 on loopback with no pooler. Both
 database owners ran Proprio source revision
 `cc7b4ed4758715f8dea1b0a041a59772e5fb27df`.
-Fixture SHA-256 was `4fedbc54963179643e8c9a4036f1a48141d007c140b494962b13bbc354c5789f`. The migrator applied
+Fixture SHA-256 was `a7d43a96eb3b385d701fe71745d482fc7dbaccaa8eef30c1fb1365c4b0524a36`. The migrator applied
 `0522_aromatic_firestar.sql`. The cluster had 100 total connections, 3 reserved
 for superusers, and 0 other reserved slots. Each owner configured 2 main-pool
 connections, 1 dedicated slot, a 200 ms dedicated admission wait, and no idle
@@ -110,11 +111,11 @@ over-limit admissions. Each backend is one direct client session.
 | Both agent processes active after migration | 15 | 82 | 35,419,839 |
 | Outgoing pools closed | 10 | 87 | 35,780,287 |
 
-The deployment-facing alert would use a configured floor. The exercise rule
-fired below 87 slots and cleared at 87 after closing the outgoing owner. The
+The exercise floor was 87 slots. Headroom crossed below the floor during
+overlap and returned to 87 after closing the outgoing owner. The
 migration report captured one blocker on a relation lock. None of the samples
 showed a transaction more than 30 seconds old. The deliberate dedicated
-acquisition waited 214 ms. During the fixture, the incoming owner's queue
+acquisition waited 213 ms. During the fixture, the incoming owner's queue
 recorded 3 timed over-limit admissions with peak dedicated use of 3. The old
 run was still active during the migration wait and succeeded after release.
 The new run started after migration while the old run was still active and

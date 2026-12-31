@@ -47,6 +47,13 @@ async function snapshot(observer: Db) {
   return { ...row, headroom };
 }
 
+async function closeOwner(db: Db) {
+  await Promise.all([
+    db.$client.end({ timeout: 1 }), closeLivenessDb(db, 1),
+    closeCheckpointDb(db, 1), closeFileStorageDb(db, 1),
+  ]);
+}
+
 it.skipIf(process.env.PROPRIO_LINUX_ROLLING_OVERLAP !== "1")("measures database connections during controller-role overlap and a pending migration", async () => {
   expect(process.platform).toBe("linux");
   expect(process.env.PROPRIO_TEST_POSTGRES_ADMIN_URL).toBeUndefined();
@@ -135,8 +142,8 @@ it.skipIf(process.env.PROPRIO_LINUX_ROLLING_OVERLAP !== "1")("measures database 
     await readDatabaseSessionReport(observer);
     const steady = await snapshot(observer);
     const floor = steady.headroom - 3;
-    const headroomAlert = (reading: Awaited<ReturnType<typeof snapshot>>) => reading.headroom < floor;
-    expect(headroomAlert(steady)).toBe(false);
+    const belowHeadroomFloor = (reading: Awaited<ReturnType<typeof snapshot>>) => reading.headroom < floor;
+    expect(belowHeadroomFloor(steady)).toBe(false);
 
     await Promise.all([
       incoming.$client`SELECT 1`,
@@ -171,7 +178,7 @@ it.skipIf(process.env.PROPRIO_LINUX_ROLLING_OVERLAP !== "1")("measures database 
     }).toBe(true);
     const overlap = await snapshot(observer);
     expect(overlap.backends).toBeGreaterThan(steady.backends);
-    expect(headroomAlert(overlap)).toBe(true);
+    expect(belowHeadroomFloor(overlap)).toBe(true);
     expect(await previousHeartbeat.getRun(oldRun.id)).toMatchObject({ status: "running" });
 
     unlock.resolve();
@@ -191,17 +198,14 @@ it.skipIf(process.env.PROPRIO_LINUX_ROLLING_OVERLAP !== "1")("measures database 
     });
     releaseDedicated.resolve();
     await Promise.all(work);
-    await Promise.all([
-      outgoing.$client.end({ timeout: 1 }), closeLivenessDb(outgoing, 1),
-      closeCheckpointDb(outgoing, 1), closeFileStorageDb(outgoing, 1),
-    ]);
+    await closeOwner(outgoing);
     expect(await replacementHeartbeat.getRun(newRun.id)).toMatchObject({
       status: "succeeded", stdoutExcerpt: expect.stringContaining("completed overlap fixture"),
     });
     const cleared = await snapshot(observer);
 
     console.info(JSON.stringify({
-      pool, ownerBudget: databaseConnectionBudget(pool), alertFloor: floor,
+      pool, ownerBudget: databaseConnectionBudget(pool), headroomFloor: floor,
       steady, overlap, bothRunning, cleared, dedicatedQueueMs, dedicated: dedicatedDbConnectionStats(incoming),
       migrationWaits: report.waits.filter(wait => wait.applicationName === "fixture-migration").map(wait => ({
         waitEventType: wait.waitEventType, waitEvent: wait.waitEvent, blockers: wait.blockedBy.length,
@@ -209,7 +213,7 @@ it.skipIf(process.env.PROPRIO_LINUX_ROLLING_OVERLAP !== "1")("measures database 
       })),
       applicationSessions: report.sessions,
     }));
-    expect(headroomAlert(cleared)).toBe(false);
+    expect(belowHeadroomFloor(cleared)).toBe(false);
   } finally {
     unlock.resolve();
     releaseDedicated.resolve();
@@ -218,10 +222,15 @@ it.skipIf(process.env.PROPRIO_LINUX_ROLLING_OVERLAP !== "1")("measures database 
       await Promise.allSettled(work);
       await Promise.allSettled([previousHeartbeat?.drainActiveRunExecutions(), replacementHeartbeat?.drainActiveRunExecutions()]);
     } finally {
-      try { await database.cleanup(); }
-      finally {
-        vi.unstubAllEnvs();
-        await rm(home, { recursive: true, force: true });
+      try {
+        const pools = await Promise.allSettled([closeOwner(outgoing), closeOwner(incoming), closeOwner(observer)]);
+        for (const pool of pools) if (pool.status === "rejected") throw pool.reason;
+      } finally {
+        try { await database.cleanup(); }
+        finally {
+          vi.unstubAllEnvs();
+          await rm(home, { recursive: true, force: true });
+        }
       }
     }
   }
