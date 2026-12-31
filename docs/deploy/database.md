@@ -32,32 +32,35 @@ loopback-only port, and run the Proprio migration command against that database.
 
 ## 3. Hosted PostgreSQL (Supabase)
 
-For production, use a hosted provider like [Supabase](https://supabase.com/).
+Use the [hosted PostgreSQL reference](https://github.com/groktopus/proprio/blob/main/doc/DATABASE.md#3-hosted-postgresql)
+for separate runtime and migration roles. For Supabase:
 
-1. Create a project at [database.new](https://database.new)
-2. Copy the connection string from Project Settings > Database
-3. Set `DATABASE_URL` in your `.env`
-
-Use the **direct connection** (port 5432) for migrations and the **pooled connection** (port 6543) for the application.
-
-If your transaction-mode pooler does not support protocol-level named prepared statements, disable them via the environment:
+1. Create a [Supabase project](https://database.new). In the dashboard, open
+   **Connect** and copy the **Direct connection** host. It uses IPv6 by default.
+   Use IPv6-capable hosting or add the provider's dedicated IPv4 option for a
+   direct connection from an IPv4-only network.
+   [Supabase connection modes](https://supabase.com/docs/guides/database/connecting-to-postgres)
+2. Obtain the database CA certificate and enable SSL enforcement in your database
+   settings. Set `NODE_EXTRA_CA_CERTS` to the CA file before starting Node.
+   [Supabase database SSL instructions](https://supabase.com/docs/guides/platform/ssl-enforcement)
+3. Provision the separate runtime and migration roles with the grants in the
+   reference. Adapt the database name to the one in the direct URL, usually
+   `postgres`. Review provider-owned roles and grants before applying changes
+   to a provider-managed database. Keep the project's administrator password
+   for provisioning.
 
 ```sh
-DATABASE_PREPARED_STATEMENTS=false
+export NODE_EXTRA_CA_CERTS=/etc/proprio/postgres/provider-ca.pem
+export DATABASE_URL='postgresql://proprio_runtime:<runtime-secret>@db.<project-ref>.supabase.co:5432/postgres?sslmode=verify-full'
+export DATABASE_MIGRATION_URL='postgresql://proprio_migrate:<migration-secret>@db.<project-ref>.supabase.co:5432/postgres?sslmode=verify-full'
+DATABASE_URL="$DATABASE_MIGRATION_URL" pnpm db:migrate
 ```
 
-For a direct connection or a pooler that supports named prepared statements,
-`DATABASE_PREPARED_STATEMENTS=true` also prepares parameterized ORM queries and
-queries inside transactions and reserved or dedicated connections. Check the
-provider's configuration before you enable it. Preparation caches statement
-metadata, not query results. Unset preserves the existing ORM behavior and the
-driver default for tagged SQL. Explicit per-query options still apply.
-Each database client prepares at most 1,000 distinct statements and skips
-statements longer than 8 KB. If a prepared statement fails because the pooler's copy is
-stale after a schema change or was lost, Proprio stops preparing that
-statement and retries it once unprepared.
-
-Related optional client tuning: `DATABASE_POOL_MAX`, `DATABASE_IDLE_TIMEOUT_SECONDS`, `DATABASE_CONNECT_TIMEOUT_SECONDS`, `DATABASE_MAX_LIFETIME_SECONDS`, `DATABASE_APPLICATION_NAME`. Driver defaults apply when unset, except that idle pooled connections close after 60 seconds (`DATABASE_IDLE_TIMEOUT_SECONDS=0` keeps them open) and the server's main pool reports `application_name=proprio:<boot id>` (other pools use names that start with `proprio`). See [Connection pool settings](#connection-pool-settings).
+For a volume-free deployment, set `PROPRIO_DATABASE_LISTEN_URL` to the same
+direct runtime URL. Verify the provider role grants, backup and restore plan,
+and deployment health before switching a hosted instance. The reference was
+qualified with a direct PostgreSQL fixture. Supabase's session and transaction
+poolers require separate deployment verification.
 
 ## Connection Pool Settings
 

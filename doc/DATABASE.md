@@ -60,6 +60,8 @@ pnpm db:migrate
 pnpm dev
 ```
 
+<a name="3-hosted-postgresql-supabase"></a>
+
 ## 3. Hosted PostgreSQL
 
 The direct reference profile uses three connection settings:
@@ -136,7 +138,11 @@ The direct profile also gives plugin lifecycle listeners a stable PostgreSQL
 session. This profile uses provider-managed backups and point-in-time recovery.
 The runtime role has a limited database view and cannot take a complete Proprio
 logical backup. Validate provider recovery before moving a hosted database to
-this profile. A transaction pooler cannot preserve `LISTEN` state across transactions.
+this profile. Disabling scheduled Proprio backups suppresses the local backup
+freshness and failure checks in `/api/health`. Application health and readiness
+continue to report startup state. Monitor backup age and failures in the provider.
+
+A transaction pooler cannot preserve `LISTEN` state across transactions.
 The reference profile and qualification use direct connections for all three
 settings. A separate transaction-pooling deployment needs its own qualification
 for prepared statements and session-dependent features.
