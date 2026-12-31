@@ -80,7 +80,10 @@ Use only the shown fields, boolean flags and nonnegative integer counts.
 Use literal ASCII field names and scopes and plain decimal integer tokens.
 Indentation is allowed. Repeated keys, escapes, fractions, negative zero
 and exponential notation invalidate the report.
-Exit 2 indicates invalid input. Treat missing output, failed delivery or a
+Each report is limited to 4 MiB including whitespace. Configure a bounded
+scheduler runtime and a window size that fits the ledger. Never truncate
+or split a cohort to manufacture a pass. Exit 2 indicates invalid input,
+including oversize reports. Treat missing output, failed delivery or a
 stale ledger as monitoring outages. Keep the last alarm open. The evaluator
 cannot verify the source ledger, receiver or scheduler.
 

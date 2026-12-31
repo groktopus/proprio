@@ -1,5 +1,17 @@
 // Evaluate one closed observation window. Emit aggregates only.
-import { readFileSync } from "node:fs";
+import { readSync } from "node:fs";
+
+function readWindow() {
+  const limit = 4 * 1024 * 1024;
+  const buffer = Buffer.alloc(limit + 1);
+  let used = 0;
+  while (used <= limit) {
+    const bytes = readSync(0, buffer, used, Math.min(65536, buffer.length - used), null);
+    if (!bytes) return buffer.toString("utf8", 0, used);
+    used += bytes;
+  }
+  throw new Error("report exceeds limit");
+}
 
 function count(value) {
   if (!Number.isSafeInteger(value) || value < 0) throw new Error("invalid count");
@@ -47,7 +59,7 @@ function evaluate(window, allowEmpty = false) {
 }
 
 try {
-  const raw = readFileSync(0, "utf8");
+  const raw = readWindow();
   const input = JSON.parse(raw);
   // The schema admits only fixed ASCII names and scope strings without
   // whitespace, booleans and unsigned integers. Round-trip the wire format

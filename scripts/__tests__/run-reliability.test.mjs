@@ -99,3 +99,13 @@ test("ambiguous raw input cannot clear an incident", () => {
     assert.deepEqual(JSON.parse(result.stdout), { alert: true, invalidInput: true });
   }
 });
+
+test("accept a report at the byte limit and reject one additional byte", () => {
+  const raw = JSON.stringify({ scope: "cohort", accepted: window, interrupted: window, backlog: 0 });
+  const atLimit = raw.padEnd(4 * 1024 * 1024);
+  for (const [input, status] of [[atLimit, 0], [atLimit + " ", 2]]) {
+    const result = spawnSync(process.execPath, [script], { input, encoding: "utf8", timeout: 10000 });
+    assert.equal(result.status, status);
+    assert.equal(JSON.parse(result.stdout).alert, status !== 0);
+  }
+});
