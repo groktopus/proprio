@@ -131,6 +131,11 @@ storage layout, key custody or worker recovery behavior.
    post-T work against independent receipts after outstanding attempts
    have settled. Leave every uncertain delivery fenced on the restored
    deployment. If this cannot be enforced, keep dispatch disabled.
+   Before routing traffic, reconcile all acknowledged database writes
+   and object changes from T through the actual write fence against
+   independent records. Preserve or replay verified changes in order
+   without repeating external effects. Stop if the gap is unbounded,
+   exceeds the approved loss budget or cannot be reconciled safely.
    Repeat deletion reconciliation through the actual cutover fence,
    including changes after validation. Apply the same coverage and
    quarantine rules. Verify denied reads and downloads through all
@@ -173,7 +178,10 @@ Keep these trials separate from restore timing.
   process-kill criterion remain incomplete. Require a reviewed pass at
   10 before 50. Failed or incomplete gates block escalation. Review
   separate process-kill evidence alongside the ramp and preserve its
-  original verdict. A 200-agent test needs a new decision.
+  original verdict. Match the candidate image digest, topology and worker,
+  scheduler and database configuration. Any mismatch or missing provenance
+  leaves the gate incomplete until the exercise passes on that candidate.
+  A 200-agent test needs a new decision.
 - For [#189](https://github.com/groktopus/proprio/issues/189), record
   steady, mixed release and post-drain backend peaks, reservations,
   migration activity, dedicated waits, over-limit admissions, lock waits
