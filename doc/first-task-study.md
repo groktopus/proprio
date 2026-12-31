@@ -22,8 +22,13 @@ signal.
 
 ## Journey and denominator
 
-One report is one operator's attempt from one clean Linux installation. It is
-one denominator unit, whether it completes, stalls, or needs maintainer help.
+One report represents one operator's attempt from one clean Linux installation.
+The aggregate denominator is the number of accepted, validated reports with
+distinct report IDs, whether the reported attempt completes, stalls, or needs
+maintainer help. It is not a count of every attempt that began: participation
+is voluntary, and people who stall may leave without submitting a report.
+Treat the completion rate as the rate among submitted reports; nonresponse can
+bias it upward relative to all setup attempts.
 If the operator resets and begins setup again, record the new attempt
 separately. Do not deduplicate attempts into people. The random report ID only
 deduplicates accidentally repeated copies of the same report.
@@ -156,7 +161,9 @@ publishing any correction, compare it with the earlier public snapshot and
 assess whether the difference could reveal an individual report. Do not
 publish a correction that creates that disclosure.
 
-In the published snapshot, state the denominator explicitly and include
+In the published snapshot, define the denominator as accepted reports from
+distinct attempts and state that voluntary nonresponse may bias the completion
+rate upward. State the denominator explicitly and include
 completed, stalled and maintainer-intervention counts when the tool publishes
 them. Keep its suppression markers when it withholds a count. The timing
 distribution covers only attempts with a persisted first result; failed

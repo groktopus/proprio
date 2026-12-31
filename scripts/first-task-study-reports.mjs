@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
 import { open, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -174,9 +175,12 @@ async function loadCohort(file) {
 async function loadJsonFile(file, kind) {
   let handle;
   try {
-    handle = await open(file, 'r');
+    handle = await open(file, constants.O_RDONLY | constants.O_NONBLOCK);
     const info = await handle.stat();
-    if (!info.isFile() || info.size > MAX_INPUT_BYTES) {
+    if (!info.isFile()) {
+      throw new Error(`cannot read ${kind} file: input must be a regular file`);
+    }
+    if (info.size > MAX_INPUT_BYTES) {
       throw new Error(`cannot read ${kind} file: input exceeds ${MAX_INPUT_BYTES} bytes`);
     }
     const buffer = Buffer.alloc(MAX_INPUT_BYTES + 1);
@@ -330,8 +334,9 @@ async function main() {
   if (command === 'aggregate') {
     if (!args.length || !cohort) throw new Error('aggregate requires --cohort FILE and one or more report files');
     if (args.length > MAX_REPORTS) throw new Error(`aggregate accepts at most ${MAX_REPORTS} report files`);
-    const reports = await Promise.all(args.map(loadReport));
     const manifest = await loadCohort(cohort);
+    const reports = [];
+    for (const file of args) reports.push(await loadReport(file));
     const result = aggregateReports(reports, manifest);
     const output = `${JSON.stringify(result, null, 2)}\n`;
     if (out) await writeFile(out, output, { flag: 'wx', mode: 0o600 });

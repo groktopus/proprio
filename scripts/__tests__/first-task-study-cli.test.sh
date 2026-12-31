@@ -40,6 +40,21 @@ if node "$repo_root/scripts/first-task-study-reports.mjs" sanitize "$oversized_r
 fi
 grep -F 'input exceeds 16384 bytes' "$oversized_stderr" >/dev/null
 
+fifo_report="$study_tmp/report.fifo"
+fifo_stderr="$study_tmp/fifo.stderr"
+mkfifo "$fifo_report"
+if timeout 3s node "$repo_root/scripts/first-task-study-reports.mjs" sanitize "$fifo_report" --out "$study_tmp/fifo-clean.json" 2> "$fifo_stderr"; then
+  echo 'expected validation to reject a FIFO report input' >&2
+  exit 1
+else
+  fifo_status=$?
+  if [[ "$fifo_status" == 124 ]]; then
+    echo 'FIFO report input blocked instead of being rejected promptly' >&2
+    exit 1
+  fi
+fi
+grep -F 'input must be a regular file' "$fifo_stderr" >/dev/null
+
 duplicate_report="$study_tmp/duplicate-key.json"
 sanitized_report="$study_tmp/sanitized-report.json"
 cat > "$duplicate_report" <<'JSON'
