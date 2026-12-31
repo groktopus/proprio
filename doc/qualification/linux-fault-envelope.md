@@ -25,8 +25,11 @@ Use disposable data only. Never introduce the lock below on a shared database.
    successive waves per level. Wait for all terminal API reads before the
    next wave. Poll every 75 ms. Measure admission from wave start to POST
    response, queue age from createdAt to startedAt and completion through
-   the final terminal read. Before every wave snapshot the full company
-   run list and receipts. Before passing the wave or submitting more work,
+   the final terminal read. Start with a verified empty company and an
+   empty receipt ledger. Keep one cumulative mapping of returned IDs to
+   intended agents and outcomes. Before every submission wave or retry,
+   compare the full company run list and receipts to that mapping. Never
+   adopt a new baseline. Stop on any unexplained difference. Before passing the wave or submitting more work,
    reconcile the unfiltered full-company delta, including queued and
    failed runs for any agent. Verify the company and requested agent on
    every returned run, including during final drain. Require one distinct returned ID per wake, exactly
@@ -40,8 +43,9 @@ Use disposable data only. Never introduce the lock below on a shared database.
    seconds. For repeats, abort each POST at two seconds and cap every
    request including body reads at the remaining wave or fault deadline.
    On timeout, stop submissions. Allow one separate ten-second window to
-   reconcile all runs for the reserved fixture agents against the pre-wave
-   list and receipts. A timed-out POST can still have been admitted.
+   reconcile all company runs without agent filters against the same
+   cumulative mapping and receipts. Verify agent identity on every new
+   admission. An unexpected agent or unidentified run stops the trial. A timed-out POST can still have been admitted.
    Leave ambiguous work fenced for investigation. Never retry it on the
    basis of a missing response or an empty poll, even at the end of
    reconciliation. An unmatched request stays fenced indefinitely until
