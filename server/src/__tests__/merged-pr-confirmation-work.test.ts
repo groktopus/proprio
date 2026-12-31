@@ -241,6 +241,31 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(wakeup).toHaveBeenCalledTimes(1); expect(errors).toEqual([]);
   });
 
+  it("wakes the current assignee when the owner changes during a provider read", async () => {
+    const nextAgentId = randomUUID();
+    await db.insert(agents).values({ id: nextAgentId, companyId, name: "Next owner", role: "engineer", status: "idle", adapterType: "codex_local" });
+    let release!: () => void, observed!: () => void;
+    const barrier = new Promise<void>(resolve => { release = resolve; });
+    const observing = new Promise<void>(resolve => { observed = resolve; });
+    provider.mockImplementationOnce(async () => { observed(); await barrier; return "merged"; });
+    await start();
+    const card = await create();
+    await vi.advanceTimersByTimeAsync(1000);
+    await observing;
+    try {
+      await issueService(db).update(issueId, { assigneeAgentId: nextAgentId });
+    } finally {
+      release();
+    }
+    await waitFor(async () => expect((await stored(card.id)).status).toBe("accepted"));
+    await quiet();
+    expect(wakeup).toHaveBeenCalledTimes(1);
+    expect(wakeup).toHaveBeenCalledWith(nextAgentId, expect.objectContaining({
+      idempotencyKey: `interaction:${card.id}:accepted`,
+    }));
+    expect(errors).toEqual([]);
+  });
+
   it("unrelated pending confirmations do not retain worker SQL or provider work", async () => {
     await start(); await quiet();
     await service().create({ id: issueId, companyId }, { ...input(), title: "Approve the plan?", payload: { version: 1, prompt: "Approve the plan?" } }, { agentId });
@@ -435,7 +460,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await db.insert(issues).values({ id: foreignIssue, companyId: foreignCompany, title: "Other", status: "todo" });
     const foreign = await service().create({ id: foreignIssue, companyId: foreignCompany }, input(), { userId: "board" });
     const local = service();
-    const hint = [{ companyId, owner: "PROPRIO", repo: "proprio", number: 39 }];
+    const hint = [{ companyId, owner: "GROKTOPUS", repo: "proprio", number: 39 }];
     expect((await local.sweepMergedPullRequestConfirmations(hint)).accepted).toBe(1);
     expect((await stored(own.id)).status).toBe("accepted"); expect((await stored(foreign.id)).status).toBe("pending");
     expect(provider).not.toHaveBeenCalled();
