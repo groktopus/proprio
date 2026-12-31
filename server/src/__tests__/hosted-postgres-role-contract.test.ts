@@ -103,7 +103,13 @@ it.skipIf(!support.supported)("uses a TLS-verified direct runtime and listener r
     await provision.$client.unsafe("CREATE ROLE proprio_migrate LOGIN; CREATE ROLE proprio_runtime LOGIN;");
     await provision.$client.unsafe(`ALTER ROLE proprio_migrate PASSWORD '${passwords.proprio_migrate}'; ALTER ROLE proprio_runtime PASSWORD '${passwords.proprio_runtime}';`);
     const grants = await readFile(new URL("../../../doc/examples/hosted-postgres-roles.sql", import.meta.url), "utf8");
+    await provision.$client.unsafe("CREATE SCHEMA fixture_extensions; CREATE EXTENSION pg_trgm WITH SCHEMA fixture_extensions;");
+    await expect(provision.$client.unsafe(grants)).rejects.toThrow(/pg_trgm is installed in fixture_extensions/);
+    await provision.$client.unsafe("ALTER EXTENSION pg_trgm SET SCHEMA public; DROP SCHEMA fixture_extensions;");
     await provision.$client.unsafe(grants);
+    const migration = createDb(migrationUrl, options);
+    const defaultsSql = await readFile(new URL("../../../doc/examples/hosted-postgres-migration-grants.sql", import.meta.url), "utf8");
+    await migration.$client.unsafe(defaultsSql);
     expect(await inspectMigrations(migrationUrl)).toMatchObject({ status: "needsMigrations" });
     await applyPendingMigrations(migrationUrl);
     expect(await inspectMigrations(migrationUrl)).toMatchObject({ status: "upToDate" });
@@ -156,7 +162,6 @@ it.skipIf(!support.supported)("uses a TLS-verified direct runtime and listener r
       database: { namespaceSlug: "hosted_fixture", migrationsDir: "migrations" },
     };
     const namespace = derivePluginDatabaseNamespace(manifest.id, manifest.database!.namespaceSlug);
-    const migration = createDb(migrationUrl, options);
     const schemaSetup = await readFile(new URL("../../../doc/examples/hosted-postgres-plugin-grants.sql", import.meta.url), "utf8");
     await migration.$client.unsafe(schemaSetup.replaceAll('"<plugin_schema>"', `"${namespace}"`));
     const pluginRoot = join(work, "plugin");

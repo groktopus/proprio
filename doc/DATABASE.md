@@ -87,15 +87,22 @@ CREATE ROLE proprio_runtime LOGIN;
 ```
 
 1. Connect as the administrator to the dedicated `proprio` database. Apply the
-   [reference grants](examples/hosted-postgres-roles.sql). The administrator
-   installs `pg_trgm` and `fuzzystrmatch` in `public`. Confirm that your provider
-   offers both extensions. The migration role owns the tables, indexes, and
-   migration journal it creates. The migration role can create temporary tables
-   for data migrations. The runtime role gets schema usage and table DML through
-   the migration role's default privileges. It has no creation privilege on the database or application schema and no access to the journal.
-2. Use the migration role for initial schema setup. Run
-   `DATABASE_URL="$DATABASE_MIGRATION_URL" pnpm db:migrate` with the provider CA
-   configured as shown below. The standalone command reads `DATABASE_URL`.
+   [provisioning grants](examples/hosted-postgres-roles.sql). Run SQL files with
+   `psql -X -v ON_ERROR_STOP=1 --single-transaction -f <path>` against the
+   intended database and role. The administrator installs `pg_trgm` and
+   `fuzzystrmatch` in `public`. The script stops if a required extension is in
+   another schema. Ask the database administrator to review dependencies and
+   provision the required extension location before using this profile.
+2. Connect as `proprio_migrate` and apply the
+   [migration role's default grants](examples/hosted-postgres-migration-grants.sql).
+   This gives the runtime role table DML and sequence usage for new objects
+   created by migrations. The migration role owns the tables, indexes, and
+   migration journal it creates and can create temporary tables for data
+   migrations. The runtime role can use the application schema. It cannot create
+   objects in it or access the journal.
+
+   Run `DATABASE_URL="$DATABASE_MIGRATION_URL" pnpm db:migrate` with the provider
+   CA configured as shown below. The standalone command reads `DATABASE_URL`.
    At server startup, Proprio reads `DATABASE_MIGRATION_URL` and checks the schema
    with that role. Existing databases need an ownership and grant migration
    before changing their connection roles. Default privileges apply to new
