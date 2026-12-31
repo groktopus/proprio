@@ -47,6 +47,19 @@ deduplicates accidentally repeated copies of the same report.
   result is persisted, classify the attempt as stalled and end it when the
   operator stops observing or asks for help. A later result does not change
   that attempt or its elapsed time.
+- **Terminal stage:** choose exactly one label for the step where the attempt
+  stopped or became blocked. Use the most specific blocking action when a
+  broader command contains it; if the blocker is unknown, use the last stage
+  the operator actually entered. The accepted labels are:
+  `setup` (prerequisite install or configuration), `onboarding` (guided
+  onboarding), `doctor` (health check), `company_agent_setup` (company or agent
+  configuration), `adapter_connection` (connecting the selected adapter),
+  `task_submission` (submitting the first task), `agent_run` (agent execution
+  after submission), and `persisted_first_result` (the completed outcome).
+  For example, an adapter connection failure surfaced during onboarding is
+  `adapter_connection`; stopping in onboarding before reaching adapter
+  connection is `onboarding`; a stalled run after task submission is
+  `agent_run`. Completed attempts always use `persisted_first_result`.
 - **Maintainer intervention:** mark true if a maintainer had to diagnose,
   change configuration, or take an action for this attempt to proceed. A
   participant using the published docs or ordinary support materials does not
@@ -61,7 +74,10 @@ hardware serials, IP addresses, organization names, or custom profile text.
 ## Report format and privacy
 
 Create a report from the template in [the report tool](../scripts/first-task-study-reports.mjs),
-fill every placeholder from the announced cohort, then sanitize it before
+fill every placeholder from the announced cohort, and explicitly answer the
+intervention and optional-path fields (`false` and `[]` when none apply). The
+template leaves those fields null so sanitization rejects unanswered fields.
+Then sanitize the report before
 sending it to the maintainer's announced handoff route. Send only the
 sanitized output, never the original input. The route is supplied only when a
 cohort opens. Participation is voluntary; operators can stop without sending

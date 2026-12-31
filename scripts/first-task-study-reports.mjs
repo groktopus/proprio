@@ -316,8 +316,8 @@ async function main() {
       endedAt: 'REPLACE_WITH_UTC_TIMESTAMP',
       outcome: 'REPLACE_WITH_completed_OR_stalled',
       terminalStage: 'REPLACE_WITH_TERMINAL_STAGE',
-      maintainerIntervened: false,
-      optionalPathsExercised: [],
+      maintainerIntervened: null,
+      optionalPathsExercised: null,
     };
     await writeFile(out, `${JSON.stringify(template, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
     console.log(`Wrote private report template to ${out}; replace every placeholder before sanitizing.`);

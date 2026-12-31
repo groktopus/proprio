@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 
-import { aggregateReports, validateReport } from '../first-task-study-reports.mjs';
+import { aggregateReports, sanitizeReport, validateReport } from '../first-task-study-reports.mjs';
 
 function report(overrides = {}) {
   return {
@@ -134,4 +134,11 @@ test('rejects unbounded cohort report arrays', () => {
 test('rejects a separate help-request timestamp so completed timing ends at result confirmation', () => {
   const assisted = report({ helpRequestedAt: '2027-01-02T09:10:00Z' });
   assert.match(validateReport(assisted).join('\n'), /contains unsupported fields/);
+});
+
+test('rejects unanswered intervention and optional-path fields during sanitization', () => {
+  assert.throws(() => sanitizeReport(report({
+    maintainerIntervened: null,
+    optionalPathsExercised: null,
+  })), /maintainerIntervened must be a boolean[\s\S]*optionalPathsExercised must contain unique supported path names/);
 });
