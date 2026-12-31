@@ -43,8 +43,16 @@ storage layout, key custody or worker recovery behavior.
 ## Restore and verify
 
 1. Start the recovery timer at the declared loss. Ask the database owner
-   to restore the QA instance to T under a new isolated identifier. Verify
+   to restore the QA instance to T under a new isolated identifier. In
+   the restore request explicitly select the approved private QA subnet
+   group, disable public access and attach only security groups that
+   restrict database ingress to the isolated recovery client. Verify the
+   account, region, VPC, subnets, effective ingress rules and public access
+   setting on the resulting instance before connecting. Confirm that
    the endpoint and immutable resource identity differ from the source.
+   On any mismatch, quarantine the target and stop before querying data.
+   Grant the designated validation service access only after checking
+   its identity, egress and offline holds below.
    Query A and B before migrations. Require A present and B absent. A
    bracket establishes an interval. Record provider-reported replay time
    separately, or mark exact replay time unknown. For the target RPO
