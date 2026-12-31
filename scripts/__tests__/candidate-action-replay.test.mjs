@@ -44,6 +44,7 @@ function replay(name, events, mode) {
   const state = { head: "a", owner: "owner", checks: name === "missing dispatch" ? [] : ["running"] };
   const actions = [];
   const reads = [];
+  let stored = "null";
   let last = null;
   for (let t = 1; t <= 360; t++) {
     const { hint, crash, restart, ...change } = events.find(([at]) => at === t)?.[1] ?? {};
@@ -52,8 +53,9 @@ function replay(name, events, mode) {
     const due = mode === "operator" ? t % 60 === 0 : restart || hint === state.head || t === 300;
     if (!due) continue;
     reads.push(t);
+    if (restart && mode === "projection") last = JSON.parse(stored);
     let action;
-    if (!state.checks.length) action = t >= 300 ? "investigate" : null;
+    if (!state.checks.length) action = t === 300 ? "investigate" : null;
     else if (state.checks.includes("fail")) action = "repair";
     else if (state.checks.every(check => check === "pass")) action = "review";
     const key = action && state.owner ? [state.head, state.owner, action] : null;
@@ -61,6 +63,7 @@ function replay(name, events, mode) {
     if (mode === "projection" && crash) continue;
     if (key && JSON.stringify(key) !== JSON.stringify(last)) actions.push([t, ...key]);
     last = key;
+    stored = JSON.stringify(key);
   }
   return { actions, reads };
 }
@@ -80,3 +83,16 @@ for (const [name, projectionReads, projectionDelays, events, expected] of cases)
     }
   });
 }
+
+test("a hint after the only deadline cannot classify a missing dispatch", () => {
+  const result = replay("late", [[310, { checks: [], hint: "a" }]], "projection");
+  assert.deepEqual(result, { actions: [], reads: [300, 310] });
+});
+
+test("restart recovers the projected action and suppresses repeat delivery", () => {
+  const result = replay("settled", [
+    [10, { checks: ["fail"], hint: "a" }],
+    [15, { restart: true }],
+  ], "projection");
+  assert.deepEqual(result, { actions: [[10, "a", "owner", "repair"]], reads: [10, 15, 300] });
+});
