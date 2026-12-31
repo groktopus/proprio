@@ -668,3 +668,8 @@ Two controls belong to the operator. This feature ships neither one.
    events from the operator's network, not from the server's network, so
    an internal-only host name fails silently for the browser even when it
    works for the server.
+
+## Run reliability
+
+Use the [Linux run reliability drill](run-reliability.md) to measure accepted
+work and recovery from interruption with the board API and effect receipts.
