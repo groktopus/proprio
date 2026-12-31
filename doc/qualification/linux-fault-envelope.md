@@ -1,0 +1,83 @@
+# Linux process agent load and dependency faults
+
+For [#136](https://github.com/groktopus/proprio/issues/136) the largest
+passing burst was **four concurrent independent wakes**, repeated three
+times. Hold at four or fewer for this exact probe. Eight failed on the
+second wave. This short exercise cannot establish a sustained production
+rate, a hosted limit or spare capacity for a rollout.
+
+## Reproduction and stop rules
+
+The 2026-12-31 Linux exercise used server source
+cc7b4ed4758715f8dea1b0a041a59772e5fb27df plus reporting-only c7c1e9a0,
+Node 24.24.0, kernel 6.8.0-155-generic, 28 available logical CPUs and
+31 GiB RAM shared with other work. One headless API ran on loopback with a
+fresh home, embedded PostgreSQL 18.1, default pools, local storage and no
+external model. The server used a clean environment without user credentials.
+Use disposable data only. Never introduce the lock below on a shared database.
+
+1. Follow the [Linux process fixture](../../scripts/ci/linux-source-qualification.mjs)
+   for company creation, agent setup and on-demand wakeup. Create eight
+   independent process agents in the empty company. Each waits 250 ms then
+   appends its PROPRIO_RUN_ID and newline to one private local file. Give
+   the first a one-second process timeout and others five seconds.
+2. Submit 1, 2, 4 and 8 wakes concurrently to distinct agents, in three
+   successive waves per level. Wait for all terminal API reads before the
+   next wave. Poll every 75 ms. Measure admission from wave start to POST
+   response, queue age from createdAt to startedAt and completion through
+   the final terminal read. Require one receipt per successful ID. Stop on
+   failure, missing or duplicate effect, admission or queue over two seconds
+   or wave over five seconds. Reconcile against the full company run list
+   after any early stop.
+3. Sample server RSS and active database sessions including the observer
+   about every 50 ms. Divide process user plus system CPU time by elapsed
+   wave time. One fully occupied core is 100%. These are sampled peaks
+   and wave averages. Short spikes can escape sampling.
+4. Use a separate empty company on the same instance for faults. Offer
+   two concurrent wakes. Stop on ambiguous effects, duplicate or lost
+   receipts or failure to drain within ten seconds. Confirm no active
+   attempts before retry. Recheck after the delayed process would have
+   written its result.
+
+## Observations
+
+All durations below are milliseconds. Maxima across completed waves are
+independent. The last row includes only the first eight-way wave.
+
+| Concurrent | Wave durations | Max admission | Max queue | Max CPU % | RSS MiB | Active DB | Effects / accepted |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 829, 612, 487 | 43 | 17 | 90 | 823 | 9 | 3/3 |
+| 2 | 681, 496, 473 | 151 | 16 | 70 | 881 | 3 | 6/6 |
+| 4 | 898, 533, 610 | 379 | 23 | 111 | 918 | 8 | 12/12 |
+| 8 | 1127 | 485 | 16 | 108 | 1003 | 10 | 8/8 |
+
+The second eight-way wave admitted all eight. Three failed before process
+execution with setup_failed and workspace_git_source_unproven. Stop at this
+workspace provenance check and preserve its guard. The cause of the refusal
+remains unknown. The observer stopped on the first failure, so full-wave
+client latency and resource samples are unavailable. The API subsequently
+showed a maximum 21 ms queue and 693 ms from earliest creation through last
+finish. Across all 37 admissions there were 34 successes with 34 distinct
+matching receipts, three failures without receipts and zero unfinished runs.
+Investigate workspace setup before expanding the envelope.
+
+| Fault | Max admission | Max queue | Wave | CPU % | RSS MiB | Active DB | Lock waiters | Recovery to drain |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Process timeout | 292 | 15 | 1530 | 78 | 807 | 4 | 1 | 605 |
+| PostgreSQL blocking | 1585 | 42 | 2040 | 18 | 859 | 11 | 10 | 538 |
+
+- Delay the first process for four seconds before append. Both requests
+  were admitted. One timed out without an effect, the peer succeeded.
+  Remove the delay after verifying the original is terminal and absent
+  from the receipt file. One manual wake succeeded in 605 ms including
+  54 ms admission and 29 ms queue. It used 55% CPU and 841 MiB RSS.
+- Verify the database data directory matches the disposable home. In a
+  separate transaction with a three-second statement timeout, acquire
+  ACCESS EXCLUSIVE on heartbeat_runs, start both wakes, then commit after
+  1.5 seconds. Both succeeded within 538 ms of release. Most delay was
+  before admission, which queue age alone would miss.
+- After 4.2 more seconds the fault cohort had five terminal runs, four
+  distinct receipts and zero backlog. There were no duplicate effects.
+  This exercises a slow database and a synthetic provider timeout.
+  Network partition, database crash, external delivery, real model costs,
+  browser fan-out and sustained saturation remain outside the result.
