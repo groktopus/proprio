@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
+import { open, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -20,6 +20,8 @@ const stages = new Set([
 const optionalPaths = new Set(['restore', 'remote_database', 'alternate_adapter']);
 const elapsedBands = ['<5m', '5–15m', '15–30m', '30–60m', '60m+'];
 const MIN_PUBLISHABLE = 5;
+const MAX_INPUT_BYTES = 16 * 1024;
+const MAX_REPORTS = 1000;
 
 function isRealUtcDate(value) {
   const date = new Date(`${value}T00:00:00Z`);
@@ -143,7 +145,9 @@ function validateCohort(cohort) {
   if (typeof cohort.candidateSha !== 'string' || !/^[0-9a-f]{40}$/i.test(cohort.candidateSha)) errors.push('cohort candidateSha must be a full 40-character Git SHA');
   if (!profiles.has(cohort.linuxProfile)) errors.push('cohort linuxProfile is unsupported');
   if (!adapters.has(cohort.adapter)) errors.push('cohort adapter is unsupported');
-  if (!Number.isSafeInteger(cohort.minReports) || cohort.minReports < 1) errors.push('cohort minReports must be a positive integer');
+  if (!Number.isSafeInteger(cohort.minReports) || cohort.minReports < 1 || cohort.minReports > MAX_REPORTS) {
+    errors.push(`cohort minReports must be an integer from 1 to ${MAX_REPORTS}`);
+  }
   return errors;
 }
 
@@ -154,27 +158,44 @@ export function sanitizeReport(report) {
 }
 
 async function loadReport(file) {
-  let parsed;
-  try {
-    parsed = JSON.parse(await readFile(file, 'utf8'));
-  } catch {
-    throw new Error('cannot read valid JSON from report file');
-  }
+  const parsed = await loadJsonFile(file, 'report');
   const errors = validateReport(parsed);
   if (errors.length) throw new Error(errors.join('\n'));
   return parsed;
 }
 
 async function loadCohort(file) {
-  let parsed;
-  try {
-    parsed = JSON.parse(await readFile(file, 'utf8'));
-  } catch {
-    throw new Error('cannot read valid JSON from cohort file');
-  }
+  const parsed = await loadJsonFile(file, 'cohort');
   const errors = validateCohort(parsed);
   if (errors.length) throw new Error(errors.join('\n'));
   return parsed;
+}
+
+async function loadJsonFile(file, kind) {
+  let handle;
+  try {
+    handle = await open(file, 'r');
+    const info = await handle.stat();
+    if (!info.isFile() || info.size > MAX_INPUT_BYTES) {
+      throw new Error(`cannot read ${kind} file: input exceeds ${MAX_INPUT_BYTES} bytes`);
+    }
+    const buffer = Buffer.alloc(MAX_INPUT_BYTES + 1);
+    let totalBytes = 0;
+    while (totalBytes < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, totalBytes, buffer.length - totalBytes, totalBytes);
+      if (bytesRead === 0) break;
+      totalBytes += bytesRead;
+    }
+    if (totalBytes > MAX_INPUT_BYTES) {
+      throw new Error(`cannot read ${kind} file: input exceeds ${MAX_INPUT_BYTES} bytes`);
+    }
+    return JSON.parse(buffer.toString('utf8', 0, totalBytes));
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith(`cannot read ${kind} file:`)) throw error;
+    throw new Error(`cannot read valid JSON from ${kind} file`);
+  } finally {
+    await handle?.close();
+  }
 }
 
 function privacyCount(count, complement) {
@@ -193,6 +214,9 @@ function elapsedBand(seconds) {
 }
 
 export function aggregateReports(reports, cohort) {
+  if (!Array.isArray(reports) || reports.length > MAX_REPORTS) {
+    throw new Error(`cohort report input must contain at most ${MAX_REPORTS} reports`);
+  }
   const cohortErrors = validateCohort(cohort);
   if (cohortErrors.length) throw new Error(cohortErrors.join('\n'));
   const errors = reports.flatMap((report, index) => validateReport(report, `report ${index + 1}`));
@@ -230,7 +254,6 @@ export function aggregateReports(reports, cohort) {
   for (const report of stalled) {
     stalledStageCounts.set(report.terminalStage, (stalledStageCounts.get(report.terminalStage) ?? 0) + 1);
   }
-  const metadata = reports[0];
   const completedCount = completed.length;
   const stalledCount = reports.length - completedCount;
   const interventionCount = reports.filter((r) => r.maintainerIntervened).length;
@@ -243,10 +266,10 @@ export function aggregateReports(reports, cohort) {
   const outcomeCountsArePublic = typeof completedPublic === 'number' && typeof stalledPublic === 'number';
   return {
     schemaVersion: 1,
-    studyWindow: metadata.studyWindow,
-    candidateSha: metadata.candidateSha,
-    linuxProfile: metadata.linuxProfile,
-    adapter: metadata.adapter,
+    studyWindow: cohort.studyWindow,
+    candidateSha: cohort.candidateSha.toLowerCase(),
+    linuxProfile: cohort.linuxProfile,
+    adapter: cohort.adapter,
     minimumReports,
     denominator: reports.length,
     completed: completedPublic,
@@ -306,6 +329,7 @@ async function main() {
   }
   if (command === 'aggregate') {
     if (!args.length || !cohort) throw new Error('aggregate requires --cohort FILE and one or more report files');
+    if (args.length > MAX_REPORTS) throw new Error(`aggregate accepts at most ${MAX_REPORTS} report files`);
     const reports = await Promise.all(args.map(loadReport));
     const manifest = await loadCohort(cohort);
     const result = aggregateReports(reports, manifest);

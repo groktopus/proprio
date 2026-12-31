@@ -116,6 +116,21 @@ test('requires reports to match the announced cohort and minimum sample size', (
   assert.throws(() => aggregateReports(reports, cohort({ minReports: 6 })), /fewer than the required 6 reports/);
 });
 
+test('uses canonical cohort metadata from the manifest', () => {
+  const canonical = cohort({ candidateSha: 'A'.repeat(40) });
+  const reports = Array.from({ length: 5 }, () => report());
+  const aggregate = aggregateReports(reports, canonical);
+  assert.equal(aggregate.studyWindow, canonical.studyWindow);
+  assert.equal(aggregate.candidateSha, 'a'.repeat(40));
+  assert.equal(aggregate.linuxProfile, canonical.linuxProfile);
+  assert.equal(aggregate.adapter, canonical.adapter);
+});
+
+test('rejects unbounded cohort report arrays', () => {
+  assert.throws(() => aggregateReports(Array(1001), cohort()), /at most 1000 reports/);
+  assert.throws(() => aggregateReports([], cohort({ minReports: 1001 })), /minReports must be an integer from 1 to 1000/);
+});
+
 test('rejects a separate help-request timestamp so completed timing ends at result confirmation', () => {
   const assisted = report({ helpRequestedAt: '2027-01-02T09:10:00Z' });
   assert.match(validateReport(assisted).join('\n'), /contains unsupported fields/);

@@ -31,6 +31,15 @@ if grep -F 'PRIVATE_MALFORMED_JSON_SENTINEL' "$malformed_stderr"; then
 fi
 grep -F 'cannot read valid JSON from report file' "$malformed_stderr" >/dev/null
 
+oversized_report="$study_tmp/oversized.json"
+oversized_stderr="$study_tmp/oversized.stderr"
+head -c 16385 /dev/zero | tr '\0' x > "$oversized_report"
+if node "$repo_root/scripts/first-task-study-reports.mjs" sanitize "$oversized_report" --out "$study_tmp/oversized-clean.json" 2> "$oversized_stderr"; then
+  echo 'expected validation to reject an oversized report file' >&2
+  exit 1
+fi
+grep -F 'input exceeds 16384 bytes' "$oversized_stderr" >/dev/null
+
 duplicate_report="$study_tmp/duplicate-key.json"
 sanitized_report="$study_tmp/sanitized-report.json"
 cat > "$duplicate_report" <<'JSON'

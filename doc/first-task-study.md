@@ -138,16 +138,20 @@ recovering small counts. Timing uses broad bands (`<5m`, `5–15m`, `15–30m`,
 cohort label, exact candidate SHA,
 profile, adapter and observation window with the aggregate; do not merge
 different contexts to reach the minimum.
+The manifest is the authoritative source for aggregate cohort metadata. Each
+report is checked against it, and the output uses the manifest values. The tool
+accepts at most 1,000 report files and limits each report and manifest JSON file
+to 16 KiB.
 
 ## Baseline publication
 
 Close the cohort at its announced end date. Stop accepting reports into that
 cohort and freeze its manifest and sanitized inputs. Publish one aggregate
 snapshot only after the closed cohort meets its minimum. Keep interim
-aggregates private. A late report belongs to a later cohort, not a replacement
-snapshot. Exclude reports submitted after the close. Do not reassign them to a
-later cohort because their recorded timestamps and manifest belong to the
-closed window; a later cohort needs new attempts within its own window. Before
+aggregates private. Exclude reports submitted after the close from the frozen
+cohort; they cannot replace its inputs or public snapshot. Do not reassign a
+late report to a later cohort. A later cohort accepts only new attempts started
+and ended within its own announced window. Before
 publishing any correction, compare it with the earlier public snapshot and
 assess whether the difference could reveal an individual report. Do not
 publish a correction that creates that disclosure.
