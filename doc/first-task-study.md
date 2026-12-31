@@ -58,8 +58,9 @@ hardware serials, IP addresses, organization names, or custom profile text.
 Create a report from the template in [the report tool](../scripts/first-task-study-reports.mjs),
 fill every placeholder from the announced cohort, then sanitize it before
 sending it to the maintainer's announced handoff route. Send only the
-sanitized output, never the original input. The route is supplied only when a cohort opens. Participation is
-voluntary; operators can stop without sending a report. Do not attach task
+sanitized output, never the original input. The route is supplied only when a
+cohort opens. Participation is voluntary; operators can stop without sending
+a report. Do not attach task
 content, prompts, credentials, environment files, screenshots, private logs,
 stack traces, or free-form comments. Do not add identifying context to a
 report. The tool rejects fields outside its allowlist so accidental extra
@@ -76,16 +77,23 @@ aggregate and the methodology needed to reproduce it.
 
 ## Collection and aggregation
 
-When a cohort is open, the maintainer provides an inclusive UTC date range, pinned
-revision, profile, adapter, minimum sample size, and private handoff route.
-Participants can generate a report template and write a canonical sanitized
-copy for handoff:
+When a cohort is open, the maintainer provides an inclusive UTC date range,
+pinned revision, profile, adapter, minimum sample size, and private handoff
+route. Keep the source report and sanitized copy outside the repository in a
+restricted directory. The maintainer keeps the cohort manifest and received
+sanitized reports there too. For example:
 
 ```sh
-node scripts/first-task-study-reports.mjs template --out first-task-report.json
-node scripts/first-task-study-reports.mjs sanitize first-task-report.json \
-  --out first-task-report.sanitized.json
+install -d -m 700 ~/.proprio/private/first-task-study/2027-q1/reports
+node scripts/first-task-study-reports.mjs template \
+  --out ~/.proprio/private/first-task-study/2027-q1/report-input.json
+node scripts/first-task-study-reports.mjs sanitize \
+  ~/.proprio/private/first-task-study/2027-q1/report-input.json \
+  --out ~/.proprio/private/first-task-study/2027-q1/report-sanitized.json
 ```
+
+Keep both files out of Git. Their mode is private, but it does not prevent an
+accidental `git add`.
 
 The maintainer also supplies a cohort manifest with the exact window, revision,
 profile, adapter and minimum report count:
@@ -101,25 +109,29 @@ profile, adapter and minimum report count:
 ```
 
 After sanitized reports arrive through the announced route, place copies in a
-restricted local directory and aggregate them against that manifest:
+restricted directory outside the repository and aggregate them against that
+manifest:
 
 ```sh
-node scripts/first-task-study-reports.mjs aggregate --cohort ./cohort.json \
-  ./private-reports/*.json \
-  --out first-task-baseline.json
+node scripts/first-task-study-reports.mjs aggregate \
+  --cohort ~/.proprio/private/first-task-study/2027-q1/cohort.json \
+  ~/.proprio/private/first-task-study/2027-q1/reports/*.json \
+  --out ~/.proprio/private/first-task-study/2027-q1/baseline.json
 ```
 
 Aggregation rejects duplicate report IDs, malformed reports, and reports that
-do not match the manifest. It also requires the greater of five reports and
-the manifest's `minReports`. It emits no report IDs or row-level
+do not match the manifest. It requires the greater of five reports and the
+manifest's `minReports`; values above five are enforced as announced. It emits
+no report IDs or row-level
 values. The output includes the denominator, outcome and intervention counts
 when complementary suppression permits them, completion rate when available,
 coarse median and 90th percentile timing bands, terminal-stage counts, and
-optional-path coverage. If an outcome or stage count is below five, suppress
-both outcome totals and timing bands, optional-path coverage counts, or the
-whole stage breakdown so subtraction cannot recover the small count. The
-completion rate appears only when both outcome totals are publishable. Zero
-optional-path coverage is reported as zero. Timing summaries use broad bands
+optional-path coverage. When either outcome count is 1–4, suppress both
+outcome totals, the completion rate, and the timing bands. Suppress optional
+path counts when their complement could reveal a count from 1–4; report zero
+coverage as zero. If any terminal-stage count is 1–4, suppress the whole stage
+breakdown. These rules prevent subtraction from recovering small counts.
+Timing summaries use broad bands
 (`<5m`, `5–15m`,
 `15–30m`, `30–60m`, `60m+`), not observed order-statistic values. Keep the
 cohort label, exact candidate SHA,
@@ -128,8 +140,16 @@ different contexts to reach the minimum.
 
 ## Baseline publication
 
-Publish only the aggregate once at least five attempts are represented. State
-the denominator explicitly and include completed, stalled and
+Close the cohort at its announced end date. Stop accepting reports into that
+cohort and freeze its manifest and sanitized inputs. Publish one aggregate
+snapshot only after the closed cohort meets its minimum. Keep interim
+aggregates private. A late report belongs to a later cohort, not a replacement
+snapshot. Before publishing any correction, compare it with the earlier public
+snapshot and assess whether the difference could reveal an individual report;
+do not publish a correction that creates that disclosure.
+
+In the published snapshot, state the denominator explicitly and include
+completed, stalled and
 maintainer-intervention attempts. Report elapsed times only for attempts with
 a persisted first result; do not omit failed attempts from the denominator.
 Use the tool's timing bands and suppression rules. Do not publish exact
