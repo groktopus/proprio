@@ -25,10 +25,17 @@ Use disposable data only. Never introduce the lock below on a shared database.
    successive waves per level. Wait for all terminal API reads before the
    next wave. Poll every 75 ms. Measure admission from wave start to POST
    response, queue age from createdAt to startedAt and completion through
-   the final terminal read. Require one receipt per successful ID. Stop on
+   the final terminal read. Before every wave snapshot the full company
+   run list and receipts. Before passing the wave or submitting more work,
+   reconcile the complete delta for the reserved agents, including queued
+   and failed runs. Require one distinct returned ID per wake, exactly
+   those new run IDs, all terminal, and a receipt multiset exactly equal
+   to the successful IDs with multiplicity one. Recheck cumulative sets
+   through final drain for late arrivals. Stop if the list is truncated,
+   a page is unavailable or either delta is missing, extra or ambiguous.
+   Apply this check to fault waves and retries too. Stop on
    failure, missing or duplicate effect, admission or queue over two seconds
-   or wave over five seconds. Reconcile against the full company run list
-   after any early stop. The original client capped each request at five
+   or wave over five seconds. Reconcile after any early stop too. The original client capped each request at five
    seconds. For repeats, abort each POST at two seconds and cap every
    request including body reads at the remaining wave or fault deadline.
    On timeout, stop submissions. Allow one separate ten-second window to
@@ -72,7 +79,11 @@ client latency and resource samples are unavailable. The API subsequently
 showed a maximum 21 ms queue and 693 ms from earliest creation through last
 finish. Across all 37 admissions there were 34 successes with 34 distinct
 matching receipts, three failures without receipts and zero unfinished runs.
-Investigate workspace setup before expanding the envelope.
+The original client checked returned IDs and receipt counts per wave,
+then reconciled the entire list after stopping. It did not check full
+admission deltas between waves. The stronger repeat procedure above
+detects extra queued admissions earlier. Investigate workspace setup
+before expanding the envelope.
 
 | Fault | Max admission | Max queue | Wave | CPU % | RSS MiB | Active DB | Lock waiters | Measured interval (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
