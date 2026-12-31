@@ -10,7 +10,7 @@ time objective (RTO), and the maximum interval between usable recovery sets.
 | Input | What to retain |
 | --- | --- |
 | PostgreSQL | Keep a complete logical archive with its completion timestamp, engine, PostgreSQL versions and integrity digest. Record the Proprio build or image digest and migration revision. Use a compatible `pg_dump` and `psql`. The [database backup guide](database-backups.md) describes engine provenance and fallback. |
-| Instance configuration | Keep `config.json`, the instance `.env`, and the service or Compose definition. Include mounted configuration, environment overrides, database roles or grants the deployment needs, and references to external credentials. |
+| Instance configuration | Keep sanitized copies of `config.json`, the instance `.env`, and the service or Compose definition. Include mounted configuration and environment overrides, with references for values supplied from separate secret custody. Include PostgreSQL role and grant definitions. |
 | Files and workspaces | Inventory the actual storage directories, mounted local workspaces, unpushed Git refs and changes, run logs, and any runner or account directories needed for recovery. For object storage, retain the version or exported copy of each required bucket or prefix and verify that the restore identity can fetch it. |
 | Key material | Keep the exact local encrypted master key or the secret-manager reference and key version. Include any other deployment-managed keys required to access or decrypt restored objects, secrets or services. Apply the original restrictive file modes. |
 
@@ -25,14 +25,22 @@ time objective (RTO), and the maximum interval between usable recovery sets.
    login credentials through the deployment's normal secret custody. If
    storage changes independently, hold its writers too or capture an immutable
    version whose relationship to the database checkpoint you can verify.
-3. Transfer the complete set to backup storage that survives loss of the
-   primary host and its attached volumes. Record the archive and file digests,
-   object versions, time, release revision and key references in a restricted
-   manifest. Store key material under separate access control. Confirm that the
-   recovery operator can read the set using a distinct recovery identity.
-4. Verify the archive and its digests from backup custody. Record when the whole
-   set is usable. Keep the previous known-good set until this one is verified.
-   Resume the source only after capture is complete.
+3. Replace inline secrets in configuration copies with references to
+   separately controlled secret custody. Check the ordinary backup payload and
+   manifest for embedded copies of key material, including
+   `PROPRIO_SECRETS_MASTER_KEY` in environment files or service definitions.
+   Record only secret references or versions in the ordinary manifest.
+4. Transfer the complete set to storage that survives loss of the primary host
+   and its attached volumes. Record the archive and file digests, object
+   versions, time, release revision and key references in a restricted manifest.
+   Keep the exact key material under separate access control.
+5. Use the recovery identity to retrieve and verify every manifest entry from
+   backup custody. Check the database archive and integrity digests, the
+   contents of file copies, and the readability and integrity of object
+   versions. Use the authorized secret recovery identity to verify retrieval of
+   every required key without printing its value. Record when the whole set is
+   usable. Keep the previous known-good set until all checks pass. Resume the
+   source only after capture is complete.
 
 ## Restore and validate
 
@@ -47,8 +55,10 @@ time objective (RTO), and the maximum interval between usable recovery sets.
    for the restore so it owns the restored objects. Reapply the recorded grants
    and default privileges for the owner, runtime and migration identities as
    applicable. Place configuration, key material, objects and workspace files
-   at their configured paths. Supply the new target database URL and rebind
-   host-specific paths or settings. Connect with the runtime URL and check the
+   at their configured paths. Resolve secret references through the recovery
+   identity and inject their values into the target runtime without logging
+   them. Supply the new target database URL and rebind host-specific paths or
+   settings. Connect with the runtime URL and check the
    session identity and target database. Verify the runtime role can read and
    write representative application data and obtain sequence values where
    required. Use the target's runtime identity for the controlled run below.
@@ -69,8 +79,11 @@ time objective (RTO), and the maximum interval between usable recovery sets.
    validation copy. Confirm the designated run's successful status and
    persisted output after it finishes.
 5. Record the latest recovered checkpoint, recovery time, missing work and
-   discrepancies. Keep the source fenced through cutover. Release target ingress
-   and connector egress only after the deployment owner accepts the result.
+   discrepancies. Keep the source fenced through cutover. After the deployment
+   owner accepts the result, resume only the reconciled queues and schedules.
+   Keep unresolved items held and reopen egress only for approved connectors.
+   Confirm that resumed workers process a controlled item and that unresolved
+   items remain held before reopening public ingress.
 
 Measure backup age from the archive publication to declared loss. Measure the
 recovery point from the last durable checkpoint recovered to declared loss.
