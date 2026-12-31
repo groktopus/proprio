@@ -56,7 +56,10 @@ billed cost per useful wake and durable queue delivery are unmeasured.
 The restart trace interrupts before the first projection. It provides no
 evidence for a crash between persisting acceptance and queuing a wake.
 Require that separate replay and evidence of exactly one durable wake
-before considering a paid path. Two additional regression checks outside
+before considering a paid path. Additional regression checks outside
 the table verify that a late empty hint does not invent a second deadline
 and a restarted projection suppresses an unchanged action using only its
-serialized last key. These checks model storage in memory. Nothing here changes live scheduling.
+serialized last key. Two fixed required checks, smoke and build, belong to each
+head. Missing either dispatch prevents review readiness. Replacing a
+head discards both results. A hint carries no results in this model.
+These checks model storage in memory. Nothing here changes live scheduling.
