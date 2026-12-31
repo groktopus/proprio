@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { cp, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
@@ -12,6 +12,8 @@ import {
   runDatabaseBackup, runDatabaseRestore, startEmbeddedPostgresTestDatabase, type Db,
 } from "@groktopus/db";
 import { readConfigFile } from "../config-file.js";
+import { createLocalEncryptedCipher } from "../secrets/local-encrypted-provider.js";
+import type { StoredSecretVersionMaterial } from "../secrets/types.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { verifyIdleDatabaseBackup } from "../services/idle-database-backup.js";
 import { secretService } from "../services/secrets.js";
@@ -58,12 +60,31 @@ async function fixtureDigests(custody: string) {
   return manifest;
 }
 
-async function restoreVerifiedFixture(custody: string, connectionString: string, archivePath: string) {
+const keyProbe = "Proprio recovery fixture key check";
+
+async function verifyFixtureKey(custody: string, keyCustody: string) {
+  const material: StoredSecretVersionMaterial = JSON.parse(
+    await readFile(join(custody, "instance", "key-verification.json"), "utf8"),
+  );
+  const previousKeyFile = process.env.PROPRIO_SECRETS_MASTER_KEY_FILE;
+  vi.stubEnv("PROPRIO_SECRETS_MASTER_KEY_FILE", join(keyCustody, "master.key"));
+  try {
+    if (createLocalEncryptedCipher("read", { readOnly: true }).decrypt(material) === keyProbe) return;
+  } catch {
+    // Report the failed check without including provider errors or key data.
+  } finally {
+    vi.stubEnv("PROPRIO_SECRETS_MASTER_KEY_FILE", previousKeyFile);
+  }
+  throw new Error("Recovery fixture key verification failed");
+}
+
+async function restoreVerifiedFixture(custody: string, keyCustody: string, connectionString: string, archivePath: string) {
   const recorded: Record<string, string> = JSON.parse(await readFile(join(custody, "manifest.json"), "utf8"));
   const observed = await fixtureDigests(custody);
   for (const file of new Set([...Object.keys(recorded), ...Object.keys(observed)])) {
     if (recorded[file] !== observed[file]) throw new Error(`Recovery fixture manifest mismatch: ${file}`);
   }
+  await verifyFixtureKey(custody, keyCustody);
   await runDatabaseRestore({ connectionString, backupFile: join(custody, archivePath) });
 }
 
@@ -153,6 +174,7 @@ it.skipIf(process.env.PROPRIO_LINUX_RECOVERY_DRILL !== "1")("recovers an isolate
     const secret = await secretService(db).create(company.id, {
       name: "Recovery secret", provider: "local_encrypted", value: secretValue,
     });
+    const keyVerification = createLocalEncryptedCipher("read", { readOnly: true }).encrypt(keyProbe);
     // The dump omits ACLs. Model one explicit PUBLIC revocation that the
     // deployment's separate access manifest must put back.
     await db.$client.begin(async tx => {
@@ -185,6 +207,7 @@ it.skipIf(process.env.PROPRIO_LINUX_RECOVERY_DRILL !== "1")("recovers an isolate
     });
     await cp(join(primary, "keys"), keyCustody, { recursive: true, preserveTimestamps: true });
     await writeFile(join(custody, "instance", "routine-access-policy.json"), JSON.stringify(sourcePolicy), { mode: 0o600 });
+    await writeFile(join(custody, "instance", "key-verification.json"), JSON.stringify(keyVerification), { mode: 0o600 });
     await writeFile(join(custody, "manifest.json"), JSON.stringify(await fixtureDigests(custody)), { mode: 0o600 });
     const [afterCapture] = await db.insert(issueComments).values({
       companyId: company.id, issueId: issue.id, authorType: "user", body: "Committed after capture",
@@ -220,11 +243,31 @@ it.skipIf(process.env.PROPRIO_LINUX_RECOVERY_DRILL !== "1")("recovers an isolate
     const damaged = join(root, "damaged-custody");
     await cp(custody, damaged, { recursive: true, preserveTimestamps: true });
     await rm(join(damaged, "instance", "workspace", "input.txt"));
-    await expect(restoreVerifiedFixture(damaged, ownerUrl, archivePath))
+    const assertEmptyTarget = async (db: Db) => {
+      expect(await db.$client`
+        SELECT to_regnamespace('drizzle') AS migration_schema, to_regclass('public.issues') AS restored_table`)
+        .toEqual([{ migration_schema: null, restored_table: null }]);
+    };
+    await expect(restoreVerifiedFixture(damaged, keyCustody, ownerUrl, archivePath))
       .rejects.toThrow("Recovery fixture manifest mismatch: instance/workspace/input.txt");
-    expect(await restoreOwner.$client`SELECT to_regclass('public.issues') AS restored_table`).toEqual([{ restored_table: null }]);
+    await assertEmptyTarget(restoreOwner);
 
-    await restoreVerifiedFixture(custody, ownerUrl, archivePath);
+    const rejectedKeyCustody = join(root, "rejected-key-custody");
+    await mkdir(rejectedKeyCustody, { mode: 0o700 });
+    const rejectedKeyFile = join(rejectedKeyCustody, "master.key");
+    await expect(restoreVerifiedFixture(custody, rejectedKeyCustody, ownerUrl, archivePath))
+      .rejects.toThrow("Recovery fixture key verification failed");
+    await assertEmptyTarget(restoreOwner);
+    await expect(stat(rejectedKeyFile)).rejects.toMatchObject({ code: "ENOENT" });
+
+    const wrongKey = randomBytes(32).toString("base64");
+    await writeFile(rejectedKeyFile, wrongKey, { mode: 0o600 });
+    await expect(restoreVerifiedFixture(custody, rejectedKeyCustody, ownerUrl, archivePath))
+      .rejects.toThrow("Recovery fixture key verification failed");
+    await assertEmptyTarget(restoreOwner);
+    expect(await readFile(rejectedKeyFile, "utf8") === wrongKey).toBe(true);
+
+    await restoreVerifiedFixture(custody, keyCustody, ownerUrl, archivePath);
     await cp(join(custody, "instance"), restoredHome, { recursive: true, preserveTimestamps: true });
     await cp(keyCustody, join(restoredHome, "keys"), { recursive: true, preserveTimestamps: true });
     configure(restoredHome);
