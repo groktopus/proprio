@@ -97,9 +97,11 @@ values. The output includes the denominator, outcome and intervention counts
 when complementary suppression permits them, completion rate when available,
 coarse median and 90th percentile timing bands, terminal-stage counts, and
 optional-path coverage. If an outcome or stage count is below five, suppress
-both outcome totals, optional-path coverage counts, or the whole stage
-breakdown so subtraction cannot recover the small count. Zero optional-path
-coverage is reported as zero. Timing summaries use broad bands (`<5m`, `5–15m`,
+both outcome totals and timing bands, optional-path coverage counts, or the
+whole stage breakdown so subtraction cannot recover the small count. The
+completion rate appears only when both outcome totals are publishable. Zero
+optional-path coverage is reported as zero. Timing summaries use broad bands
+(`<5m`, `5–15m`,
 `15–30m`, `30–60m`, `60m+`), not observed order-statistic values. Keep the
 cohort label, exact candidate SHA,
 profile, adapter and observation window with the aggregate; do not merge

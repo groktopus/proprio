@@ -67,7 +67,7 @@ export function validateReport(report, label = 'report') {
     return [`${label}: expected one JSON object`];
   }
   for (const key of Object.keys(report)) {
-    if (!allowed.has(key)) errors.push(`${label}: unsupported field ${key}`);
+    if (!allowed.has(key)) errors.push(`${label}: contains unsupported fields`);
   }
   const required = [...allowed];
   for (const key of required) {
@@ -126,10 +126,10 @@ async function loadReport(file) {
   let parsed;
   try {
     parsed = JSON.parse(await readFile(file, 'utf8'));
-  } catch (error) {
-    throw new Error(`${file}: cannot read JSON (${error.message})`);
+  } catch {
+    throw new Error('cannot read valid JSON from report file');
   }
-  const errors = validateReport(parsed, file);
+  const errors = validateReport(parsed);
   if (errors.length) throw new Error(errors.join('\n'));
   return parsed;
 }
@@ -161,7 +161,7 @@ export function aggregateReports(reports) {
   const ids = new Set();
   for (const report of reports) {
     const canonicalId = report.reportId.toLowerCase();
-    if (ids.has(canonicalId)) throw new Error(`duplicate reportId: ${report.reportId}`);
+    if (ids.has(canonicalId)) throw new Error('duplicate report ID');
     ids.add(canonicalId);
   }
   const cohortKeys = new Set(reports.map((r) => JSON.stringify([r.studyWindow, r.candidateSha, r.linuxProfile, r.adapter])));
@@ -181,6 +181,9 @@ export function aggregateReports(reports) {
   const stalledCount = reports.length - completedCount;
   const interventionCount = reports.filter((r) => r.maintainerIntervened).length;
   const stageHasSmallCell = [...stageCounts.values()].some((count) => count > 0 && count < MIN_PUBLISHABLE);
+  const completedPublic = privacyCount(completedCount, stalledCount);
+  const stalledPublic = privacyCount(stalledCount, completedCount);
+  const outcomeCountsArePublic = typeof completedPublic === 'number' && typeof stalledPublic === 'number';
   return {
     schemaVersion: 1,
     studyWindow: metadata.studyWindow,
@@ -188,16 +191,16 @@ export function aggregateReports(reports) {
     linuxProfile: metadata.linuxProfile,
     adapter: metadata.adapter,
     denominator: reports.length,
-    completed: privacyCount(completedCount, stalledCount),
-    completionRate: completedCount >= MIN_PUBLISHABLE && stalledCount >= MIN_PUBLISHABLE
+    completed: completedPublic,
+    completionRate: outcomeCountsArePublic
       ? Number((completedCount / reports.length).toFixed(4))
       : { suppressed: true },
-    stalled: privacyCount(stalledCount, completedCount),
+    stalled: stalledPublic,
     maintainerIntervened: privacyCount(interventionCount, reports.length - interventionCount),
-    completedElapsedBands: elapsed.length >= MIN_PUBLISHABLE ? {
+    completedElapsedBands: outcomeCountsArePublic && elapsed.length >= MIN_PUBLISHABLE ? {
       median: elapsedBand(percentile(elapsed, 0.5)),
       p90: elapsedBand(percentile(elapsed, 0.9)),
-    } : { suppressed: true, reason: `fewer than ${MIN_PUBLISHABLE} completed reports` },
+    } : { suppressed: true },
     terminalStageCounts: stageHasSmallCell
       ? { suppressed: true, reason: 'complementary suppression for small stage counts' }
       : Object.fromEntries([...stageCounts.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([key, count]) => [key, { count }])),

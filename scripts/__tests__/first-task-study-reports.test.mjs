@@ -35,6 +35,7 @@ test('uses complementary suppression when totals could reveal a small outcome or
   assert.deepEqual(aggregate.completed, { suppressed: true });
   assert.deepEqual(aggregate.stalled, { suppressed: true });
   assert.deepEqual(aggregate.completionRate, { suppressed: true });
+  assert.deepEqual(aggregate.completedElapsedBands, { suppressed: true });
   assert.deepEqual(aggregate.maintainerIntervened, { suppressed: true });
   assert.equal(aggregate.terminalStageCounts.suppressed, true);
   assert.deepEqual(aggregate.optionalPathCoverage.restore, { suppressed: true });
@@ -57,6 +58,17 @@ test('publishes only coarse elapsed-time bands, including for completed assisted
   }
 });
 
+test('publishes completion rates for all-completed and all-stalled cohorts', () => {
+  const completed = Array.from({ length: 5 }, () => report());
+  assert.equal(aggregateReports(completed).completionRate, 1);
+
+  const stalled = Array.from({ length: 5 }, () => report({
+    outcome: 'stalled',
+    terminalStage: 'onboarding',
+  }));
+  assert.equal(aggregateReports(stalled).completionRate, 0);
+});
+
 test('rejects normalized calendar dates in cohort windows and report timestamps', () => {
   assert.match(validateReport(report({ studyWindow: '2027-02-30..2027-03-31' })).join('\n'), /valid dates/);
   assert.match(validateReport(report({ startedAt: '2027-02-30T09:00:00Z' })).join('\n'), /ISO UTC timestamp/);
@@ -66,10 +78,10 @@ test('requires canonical lowercase UUIDs and rejects duplicate report IDs', () =
   const uppercase = report({ reportId: 'A1B2C3D4-1234-4ABC-8DEF-1234567890AB' });
   assert.match(validateReport(uppercase).join('\n'), /lowercase generated UUID/);
   const duplicate = report();
-  assert.throws(() => aggregateReports([duplicate, { ...duplicate }]), /duplicate reportId/);
+  assert.throws(() => aggregateReports([duplicate, { ...duplicate }]), /duplicate report ID/);
 });
 
 test('rejects a separate help-request timestamp so completed timing ends at result confirmation', () => {
   const assisted = report({ helpRequestedAt: '2027-01-02T09:10:00Z' });
-  assert.match(validateReport(assisted).join('\n'), /unsupported field helpRequestedAt/);
+  assert.match(validateReport(assisted).join('\n'), /contains unsupported fields/);
 });
