@@ -31,8 +31,13 @@ storage layout, key custody or worker recovery behavior.
    Choose a later whole UTC second T. Keep the database otherwise quiet.
    Wait until the database clock is strictly past T, then commit B.
    Retain both commit brackets and verify both markers on the fixture.
-   Make no further changes to that source. Verify T lies inside the
-   provider's restorable interval before declaring the simulated loss.
+   Make no further changes to that source. Declare loss at a time fixed
+   before the exercise, after both commits and independent of backup
+   availability. If either marker missed that cutoff, invalidate the trial.
+   Record the latest restorable point and the full available interval at
+   loss. Compare backup lag then against the RPO. If T is still pending,
+   count the wait against RTO. A later successful restore cannot erase a
+   failure at loss. Stop on an expired point or an exceeded time bound.
 
 ## Restore and verify
 
@@ -46,7 +51,13 @@ storage layout, key custody or worker recovery behavior.
    precision.
 2. Restore EFS and other objects to new storage from the matching frozen
    set. Restore configuration and key versions through the recovery
-   identity. Replace every database, listener, storage and callback
+   identity. Before any target build process or worker starts, verify
+   default-deny outbound rules from the target network and identity.
+   Allow only the isolated dependencies and stubs. Verify denial with a
+   controlled unlisted endpoint and confirm no live provider credentials
+   are accessible through configuration, restored secrets or workload
+   identity. Stop if any check fails. Replace every database, listener,
+   storage and callback
    destination with its isolated equivalent. Check roles and grants,
    direct migration access, certificate verification and runtime identity.
    Validate the manifest and apply outstanding deletion obligations
@@ -104,8 +115,10 @@ Keep these trials separate from restore timing.
   and board latency, main-thread CPU, lease misses, spend and cleanup.
   Stop on a failed criterion, uncontrolled backlog, lease miss or connection
   exhaustion. Drain and verify recovery. Missing metrics and an untested
-  process-kill criterion remain incomplete. Require a reviewed result
-  before 50. A 200-agent test needs a new decision.
+  process-kill criterion remain incomplete. Require a reviewed pass at
+  10 before 50. Failed or incomplete gates block escalation. Review
+  separate process-kill evidence alongside the ramp and preserve its
+  original verdict. A 200-agent test needs a new decision.
 - For [#189](https://github.com/groktopus/proprio/issues/189), record
   steady, mixed release and post-drain backend peaks, reservations,
   migration activity, dedicated waits, over-limit admissions, lock waits
