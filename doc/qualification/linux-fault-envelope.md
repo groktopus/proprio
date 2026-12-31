@@ -27,8 +27,9 @@ Use disposable data only. Never introduce the lock below on a shared database.
    response, queue age from createdAt to startedAt and completion through
    the final terminal read. Before every wave snapshot the full company
    run list and receipts. Before passing the wave or submitting more work,
-   reconcile the complete delta for the reserved agents, including queued
-   and failed runs. Require one distinct returned ID per wake, exactly
+   reconcile the unfiltered full-company delta, including queued and
+   failed runs for any agent. Verify the company and requested agent on
+   every returned run, including during final drain. Require one distinct returned ID per wake, exactly
    those new run IDs, all terminal, and a receipt multiset exactly equal
    to the successful IDs with multiplicity one. Recheck cumulative sets
    through final drain for late arrivals. Stop if the list is truncated,
@@ -42,7 +43,10 @@ Use disposable data only. Never introduce the lock below on a shared database.
    reconcile all runs for the reserved fixture agents against the pre-wave
    list and receipts. A timed-out POST can still have been admitted.
    Leave ambiguous work fenced for investigation. Never retry it on the
-   basis of a missing response or an empty first poll.
+   basis of a missing response or an empty poll, even at the end of
+   reconciliation. An unmatched request stays fenced indefinitely until
+   authoritative server evidence proves its disposition and excludes a
+   later admission. If unavailable, stop the trial without retry.
 3. Sample server RSS and active database sessions including the observer
    about every 50 ms. Divide process user plus system CPU time by elapsed
    wave time. One fully occupied core is 100%. These are sampled peaks
