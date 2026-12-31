@@ -41,7 +41,7 @@ function isRealUtcTimestamp(value) {
 
 function usage() {
   console.log(`Usage:
-  node scripts/first-task-study-reports.mjs template [--out FILE]
+  node scripts/first-task-study-reports.mjs template --out FILE
   node scripts/first-task-study-reports.mjs sanitize FILE --out FILE
   node scripts/first-task-study-reports.mjs aggregate --cohort FILE REPORT... [--out FILE]
 
@@ -56,10 +56,10 @@ function parseArgs(argv) {
   let cohort;
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === '--out') {
-      if (!argv[i + 1] || out) throw new Error('--out needs one file path');
+      if (!argv[i + 1] || argv[i + 1].startsWith('--') || out) throw new Error('--out needs one file path');
       out = argv[++i];
     } else if (argv[i] === '--cohort') {
-      if (!argv[i + 1] || cohort) throw new Error('--cohort needs one file path');
+      if (!argv[i + 1] || argv[i + 1].startsWith('--') || cohort) throw new Error('--cohort needs one file path');
       cohort = argv[++i];
     } else if (argv[i].startsWith('--')) {
       throw new Error(`unknown option: ${argv[i]}`);

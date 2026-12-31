@@ -43,10 +43,11 @@ deduplicates accidentally repeated copies of the same report.
   without a saved result, or an onboarding success is not success.
 - **Attempt end:** if a result is persisted, end the attempt when the
   operator confirms that result, even when maintainer help was requested
-  earlier. Record intervention separately. If the operator stops before a
-  result is persisted, classify the attempt as stalled and end it when the
-  operator stops observing or asks for help. A later result does not change
-  that attempt or its elapsed time.
+  earlier. Otherwise, classify it as stalled and end it when the operator
+  actually stops observing. Asking for help ends the attempt only when the
+  operator stops at that point; if they continue, use the later stop time.
+  Record maintainer intervention separately. A later result does not change
+  an attempt that was already ended as stalled or its elapsed time.
 - **Terminal stage:** choose exactly one label for the step where the attempt
   stopped or became blocked. Use the most specific blocking action when a
   broader command contains it; if the blocker is unknown, use the last stage

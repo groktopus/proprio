@@ -5,6 +5,24 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 study_tmp="$(mktemp -d)"
 trap 'rm -rf "$study_tmp"' EXIT
 
+help_output="$(node "$repo_root/scripts/first-task-study-reports.mjs" --help)"
+grep -F 'template --out FILE' <<< "$help_output" >/dev/null
+
+missing_out_stderr="$study_tmp/missing-out.stderr"
+if (cd "$study_tmp" && node "$repo_root/scripts/first-task-study-reports.mjs" template --out --cohort 2> "$missing_out_stderr"); then
+  echo 'expected --out to reject an option-looking value' >&2
+  exit 1
+fi
+[[ ! -e "$study_tmp/--cohort" ]]
+grep -F -- '--out needs one file path' "$missing_out_stderr" >/dev/null
+
+missing_cohort_stderr="$study_tmp/missing-cohort.stderr"
+if node "$repo_root/scripts/first-task-study-reports.mjs" aggregate --cohort --out 2> "$missing_cohort_stderr"; then
+  echo 'expected --cohort to reject an option-looking value' >&2
+  exit 1
+fi
+grep -F -- '--cohort needs one file path' "$missing_cohort_stderr" >/dev/null
+
 unknown_report="$study_tmp/unknown-key.json"
 unknown_stderr="$study_tmp/unknown-key.stderr"
 printf '%s\n' '{"privateSentinel":"PRIVATE_UNKNOWN_KEY_SENTINEL"}' > "$unknown_report"
