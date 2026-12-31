@@ -18,7 +18,6 @@ Set these shell variables for the rest of the guide:
 export AWS_REGION=us-east-1
 export AWS_ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
 export PROPRIO_DOMAIN=proprio.example.com   # your domain
-export DB_PASSWORD=$(openssl rand -base64 24 | tr -d '/+=' | head -c 32)
 export AUTH_SECRET=$(openssl rand -base64 32)
 ```
 
@@ -41,8 +40,16 @@ aws ecr get-login-password --region $AWS_REGION \
   | docker login --username AWS --password-stdin \
     $AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com
 
-# Build
-docker build -t proprio-server .
+# Build Proprio and add the provider CA to this deployment image.
+docker build -t proprio-server-base .
+RDS_CA_DIR=$(mktemp -d)
+curl --fail --silent --show-error \
+  https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem \
+  --output "$RDS_CA_DIR/provider-ca.pem"
+docker build -t proprio-server -f - "$RDS_CA_DIR" <<'DOCKERFILE'
+FROM proprio-server-base
+COPY --chmod=0444 provider-ca.pem /etc/proprio/postgres/provider-ca.pem
+DOCKERFILE
 
 # Tag and push
 docker tag proprio-server:latest \
@@ -142,8 +149,8 @@ aws rds create-db-instance \
   --db-instance-class db.t4g.micro \
   --engine postgres \
   --engine-version 17 \
-  --master-username proprio \
-  --master-user-password "$DB_PASSWORD" \
+  --master-username proprio_admin \
+  --manage-master-user-password \
   --allocated-storage 20 \
   --storage-type gp3 \
   --vpc-security-group-ids $RDS_SG \
@@ -163,8 +170,21 @@ RDS_ENDPOINT=$(aws rds describe-db-instances \
   --db-instance-identifier proprio-db \
   --query 'DBInstances[0].Endpoint.Address' --output text)
 
-DATABASE_URL="postgresql://proprio:${DB_PASSWORD}@${RDS_ENDPOINT}:5432/proprio"
 ```
+
+Use the [RDS-managed master password](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/rds-secrets-manager.html)
+for `proprio_admin` only from an authorized provisioning host. Follow the
+[hosted PostgreSQL role setup](https://github.com/groktopus/proprio/blob/main/doc/DATABASE.md#3-hosted-postgresql)
+to connect over verified TLS, create the runtime and migration logins with
+separate passwords from your secret store, install the required extensions,
+and set grants in the `proprio` database. Require TLS in the RDS parameter group.
+Get the current CA bundle from the
+[AWS PostgreSQL TLS guide](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/PostgreSQL.Concepts.General.SSL.html).
+Include the bundle at `/etc/proprio/postgres/provider-ca.pem` in the application
+image used by ECS. The task definition sets `NODE_EXTRA_CA_CERTS` to this path.
+The task uses RDS automated backups and point-in-time recovery. Confirm the RDS
+retention interval and rehearse recovery before using the restricted runtime
+role. The task definition disables scheduled Proprio logical backups.
 
 ## 5. Create EFS Filesystem
 
@@ -190,11 +210,40 @@ aws efs describe-mount-targets --file-system-id $EFS_ID
 
 ## 6. Store Secrets
 
-```bash
-aws secretsmanager create-secret \
-  --name proprio/database-url \
-  --secret-string "$DATABASE_URL"
+Use [file input for the database URLs](https://docs.aws.amazon.com/secretsmanager/latest/userguide/security_cli-exposure-risks.html)
+to keep credentials out of command arguments. Run this with shell tracing disabled.
+At the two prompts, enter the passwords you assigned during provisioning.
+Percent-encode special characters before entering the passwords for the URLs.
 
+```bash
+(
+  set -e
+  set +x
+  umask 077
+  unset proprio_runtime_password proprio_migrate_password
+  read -r -s -p 'Runtime password (URL encoded): ' proprio_runtime_password
+  printf '\n'
+  read -r -s -p 'Migration password (URL encoded): ' proprio_migrate_password
+  printf '\n'
+  db_secret_dir=$(mktemp -d)
+  trap 'rm -f "$db_secret_dir/runtime" "$db_secret_dir/migration"; rmdir "$db_secret_dir"' EXIT
+  printf 'postgresql://proprio_runtime:%s@%s:5432/proprio?sslmode=verify-full' \
+    "$proprio_runtime_password" "$RDS_ENDPOINT" > "$db_secret_dir/runtime"
+  printf 'postgresql://proprio_migrate:%s@%s:5432/proprio?sslmode=verify-full' \
+    "$proprio_migrate_password" "$RDS_ENDPOINT" > "$db_secret_dir/migration"
+  unset proprio_runtime_password proprio_migrate_password
+
+  aws secretsmanager create-secret \
+    --name proprio/database-url \
+    --secret-string "file://$db_secret_dir/runtime"
+
+  aws secretsmanager create-secret \
+    --name proprio/database-migration-url \
+    --secret-string "file://$db_secret_dir/migration"
+)
+```
+
+```bash
 aws secretsmanager create-secret \
   --name proprio/anthropic-api-key \
   --secret-string "YOUR_ANTHROPIC_KEY"
@@ -600,7 +649,7 @@ done
 aws efs delete-file-system --file-system-id $EFS_ID
 
 # 5. Secrets
-for s in database-url anthropic-api-key better-auth-secret openai-api-key github-token; do
+for s in database-url database-migration-url anthropic-api-key better-auth-secret openai-api-key github-token; do
   aws secretsmanager delete-secret --secret-id proprio/$s --force-delete-without-recovery
 done
 
@@ -632,7 +681,7 @@ aws logs delete-log-group --log-group-name /ecs/proprio
 | ALB | 1 LCU average | ~$22 |
 | NAT Gateway | 1 AZ (if using private subnets) | ~$35 |
 | EFS | 1 GB Standard | ~$0.30 |
-| Secrets Manager | 5 secrets | ~$2 |
+| Secrets Manager | 7 secrets including the RDS-managed master secret | ~$2.80 |
 | CloudWatch Logs | ~1 GB/mo | ~$0.50 |
 | ECR | ~1 GB | ~$0.10 |
 | **Total (public subnets, no NAT)** | | **~$110/mo** |
