@@ -184,7 +184,7 @@ and in the default sibling `health/` directory.
 
 DB backups are not full instance filesystem backups. For full local disaster
 recovery, also back up local storage files and the local encrypted secrets key if
-those providers are enabled.
+those providers are enabled. See the [Linux instance recovery procedure and drill](linux-instance-recovery.md) for the full recovery set.
 
 ## Restoring a database with outbound Slack publications
 

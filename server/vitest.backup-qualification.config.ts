@@ -7,6 +7,7 @@ export default defineConfig({
     include: [
       "src/__tests__/database-backup-checkpoint-qualification.integration.ts",
       "src/__tests__/database-backup-restore-guard.integration.ts",
+      "src/__tests__/linux-instance-recovery.integration.ts",
     ],
     fileParallelism: false,
     maxWorkers: 1,

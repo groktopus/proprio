@@ -1,0 +1,110 @@
+# Linux self-hosted instance recovery
+
+This procedure covers a single Linux Proprio instance with separately running
+PostgreSQL, local disk storage, local workspaces and the local encrypted secret
+provider. The deployment owner sets the recovery point objective (RPO), recovery
+time objective (RTO), and the maximum interval between usable recovery sets.
+
+## Capture a recovery set
+
+| Input | What to retain |
+| --- | --- |
+| PostgreSQL | Keep a complete logical archive with its completion timestamp, engine, PostgreSQL versions and integrity digest. Record the Proprio build or image digest and migration revision. Use a compatible `pg_dump` and `psql`. The [database backup guide](database-backups.md) describes engine provenance and fallback. |
+| Instance configuration | Keep `config.json`, the instance `.env`, and the service or Compose definition. Include mounted configuration, environment overrides, database roles or grants the deployment needs, and references to external credentials. |
+| Files and workspaces | Inventory the actual storage directories, mounted local workspaces, unpushed Git refs and changes, run logs, and any runner or account directories needed for recovery. For object storage, retain the version or exported copy of each required bucket or prefix and verify that the restore identity can fetch it. |
+| Key material | Keep the exact local encrypted master key or the secret-manager reference and key version. Include any other deployment-managed keys required to access or decrypt restored objects, secrets or services. Apply the original restrictive file modes. |
+
+1. Stop write admission and drain or stop Proprio, its workers and runners, and
+   other writers to the database and the inventoried storage. Keep PostgreSQL
+   available for the dump. Record the last durable checkpoint and time.
+2. Capture the database and the file copies during the same quiet period. If
+   storage changes independently, hold its writers too or capture an immutable
+   version whose relationship to the database checkpoint you can verify.
+3. Transfer the complete set to backup storage that survives loss of the
+   primary host and its attached volumes. Record the archive and file digests,
+   object versions, time, release revision and key references in a restricted
+   manifest. Store key material under separate access control. Confirm that the
+   recovery operator can read the set using a distinct recovery identity.
+4. Verify the archive and its digests from backup custody. Record when the whole
+   set is usable. Keep the previous known-good set until this one is verified.
+   Resume the source only after capture is complete.
+
+## Restore and validate
+
+1. Record when the loss is declared. Keep the old source fenced from the
+   database, storage and providers. Provision clean Linux storage and a
+   compatible, empty PostgreSQL database. Block provider egress and public
+   ingress until cutover approval.
+2. Retrieve the selected set and verify the manifest. Restore the archive into
+   the new database and place configuration, key material, objects and workspace
+   files at their configured paths. Supply the new target database URL and
+   rebind host-specific paths or settings. Start with the archived Proprio
+   revision and qualify upgrades separately. Validate key file ownership and
+   access before attempting decryption.
+3. Before restarting workers, reconcile outbound side effects and any deletion
+   obligations that an older archive can revive. Follow the
+   [offline Slack publication cutover](database-backups.md#restoring-a-database-with-outbound-slack-publications)
+   when applicable. Check each enabled connector and its separate outboxes.
+4. Validate a historical task and its comments, download and verify an
+   attachment, read saved workspace or run data, and resolve a test secret
+   without exposing its value. Run one controlled agent on the target and
+   confirm its successful status and persisted output after the run finishes.
+5. Record the latest recovered checkpoint, recovery time, missing work and
+   discrepancies. Keep the source fenced through cutover. Release target ingress
+   and connector egress only after the deployment owner accepts the result.
+
+Measure backup age from the archive publication to declared loss. Measure the
+recovery point from the last durable checkpoint recovered to declared loss.
+Measure recovery time from declared loss to a validated target ready for the
+agreed scope. Include retrieval and provisioning in the clock for production
+qualification. Compare measured values with the deployment's RPO and RTO.
+The Linux deployment owner owns the drill and should repeat it quarterly and
+after changes to storage, keys, database version, recovery tooling or topology.
+
+## Disposable Linux drill
+
+From `server/` in a prepared checkout, with compatible native PostgreSQL clients
+on `PATH`, run:
+
+```sh
+PROPRIO_LINUX_RECOVERY_DRILL=1 pnpm exec vitest run \
+  --config vitest.backup-qualification.config.ts --disableConsoleIntercept \
+  src/__tests__/linux-instance-recovery.integration.ts
+pnpm exec vitest run src/__tests__/chat-publication-restore.test.ts
+```
+
+Run the drill without deployment environment overrides or credentials. The
+instance fixture uses disposable data and separate loopback PostgreSQL
+clusters. It stops the source cluster and removes the original instance
+files before it starts recovery. The retained archive, configuration, local
+objects, workspace file and master key supply all restored data. The process
+adapter runs a fixture program that reads the restored workspace and emits its
+contents. The heartbeat service persists both the terminal status and the log.
+
+The separate Slack fixture backs up a pending publication, delivers it to a fake
+provider and restores the older database. The provider ledger survives that
+restore. The offline cutover command holds the restored publications, records the
+connection operator's next action, and returns the same count on repeat. The
+operator confirms the existing message and resolves the hold. The fixture
+asserts one provider delivery for the original publication and one for new
+work after reopening. Ambiguous publications remain held.
+
+## Drill record for 2026-12-31
+
+| Item | Result |
+| --- | --- |
+| Revision | Proprio base `cc7b4ed4758715f8dea1b0a041a59772e5fb27df`. The instance drill source SHA-256 was `6d44f481683d5d9b7b7399fa6db890de004d4cc2eea134d7de4e05f04c7c82a4`. |
+| Topology | Ubuntu 24.04 x86-64, Node 24.22.1, two disposable PostgreSQL 18.1 clusters, separate primary, custody and recovery directories on one Linux host. |
+| Backup and restore | Native `pg_dump` and `psql` 18.7. The archive reported `pg_dump` and a null fallback reason. |
+| Backup age | 36 ms from archive publication to simulated loss. |
+| Recovery point | 266 ms from the last recovered checkpoint to simulated loss. The post-capture comment was absent after restore. |
+| Recovery time | 3.736 s from simulated loss through source teardown, clean target preparation, restore and persisted output from a new agent run. |
+| Comparison | The fixture met the exercise targets of a 1-minute RPO and a 5-minute RTO. These pilot targets were chosen for the disposable topology. |
+| Discrepancies | The process agent logged that connection tools could not be delivered. The fixture uses no live connection or provider credentials. It exercises the Proprio service entry points with a local process and fake Slack transport. Independent backup custody, live network cutover, full service startup and deployment-owned RPO and RTO measurements remain open. |
+| Owner and cadence | Linux deployment owner. Repeat quarterly and after changes to recovery inputs or topology. |
+
+The instance drill passed once against the revision and fixture above. The two
+Slack cases also passed on that base revision. The
+[Slack cutover change](https://github.com/groktopus/proprio/pull/686) documents
+the supported connector and the same-database restore scenario used by its
+fake provider ledger.

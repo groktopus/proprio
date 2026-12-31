@@ -1,0 +1,184 @@
+import { execFileSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { buffer } from "node:stream/consumers";
+import { eq } from "drizzle-orm";
+import { expect, it, vi } from "vitest";
+import {
+  agents, assets, authUsers, companies, companyMemberships, createDb, ensurePostgresDatabase,
+  issueAttachments, issueComments, issues,
+  runDatabaseBackup, runDatabaseRestore, startEmbeddedPostgresTestDatabase, type Db,
+} from "@groktopus/db";
+import { readConfigFile } from "../config-file.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { verifyIdleDatabaseBackup } from "../services/idle-database-backup.js";
+import { secretService } from "../services/secrets.js";
+import { loadStorageConfig } from "../storage/config.js";
+import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
+import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
+
+const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+
+it.skipIf(process.env.PROPRIO_LINUX_RECOVERY_DRILL !== "1")("recovers an isolated Linux instance from its saved recovery set", async () => {
+  expect(process.platform).toBe("linux");
+  // The source and target must be separately owned clusters. Never accept a database URL.
+  expect(process.env.PROPRIO_TEST_POSTGRES_ADMIN_URL).toBeUndefined();
+  const root = await mkdtemp(join(tmpdir(), "proprio-linux-recovery-"));
+  const primary = join(root, "primary");
+  const custody = join(root, "custody");
+  const restoredHome = join(root, "target");
+  const configure = (home: string) => {
+    vi.stubEnv("PROPRIO_HOME", home);
+    vi.stubEnv("PROPRIO_INSTANCE_ID", "default");
+    vi.stubEnv("PROPRIO_CONFIG", join(home, "config.json"));
+    vi.stubEnv("PROPRIO_SECRETS_MASTER_KEY", undefined);
+    vi.stubEnv("PROPRIO_SECRETS_MASTER_KEY_FILE", join(home, "keys", "master.key"));
+    vi.stubEnv("RUN_LOG_BASE_PATH", join(home, "run-logs"));
+    vi.stubEnv("PROPRIO_AGENT_JWT_SECRET", "linux-recovery-fixture-jwt");
+  };
+  const storage = (home: string) => {
+    const config = loadStorageConfig(readConfigFile(), { PROPRIO_STORAGE_LOCAL_DIR: join(home, "objects") });
+    expect(config.storageProvider).toBe("local_disk");
+    return createLocalDiskStorageProvider(config.storageLocalDiskBaseDir);
+  };
+  let source: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
+  let target: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
+  let recovered: Db | undefined;
+  let heartbeat: ReturnType<typeof heartbeatService> | undefined;
+  try {
+    source = await startEmbeddedPostgresTestDatabase("proprio-recovery-primary-");
+    const db = createDb(source.connectionString);
+    configure(primary);
+    await mkdir(join(primary, "workspace"), { recursive: true });
+    execFileSync("git", ["init", "-q", join(primary, "workspace")], {
+      env: { PATH: process.env.PATH, HOME: primary, GIT_CONFIG_NOSYSTEM: "1" },
+    });
+    await writeFile(join(primary, "config.json"), JSON.stringify({
+      $meta: { version: 1, updatedAt: new Date().toISOString(), source: "configure" },
+      database: { mode: "postgres" },
+      logging: { mode: "file" },
+      server: { serveUi: false },
+      storage: { provider: "local_disk" },
+      telemetry: { enabled: false },
+    }), { mode: 0o600 });
+    const workspaceMarker = "recovered workspace marker";
+    await writeFile(join(primary, "workspace", "input.txt"), workspaceMarker);
+
+    const userId = randomUUID();
+    await db.insert(authUsers).values({
+      id: userId, name: "Recovery owner", email: "recovery@example.test", createdAt: new Date(), updatedAt: new Date(),
+    });
+    const [company] = await db.insert(companies).values({
+      name: "Recovery fixture", issuePrefix: "DRILL", requireBoardApprovalForNewAgents: false,
+      defaultResponsibleUserId: userId,
+    }).returning();
+    await db.insert(companyMemberships).values({
+      companyId: company.id, principalType: "user", principalId: userId, status: "active", membershipRole: "owner",
+    });
+    const [agent] = await db.insert(agents).values({
+      companyId: company.id, name: "Recovery process agent", role: "engineer", status: "idle", adapterType: "process",
+    }).returning();
+    const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Recover task history" }).returning();
+    const [comment] = await db.insert(issueComments).values({
+      companyId: company.id, issueId: issue.id, authorType: "user", body: "Committed before capture",
+    }).returning();
+    const payload = Buffer.from([0x00, 0x11, 0xff, 0x7e]);
+    const objectKey = `${company.id}/recovery/attachment.bin`;
+    const contentType = "application/octet-stream";
+    await storage(primary).putObject({ objectKey, body: payload, contentType, contentLength: payload.length });
+    const [asset] = await db.insert(assets).values({
+      companyId: company.id, provider: "local_disk", objectKey, contentType, byteSize: payload.length, sha256: digest(payload),
+    }).returning();
+    await db.insert(issueAttachments).values({ companyId: company.id, issueId: issue.id, issueCommentId: comment.id, assetId: asset.id });
+    const secretValue = randomUUID();
+    const secret = await secretService(db).create(company.id, {
+      name: "Recovery secret", provider: "local_encrypted", value: secretValue,
+    });
+    const checkpoint = Date.now();
+
+    // Writers remain quiescent until both the database and the filesystem copy are ready.
+    const archive = await runDatabaseBackup({
+      connectionString: source.connectionString, backupDir: join(custody, "database"),
+      backupEngine: "pg_dump", verifyBeforePrune: verifyIdleDatabaseBackup,
+      retention: { dailyDays: 1, weeklyWeeks: 1, monthlyMonths: 1 },
+    });
+    expect(archive).toMatchObject({ engine: "pg_dump", fallbackReason: null });
+    const backupPublished = Date.now();
+    await cp(primary, join(custody, "instance"), { recursive: true, preserveTimestamps: true });
+    const [afterCapture] = await db.insert(issueComments).values({
+      companyId: company.id, issueId: issue.id, authorType: "user", body: "Committed after capture",
+    }).returning();
+    const failedAt = Date.now();
+    const recoveryStarted = performance.now();
+    await db.$client.end({ timeout: 1 });
+    await source.cleanup();
+    source = undefined;
+    await rm(primary, { recursive: true });
+
+    target = await startEmbeddedPostgresTestDatabase("proprio-recovery-target-");
+    const targetUrl = new URL(target.connectionString);
+    targetUrl.pathname = "/recovery_target";
+    expect(await ensurePostgresDatabase(target.connectionString, "recovery_target")).toBe("created");
+    await cp(join(custody, "instance"), restoredHome, { recursive: true, preserveTimestamps: true });
+    configure(restoredHome);
+    await runDatabaseRestore({ connectionString: targetUrl.toString(), backupFile: archive.backupFile });
+    recovered = createDb(targetUrl.toString());
+    expect(readConfigFile()).toMatchObject({
+      database: { mode: "postgres" }, server: { serveUi: false }, telemetry: { enabled: false },
+    });
+    expect(await recovered.select().from(issues).where(eq(issues.id, issue.id)))
+      .toMatchObject([{ companyId: company.id, title: issue.title }]);
+    expect(await recovered.select().from(issueComments).where(eq(issueComments.issueId, issue.id)))
+      .toMatchObject([{ id: comment.id, body: comment.body }]);
+    expect(await recovered.select().from(issueComments).where(eq(issueComments.id, afterCapture.id))).toEqual([]);
+    const [attachment] = await recovered.select({ asset: assets }).from(issueAttachments)
+      .innerJoin(assets, eq(assets.id, issueAttachments.assetId)).where(eq(issueAttachments.issueCommentId, comment.id));
+    expect(attachment.asset).toMatchObject({ companyId: company.id, byteSize: payload.length, sha256: digest(payload) });
+    const restoredObject = await storage(restoredHome).getObject({ objectKey: attachment.asset.objectKey });
+    expect(await buffer(restoredObject.stream)).toEqual(payload);
+    expect((await stat(join(restoredHome, "keys", "master.key"))).mode & 0o777).toBe(0o600);
+    await expect(secretService(recovered).resolveSecretValue(company.id, secret.id, "latest")).resolves.toBe(secretValue);
+
+    const workspaceInput = join(restoredHome, "workspace", "input.txt");
+    expect(await readFile(workspaceInput, "utf8")).toBe(workspaceMarker);
+    await recovered.update(agents).set({ adapterConfig: {
+      command: process.execPath,
+      cwd: join(restoredHome, "workspace"),
+      args: ["-e", "console.log(require('node:fs').readFileSync(process.argv[1], 'utf8'))", workspaceInput],
+    } }).where(eq(agents.id, agent.id));
+    heartbeat = heartbeatService(recovered);
+    const run = await heartbeat.invoke(agent.id, "on_demand", {}, "manual");
+    if (!run) throw new Error("Recovery agent run was not queued");
+    await drainHeartbeatRunsToQuiescence(recovered, heartbeat);
+    expect(await heartbeat.getRun(run.id)).toMatchObject({
+      status: "succeeded", stdoutExcerpt: expect.stringContaining(workspaceMarker),
+    });
+    const log = await heartbeat.readLog(run.id);
+    expect(log.content).toContain(workspaceMarker);
+    const [version] = await recovered.$client`SHOW server_version`;
+    console.info(JSON.stringify({
+      engine: archive.engine,
+      fallbackReason: archive.fallbackReason,
+      postgresVersion: version.server_version,
+      backupAgeMs: failedAt - backupPublished,
+      recoveryPointMs: failedAt - checkpoint,
+      recoveryTimeMs: Math.round(performance.now() - recoveryStarted),
+    }));
+  } finally {
+    try {
+      await heartbeat?.drainActiveRunExecutions();
+    } finally {
+      await Promise.allSettled([recovered?.$client.end({ timeout: 1 }), source?.cleanup()]).then(results => {
+        for (const result of results) if (result.status === "rejected") throw result.reason;
+      }).finally(async () => {
+        try { await target?.cleanup(); }
+        finally {
+          vi.unstubAllEnvs();
+          await rm(root, { recursive: true, force: true });
+        }
+      });
+    }
+  }
+}, 90_000);
