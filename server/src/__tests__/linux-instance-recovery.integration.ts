@@ -45,11 +45,14 @@ it.skipIf(process.env.PROPRIO_LINUX_RECOVERY_DRILL !== "1")("recovers an isolate
   };
   let source: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
   let target: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
+  let sourceDb: Db | undefined;
+  let restoreOwner: Db | undefined;
   let recovered: Db | undefined;
   let heartbeat: ReturnType<typeof heartbeatService> | undefined;
   try {
     source = await startEmbeddedPostgresTestDatabase("proprio-recovery-primary-");
-    const db = createDb(source.connectionString);
+    sourceDb = createDb(source.connectionString);
+    const db = sourceDb;
     configure(primary);
     await mkdir(join(primary, "workspace"), { recursive: true });
     execFileSync("git", ["init", "-q", join(primary, "workspace")], {
@@ -113,6 +116,7 @@ it.skipIf(process.env.PROPRIO_LINUX_RECOVERY_DRILL !== "1")("recovers an isolate
     const failedAt = Date.now();
     const recoveryStarted = performance.now();
     await db.$client.end({ timeout: 1 });
+    sourceDb = undefined;
     await source.cleanup();
     source = undefined;
     await rm(primary, { recursive: true });
@@ -121,10 +125,24 @@ it.skipIf(process.env.PROPRIO_LINUX_RECOVERY_DRILL !== "1")("recovers an isolate
     const targetUrl = new URL(target.connectionString);
     targetUrl.pathname = "/recovery_target";
     expect(await ensurePostgresDatabase(target.connectionString, "recovery_target")).toBe("created");
+    restoreOwner = createDb(targetUrl.toString());
+    await restoreOwner.$client`CREATE ROLE recovery_runtime LOGIN PASSWORD 'recovery-fixture-only'`;
     await cp(join(custody, "instance"), restoredHome, { recursive: true, preserveTimestamps: true });
     configure(restoredHome);
     await runDatabaseRestore({ connectionString: targetUrl.toString(), backupFile: archive.backupFile });
-    recovered = createDb(targetUrl.toString());
+    await restoreOwner.$client.begin(async tx => {
+      await tx`GRANT CONNECT ON DATABASE recovery_target TO recovery_runtime`;
+      await tx`GRANT USAGE ON SCHEMA public TO recovery_runtime`;
+      await tx`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO recovery_runtime`;
+      await tx`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO recovery_runtime`;
+    });
+    const runtimeUrl = new URL(targetUrl);
+    runtimeUrl.username = "recovery_runtime";
+    runtimeUrl.password = "recovery-fixture-only";
+    recovered = createDb(runtimeUrl.toString());
+    expect(await recovered.$client`SELECT current_user AS role, current_database() AS database`).toEqual([
+      { role: "recovery_runtime", database: "recovery_target" },
+    ]);
     expect(readConfigFile()).toMatchObject({
       database: { mode: "postgres" }, server: { serveUi: false }, telemetry: { enabled: false },
     });
@@ -170,15 +188,21 @@ it.skipIf(process.env.PROPRIO_LINUX_RECOVERY_DRILL !== "1")("recovers an isolate
     try {
       await heartbeat?.drainActiveRunExecutions();
     } finally {
-      await Promise.allSettled([recovered?.$client.end({ timeout: 1 }), source?.cleanup()]).then(results => {
-        for (const result of results) if (result.status === "rejected") throw result.reason;
-      }).finally(async () => {
-        try { await target?.cleanup(); }
-        finally {
+      try {
+        const clients = await Promise.allSettled([
+          sourceDb?.$client.end({ timeout: 1 }), restoreOwner?.$client.end({ timeout: 1 }),
+          recovered?.$client.end({ timeout: 1 }),
+        ]);
+        for (const client of clients) if (client.status === "rejected") throw client.reason;
+      } finally {
+        try {
+          const clusters = await Promise.allSettled([source?.cleanup(), target?.cleanup()]);
+          for (const cluster of clusters) if (cluster.status === "rejected") throw cluster.reason;
+        } finally {
           vi.unstubAllEnvs();
           await rm(root, { recursive: true, force: true });
         }
-      });
+      }
     }
   }
 }, 90_000);

@@ -17,7 +17,12 @@ time objective (RTO), and the maximum interval between usable recovery sets.
 1. Stop write admission and drain or stop Proprio, its workers and runners, and
    other writers to the database and the inventoried storage. Keep PostgreSQL
    available for the dump. Record the last durable checkpoint and time.
-2. Capture the database and the file copies during the same quiet period. If
+2. Capture the database and the file copies during the same quiet period. The
+   native dump omits ownership and privilege commands. Record the PostgreSQL
+   owner, runtime login, any separate migration login, role memberships and
+   grants from the deployment's provisioning configuration. Record required
+   database, schema, table, sequence, routine and default privileges. Store
+   login credentials through the deployment's normal secret custody. If
    storage changes independently, hold its writers too or capture an immutable
    version whose relationship to the database checkpoint you can verify.
 3. Transfer the complete set to backup storage that survives loss of the
@@ -33,14 +38,20 @@ time objective (RTO), and the maximum interval between usable recovery sets.
 
 1. Record when the loss is declared. Keep the old source fenced from the
    database, storage and providers. Provision clean Linux storage and a
-   compatible, empty PostgreSQL database. Block provider egress and public
-   ingress until cutover approval.
-2. Retrieve the selected set and verify the manifest. Restore the archive into
-   the new database and place configuration, key material, objects and workspace
-   files at their configured paths. Supply the new target database URL and
-   rebind host-specific paths or settings. Start with the archived Proprio
-   revision and qualify upgrades separately. Validate key file ownership and
-   access before attempting decryption.
+   compatible, empty PostgreSQL database. Provision the recorded owner and
+   runtime roles, the migration role if used, and role memberships before
+   restore. Block provider egress and public ingress until cutover approval.
+2. Retrieve the selected set and verify the manifest. Use the designated owner
+   for the restore so it owns the restored objects. Reapply the recorded grants
+   and default privileges for the owner, runtime and migration identities as
+   applicable. Place configuration, key material, objects and workspace files
+   at their configured paths. Supply the new target database URL and rebind
+   host-specific paths or settings. Connect with the runtime URL and check the
+   session identity and target database. Verify the runtime role can read and
+   write representative application data and obtain sequence values where
+   required. Use the target's runtime identity for the controlled run below.
+   Start with the archived Proprio revision and qualify upgrades separately.
+   Validate key file ownership and access before attempting decryption.
 3. Before restarting workers, reconcile outbound side effects and any deletion
    obligations that an older archive can revive. Follow the
    [offline Slack publication cutover](database-backups.md#restoring-a-database-with-outbound-slack-publications)
@@ -93,17 +104,17 @@ work after reopening. Ambiguous publications remain held.
 
 | Item | Result |
 | --- | --- |
-| Revision | Proprio base `cc7b4ed4758715f8dea1b0a041a59772e5fb27df`. The instance drill source SHA-256 was `6d44f481683d5d9b7b7399fa6db890de004d4cc2eea134d7de4e05f04c7c82a4`. |
-| Topology | Ubuntu 24.04 x86-64, Node 24.22.1, two disposable PostgreSQL 18.1 clusters, separate primary, custody and recovery directories on one Linux host. |
+| Revision | Proprio base `cc7b4ed4758715f8dea1b0a041a59772e5fb27df`. The instance drill source SHA-256 was `d143b4c0133b102550c8e9441c854899dea82016aed9bb318ae5c8846a427acc`. |
+| Topology | Ubuntu 24.04 x86-64, Node 24.22.1, two disposable PostgreSQL 18.1 clusters, separate primary, custody and recovery directories on one Linux host. A restore owner and a separate non-owner runtime login test the target grants. |
 | Backup and restore | Native `pg_dump` and `psql` 18.7. The archive reported `pg_dump` and a null fallback reason. |
-| Backup age | 36 ms from archive publication to simulated loss. |
-| Recovery point | 266 ms from the last recovered checkpoint to simulated loss. The post-capture comment was absent after restore. |
-| Recovery time | 3.736 s from simulated loss through source teardown, clean target preparation, restore and persisted output from a new agent run. |
+| Backup age | 13 ms from archive publication to simulated loss. |
+| Recovery point | 230 ms from the last recovered checkpoint to simulated loss. The post-capture comment was absent after restore. |
+| Recovery time | 3.990 s from simulated loss through source teardown, clean target preparation, restore and persisted output from a new agent run. |
 | Comparison | The fixture met the exercise targets of a 1-minute RPO and a 5-minute RTO. These pilot targets were chosen for the disposable topology. |
 | Discrepancies | The process agent logged that connection tools could not be delivered. The fixture uses no live connection or provider credentials. It exercises the Proprio service entry points with a local process and fake Slack transport. Independent backup custody, live network cutover, full service startup and deployment-owned RPO and RTO measurements remain open. |
 | Owner and cadence | Linux deployment owner. Repeat quarterly and after changes to recovery inputs or topology. |
 
-The instance drill passed once against the revision and fixture above. The two
+The recorded instance drill passed against the revision and fixture above. The two
 Slack cases also passed on that base revision. The
 [Slack cutover change](https://github.com/groktopus/proprio/pull/686) documents
 the supported connector and the same-database restore scenario used by its
