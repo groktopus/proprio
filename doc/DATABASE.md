@@ -147,6 +147,27 @@ CREATE ROLE proprio_runtime LOGIN;
    and objects need to be owned by the migration role. Keep the migration
    credentials configured wherever Proprio applies plugin migrations.
 
+### Database access outside the reference database
+
+PostgreSQL login roles are instance-wide. The provisioning script changes
+database-level grants only on `proprio`. Either Proprio login may still receive
+`CONNECT` from `PUBLIC` in another database on the same instance. Before deployment,
+inspect both roles' effective privileges from the provisioning connection.
+
+```sql
+SELECT datname,
+       has_database_privilege('proprio_runtime', datname::text, 'CONNECT') AS runtime_connect,
+       has_database_privilege('proprio_migrate', datname::text, 'CONNECT') AS migration_connect
+FROM pg_database
+WHERE datallowconn AND datname <> 'proprio'
+ORDER BY datname;
+```
+
+Check the provider's connection policy if SQL grants allow access outside
+`proprio`. Preserve managed database grants. Use a dedicated instance if you need
+isolation from other application databases and the provider cannot enforce it
+on the shared instance.
+
 ### Verified TLS
 
 Obtain the current CA bundle from the database provider. Mount it read-only in the
@@ -198,9 +219,11 @@ and loopback access:
 
 ```sh
 pnpm --filter @groktopus/plugin-sdk ensure-build-deps
-pnpm exec vitest run server/src/__tests__/hosted-postgres-role-contract.test.ts
+PROPRIO_REQUIRE_HOSTED_POSTGRES_QUALIFICATION=1 \
+  pnpm exec vitest run server/src/__tests__/hosted-postgres-role-contract.test.ts
 ```
 
+The qualification command fails when the fixture prerequisites are unavailable.
 Provider-specific grants, endpoint configuration and
 application deployment health must be checked in the deployment environment.
 

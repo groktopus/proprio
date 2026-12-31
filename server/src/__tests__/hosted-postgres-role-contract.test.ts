@@ -20,7 +20,12 @@ import { getEmbeddedPostgresTestSupport } from "./helpers/embedded-postgres.js";
 
 const exec = promisify(execFile);
 const canSetTrust = typeof tls.getCACertificates === "function" && typeof tls.setDefaultCACertificates === "function";
-const supported = canSetTrust && (await getEmbeddedPostgresTestSupport()).supported;
+const support = canSetTrust
+  ? await getEmbeddedPostgresTestSupport()
+  : { supported: false, reason: "Node TLS CA APIs are unavailable" };
+if (process.env.PROPRIO_REQUIRE_HOSTED_POSTGRES_QUALIFICATION === "1" && !support.supported) {
+  throw new Error(`Hosted PostgreSQL qualification cannot run: ${support.reason ?? "embedded PostgreSQL is unsupported"}`);
+}
 
 async function loopbackPort() {
   const server = createServer();
@@ -34,7 +39,7 @@ async function loopbackPort() {
   return address.port;
 }
 
-it.skipIf(!supported)("uses a TLS-verified direct runtime and listener role separate from migration and plugin ownership", async () => {
+it.skipIf(!support.supported)("uses a TLS-verified direct runtime and listener role separate from migration and plugin ownership", async () => {
   const port = await loopbackPort();
   const defaults = tls.getCACertificates("default");
   const { default: EmbeddedPostgres } = await loadWithoutEmbeddedPostgresExitHooks(() => import("embedded-postgres"));

@@ -47,7 +47,10 @@ for separate runtime and migration roles. For Supabase:
    database named `proprio` within the project. Connect to `proprio` before applying
    the reference scripts or running migrations. Keep the provider's default
    `postgres` database and its grants intact. Supabase platform roles rely on
-   that database's existing privileges.
+   that database's existing privileges. The separate database does not isolate
+   login roles at the instance level. Review the
+   [effective access checks](https://github.com/groktopus/proprio/blob/main/doc/DATABASE.md#database-access-outside-the-reference-database)
+   before using a shared instance.
    [Additional Supabase databases](https://supabase.com/kb/troubleshooting/manually-created-databases-are-not-visible-in-the-supabase-dashboard-4415aa)
    [Supabase database privilege guidance](https://supabase.com/kb/troubleshooting/custom-role-inherits-privileges-that-were-not-explicitly-granted-ddaa1c)
 4. Confirm that provider-managed backups are active and rehearse recovery. After
