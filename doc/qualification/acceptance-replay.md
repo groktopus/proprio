@@ -14,15 +14,19 @@ read always returns the latest combined state. Ignore hints from old
 heads. Detect missing dispatch only at the deadline. Keep healthy pending
 checks quiet. Assume an operator notices a result immediately on reading it.
 
-Require zero missed actions, zero duplicates, zero former-owner deliveries
+For the candidate projection require zero missed actions, zero duplicates,
+zero former-owner deliveries
 and no reads after closure. Measure virtual delay to observation separately
 from human response. Count reads with no actionable change. Record a
-failure if an action is missed even when the final state is correct.
+projection failure if an action is missed even when the final state is
+correct. Polling is a comparison baseline with two expected misses.
+The restart trace includes a hint at closure and a restart one second
+later. Neither should trigger a read. Suppress the poll at 360 too.
 
 ## Results
 
 Run `node scripts/__tests__/candidate-action-replay.test.mjs`. All seven
-traces passed on Linux with Node 24.24.0. Times below are virtual seconds
+traces matched their expected outcomes on Linux with Node 24.24.0. Times below are virtual seconds
 from the relevant state change or dispatch deadline to the first read
 that projected the action. A dash indicates no action was due.
 

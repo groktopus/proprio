@@ -25,13 +25,25 @@ const cases = [
     [14, { restart: true }], [17, { hint: "a" }],
     [80, { checks: ["pass"], hint: "a" }],
     [99, { checks: ["fail"], hint: "a" }],
+    [330, { hint: "a" }], [331, { restart: true }],
   ], [[12, "a", "owner", "repair"], [80, "a", "owner", "review"], [99, "a", "owner", "repair"]]],
 ];
+
+// null means a transition missed by the polling baseline.
+const polling = {
+  "missing dispatch": [0],
+  healthy: [],
+  "old head": [30],
+  overlap: [41],
+  "lost hint": [50],
+  revocation: [35],
+  restart: [48, null, null],
+};
 
 function replay(name, events, mode) {
   const state = { head: "a", owner: "owner", checks: name === "missing dispatch" ? [] : ["running"] };
   const actions = [];
-  let reads = 0;
+  const reads = [];
   let last = null;
   for (let t = 1; t <= 360; t++) {
     const { hint, crash, restart, ...change } = events.find(([at]) => at === t)?.[1] ?? {};
@@ -39,7 +51,7 @@ function replay(name, events, mode) {
     if (t >= 330) continue;
     const due = mode === "operator" ? t % 60 === 0 : restart || hint === state.head || t === 300;
     if (!due) continue;
-    reads++;
+    reads.push(t);
     let action;
     if (!state.checks.length) action = t >= 300 ? "investigate" : null;
     else if (state.checks.includes("fail")) action = "repair";
@@ -57,12 +69,14 @@ for (const [name, projectionReads, projectionDelays, events, expected] of cases)
   test(name, () => {
     for (const mode of ["operator", "projection"]) {
       const { actions, reads } = replay(name, events, mode);
-      const observed = mode === "operator" && name === "restart" ? expected.slice(0, 1) : expected;
-      assert.deepEqual(actions.map(row => row.slice(1)), observed.map(row => row.slice(1)));
-      const delays = actions.map(([at], i) => at - observed[i][0]);
-      assert(delays.every(delay => delay >= 0));
-      assert.equal(reads, mode === "projection" ? projectionReads : 5);
-      if (mode === "projection") assert.deepEqual(delays, projectionDelays);
+      const delays = mode === "operator" ? polling[name] : projectionDelays;
+      assert.equal(delays.length, expected.length);
+      const observed = expected.flatMap(([at, ...action], i) =>
+        delays[i] === null ? [] : [[at + delays[i], ...action]]);
+      assert.deepEqual(actions, observed);
+      assert(reads.every(at => at < 330));
+      if (mode === "operator") assert.deepEqual(reads, [60, 120, 180, 240, 300]);
+      else assert.equal(reads.length, projectionReads);
     }
   });
 }
