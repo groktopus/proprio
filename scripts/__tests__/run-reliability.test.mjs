@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 
 const script = fileURLToPath(new URL("../run-reliability.mjs", import.meta.url));
 const good = { sequence: 1, visibleSuccess: true, effects: 1, artifactsIntact: true, elapsedMs: 100 };
-const window = { eligible: 1, deadlineMs: 100, targetBps: 9900, observations: [good] };
+const window = { reconciled: true, eligible: 1, deadlineMs: 100, targetBps: 9900, observations: [good] };
 
 function evaluate(changes, expected) {
   const result = spawnSync(process.execPath, [script], {
@@ -34,7 +34,7 @@ test("late, duplicate, incomplete and failed journeys spend budget", () => {
 
 test("missing samples and unresolved backlog prevent clearance", () => {
   evaluate({ backlog: 1 }, 1);
-  evaluate({ interrupted: { ...window, eligible: 0, observations: [] } }, 1);
+  evaluate({ interrupted: { ...window, reconciled: undefined, eligible: 0, observations: [] } }, 1);
   const report = evaluate({ accepted: { ...window, targetBps: 5000, eligible: 2 } }, 1);
   assert.equal(report.accepted.missing, 1);
   evaluate({}, 0);
@@ -66,4 +66,23 @@ test("missing timing is bad evidence and malformed timing always invalidates inp
   for (const elapsedMs of [-1, null, "100", 0.5]) {
     evaluate({ accepted: accepted({ elapsedMs, visibleSuccess: false }) }, 2);
   }
+});
+
+test("invalid evidence cannot spend the remaining error budget", () => {
+  for (const field of [{ effects: "1" }, { effects: -1 }, { visibleSuccess: "true" },
+    { artifactsIntact: null }, { effect: 2 }]) {
+    evaluate({ accepted: { ...window, eligible: 2, targetBps: 5000,
+      observations: [good, { ...good, sequence: 2, ...field }] } }, 2);
+  }
+});
+
+test("only a reconciled cohort can report no recovery demand", () => {
+  const empty = { ...window, eligible: 0, observations: [], reconciled: true };
+  const result = evaluate({ interrupted: empty }, 0);
+  assert.equal(result.interrupted.status, "not_applicable");
+  evaluate({ interrupted: empty, backlog: 1 }, 1);
+  evaluate({ interrupted: empty, scope: "probe" }, 1);
+  evaluate({ accepted: empty }, 1);
+  evaluate({ interrupted: { ...window, reconciled: false } }, 1);
+  evaluate({ interrupted: { ...empty, reconciled: "yes" } }, 2);
 });

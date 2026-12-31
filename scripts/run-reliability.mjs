@@ -6,7 +6,19 @@ function count(value) {
   return value;
 }
 
-function evaluate({ eligible, targetBps, deadlineMs, observations }) {
+function fields(value, allowed) {
+  if (!value || typeof value !== "object" || Array.isArray(value)
+      || Object.keys(value).some(key => !allowed.includes(key))) throw new Error("invalid fields");
+}
+
+function flag(value) {
+  if (value !== undefined && typeof value !== "boolean") throw new Error("invalid flag");
+}
+
+function evaluate(window, allowEmpty = false) {
+  fields(window, ["eligible", "targetBps", "deadlineMs", "observations", "reconciled"]);
+  const { eligible, targetBps, deadlineMs, observations, reconciled } = window;
+  flag(reconciled);
   count(eligible);
   if (!count(deadlineMs) || !count(targetBps) || targetBps > 10000
       || !Array.isArray(observations)
@@ -14,6 +26,10 @@ function evaluate({ eligible, targetBps, deadlineMs, observations }) {
   const seen = new Set();
   let good = 0;
   for (const row of observations) {
+    fields(row, ["sequence", "visibleSuccess", "artifactsIntact", "effects", "elapsedMs"]);
+    flag(row.visibleSuccess);
+    flag(row.artifactsIntact);
+    if (row.effects !== undefined) count(row.effects);
     if (!count(row.sequence) || row.sequence > eligible || seen.has(row.sequence)) {
       throw new Error("invalid sequence");
     }
@@ -23,18 +39,24 @@ function evaluate({ eligible, targetBps, deadlineMs, observations }) {
         row.effects === 1 && elapsedMs !== null && elapsedMs <= deadlineMs) good++;
   }
   const missing = eligible - seen.size;
-  const breached = !eligible || missing > 0 || BigInt(good) * 10000n < BigInt(targetBps) * BigInt(eligible);
-  return { eligible, good, missing, breached };
+  let status;
+  if (!reconciled || missing > 0) status = "incomplete";
+  else if (!eligible) status = allowEmpty ? "not_applicable" : "incomplete";
+  else status = BigInt(good) * 10000n < BigInt(targetBps) * BigInt(eligible) ? "breached" : "met";
+  return { eligible, good, missing, status };
 }
 
 try {
   const input = JSON.parse(readFileSync(0, "utf8"));
+  fields(input, ["scope", "accepted", "interrupted", "backlog"]);
   const { scope } = input;
   if (scope !== "cohort" && scope !== "probe") throw new Error("invalid scope");
   const accepted = evaluate(input.accepted);
-  const interrupted = evaluate(input.interrupted);
+  const interrupted = evaluate(input.interrupted, scope === "cohort");
   const backlog = count(input.backlog);
-  const alert = accepted.breached || interrupted.breached || backlog > 0;
+  const alert = backlog > 0 || [accepted, interrupted].some(
+    row => row.status === "incomplete" || row.status === "breached",
+  );
   console.log(JSON.stringify({ scope, alert, accepted, interrupted, backlog }));
   process.exitCode = alert ? 1 : 0;
 } catch {

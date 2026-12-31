@@ -43,14 +43,14 @@ Run `node scripts/run-reliability.mjs < window.json` with this input shape.
 {
   "scope": "cohort",
   "accepted": {
-    "eligible": 2, "deadlineMs": 45000, "targetBps": 9900,
+    "reconciled": true, "eligible": 2, "deadlineMs": 45000, "targetBps": 9900,
     "observations": [
       {"sequence": 1, "visibleSuccess": true, "effects": 1, "artifactsIntact": true, "elapsedMs": 669},
       {"sequence": 2, "visibleSuccess": false}
     ]
   },
   "interrupted": {
-    "eligible": 1, "deadlineMs": 300000, "targetBps": 9900,
+    "reconciled": true, "eligible": 1, "deadlineMs": 300000, "targetBps": 9900,
     "observations": []
   },
   "backlog": 1
@@ -62,7 +62,12 @@ Use separate incident keys per instance, company and scope. Only a full
 cohort evaluation with zero backlog can clear a cohort alert. Route probe
 results to a separate key and invalid input to the monitoring outage key.
 Send stdout to the deployment's incident receiver and verify acknowledgement.
-Exit 1 means a breach, backlog or missing coverage (including an empty cohort).
+Set reconciled to true only after checking the full admission or interruption
+ledger for that window. This confirms the denominator, even when some
+outcomes are unknown. Exit 1 reports a breach, backlog or incomplete coverage.
+An empty reconciled interruption cohort is not_applicable. Empty admissions,
+empty probe windows, missing rows and unreconciled ledgers stay incomplete.
+Use only the shown fields, boolean flags and nonnegative integer counts.
 Exit 2 indicates invalid input. Treat missing output, failed delivery or a
 stale ledger as monitoring outages. Keep the last alarm open. The evaluator
 cannot verify the source ledger, receiver or scheduler.
