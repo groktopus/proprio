@@ -109,3 +109,12 @@ test("accept a report at the byte limit and reject one additional byte", () => {
     assert.equal(JSON.parse(result.stdout).alert, status !== 0);
   }
 });
+
+test("confirmed duplicate effects block clearance within the error budget", () => {
+  const observations = Array.from({ length: 100 }, (_, i) => ({
+    ...good, sequence: i + 1, effects: i === 0 ? 2 : 1,
+  }));
+  const result = evaluate({ accepted: { ...window, eligible: 100, observations } }, 1);
+  assert.equal(result.accepted.status, "met");
+  assert.equal(result.accepted.duplicateJourneys, 1);
+});

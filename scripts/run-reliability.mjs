@@ -37,11 +37,12 @@ function evaluate(window, allowEmpty = false) {
       || observations.length > eligible) throw new Error("invalid window");
   const seen = new Set();
   let good = 0;
+  let duplicateJourneys = 0;
   for (const row of observations) {
     fields(row, ["sequence", "visibleSuccess", "artifactsIntact", "effects", "elapsedMs"]);
     flag(row.visibleSuccess);
     flag(row.artifactsIntact);
-    if (row.effects !== undefined) count(row.effects);
+    if (row.effects !== undefined && count(row.effects) > 1) duplicateJourneys++;
     if (!count(row.sequence) || row.sequence > eligible || seen.has(row.sequence)) {
       throw new Error("invalid sequence");
     }
@@ -55,7 +56,7 @@ function evaluate(window, allowEmpty = false) {
   if (!reconciled || missing > 0) status = "incomplete";
   else if (!eligible) status = allowEmpty ? "not_applicable" : "incomplete";
   else status = BigInt(good) * 10000n < BigInt(targetBps) * BigInt(eligible) ? "breached" : "met";
-  return { eligible, good, missing, status };
+  return { eligible, good, missing, duplicateJourneys, status };
 }
 
 try {
@@ -72,7 +73,7 @@ try {
   const interrupted = evaluate(input.interrupted, scope === "cohort");
   const backlog = count(input.backlog);
   const alert = backlog > 0 || [accepted, interrupted].some(
-    row => row.status === "incomplete" || row.status === "breached",
+    row => row.duplicateJourneys > 0 || row.status === "incomplete" || row.status === "breached",
   );
   console.log(JSON.stringify({ scope, alert, accepted, interrupted, backlog }));
   process.exitCode = alert ? 1 : 0;

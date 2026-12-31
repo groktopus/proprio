@@ -88,6 +88,13 @@ or split a cohort to manufacture a pass. Exit 2 indicates invalid input,
 including oversize reports. Treat missing output, failed delivery or a
 stale ledger as monitoring outages. Keep the last alarm open. The evaluator
 cannot verify the source ledger, receiver or scheduler.
+Clear only the separate monitoring-outage key after fresh reconciled
+coverage, a successful delivery and an observed acknowledgement under
+the same ordering rules. This is independent of any journey alarm.
+A positive duplicateJourneys count forces an alarm even when the numeric
+target is met. Immediately escalate to the integration owner, fence the
+assignment and track remediation independently until reconciliation.
+A later healthy window cannot close that investigation.
 
 The Linux operator acknowledges the alert, pauses load increases and checks
 failed runs, pending work, provider health and receipt storage. Escalate an
