@@ -155,7 +155,7 @@ database services against a disposable PostgreSQL instance. It checks certificat
 trust and hostname rejection, runtime writes, DDL refusal, plugin namespace
 initialization, and notifications between independent runtime sessions.
 It exercises the database portion of startup by inspecting the migration state
-with the migration role on PostgreSQL 18.1. Run the fixture with Node 24, OpenSSL,
+with the migration role on PostgreSQL 18.1. Run the fixture with Node 24.11.0 or later, OpenSSL,
 and loopback access:
 
 ```sh

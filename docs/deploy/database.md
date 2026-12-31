@@ -48,9 +48,12 @@ for separate runtime and migration roles. For Supabase:
    `postgres`. Review provider-owned roles and grants before applying changes
    to a provider-managed database. Keep the project's administrator password
    for provisioning.
+4. Confirm that provider-managed backups are active and rehearse recovery. After
+   that, disable scheduled Proprio backups for this restricted runtime role.
 
 ```sh
 export NODE_EXTRA_CA_CERTS=/etc/proprio/postgres/provider-ca.pem
+export PROPRIO_DB_BACKUP_ENABLED=false
 export DATABASE_URL='postgresql://proprio_runtime:<runtime-secret>@db.<project-ref>.supabase.co:5432/postgres?sslmode=verify-full'
 export DATABASE_MIGRATION_URL='postgresql://proprio_migrate:<migration-secret>@db.<project-ref>.supabase.co:5432/postgres?sslmode=verify-full'
 DATABASE_URL="$DATABASE_MIGRATION_URL" pnpm db:migrate

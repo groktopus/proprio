@@ -176,7 +176,7 @@ RDS_ENDPOINT=$(aws rds describe-db-instances \
 ```
 
 Use `proprio_admin` only from an authorized provisioning host. Follow the
-[hosted PostgreSQL role setup](../../doc/DATABASE.md#3-hosted-postgresql)
+[hosted PostgreSQL role setup](https://github.com/groktopus/proprio/blob/main/doc/DATABASE.md#3-hosted-postgresql)
 to create the runtime and migration logins with the two generated passwords,
 install the required extensions, and set grants in the `proprio` database. Require TLS in the RDS parameter group.
 Get the current CA bundle from the
@@ -218,15 +218,30 @@ aws efs describe-mount-targets --file-system-id $EFS_ID
 
 ## 6. Store Secrets
 
+Use [file input for the database URLs](https://docs.aws.amazon.com/secretsmanager/latest/userguide/security_cli-exposure-risks.html)
+to keep credentials out of command arguments. Run this with shell tracing disabled.
+
 ```bash
-aws secretsmanager create-secret \
-  --name proprio/database-url \
-  --secret-string "$DATABASE_URL"
+(
+  set -e
+  set +x
+  umask 077
+  db_secret_dir=$(mktemp -d)
+  trap 'rm -f "$db_secret_dir/runtime" "$db_secret_dir/migration"; rmdir "$db_secret_dir"' EXIT
+  printf '%s' "$DATABASE_URL" > "$db_secret_dir/runtime"
+  printf '%s' "$DATABASE_MIGRATION_URL" > "$db_secret_dir/migration"
 
-aws secretsmanager create-secret \
-  --name proprio/database-migration-url \
-  --secret-string "$DATABASE_MIGRATION_URL"
+  aws secretsmanager create-secret \
+    --name proprio/database-url \
+    --secret-string "file://$db_secret_dir/runtime"
 
+  aws secretsmanager create-secret \
+    --name proprio/database-migration-url \
+    --secret-string "file://$db_secret_dir/migration"
+)
+```
+
+```bash
 aws secretsmanager create-secret \
   --name proprio/anthropic-api-key \
   --secret-string "YOUR_ANTHROPIC_KEY"
