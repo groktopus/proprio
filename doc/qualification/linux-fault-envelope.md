@@ -123,3 +123,21 @@ after reading ok. Exit 75 on TimeoutError and 2 for other fetch errors.
 
 The stub performs no external writes. A timeout from a real provider that
 might have acted requires reconciliation before retry.
+
+## Repeat with verified process exit
+
+A fresh instance of the same Linux source profile repeated the two-agent
+local timeout. Each Node worker recorded its own PID and process group
+before starting its timer. These fixture scripts launch no children.
+The delayed worker led its own process group. Signal-zero probes of the
+PID and negative group ID both returned ESRCH immediately after the
+terminal read and again 4.2 seconds later. The company still had exactly
+one timed-out run and one success. Only the successful peer had a receipt.
+There was no replacement. This evidence is specific to the controlled
+no-fork fixture. A detached descendant could escape a process group.
+
+The initial wave took 1,654 ms with 244 ms max admission and 30 ms max
+queue. After exit verification and removal of the delay, the retry took
+687 ms including 101 ms admission and 43 ms queue. Another 4.2 seconds
+later the three terminal runs had two distinct receipts matching exactly
+the two successful IDs. Backlog was zero.
