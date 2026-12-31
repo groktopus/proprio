@@ -53,7 +53,7 @@ Run `node scripts/run-reliability.mjs < window.json` with this input shape.
     "reconciled": true, "eligible": 1, "deadlineMs": 300000, "targetBps": 9900,
     "observations": []
   },
-  "backlog": 1
+  "backlog": 0
 }
 ```
 
@@ -61,7 +61,16 @@ Specify the target as integer basis points from 1 through 10000.
 Use separate incident keys per instance, company and scope. Only a full
 cohort evaluation with zero backlog can clear a cohort alert. Route probe
 results to a separate key and invalid input to the monitoring outage key.
-Send stdout to the deployment's incident receiver and verify acknowledgement.
+The evaluator has no delivery state. Before starting evaluation the scheduler
+must bind each immutable input to its window end and a durable increasing
+evaluation ID per key. Send stdout inside that authenticated envelope.
+Retry with the same ID and payload. The receiver must atomically persist
+the highest ID, window end and incident state before acknowledging.
+Acknowledge exact duplicates without applying them again. Reject conflicting
+duplicates, older windows, expired evidence and out-of-order IDs. Never
+apply a clear from an unkeyed or stale report. Route scheduler or receiver
+failures to an independent monitor. Verify delivery and replay an older
+clear after a newer alarm to confirm that the alarm stays open.
 Set reconciled to true only after checking the full admission or interruption
 ledger for that window. This confirms the denominator, even when some
 outcomes are unknown. Exit 1 reports a breach, backlog or incomplete coverage.
@@ -97,16 +106,19 @@ append-only test inbox inspected locally. No external paging was exercised.
   fixture hold file exists. Create the file and wake once. Failure appeared
   after 229 ms with no receipt. Feed the example above to the evaluator,
   redirect stdout to the inbox and read it back. The alarm showed 1/2 good
-  admissions, 0/1 recoveries observed and one unresolved assignment.
+  admissions and 0/1 recoveries observed. One assignment was unresolved
+  but still inside its five-minute deadline. The initial exercise counted
+  it as backlog too early. Replaying with zero overdue assignments still
+  produced the alarm.
 - Confirm only the two terminal runs exist and the second receipt is absent.
-  Move the hold file aside and wake the second agent once. It succeeded
+  Verify worker exit and no replacement before retry. Move the hold file aside and wake the second agent once. It succeeded
   in 246 ms. Recovery took 26,604 ms from recording failure. After two
   more seconds the API showed three terminal runs, zero pending and one
   line in the recovered receipt. Evaluate the new admission and completed
   recovery under scope "probe" with one good observation each, their
   measured times and zero backlog. The initial local exercise used an
   unkeyed inbox. Replay with the separate scopes before routing alerts.
-  The successful probe clears only its own key. Reevaluate the full
+  The successful probe can clear only a prior probe alert. Reevaluate the full
   cohort with all three admissions, one completed recovery and zero
   backlog. The cohort remains in alert at 2/3, below target.
 
