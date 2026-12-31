@@ -30,8 +30,10 @@ disposable file as the only external effect.
    reconciliation. Omit elapsedMs if timing is unknown. This counts
    as a bad outcome. A supplied duration must be a nonnegative integer.
 4. Freeze cohort membership by start time. Assign ordinals 1 through eligible
-   before joining observations. Count an overdue unresolved assignment once
-   in backlog. Keep missing observations in the denominator. Reconcile the
+   before joining observations. Count every overdue unresolved
+   assignment once in backlog across the instance, company and scope,
+   including assignments started before the cohort window. If the backlog
+   cannot be reconciled, set both reconciled flags to false. Keep missing observations in the denominator. Reconcile the
    full ledger, since a recent-runs page alone can omit work.
 
 ## Evaluate and respond
@@ -141,7 +143,8 @@ Never route the exercise to a production receiver.
   is pending and the second receipt is absent. Remove the hold and wake
   once. The retry reached terminal success in 246 ms. The probe clock
   from recording the failure through checking the retry's one correct
-  line measured 26,604 ms. This also bounds the retry's verified duration
+  line measured 26,604 ms. The board API had returned success before
+  this receipt check. That line was the only expected artifact and effect. This also bounds the retry's verified duration
   from above because its submission followed the failure. Two seconds
   later the API showed three terminal runs, zero pending and the recovered
   receipt still contained one line.
