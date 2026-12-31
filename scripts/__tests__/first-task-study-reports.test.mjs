@@ -1,0 +1,75 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import test from 'node:test';
+
+import { aggregateReports, validateReport } from '../first-task-study-reports.mjs';
+
+function report(overrides = {}) {
+  return {
+    schemaVersion: 1,
+    reportId: randomUUID(),
+    studyWindow: '2027-01-01..2027-03-31',
+    candidateSha: 'a'.repeat(40),
+    linuxProfile: 'ubuntu-24.04-x86_64',
+    adapter: 'codex',
+    startedAt: '2027-01-02T09:00:00Z',
+    endedAt: '2027-01-02T09:30:00Z',
+    outcome: 'completed',
+    terminalStage: 'persisted_first_result',
+    maintainerIntervened: false,
+    optionalPathsExercised: [],
+    ...overrides,
+  };
+}
+
+test('uses complementary suppression when totals could reveal a small outcome or stage count', () => {
+  const reports = Array.from({ length: 5 }, () => report({ optionalPathsExercised: ['restore'] }));
+  reports.push(report({
+    outcome: 'stalled',
+    terminalStage: 'onboarding',
+    endedAt: '2027-01-02T09:10:00Z',
+    maintainerIntervened: true,
+  }));
+  const aggregate = aggregateReports(reports);
+  assert.equal(aggregate.denominator, 6);
+  assert.deepEqual(aggregate.completed, { suppressed: true });
+  assert.deepEqual(aggregate.stalled, { suppressed: true });
+  assert.deepEqual(aggregate.completionRate, { suppressed: true });
+  assert.deepEqual(aggregate.maintainerIntervened, { suppressed: true });
+  assert.equal(aggregate.terminalStageCounts.suppressed, true);
+  assert.deepEqual(aggregate.optionalPathCoverage.restore, { suppressed: true });
+  assert.equal(aggregate.optionalPathCoverage.remote_database, 0);
+  assert.equal(JSON.stringify(aggregate).includes('reportId'), false);
+});
+
+test('publishes only coarse elapsed-time bands, including for completed assisted attempts', () => {
+  const durations = [10, 15, 20, 30, 60];
+  const reports = durations.map((minute, index) => report({
+    reportId: randomUUID(),
+    endedAt: new Date(Date.parse('2027-01-02T09:00:00Z') + minute * 60_000).toISOString(),
+    maintainerIntervened: index === 0,
+  }));
+  const aggregate = aggregateReports(reports);
+  assert.deepEqual(aggregate.completedElapsedBands, { median: '15–30m', p90: '60m+' });
+  assert.equal('completedElapsedSeconds' in aggregate, false);
+  for (const seconds of [600, 900, 1200, 1800, 3600]) {
+    assert.equal(JSON.stringify(aggregate).includes(String(seconds)), false);
+  }
+});
+
+test('rejects normalized calendar dates in cohort windows and report timestamps', () => {
+  assert.match(validateReport(report({ studyWindow: '2027-02-30..2027-03-31' })).join('\n'), /valid dates/);
+  assert.match(validateReport(report({ startedAt: '2027-02-30T09:00:00Z' })).join('\n'), /ISO UTC timestamp/);
+});
+
+test('requires canonical lowercase UUIDs and rejects duplicate report IDs', () => {
+  const uppercase = report({ reportId: 'A1B2C3D4-1234-4ABC-8DEF-1234567890AB' });
+  assert.match(validateReport(uppercase).join('\n'), /lowercase generated UUID/);
+  const duplicate = report();
+  assert.throws(() => aggregateReports([duplicate, { ...duplicate }]), /duplicate reportId/);
+});
+
+test('rejects a separate help-request timestamp so completed timing ends at result confirmation', () => {
+  const assisted = report({ helpRequestedAt: '2027-01-02T09:10:00Z' });
+  assert.match(validateReport(assisted).join('\n'), /unsupported field helpRequestedAt/);
+});

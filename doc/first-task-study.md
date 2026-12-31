@@ -36,9 +36,12 @@ deduplicates accidentally repeated copies of the same report.
 - **Success:** the UTC time the operator confirms that the first task result
   is persisted and visible in Proprio. A started run, a completed process
   without a saved result, or an onboarding success is not success.
-- **Attempt end:** for a stalled or assisted attempt, record when the
-  operator stops observing or requests maintainer help. Keep the same start
-  definition and include the elapsed time, even when there is no result.
+- **Attempt end:** if a result is persisted, end the attempt when the
+  operator confirms that result, even when maintainer help was requested
+  earlier. Record intervention separately. If the operator stops before a
+  result is persisted, classify the attempt as stalled and end it when the
+  operator stops observing or asks for help. A later result does not change
+  that attempt or its elapsed time.
 - **Maintainer intervention:** mark true if a maintainer had to diagnose,
   change configuration, or take an action for this attempt to proceed. A
   participant using the published docs or ordinary support materials does not
@@ -90,10 +93,15 @@ node scripts/first-task-study-reports.mjs aggregate ./private-reports/*.json \
 Aggregation rejects duplicate report IDs, malformed reports, mixed cohort
 windows, revisions, profiles or adapters, and fewer than five records. Five
 is the minimum publishable cohort size. It emits no report IDs or row-level
-values. The output includes the denominator, completed count and rate,
-completion elapsed-time median and 90th percentile, stalled and intervention
-counts, terminal-stage counts, and optional-path coverage. Breakdown counts
-below five are marked suppressed. Keep the cohort label, exact candidate SHA,
+values. The output includes the denominator, outcome and intervention counts
+when complementary suppression permits them, completion rate when available,
+coarse median and 90th percentile timing bands, terminal-stage counts, and
+optional-path coverage. If an outcome or stage count is below five, suppress
+both outcome totals, optional-path coverage counts, or the whole stage
+breakdown so subtraction cannot recover the small count. Zero optional-path
+coverage is reported as zero. Timing summaries use broad bands (`<5m`, `5–15m`,
+`15–30m`, `30–60m`, `60m+`), not observed order-statistic values. Keep the
+cohort label, exact candidate SHA,
 profile, adapter and observation window with the aggregate; do not merge
 different contexts to reach the minimum.
 
@@ -103,6 +111,8 @@ Publish only the aggregate once at least five attempts are represented. State
 the denominator explicitly and include completed, stalled and
 maintainer-intervention attempts. Report elapsed times only for attempts with
 a persisted first result; do not omit failed attempts from the denominator.
+Use the tool's timing bands and suppression rules. Do not publish exact
+durations.
 Describe the most common unsuppressed terminal stages, and state which
 optional paths are unobserved or suppressed. These may include restore, remote
 database setup, and alternate adapters; absence of a report is not evidence
