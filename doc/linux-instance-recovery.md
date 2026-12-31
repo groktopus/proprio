@@ -123,8 +123,8 @@ work after reopening. Ambiguous publications remain held.
 | Discrepancies | The process agent logged that connection tools could not be delivered. The fixture uses no live connection or provider credentials. It exercises the Proprio service entry points with a local process and fake Slack transport. Independent backup custody, live network cutover, full service startup and deployment-owned RPO and RTO measurements remain open. |
 | Owner and cadence | Linux deployment owner. Repeat quarterly and after changes to recovery inputs or topology. |
 
-The recorded instance drill passed against the revision and fixture above. The two
-Slack cases also passed on that base revision. The
-[Slack cutover change](https://github.com/groktopus/proprio/pull/686) documents
-the supported connector and the same-database restore scenario used by its
-fake provider ledger.
+The recorded instance drill passed against the revision and fixture above.
+The two Slack cases also passed on that base revision. The Slack backup case
+uses an explicitly selected JavaScript dump, a separate target database in
+the same disposable PostgreSQL cluster, and a fake provider ledger. See the
+[Slack cutover change](https://github.com/groktopus/proprio/pull/686).
