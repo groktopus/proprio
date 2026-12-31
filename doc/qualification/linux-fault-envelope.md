@@ -100,9 +100,18 @@ before expanding the envelope.
   transaction_timeout before BEGIN and a three-second statement_timeout
   for acquisition. Roll back on errors and always close the connection
   in a finally block. Acquire ACCESS EXCLUSIVE on heartbeat_runs, start both wakes, then commit after
-  1.5 seconds. The first exercise only set the statement timeout. The
+  1.5 seconds. Within this interval use a separate observer to match
+  the lock holder PID to pg_blocking_pids for an actual waiting request
+  on heartbeat_runs. Correlate the blocked session to the new wake
+  through request tracing and backend identity. Save sanitized timing
+  and attribution, without query text or parameters. Release on schedule
+  even if no match appears. Mark contention inconclusive unless a wake
+  demonstrably waited on that holder. The first exercise only set the statement timeout. The
   repeat below also enforced the transaction deadline. Both succeeded within 538 ms of release. Most delay was
-  before admission, which queue age alone would miss.
+  before admission, which queue age alone would miss. Both trials
+  observed ten lock waiters and delayed admission. Neither captured a
+  session-to-wake mapping. The specific blocking relation remains
+  inconclusive. The observed completion and receipt counts still stand.
 - After 4.2 more seconds the fault cohort had five terminal runs, four
   distinct receipts and zero backlog. There were no duplicate effects.
   The original trial checked terminal status and receipts but did not
