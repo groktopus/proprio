@@ -16,6 +16,17 @@ cat > "$cohort_file" <<'JSON'
 }
 JSON
 
+null_cohort="$study_tmp/null-cohort.json"
+null_cohort_output="$study_tmp/null-cohort-output.json"
+null_cohort_stderr="$study_tmp/null-cohort.stderr"
+printf '%s\n' 'null' > "$null_cohort"
+if node "$repo_root/scripts/first-task-study-reports.mjs" sanitize "$cohort_file" --cohort "$null_cohort" --out "$null_cohort_output" 2> "$null_cohort_stderr"; then
+  echo 'expected null cohort manifest to be rejected' >&2
+  exit 1
+fi
+[[ ! -e "$null_cohort_output" ]]
+grep -F 'cohort must be one JSON object' "$null_cohort_stderr" >/dev/null
+
 path_error="$study_tmp/path-error.stderr"
 missing_output="$study_tmp/hidden-directory/secret-template.json"
 if node "$repo_root/scripts/first-task-study-reports.mjs" template --out "$missing_output" 2> "$path_error"; then
@@ -139,10 +150,10 @@ if grep -E '"(startedAt|endedAt)"' "$sanitized_report"; then
 fi
 grep -F '"completedElapsedBand": "30–60m"' "$sanitized_report" >/dev/null
 
-cohort_reports=()
+cohort_input_reports=()
 for report_number in 1 2 3 4 5; do
   printf -v report_id '%08x-0000-4000-8000-%012x' "$report_number" "$report_number"
-  report_file="$study_tmp/cohort-$report_number.json"
+  report_file="$study_tmp/cohort-input-$report_number.json"
   cat > "$report_file" <<JSON
 {
   "schemaVersion": 1,
@@ -159,7 +170,7 @@ for report_number in 1 2 3 4 5; do
   "optionalPathsExercised": []
 }
 JSON
-  cohort_reports+=("$report_file")
+  cohort_input_reports+=("$report_file")
 done
 cat > "$cohort_file" <<'JSON'
 {
@@ -170,6 +181,18 @@ cat > "$cohort_file" <<'JSON'
   "minReports": 6
 }
 JSON
+cohort_reports=()
+for report_number in 1 2 3 4 5; do
+  report_file="$study_tmp/cohort-sanitized-$report_number.json"
+  node "$repo_root/scripts/first-task-study-reports.mjs" sanitize \
+    "$study_tmp/cohort-input-$report_number.json" --cohort "$cohort_file" --out "$report_file" >/dev/null
+  cohort_reports+=("$report_file")
+done
+if node "$repo_root/scripts/first-task-study-reports.mjs" aggregate --cohort "$cohort_file" "${cohort_input_reports[@]}" 2> "$study_tmp/raw-cohort.stderr"; then
+  echo 'expected aggregate to reject raw timestamp reports' >&2
+  exit 1
+fi
+grep -F 'aggregate requires sanitized report handoffs; re-sanitize raw reports' "$study_tmp/raw-cohort.stderr" >/dev/null
 if node "$repo_root/scripts/first-task-study-reports.mjs" aggregate --cohort "$cohort_file" "${cohort_reports[@]}" 2> "$study_tmp/cohort.stderr"; then
   echo 'expected aggregate to enforce the announced cohort minimum' >&2
   exit 1

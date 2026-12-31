@@ -172,4 +172,5 @@ test('sanitizes timestamps into coarse bands and aggregates handoffs without los
   assert.equal('endedAt' in handoffs[0], false);
   assert.deepEqual(aggregateReports(handoffs, manifest).completedElapsedBandCounts, { '5–15m': 5, '60m+': 5 });
   assert.throws(() => sanitizeReport(reports[0], cohort({ candidateSha: 'b'.repeat(40) })), /does not match the announced cohort/);
+  assert.throws(() => sanitizeReport(reports[0], null), /cohort must be one JSON object/);
 });

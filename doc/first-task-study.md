@@ -151,7 +151,8 @@ Aggregation rejects duplicate report IDs, malformed reports, and reports that
 do not match the manifest. It requires the greater of five reports and the
 manifest's `minReports`; values above five are enforced as announced. It emits
 no report IDs or row-level
-values. The output includes the denominator, outcome and intervention counts
+values. It rejects raw reports with exact timestamps; sanitize them first to
+create handoffs with coarse elapsed bands. The output includes the denominator, outcome and intervention counts
 when complementary suppression permits them, completion rate when available,
 coarse timing-band distribution, stalled-stage counts, and optional-path
 coverage. When either outcome count is 1–4, suppress both outcome totals, the

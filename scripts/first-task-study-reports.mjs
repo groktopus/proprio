@@ -183,7 +183,7 @@ export function sanitizeReport(report, cohort) {
   if (!Object.hasOwn(report, 'startedAt') || !Object.hasOwn(report, 'endedAt')) {
     throw new Error('sanitization requires the original start and end timestamps');
   }
-  if (cohort) {
+  if (cohort !== undefined) {
     const cohortErrors = validateCohort(cohort);
     if (cohortErrors.length) throw new Error(cohortErrors.join('\n'));
     if (!reportMatchesCohort(report, cohort)) throw new Error('report does not match the announced cohort');
@@ -393,6 +393,9 @@ async function main() {
     const manifest = await loadCohort(cohort);
     const reports = [];
     for (const file of args) reports.push(await loadReport(file));
+    if (reports.some((report) => Object.hasOwn(report, 'startedAt') || Object.hasOwn(report, 'endedAt'))) {
+      throw new Error('aggregate requires sanitized report handoffs; re-sanitize raw reports with sanitize FILE --cohort FILE --out FILE');
+    }
     const result = aggregateReports(reports, manifest);
     const output = `${JSON.stringify(result, null, 2)}\n`;
     if (out) await writeJsonFile(out, output, 'aggregate output');
