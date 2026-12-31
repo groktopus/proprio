@@ -18,17 +18,20 @@ Use a clean shell without deployment credentials or a test database admin URL.
 The fixture starts a disposable loopback PostgreSQL cluster. It opens separate
 outgoing and incoming database owners, starts local process agents through the
 heartbeat service, and leaves the outgoing agent active during a real migration.
-It reproduces the pre-migration schema for the tested migration by dropping
-its fixture table and removing its journal entry before it starts the workload.
-It then uses the database migration entry point to apply the migration again.
-An outgoing transaction holds a conflicting lock so the diagnostic sample can
-observe the migration wait and the separate migration backend.
+It initializes an empty database by running the normal migrator against
+a private copy of the migration set ending at `0521_jazzy_natasha_romanoff`.
+The fixture checks that the target migration set ends at
+`0522_aromatic_firestar` and that this is the only pending migration.
+An outgoing transaction holds a conflicting lock when the normal migration
+entry point applies it. The diagnostic sample can observe the relation lock
+wait and the separate migration backend.
 
 The fixture checks threshold crossing and recovery with a floor derived from
 the steady sample. It forces a dedicated-client waiter over its configured
-limit and opens the incoming pools. Headroom drops below the floor, then
-returns to it after the outgoing owner's main and private pools close. Both
-process agents complete and persist their output. Alert delivery needs separate
+limit and opens the incoming pools. Headroom drops below the floor. After
+both agent runs and the dedicated work drain, the test samples once immediately
+before the outgoing owner's pools close and once immediately after, with
+incoming demand held constant. Both process agents persist their output. Alert delivery needs separate
 verification through the deployment's monitoring system.
 
 This is connection overlap between real database owners plus a real schema
@@ -94,10 +97,10 @@ release.
 
 ## Pilot record for 2026-12-31
 
-Ubuntu 24.04 x86-64, Node 24, PostgreSQL 18.1 on loopback with no pooler. Both
+Ubuntu 24.04 x86-64, Node 24.24.0, PostgreSQL 18.1 on loopback with no pooler. Both
 database owners ran Proprio source revision
 `cc7b4ed4758715f8dea1b0a041a59772e5fb27df`.
-Fixture SHA-256 was `a7d43a96eb3b385d701fe71745d482fc7dbaccaa8eef30c1fb1365c4b0524a36`. The migrator applied
+Fixture SHA-256 was `b5cfe3bf58caf8ae937b46196da7452a4bac1df1886f85d50f464af0a2f39e3e`. The migrator applied
 `0522_aromatic_firestar.sql`. The cluster had 100 total connections, 3 reserved
 for superusers, and 0 other reserved slots. Each owner configured 2 main-pool
 connections, 1 dedicated slot, a 200 ms dedicated admission wait, and no idle
@@ -106,16 +109,18 @@ over-limit admissions. Each backend is one direct client session.
 
 | Stage | Client backends | Ordinary headroom | Database bytes |
 | --- | ---: | ---: | ---: |
-| Outgoing steady workload | 7 | 90 | 35,378,879 |
-| Overlap with migration waiting on a relation lock | 13 | 84 | 35,411,647 |
-| Both agent processes active after migration | 15 | 82 | 35,419,839 |
-| Outgoing pools closed | 10 | 87 | 35,780,287 |
+| Outgoing steady workload | 7 | 90 | 35,354,303 |
+| Overlap with migration waiting on a relation lock | 13 | 84 | 35,387,071 |
+| Both agent processes active after migration | 15 | 82 | 35,403,455 |
+| Work drained just before closing outgoing pools | 15 | 82 | 35,772,095 |
+| Outgoing pools closed | 10 | 87 | 35,772,095 |
 
 The exercise floor was 87 slots. Headroom crossed below the floor during
-overlap and returned to 87 after closing the outgoing owner. The
+overlap and was still at 82 after work drained. Closing the outgoing owner
+returned headroom to 87. The
 migration report captured one blocker on a relation lock. None of the samples
 showed a transaction more than 30 seconds old. The deliberate dedicated
-acquisition waited 213 ms. During the fixture, the incoming owner's queue
+acquisition waited 210 ms. During the fixture, the incoming owner's queue
 recorded 3 timed over-limit admissions with peak dedicated use of 3. The old
 run was still active during the migration wait and succeeded after release.
 The new run started after migration while the old run was still active and

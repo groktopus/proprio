@@ -1,13 +1,15 @@
-import { execFileSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { execFile, execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import {
   agents, applyPendingMigrations, authUsers, checkpointDb, closeCheckpointDb, closeFileStorageDb, closeLivenessDb,
   companies, companyMemberships, createDb,
-  databaseConnectionBudget, dedicatedDbConnectionStats, inspectMigrations, livenessDb,
+  databaseConnectionBudget, dedicatedDbConnectionStats, ensurePostgresDatabase, inspectMigrations, livenessDb,
   startEmbeddedPostgresTestDatabase, withDedicatedDbConnection, type Db,
 } from "@groktopus/db";
 import { expect, it, vi } from "vitest";
@@ -15,7 +17,34 @@ import { readDatabaseSessionReport } from "../services/database-session-waits.js
 import { heartbeatService } from "../services/heartbeat.js";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
 
-const migrationFile = "0522_aromatic_firestar.sql";
+const migrationTag = "0522_aromatic_firestar";
+const migrationFile = `${migrationTag}.sql`;
+
+async function applyPredecessorMigrations(home: string, connectionString: string) {
+  const source = fileURLToPath(new URL("../../../packages/db", import.meta.url));
+  const staged = join(home, "predecessor-db-package");
+  await mkdir(staged);
+  await cp(join(source, "package.json"), join(staged, "package.json"));
+  await cp(join(source, "src"), join(staged, "src"), { recursive: true });
+  await symlink(join(source, "node_modules"), join(staged, "node_modules"), "dir");
+  const journalPath = join(staged, "src", "migrations", "meta", "_journal.json");
+  const journal: { entries: { tag: string }[] } = JSON.parse(await readFile(journalPath, "utf8"));
+  expect(journal.entries.at(-1)?.tag).toBe(migrationTag);
+  expect(journal.entries.at(-2)?.tag).toBe("0521_jazzy_natasha_romanoff");
+  journal.entries.pop();
+  await writeFile(journalPath, JSON.stringify(journal));
+  await rm(join(staged, "src", "migrations", migrationFile));
+  const loader = join(source, "node_modules", "tsx", "dist", "loader.mjs");
+  const client = pathToFileURL(join(staged, "src", "client.ts"));
+  // Run the normal migrator in a private copy with only the predecessor journal.
+  await promisify(execFile)(process.execPath, [
+    "--import", loader, "--input-type=module", "-e",
+    "const db = await import(process.argv[1]); await db.applyPendingMigrations(process.env.DATABASE_URL);",
+    client.href,
+  ], {
+    cwd: staged, env: { PATH: process.env.PATH, HOME: home, DATABASE_URL: connectionString }, timeout: 30_000,
+  });
+}
 const pool = { maxConnections: 2, dedicatedConnectionMax: 1, dedicatedConnectionWaitMs: 200, idleTimeoutSeconds: 0 };
 const agentProgram = `
 const fs = require("node:fs");
@@ -54,13 +83,9 @@ async function closeOwner(db: Db) {
   ]);
 }
 
-it.skipIf(process.env.PROPRIO_LINUX_ROLLING_OVERLAP !== "1")("measures database connections during controller-role overlap and a pending migration", async () => {
-  expect(process.platform).toBe("linux");
-  expect(process.env.PROPRIO_TEST_POSTGRES_ADMIN_URL).toBeUndefined();
-  const home = await mkdtemp(join(tmpdir(), "proprio-rolling-overlap-"));
-  const database = await startEmbeddedPostgresTestDatabase("proprio-rolling-overlap-db-");
-  const owningDb = (applicationName: string) => createDb(database.connectionString, { ...pool, applicationName });
-  const observer = createDb(database.connectionString, { maxConnections: 1, applicationName: "fixture-observer" });
+async function measureOverlap(home: string, connectionString: string) {
+  const owningDb = (applicationName: string) => createDb(connectionString, { ...pool, applicationName });
+  const observer = createDb(connectionString, { maxConnections: 1, applicationName: "fixture-observer" });
   const outgoing = owningDb("fixture-outgoing");
   const incoming = owningDb("fixture-incoming");
   const outgoingRelease = join(home, "release-old");
@@ -102,17 +127,6 @@ it.skipIf(process.env.PROPRIO_LINUX_ROLLING_OVERLAP !== "1")("measures database 
     const newStarted = join(home, "started-new");
     const oldAgent = await addAgent("Outgoing fixture", oldStarted, outgoingRelease);
     const newAgent = await addAgent("Incoming fixture", newStarted, incomingRelease);
-
-    // Recreate the schema just before this migration, on the disposable cluster only.
-    const migrationSql = await readFile(new URL(`../../../packages/db/src/migrations/${migrationFile}`, import.meta.url));
-    const migrationHash = createHash("sha256").update(migrationSql).digest("hex");
-    await observer.$client.begin(async tx => {
-      await tx`DROP TABLE github_device_agent_grants`;
-      await tx`DELETE FROM drizzle.__drizzle_migrations WHERE hash = ${migrationHash}`;
-    });
-    expect(await inspectMigrations(database.connectionString)).toMatchObject({
-      status: "needsMigrations", pendingMigrations: [migrationFile],
-    });
 
     previousHeartbeat = heartbeatService(outgoing);
     const oldRun = await previousHeartbeat.invoke(oldAgent, "on_demand", {}, "manual");
@@ -168,7 +182,7 @@ it.skipIf(process.env.PROPRIO_LINUX_ROLLING_OVERLAP !== "1")("measures database 
       limit: 1, queued: 1, peakInUse: 2, overLimit: 1, nestedOverLimit: 0,
     });
 
-    const migrationUrl = new URL(database.connectionString);
+    const migrationUrl = new URL(connectionString);
     migrationUrl.searchParams.set("application_name", "fixture-migration");
     const migration = tracked(applyPendingMigrations(migrationUrl.toString()));
     let report = await readDatabaseSessionReport(observer);
@@ -184,7 +198,7 @@ it.skipIf(process.env.PROPRIO_LINUX_ROLLING_OVERLAP !== "1")("measures database 
     unlock.resolve();
     await oldTransaction;
     await migration;
-    expect(await inspectMigrations(database.connectionString)).toMatchObject({ status: "upToDate" });
+    expect(await inspectMigrations(connectionString)).toMatchObject({ status: "upToDate" });
 
     replacementHeartbeat = heartbeatService(incoming);
     const newRun = await replacementHeartbeat.invoke(newAgent, "on_demand", {}, "manual");
@@ -198,22 +212,23 @@ it.skipIf(process.env.PROPRIO_LINUX_ROLLING_OVERLAP !== "1")("measures database 
     });
     releaseDedicated.resolve();
     await Promise.all(work);
+    const beforeOutgoingClose = await snapshot(observer);
+    expect(belowHeadroomFloor(beforeOutgoingClose)).toBe(true);
     await closeOwner(outgoing);
+    const cleared = await snapshot(observer);
+    expect(belowHeadroomFloor(cleared)).toBe(false);
     expect(await replacementHeartbeat.getRun(newRun.id)).toMatchObject({
       status: "succeeded", stdoutExcerpt: expect.stringContaining("completed overlap fixture"),
     });
-    const cleared = await snapshot(observer);
-
     console.info(JSON.stringify({
       pool, ownerBudget: databaseConnectionBudget(pool), headroomFloor: floor,
-      steady, overlap, bothRunning, cleared, dedicatedQueueMs, dedicated: dedicatedDbConnectionStats(incoming),
+      steady, overlap, bothRunning, beforeOutgoingClose, cleared, dedicatedQueueMs, dedicated: dedicatedDbConnectionStats(incoming),
       migrationWaits: report.waits.filter(wait => wait.applicationName === "fixture-migration").map(wait => ({
         waitEventType: wait.waitEventType, waitEvent: wait.waitEvent, blockers: wait.blockedBy.length,
         transactionSeconds: wait.transactionSeconds,
       })),
       applicationSessions: report.sessions,
     }));
-    expect(belowHeadroomFloor(cleared)).toBe(false);
   } finally {
     unlock.resolve();
     releaseDedicated.resolve();
@@ -226,12 +241,32 @@ it.skipIf(process.env.PROPRIO_LINUX_ROLLING_OVERLAP !== "1")("measures database 
         const pools = await Promise.allSettled([closeOwner(outgoing), closeOwner(incoming), closeOwner(observer)]);
         for (const pool of pools) if (pool.status === "rejected") throw pool.reason;
       } finally {
-        try { await database.cleanup(); }
-        finally {
-          vi.unstubAllEnvs();
-          await rm(home, { recursive: true, force: true });
-        }
+        vi.unstubAllEnvs();
       }
     }
+  }
+}
+
+it.skipIf(process.env.PROPRIO_LINUX_ROLLING_OVERLAP !== "1")("measures database connections during controller-role overlap and a pending migration", async () => {
+  expect(process.platform).toBe("linux");
+  expect(process.env.PROPRIO_TEST_POSTGRES_ADMIN_URL).toBeUndefined();
+  const home = await mkdtemp(join(tmpdir(), "proprio-rolling-overlap-"));
+  try {
+    const database = await startEmbeddedPostgresTestDatabase("proprio-rolling-overlap-db-");
+    try {
+      const target = new URL(database.connectionString);
+      target.pathname = "/rolling_overlap";
+      expect(await ensurePostgresDatabase(database.connectionString, "rolling_overlap")).toBe("created");
+      const connectionString = target.toString();
+      await applyPredecessorMigrations(home, connectionString);
+      expect(await inspectMigrations(connectionString)).toMatchObject({
+        status: "needsMigrations", pendingMigrations: [migrationFile],
+      });
+      await measureOverlap(home, connectionString);
+    } finally {
+      await database.cleanup();
+    }
+  } finally {
+    await rm(home, { recursive: true, force: true });
   }
 }, 90_000);
