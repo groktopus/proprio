@@ -88,8 +88,10 @@ storage layout, key custody or worker recovery behavior.
    using effective policies and a read-only QA canary. Never test by
    writing to the source. Stop if access is ambiguous.
    Validate the manifest and reconcile deletions against independent
-   records covering the checkpoint through fencing. Keep affected data
-   quarantined if coverage is incomplete. Verify deleted records and
+   records covering the checkpoint through fencing. If coverage is
+   incomplete, quarantine the entire scope of the gap and mark validation
+   incomplete. If the affected scope cannot be bounded, keep all ingress
+   closed. Do not rely on the known deletion list alone. Verify deleted records and
    objects cannot be read or downloaded before opening ingress.
 3. Before any application startup, follow the
    [offline publication hold](database-backups.md#restoring-a-database-with-outbound-slack-publications)
@@ -120,8 +122,13 @@ storage layout, key custody or worker recovery behavior.
    could still act, mark the result incomplete and keep delivery fenced.
    Record this time separately from first readiness. Compare time from
    loss through verified result with RTO.
-5. In a real cutover, the deployment owner fences old writers, reconciles
-   any accepted work after T and verifies one authoritative database and
+5. In a real cutover, the deployment owner stops old admission,
+   schedulers, workers and dispatch, blocks new provider egress and fences
+   all writers. Account for requests already in flight and reconcile
+   post-T work against independent receipts after outstanding attempts
+   have settled. Leave every uncertain delivery fenced on the restored
+   deployment. If this cannot be enforced, keep dispatch disabled.
+   Verify one authoritative database and
    storage set before moving traffic. Reopen admission gradually and
    observe backlog and delivery. On regression close ingress, stop
    writers and preserve new writes before choosing a recovery point.
