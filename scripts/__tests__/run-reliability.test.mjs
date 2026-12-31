@@ -44,6 +44,7 @@ test("invalid or duplicate evidence fails closed without echoing input", () => {
   evaluate({ accepted: { ...window, eligible: 2, observations: [good, good] } }, 2);
   evaluate({ backlog: "private-data" }, 2);
   evaluate({ interrupted: { ...window, deadlineMs: -1 } }, 2);
+  evaluate({ accepted: { ...window, deadlineMs: 0 } }, 2);
 });
 
 test("compare exact basis points and isolate recovery probes", () => {

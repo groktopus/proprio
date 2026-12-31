@@ -22,7 +22,11 @@ disposable file as the only external effect.
    board identity that can read the run. Verify the expected result is
    visible and correct. Compare all expected artifacts with the fixture and
    count durable effect receipts across attempts. For this workload exactly
-   one effect must exist. Omit elapsedMs if timing is unknown. This counts
+   one effect must exist. The fixture append is itself the effect. For
+   real cohorts use an authoritative destination record covering every
+   attempt. A local receipt alone cannot rule out a second external write.
+   When uncertain, omit effects, fence retry and escalate for independent
+   reconciliation. Omit elapsedMs if timing is unknown. This counts
    as a bad outcome. A supplied duration must be a nonnegative integer.
 4. Freeze cohort membership by start time. Assign ordinals 1 through eligible
    before joining observations. Count an overdue unresolved assignment once
@@ -67,7 +71,9 @@ The evaluator has no delivery state. Before starting evaluation the scheduler
 must bind each immutable input to its window end and a durable increasing
 evaluation ID per key. Send stdout inside that authenticated envelope.
 Retry with the same ID and payload. The receiver must atomically persist
-the highest ID, window end and incident state before acknowledging.
+the highest ID, window end, complete aggregate envelope and incident
+state before acknowledging. Compare the full saved envelope on retry,
+including after receiver restart.
 Acknowledge exact duplicates without applying them again. Reject conflicting
 duplicates, older windows, expired evidence and out-of-order IDs. Never
 apply a clear from an unkeyed or stale report. Route scheduler or receiver
@@ -79,6 +85,7 @@ outcomes are unknown. Exit 1 reports a breach, backlog or incomplete coverage.
 An empty reconciled interruption cohort is not_applicable. Empty admissions,
 empty probe windows, missing rows and unreconciled ledgers stay incomplete.
 Use only the shown fields, boolean flags and nonnegative integer counts.
+Both deadlineMs values must be positive safe integers. elapsedMs may be zero.
 Use literal ASCII field names and scopes and plain decimal integer tokens.
 Indentation is allowed. Repeated keys, escapes, fractions, negative zero
 and exponential notation invalidate the report.
