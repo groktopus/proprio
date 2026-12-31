@@ -86,9 +86,14 @@ a report. Do not attach task
 content, prompts, credentials, environment files, screenshots, private logs,
 stack traces, or free-form comments. Do not add identifying context to a
 report. The tool rejects fields outside its allowlist so accidental extra
-content is caught before handoff. It writes a new canonical JSON file with
-only validated fields. Send that sanitized file so duplicate input keys
-cannot carry hidden earlier values into the handoff.
+content is caught before handoff. Sanitization checks that the timestamps fall
+inside the report's declared window and preserves its cohort fields. When the
+maintainer has supplied a manifest, add `--cohort FILE` to also check those
+fields against the announced cohort and write the manifest's canonical values.
+Sanitization removes both exact timestamps and replaces them with a broad
+completed-time band; stalled reports carry no timing band. Send that sanitized
+file so duplicate input keys cannot carry hidden earlier values into the
+handoff. File errors omit local paths.
 
 The tool runs locally, reads only the files named on the command line, and
 does not make network requests. The maintainer keeps source reports in a
@@ -132,7 +137,8 @@ profile, adapter and minimum report count:
 
 After sanitized reports arrive through the announced route, place copies in a
 restricted directory outside the repository and aggregate them against that
-manifest:
+manifest. Aggregation uses the coarse band in each validated handoff, so it
+does not need or receive the original timestamps:
 
 ```sh
 node scripts/first-task-study-reports.mjs aggregate \
@@ -188,7 +194,9 @@ attempts remain in the denominator. Do not publish exact durations.
 Describe the most common unsuppressed stalled terminal stage, when available.
 The measures do not record per-stage time or intervention location, so the
 highest-friction step may be **not identifiable from these measures** at any
-sample size. State which
+sample size. If suppression or the results leave no defensible conclusion,
+label the baseline **inconclusive** and say which measure could not be
+identified; do not infer a highest-friction step from suppressed cells. State which
 optional paths are unobserved or suppressed. These may include restore, remote
 database setup, and alternate adapters; absence of a report is not evidence
 that a path is reliable. Do not publish
