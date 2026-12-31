@@ -101,7 +101,7 @@ storage layout, key custody or worker recovery behavior.
    for every restored Slack connection. Verify both sides are offline.
    Compare unresolved sends with the independent stub ledger. Preserve
    uncertain state when evidence is insufficient. A matching message
-   body cannot establish identity. Before startup, record the independent
+   body cannot establish identity. Before startup, snapshot the full stub attempt log and record the independent
    ledger counts for the pre-loss send (one attempt and one effect)
    and a fresh test ID (zero of each). Never replay to find out whether a send succeeded.
 4. Reconcile queued agents, interrupted runs, missed schedules and
@@ -109,7 +109,9 @@ storage layout, key custody or worker recovery behavior.
    dispatch unrelated work. If isolation cannot be enforced, stop here.
    Run migrations on the target and start the pinned build privately.
    Check readiness, task history, run artifacts, attachment bytes and
-   decryption without logging plaintext. Admit one synthetic assignment,
+   decryption without logging plaintext. Repeat denied reads and downloads
+   for deleted data through the running candidate on every supported path.
+   Admit one synthetic assignment,
    verify one durable receipt, then read the result back through the API.
    Send the fresh ID through the restored application's normal publication
    path on a new connection dedicated to the stub. Verify the application
@@ -117,7 +119,11 @@ storage layout, key custody or worker recovery behavior.
    Keep every restored connection and pre-loss delivery fenced. Direct
    stub calls cannot qualify the path. If these routes cannot be separated,
    leave the trial incomplete without sending. After all validation attempts
-   settle, read the independent ledger again. Require exactly one receipt
+   settle, compare the entire stub log to the snapshot. Require an intact
+   prefix and exactly one additional attempt, the authorized fresh send
+   on the dedicated connection. Fail on any unexpected or unattributed
+   attempt, including rejected or deduplicated calls under new IDs.
+   Require exactly one receipt
    each for the fresh ID and the pre-loss ID. Require zero new attempts
    for the pre-loss ID and one attempt for the fresh ID. Include rejected
    and deduplicated attempts in these counts. Any duplicate fails the
