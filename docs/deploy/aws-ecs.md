@@ -18,7 +18,9 @@ Set these shell variables for the rest of the guide:
 export AWS_REGION=us-east-1
 export AWS_ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
 export PROPRIO_DOMAIN=proprio.example.com   # your domain
-export DB_PASSWORD=$(openssl rand -base64 24 | tr -d '/+=' | head -c 32)
+export DB_PASSWORD=$(openssl rand -hex 24)
+export DB_RUNTIME_PASSWORD=$(openssl rand -hex 24)
+export DB_MIGRATION_PASSWORD=$(openssl rand -hex 24)
 export AUTH_SECRET=$(openssl rand -base64 32)
 ```
 
@@ -41,8 +43,16 @@ aws ecr get-login-password --region $AWS_REGION \
   | docker login --username AWS --password-stdin \
     $AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com
 
-# Build
-docker build -t proprio-server .
+# Build Proprio and add the provider CA to this deployment image.
+docker build -t proprio-server-base .
+RDS_CA_DIR=$(mktemp -d)
+curl --fail --silent --show-error \
+  https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem \
+  --output "$RDS_CA_DIR/provider-ca.pem"
+docker build -t proprio-server -f - "$RDS_CA_DIR" <<'DOCKERFILE'
+FROM proprio-server-base
+COPY --chmod=0444 provider-ca.pem /etc/proprio/postgres/provider-ca.pem
+DOCKERFILE
 
 # Tag and push
 docker tag proprio-server:latest \
@@ -142,7 +152,7 @@ aws rds create-db-instance \
   --db-instance-class db.t4g.micro \
   --engine postgres \
   --engine-version 17 \
-  --master-username proprio \
+  --master-username proprio_admin \
   --master-user-password "$DB_PASSWORD" \
   --allocated-storage 20 \
   --storage-type gp3 \
@@ -163,7 +173,25 @@ RDS_ENDPOINT=$(aws rds describe-db-instances \
   --db-instance-identifier proprio-db \
   --query 'DBInstances[0].Endpoint.Address' --output text)
 
-DATABASE_URL="postgresql://proprio:${DB_PASSWORD}@${RDS_ENDPOINT}:5432/proprio"
+```
+
+Use `proprio_admin` only from an authorized provisioning host. Follow the
+[hosted PostgreSQL role setup](../../doc/DATABASE.md#3-hosted-postgresql)
+to create the runtime and migration logins with the two generated passwords,
+install the required extensions, and set grants in the `proprio` database. Require TLS in the RDS parameter group.
+Get the current CA bundle from the
+[AWS PostgreSQL TLS guide](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/PostgreSQL.Concepts.General.SSL.html).
+Include the bundle at `/etc/proprio/postgres/provider-ca.pem` in the application
+image used by ECS. The task definition sets `NODE_EXTRA_CA_CERTS` to this path.
+The task uses RDS automated backups and point-in-time recovery. Confirm the RDS
+retention interval and rehearse recovery before using the restricted runtime
+role. The task definition disables scheduled Proprio logical backups.
+
+Use separate URL-encoded secrets for the two logins:
+
+```bash
+DATABASE_URL="postgresql://proprio_runtime:${DB_RUNTIME_PASSWORD}@${RDS_ENDPOINT}:5432/proprio?sslmode=verify-full"
+DATABASE_MIGRATION_URL="postgresql://proprio_migrate:${DB_MIGRATION_PASSWORD}@${RDS_ENDPOINT}:5432/proprio?sslmode=verify-full"
 ```
 
 ## 5. Create EFS Filesystem
@@ -194,6 +222,10 @@ aws efs describe-mount-targets --file-system-id $EFS_ID
 aws secretsmanager create-secret \
   --name proprio/database-url \
   --secret-string "$DATABASE_URL"
+
+aws secretsmanager create-secret \
+  --name proprio/database-migration-url \
+  --secret-string "$DATABASE_MIGRATION_URL"
 
 aws secretsmanager create-secret \
   --name proprio/anthropic-api-key \
@@ -600,7 +632,7 @@ done
 aws efs delete-file-system --file-system-id $EFS_ID
 
 # 5. Secrets
-for s in database-url anthropic-api-key better-auth-secret openai-api-key github-token; do
+for s in database-url database-migration-url anthropic-api-key better-auth-secret openai-api-key github-token; do
   aws secretsmanager delete-secret --secret-id proprio/$s --force-delete-without-recovery
 done
 
@@ -632,7 +664,7 @@ aws logs delete-log-group --log-group-name /ecs/proprio
 | ALB | 1 LCU average | ~$22 |
 | NAT Gateway | 1 AZ (if using private subnets) | ~$35 |
 | EFS | 1 GB Standard | ~$0.30 |
-| Secrets Manager | 5 secrets | ~$2 |
+| Secrets Manager | 6 secrets | ~$2.40 |
 | CloudWatch Logs | ~1 GB/mo | ~$0.50 |
 | ECR | ~1 GB | ~$0.10 |
 | **Total (public subnets, no NAT)** | | **~$110/mo** |

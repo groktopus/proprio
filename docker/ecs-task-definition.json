@@ -19,6 +19,7 @@
       ],
       "environment": [
         { "name": "NODE_ENV", "value": "production" },
+        { "name": "NODE_EXTRA_CA_CERTS", "value": "/etc/proprio/postgres/provider-ca.pem" },
         { "name": "HOST", "value": "0.0.0.0" },
         { "name": "PORT", "value": "3100" },
         { "name": "SERVE_UI", "value": "true" },
@@ -29,12 +30,17 @@
         { "name": "PROPRIO_DEPLOYMENT_EXPOSURE", "value": "public" },
         { "name": "PROPRIO_PUBLIC_URL", "value": "https://<DOMAIN>" },
         { "name": "PROPRIO_MIGRATION_AUTO_APPLY", "value": "true" },
+        { "name": "PROPRIO_DB_BACKUP_ENABLED", "value": "false" },
         { "name": "HEARTBEAT_SCHEDULER_ENABLED", "value": "true" }
       ],
       "secrets": [
         {
           "name": "DATABASE_URL",
           "valueFrom": "arn:aws:secretsmanager:<REGION>:<ACCOUNT_ID>:secret:proprio/database-url"
+        },
+        {
+          "name": "DATABASE_MIGRATION_URL",
+          "valueFrom": "arn:aws:secretsmanager:<REGION>:<ACCOUNT_ID>:secret:proprio/database-migration-url"
         },
         {
           "name": "BETTER_AUTH_SECRET",

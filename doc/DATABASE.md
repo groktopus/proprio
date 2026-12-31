@@ -60,64 +60,105 @@ pnpm db:migrate
 pnpm dev
 ```
 
-## 3. Hosted PostgreSQL (Supabase)
+## 3. Hosted PostgreSQL
 
-For production, use a hosted PostgreSQL provider. [Supabase](https://supabase.com/) is a good option with a free tier.
+The direct reference profile uses three connection settings:
 
-### Setup
+| Setting | Role | Purpose |
+| --- | --- | --- |
+| `DATABASE_URL` | `proprio_runtime` | Application queries, transactions, and plugin runtime queries |
+| `DATABASE_MIGRATION_URL` | `proprio_migrate` | Server startup schema checks, Core migrations, and plugin namespace migrations |
+| `PROPRIO_DATABASE_LISTEN_URL` | `proprio_runtime` | Direct session-bound deployment notifications for volume-free servers |
 
-1. Create a project at [database.new](https://database.new)
-2. Go to **Project Settings > Database > Connection string**
-3. Copy the URI and replace the password placeholder with your database password
+Use a dedicated database. Ask the provisioning administrator to create independent
+login roles `proprio_migrate` and `proprio_runtime`, each with its own secret.
+Neither role needs superuser, role creation, database creation, replication, or
+membership in the other role. Keep the provisioning credentials outside Proprio.
+For example, create the roles and set their passwords from a provisioning
+`psql` session:
 
-### Connection string
-
-Supabase offers two connection modes:
-
-**Direct connection** (port 5432) — use for migrations and one-off scripts:
-
-```
-postgres://postgres.[PROJECT-REF]:[PASSWORD]@aws-0-[REGION].pooler.supabase.com:5432/postgres
-```
-
-**Connection pooling via Supavisor** (port 6543) — use for the application:
-
-```
-postgres://postgres.[PROJECT-REF]:[PASSWORD]@aws-0-[REGION].pooler.supabase.com:6543/postgres
+```sql
+CREATE ROLE proprio_migrate LOGIN;
+CREATE ROLE proprio_runtime LOGIN;
+\password proprio_migrate
+\password proprio_runtime
 ```
 
-### Configure
+1. Connect as the administrator to the dedicated `proprio` database. Apply the
+   [reference grants](examples/hosted-postgres-roles.sql). The administrator
+   installs `pg_trgm` and `fuzzystrmatch` in `public`. Confirm that your provider
+   offers both extensions. The migration role owns the tables, indexes, and
+   migration journal it creates. The migration role can create temporary tables
+   for data migrations. The runtime role gets schema usage and table DML through
+   the migration role's default privileges. It has no creation privilege on the database or application schema and no access to the journal.
+2. Use the migration role for initial schema setup. Run
+   `DATABASE_URL="$DATABASE_MIGRATION_URL" pnpm db:migrate` with the provider CA
+   configured as shown below. The standalone command reads `DATABASE_URL`.
+   At server startup, Proprio reads `DATABASE_MIGRATION_URL` and checks the schema
+   with that role. Existing databases need an ownership and grant migration
+   before changing their connection roles. Default privileges apply to new
+   objects only. Review ownership and existing table and sequence grants in the
+   application and plugin schemas before switching.
+3. Before installing a database-backed plugin, determine its exact
+   [derived namespace](../server/src/services/plugin-database.ts) from the plugin
+   ID and manifest. Connect as the migration role and apply the
+   [plugin namespace grants](examples/hosted-postgres-plugin-grants.sql) to that
+   schema. Then install or activate the plugin through Proprio. Its migration
+   will register the namespace and create the tables. Runtime grants are scoped
+   to that namespace, including future objects created by the migration role.
+   Existing plugin schemas and objects need to be owned by the migration role.
+   Keep the migration credentials configured wherever Proprio applies plugin migrations.
 
-For the application runtime, use a direct PostgreSQL connection unless the database client has explicit prepared-statement configuration for your pooling mode:
+### Verified TLS
+
+Obtain the current CA bundle from the database provider. Mount it read-only in the
+application and migration environments and set `NODE_EXTRA_CA_CERTS` before
+starting Node. Use the direct DNS endpoint listed by the provider and set
+`sslmode=verify-full` on every URL. Percent-encode credentials in the URL.
+Set the database provider to require TLS.
 
 ```sh
-DATABASE_URL=postgres://postgres.[PROJECT-REF]:[PASSWORD]@aws-0-[REGION].pooler.supabase.com:5432/postgres
+export NODE_EXTRA_CA_CERTS=/etc/proprio/postgres/provider-ca.pem
+export PROPRIO_DB_BACKUP_ENABLED=false
+export DATABASE_URL='postgresql://proprio_runtime:<runtime-secret>@db.example.com:5432/proprio?sslmode=verify-full'
+export DATABASE_MIGRATION_URL='postgresql://proprio_migrate:<migration-secret>@db.example.com:5432/proprio?sslmode=verify-full'
+# Volume-free deployments only:
+export PROPRIO_DATABASE_LISTEN_URL="$DATABASE_URL"
 ```
 
-If you later run the app with a pooled runtime URL, set `DATABASE_MIGRATION_URL` to the direct connection URL. Proprio uses it for startup schema checks/migrations and plugin namespace migrations, while the app continues to use `DATABASE_URL` for runtime queries:
+Proprio uses Postgres.js and Node's TLS trust store for these URLs. Check the
+certificate and DNS endpoint together. Postgres.js permits unverified TLS with
+`sslmode=require`, `allow`, or `prefer`. See the provider's certificate rotation
+instructions. For RDS, use the
+[AWS PostgreSQL TLS guide](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/PostgreSQL.Concepts.General.SSL.html).
+
+The direct profile also gives plugin lifecycle listeners a stable PostgreSQL
+session. This profile uses provider-managed backups and point-in-time recovery.
+The runtime role has a limited database view and cannot take a complete Proprio
+logical backup. Validate provider recovery before moving a hosted database to
+this profile. A transaction pooler cannot preserve `LISTEN` state across transactions.
+The reference profile and qualification use direct connections for all three
+settings. A separate transaction-pooling deployment needs its own qualification
+for prepared statements and session-dependent features.
+
+### Reference verification
+
+The [isolated role and TLS fixture](../server/src/__tests__/hosted-postgres-role-contract.test.ts)
+uses the same Postgres.js client, role grants, migration entry points, and plugin
+database services against a disposable PostgreSQL instance. It checks certificate
+trust and hostname rejection, runtime writes, DDL refusal, plugin namespace
+initialization, and notifications between independent runtime sessions.
+It exercises the database portion of startup by inspecting the migration state
+with the migration role on PostgreSQL 18.1. Run the fixture with Node 24, OpenSSL,
+and loopback access:
 
 ```sh
-DATABASE_URL=postgres://postgres.[PROJECT-REF]:[PASSWORD]@aws-0-[REGION].pooler.supabase.com:6543/postgres
-DATABASE_MIGRATION_URL=postgres://postgres.[PROJECT-REF]:[PASSWORD]@aws-0-[REGION].pooler.supabase.com:5432/postgres
+pnpm --filter @groktopus/plugin-sdk ensure-build-deps
+pnpm exec vitest run server/src/__tests__/hosted-postgres-role-contract.test.ts
 ```
 
-If your transaction-mode pooler does not support protocol-level named prepared statements, set `DATABASE_PREPARED_STATEMENTS=false`. If your pooler supports them, you can opt in with `DATABASE_PREPARED_STATEMENTS=true`. Check your provider's pooler configuration before you enable this setting. Keep `DATABASE_MIGRATION_URL` on a direct connection. Do not edit database client source files as part of deployment setup.
-
-### Push the schema
-
-```sh
-# Use the direct connection (port 5432) for schema changes
-DATABASE_URL=postgres://postgres.[PROJECT-REF]:[PASSWORD]@...5432/postgres \
-  pnpm db:migrate
-```
-
-### Free tier limits
-
-- 500 MB database storage
-- 200 concurrent connections
-- Projects pause after 1 week of inactivity
-
-See [Supabase pricing](https://supabase.com/pricing) for current details.
+Provider-specific grants, endpoint configuration and
+application deployment health must be checked in the deployment environment.
 
 ## Client tuning (optional)
 
