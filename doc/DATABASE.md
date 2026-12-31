@@ -185,6 +185,8 @@ pool settings):
 
 A separate `DATABASE_MIGRATION_URL` adds a second owner with its own pools.
 Admission over the limit after the wait bound can exceed this total.
+See the [rolling overlap drill](postgres-rolling-overlap.md) for measured
+backend use and guidance for setting a deployment headroom floor.
 
 An explicit `DATABASE_PREPARED_STATEMENTS=true` enables named prepared statements
 for parameterized ORM queries, transactions, reserved connections, and dedicated

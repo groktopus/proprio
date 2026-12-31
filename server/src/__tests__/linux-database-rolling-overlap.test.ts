@@ -1,0 +1,228 @@
+import { execFileSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  agents, applyPendingMigrations, authUsers, checkpointDb, closeCheckpointDb, closeFileStorageDb, closeLivenessDb,
+  companies, companyMemberships, createDb,
+  databaseConnectionBudget, dedicatedDbConnectionStats, inspectMigrations, livenessDb,
+  startEmbeddedPostgresTestDatabase, withDedicatedDbConnection, type Db,
+} from "@groktopus/db";
+import { expect, it, vi } from "vitest";
+import { readDatabaseSessionReport } from "../services/database-session-waits.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
+
+const migrationFile = "0522_aromatic_firestar.sql";
+const pool = { maxConnections: 2, dedicatedConnectionMax: 1, dedicatedConnectionWaitMs: 200, idleTimeoutSeconds: 0 };
+const agentProgram = `
+const fs = require("node:fs");
+const [started, release] = process.argv.slice(1);
+fs.writeFileSync(started, "started");
+const timer = setInterval(() => {
+  if (!fs.existsSync(release)) return;
+  clearInterval(timer);
+  console.log("completed overlap fixture");
+}, 20);
+setTimeout(() => process.exit(1), 20000).unref();
+`;
+
+async function snapshot(observer: Db) {
+  const [row] = await observer.$client<{
+    version: string; maxConnections: number; reservedConnections: number; superuserReservedConnections: number;
+    backends: number; longTransactions: number; databaseBytes: string;
+  }[]>`
+    SELECT
+      current_setting('server_version') AS version,
+      current_setting('max_connections')::int AS "maxConnections",
+      current_setting('reserved_connections')::int AS "reservedConnections",
+      current_setting('superuser_reserved_connections')::int AS "superuserReservedConnections",
+      (SELECT count(*)::int FROM pg_stat_activity WHERE backend_type = 'client backend') AS backends,
+      (SELECT count(*)::int FROM pg_stat_activity WHERE backend_type = 'client backend'
+        AND xact_start < clock_timestamp() - interval '30 seconds') AS "longTransactions",
+      pg_database_size(current_database())::text AS "databaseBytes"`;
+  const headroom = row.maxConnections - row.reservedConnections - row.superuserReservedConnections - row.backends;
+  return { ...row, headroom };
+}
+
+it.skipIf(process.env.PROPRIO_LINUX_ROLLING_OVERLAP !== "1")("measures database connections during controller-role overlap and a pending migration", async () => {
+  expect(process.platform).toBe("linux");
+  expect(process.env.PROPRIO_TEST_POSTGRES_ADMIN_URL).toBeUndefined();
+  const home = await mkdtemp(join(tmpdir(), "proprio-rolling-overlap-"));
+  const database = await startEmbeddedPostgresTestDatabase("proprio-rolling-overlap-db-");
+  const owningDb = (applicationName: string) => createDb(database.connectionString, { ...pool, applicationName });
+  const observer = createDb(database.connectionString, { maxConnections: 1, applicationName: "fixture-observer" });
+  const outgoing = owningDb("fixture-outgoing");
+  const incoming = owningDb("fixture-incoming");
+  const outgoingRelease = join(home, "release-old");
+  const incomingRelease = join(home, "release-new");
+  const unlock = Promise.withResolvers<void>();
+  const releaseDedicated = Promise.withResolvers<void>();
+  const work: Promise<unknown>[] = [];
+  const tracked = <T>(operation: Promise<T>) => {
+    work.push(operation);
+    void operation.catch(() => {});
+    return operation;
+  };
+  let previousHeartbeat: ReturnType<typeof heartbeatService> | undefined;
+  let replacementHeartbeat: ReturnType<typeof heartbeatService> | undefined;
+  vi.stubEnv("PROPRIO_HOME", home);
+  vi.stubEnv("PROPRIO_INSTANCE_ID", "default");
+  vi.stubEnv("PROPRIO_AGENT_JWT_SECRET", "rolling-overlap-fixture");
+  vi.stubEnv("RUN_LOG_BASE_PATH", join(home, "run-logs"));
+  try {
+    execFileSync("git", ["init", "-q", home], { env: { PATH: process.env.PATH, HOME: home, GIT_CONFIG_NOSYSTEM: "1" } });
+    const userId = randomUUID();
+    await observer.insert(authUsers).values({
+      id: userId, name: "Fixture owner", email: "overlap@example.test", createdAt: new Date(), updatedAt: new Date(),
+    });
+    const [company] = await observer.insert(companies).values({
+      name: "Overlap fixture", issuePrefix: "OVL", defaultResponsibleUserId: userId,
+    }).returning();
+    await observer.insert(companyMemberships).values({
+      companyId: company.id, principalType: "user", principalId: userId, status: "active", membershipRole: "owner",
+    });
+    const addAgent = async (name: string, started: string, released: string) => {
+      const [agent] = await observer.insert(agents).values({
+        companyId: company.id, name, status: "idle", adapterType: "process",
+        adapterConfig: { command: process.execPath, cwd: home, args: ["-e", agentProgram, started, released] },
+      }).returning();
+      return agent.id;
+    };
+    const oldStarted = join(home, "started-old");
+    const newStarted = join(home, "started-new");
+    const oldAgent = await addAgent("Outgoing fixture", oldStarted, outgoingRelease);
+    const newAgent = await addAgent("Incoming fixture", newStarted, incomingRelease);
+
+    // Recreate the schema just before this migration, on the disposable cluster only.
+    const migrationSql = await readFile(new URL(`../../../packages/db/src/migrations/${migrationFile}`, import.meta.url));
+    const migrationHash = createHash("sha256").update(migrationSql).digest("hex");
+    await observer.$client.begin(async tx => {
+      await tx`DROP TABLE github_device_agent_grants`;
+      await tx`DELETE FROM drizzle.__drizzle_migrations WHERE hash = ${migrationHash}`;
+    });
+    expect(await inspectMigrations(database.connectionString)).toMatchObject({
+      status: "needsMigrations", pendingMigrations: [migrationFile],
+    });
+
+    previousHeartbeat = heartbeatService(outgoing);
+    const oldRun = await previousHeartbeat.invoke(oldAgent, "on_demand", {}, "manual");
+    if (!oldRun) throw new Error("Outgoing agent run was not queued");
+    await expect.poll(() => existsSync(oldStarted), { timeout: 8000 }).toBe(true);
+
+    const pinOld = Promise.withResolvers<void>();
+    const oldTransaction = tracked(outgoing.$client.begin(async tx => {
+      await tx`LOCK TABLE agents IN ROW EXCLUSIVE MODE`;
+      pinOld.resolve();
+      await unlock.promise;
+    }));
+    void oldTransaction.catch(pinOld.reject);
+    await pinOld.promise;
+    const oldDedicated = Promise.withResolvers<void>();
+    const pinDedicated = (db: Db, ready: PromiseWithResolvers<void>) => {
+      const pin = tracked(withDedicatedDbConnection(db, async leased => {
+        await leased.$client`SELECT 1`;
+        ready.resolve();
+        await releaseDedicated.promise;
+      }));
+      void pin.catch(ready.reject);
+    };
+    pinDedicated(outgoing, oldDedicated);
+    await oldDedicated.promise;
+    await checkpointDb(outgoing).$client`SELECT 1`;
+    await readDatabaseSessionReport(observer);
+    const steady = await snapshot(observer);
+    const floor = steady.headroom - 3;
+    const headroomAlert = (reading: Awaited<ReturnType<typeof snapshot>>) => reading.headroom < floor;
+    expect(headroomAlert(steady)).toBe(false);
+
+    await Promise.all([
+      incoming.$client`SELECT 1`,
+      livenessDb(incoming).$client`SELECT 1`,
+      checkpointDb(incoming).$client`SELECT 1`,
+    ]);
+    const newDedicated = Promise.withResolvers<void>();
+    pinDedicated(incoming, newDedicated);
+    await newDedicated.promise;
+    const timed = performance.now();
+    let dedicatedQueueMs = 0;
+    const overLimitReady = Promise.withResolvers<void>();
+    const overLimit = tracked(withDedicatedDbConnection(incoming, async leased => {
+      dedicatedQueueMs = Math.round(performance.now() - timed);
+      await leased.$client`SELECT 1`;
+      overLimitReady.resolve();
+      await releaseDedicated.promise;
+    }));
+    void overLimit.catch(overLimitReady.reject);
+    await overLimitReady.promise;
+    expect(dedicatedDbConnectionStats(incoming)).toMatchObject({
+      limit: 1, queued: 1, peakInUse: 2, overLimit: 1, nestedOverLimit: 0,
+    });
+
+    const migrationUrl = new URL(database.connectionString);
+    migrationUrl.searchParams.set("application_name", "fixture-migration");
+    const migration = tracked(applyPendingMigrations(migrationUrl.toString()));
+    let report = await readDatabaseSessionReport(observer);
+    await expect.poll(async () => {
+      report = await readDatabaseSessionReport(observer);
+      return report.waits.some(wait => wait.applicationName === "fixture-migration" && wait.blockedBy.length > 0);
+    }).toBe(true);
+    const overlap = await snapshot(observer);
+    expect(overlap.backends).toBeGreaterThan(steady.backends);
+    expect(headroomAlert(overlap)).toBe(true);
+    expect(await previousHeartbeat.getRun(oldRun.id)).toMatchObject({ status: "running" });
+
+    unlock.resolve();
+    await oldTransaction;
+    await migration;
+    expect(await inspectMigrations(database.connectionString)).toMatchObject({ status: "upToDate" });
+
+    replacementHeartbeat = heartbeatService(incoming);
+    const newRun = await replacementHeartbeat.invoke(newAgent, "on_demand", {}, "manual");
+    if (!newRun) throw new Error("Incoming agent run was not queued");
+    await expect.poll(() => existsSync(newStarted), { timeout: 8000 }).toBe(true);
+    const bothRunning = await snapshot(observer);
+    await Promise.all([writeFile(outgoingRelease, ""), writeFile(incomingRelease, "")]);
+    await drainHeartbeatRunsToQuiescence(incoming, replacementHeartbeat);
+    expect(await previousHeartbeat.getRun(oldRun.id)).toMatchObject({
+      status: "succeeded", stdoutExcerpt: expect.stringContaining("completed overlap fixture"),
+    });
+    releaseDedicated.resolve();
+    await Promise.all(work);
+    await Promise.all([
+      outgoing.$client.end({ timeout: 1 }), closeLivenessDb(outgoing, 1),
+      closeCheckpointDb(outgoing, 1), closeFileStorageDb(outgoing, 1),
+    ]);
+    expect(await replacementHeartbeat.getRun(newRun.id)).toMatchObject({
+      status: "succeeded", stdoutExcerpt: expect.stringContaining("completed overlap fixture"),
+    });
+    const cleared = await snapshot(observer);
+
+    console.info(JSON.stringify({
+      pool, ownerBudget: databaseConnectionBudget(pool), alertFloor: floor,
+      steady, overlap, bothRunning, cleared, dedicatedQueueMs, dedicated: dedicatedDbConnectionStats(incoming),
+      migrationWaits: report.waits.filter(wait => wait.applicationName === "fixture-migration").map(wait => ({
+        waitEventType: wait.waitEventType, waitEvent: wait.waitEvent, blockers: wait.blockedBy.length,
+        transactionSeconds: wait.transactionSeconds,
+      })),
+      applicationSessions: report.sessions,
+    }));
+    expect(headroomAlert(cleared)).toBe(false);
+  } finally {
+    unlock.resolve();
+    releaseDedicated.resolve();
+    try {
+      await Promise.all([writeFile(outgoingRelease, ""), writeFile(incomingRelease, "")]);
+      await Promise.allSettled(work);
+      await Promise.allSettled([previousHeartbeat?.drainActiveRunExecutions(), replacementHeartbeat?.drainActiveRunExecutions()]);
+    } finally {
+      try { await database.cleanup(); }
+      finally {
+        vi.unstubAllEnvs();
+        await rm(home, { recursive: true, force: true });
+      }
+    }
+  }
+}, 90_000);
