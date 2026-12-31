@@ -4,7 +4,7 @@ import { appendFile, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/pro
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { getCACertificates, setDefaultCACertificates } from "node:tls";
+import * as tls from "node:tls";
 import { promisify } from "node:util";
 import {
   applyPendingMigrations, closeRegisteredClients, companies, createDb, createEmbeddedPostgresLogBuffer,
@@ -19,7 +19,8 @@ import { pluginLoader } from "../services/plugin-loader.js";
 import { getEmbeddedPostgresTestSupport } from "./helpers/embedded-postgres.js";
 
 const exec = promisify(execFile);
-const support = await getEmbeddedPostgresTestSupport();
+const canSetTrust = typeof tls.getCACertificates === "function" && typeof tls.setDefaultCACertificates === "function";
+const supported = canSetTrust && (await getEmbeddedPostgresTestSupport()).supported;
 
 async function loopbackPort() {
   const server = createServer();
@@ -33,9 +34,9 @@ async function loopbackPort() {
   return address.port;
 }
 
-it.skipIf(!support.supported)("uses a TLS-verified direct runtime and listener role separate from migration and plugin ownership", async () => {
+it.skipIf(!supported)("uses a TLS-verified direct runtime and listener role separate from migration and plugin ownership", async () => {
   const port = await loopbackPort();
-  const defaults = getCACertificates("default");
+  const defaults = tls.getCACertificates("default");
   const { default: EmbeddedPostgres } = await loadWithoutEmbeddedPostgresExitHooks(() => import("embedded-postgres"));
   await prepareEmbeddedPostgresNativeRuntime();
   const work = await mkdtemp(join(tmpdir(), "proprio-hosted-role-"));
@@ -85,7 +86,7 @@ it.skipIf(!support.supported)("uses a TLS-verified direct runtime and listener r
     } finally {
       await untrusted.$client.end();
     }
-    setDefaultCACertificates([...defaults, await readFile(certificate, "utf8")]);
+    tls.setDefaultCACertificates([...defaults, await readFile(certificate, "utf8")]);
     const wrongHost = createDb(adminUrl, options);
     try {
       await expect(wrongHost.$client`select 1`).rejects.toMatchObject({ code: "ERR_TLS_CERT_ALTNAME_INVALID" });
@@ -98,11 +99,14 @@ it.skipIf(!support.supported)("uses a TLS-verified direct runtime and listener r
     await signServerCertificate("localhost");
     await startCluster();
 
+    const grants = await readFile(new URL("../../../doc/examples/hosted-postgres-roles.sql", import.meta.url), "utf8");
+    const clusterAdmin = createDb(adminUrl, options);
+    await expect(clusterAdmin.$client.unsafe(grants))
+      .rejects.toThrow(/Connect to the dedicated proprio database/);
     await ensurePostgresDatabase(adminUrl, "proprio");
     const provision = createDb(provisionUrl, options);
     await provision.$client.unsafe("CREATE ROLE proprio_migrate LOGIN; CREATE ROLE proprio_runtime LOGIN;");
     await provision.$client.unsafe(`ALTER ROLE proprio_migrate PASSWORD '${passwords.proprio_migrate}'; ALTER ROLE proprio_runtime PASSWORD '${passwords.proprio_runtime}';`);
-    const grants = await readFile(new URL("../../../doc/examples/hosted-postgres-roles.sql", import.meta.url), "utf8");
     await provision.$client.unsafe("CREATE ROLE fixture_untrusted; GRANT CREATE ON SCHEMA public TO fixture_untrusted;");
     await expect(provision.$client.unsafe(grants)).rejects.toThrow(/Unexpected CREATE grant on public to fixture_untrusted/);
     await provision.$client.unsafe("REVOKE CREATE ON SCHEMA public FROM fixture_untrusted;");
@@ -186,7 +190,7 @@ it.skipIf(!support.supported)("uses a TLS-verified direct runtime and listener r
     await expect(runtime.$client.unsafe(`ALTER TABLE "${namespace}".rows ADD COLUMN forbidden int`))
       .rejects.toMatchObject({ code: "42501" });
   } finally {
-    setDefaultCACertificates(defaults);
+    tls.setDefaultCACertificates(defaults);
     try {
       await Promise.all([adminUrl, provisionUrl, migrationUrl, runtimeUrl].map(url => closeRegisteredClients(url)));
     } finally {

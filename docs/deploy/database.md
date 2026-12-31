@@ -43,22 +43,26 @@ for separate runtime and migration roles. For Supabase:
 2. Obtain the database CA certificate and enable SSL enforcement in your database
    settings. Set `NODE_EXTRA_CA_CERTS` to the CA file before starting Node.
    [Supabase database SSL instructions](https://supabase.com/docs/guides/platform/ssl-enforcement)
-3. Provision the separate runtime and migration roles with the grants in the
-   reference. Adapt the database name to the one in the direct URL, usually
-   `postgres`. Review provider-owned roles and grants before applying changes
-   to a provider-managed database. Keep the project's administrator password
-   for provisioning.
+3. Use the verified provisioning connection from the reference to create a separate
+   database named `proprio` within the project. Connect to `proprio` before applying
+   the reference scripts or running migrations. Keep the provider's default
+   `postgres` database and its grants intact. Supabase platform roles rely on
+   that database's existing privileges.
+   [Additional Supabase databases](https://supabase.com/kb/troubleshooting/manually-created-databases-are-not-visible-in-the-supabase-dashboard-4415aa)
+   [Supabase database privilege guidance](https://supabase.com/kb/troubleshooting/custom-role-inherits-privileges-that-were-not-explicitly-granted-ddaa1c)
 4. Confirm that provider-managed backups are active and rehearse recovery. After
    that, disable scheduled Proprio backups for this restricted runtime role.
 
 ```sh
 export NODE_EXTRA_CA_CERTS=/etc/proprio/postgres/provider-ca.pem
 export PROPRIO_DB_BACKUP_ENABLED=false
-export DATABASE_URL='postgresql://proprio_runtime:<runtime-secret>@db.<project-ref>.supabase.co:5432/postgres?sslmode=verify-full'
-export DATABASE_MIGRATION_URL='postgresql://proprio_migrate:<migration-secret>@db.<project-ref>.supabase.co:5432/postgres?sslmode=verify-full'
+export DATABASE_URL='postgresql://proprio_runtime:<runtime-secret>@db.<project-ref>.supabase.co:5432/proprio?sslmode=verify-full'
+export DATABASE_MIGRATION_URL='postgresql://proprio_migrate:<migration-secret>@db.<project-ref>.supabase.co:5432/proprio?sslmode=verify-full'
 DATABASE_URL="$DATABASE_MIGRATION_URL" pnpm db:migrate
 ```
 
+The separate database is reachable through the direct PostgreSQL endpoint. The
+Supabase Dashboard and integrated APIs target the managed default database.
 For a volume-free deployment, set `PROPRIO_DATABASE_LISTEN_URL` to the same
 direct runtime URL. Verify the provider role grants, backup and restore plan,
 and deployment health before switching a hosted instance. The reference was

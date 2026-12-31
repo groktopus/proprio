@@ -1,6 +1,14 @@
 -- Run as the provisioning role in the dedicated Proprio database.
 -- Create proprio_migrate and proprio_runtime as separate LOGIN roles first.
 -- Verify that public is trusted, including ownership and existing objects.
+DO $$
+BEGIN
+  IF current_database() <> 'proprio' THEN
+    RAISE EXCEPTION 'Connect to the dedicated proprio database before applying these grants';
+  END IF;
+END;
+$$;
+
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 
 DO $$
