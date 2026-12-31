@@ -1,9 +1,10 @@
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import express from "express";
 import { and, eq, sql } from "drizzle-orm";
 import type { LiveEvent } from "@groktopus/shared";
@@ -69,6 +70,10 @@ import {
   summarizeToolValue,
 } from "../services/tool-content-guards.js";
 import { createToolGatewayService, ToolGatewayHttpError } from "../services/tool-gateway.js";
+import { createPostDrainShutdownBudget, finalizeServerShutdown } from "../shutdown.js";
+import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
+import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
+import { registerToolReviewRecoveryWork } from "../services/tool-review-recovery-work.js";
 import { commitToolActionReview } from "../services/tool-action-review.js";
 import { resolveConnectionGrantSecret } from "../services/connection-credentials.js";
 import { secretService } from "../services/secrets.js";
@@ -1034,6 +1039,108 @@ describeEmbeddedPostgres("tool gateway acceptance", () => {
     } finally {
       await remote.close();
     }
+  });
+
+  it("retains an acknowledged MCP effect across restart after a late delivery worker stalls", async ({ onTestFinished }) => {
+    const connectionString = externalTestDatabase ?? tempDb!.connectionString;
+    const oldDb = createDb(connectionString);
+    onTestFinished(() => oldDb.$client.end({ timeout: 1 }));
+    const gateway = createTestToolGatewayService(oldDb);
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { run } = await createIssueAndRun(db, company.id, agent.id);
+    const ledgerDir = mkdtempSync(join(tmpdir(), "proprio-shutdown-target-"));
+    onTestFinished(() => rmSync(ledgerDir, { recursive: true, force: true }));
+    const ledger = join(ledgerDir, "acknowledged-effects");
+    const remote = await startFakeRemoteMcpServer(({ body }) => {
+      if (body?.method === "tools/call") appendFileSync(ledger, "effect committed\n");
+      return { body: { jsonrpc: "2.0", id: body?.id, result: { content: [{ type: "text", text: "effect committed" }] } } };
+    });
+    onTestFinished(() => remote.close());
+    const log = { info: vi.fn(), error: vi.fn() };
+    const workerErrors: unknown[] = [];
+    const onError = (error: unknown) => workerErrors.push(error);
+    const coordinator = createDeliveryWorkCoordinator({ owner: oldDb, canRun: () => true, onError });
+    const entered = Promise.withResolvers<AbortSignal>();
+    const release = Promise.withResolvers<void>();
+    onTestFinished(async () => {
+      release.resolve();
+      await coordinator.stop();
+    });
+
+    const { application, connection, catalogEntry } = await createRemoteMcpTool(db, company.id, {
+      url: remote.url, toolName: "kv_set", riskLevel: "write",
+    });
+    await allowAllToolsForAgent(db, company.id, agent.id);
+    await db.insert(toolPolicies).values({ companyId: company.id, name: "Ask before remote write",
+      policyType: "require_approval", selectors: { connectionId: connection.id }, priority: 10 });
+    const reviewer = "shutdown-audit-reviewer";
+    await db.insert(companyMemberships).values({ companyId: company.id, principalType: "user",
+      principalId: reviewer, status: "active", membershipRole: "owner" });
+
+    const session = await gateway.createSession({ companyId: company.id, agentId: agent.id, runId: run.id });
+    const tool = expectedConnectedToolName({ applicationKey: application.applicationKey,
+      connectionId: connection.id, toolName: catalogEntry.toolName });
+    await expect(gateway.executeTool({ sessionToken: session.token, tool,
+      parameters: { key: "shutdown-fixture-key", value: "acknowledged" } }))
+      .rejects.toMatchObject({ reasonCode: "approval_required" });
+    const [action] = await db.select().from(toolActionRequests).where(eq(toolActionRequests.companyId, company.id));
+    const approval = { companyId: company.id, actionRequestId: action.id, actor: { userId: reviewer } };
+    await expect(gateway.approveActionRequest(approval)).resolves.toMatchObject({ status: "executed" });
+
+    const receipts = (owner: Db) => owner.select().from(managedAuditEvents).where(and(
+      eq(managedAuditEvents.invocationId, action.invocationId), eq(managedAuditEvents.phase, "terminal_outcome"),
+    ));
+    const acknowledged = await receipts(oldDb);
+    expect(acknowledged).toEqual([expect.objectContaining({ status: "succeeded", reasonCode: "approved_action_executed" })]);
+
+    coordinator.register(DELIVERY_QUEUES.toolReviewRecovery, {
+      retryMs: 1_000,
+      async run(signal) {
+        entered.resolve(signal);
+        await release.promise;
+        signal.throwIfAborted();
+      },
+      async hasPending() { return false; },
+    });
+    const workerStartDeadline = new AbortController();
+    const workerSignal = await Promise.race([
+      entered.promise,
+      delay(2_000, undefined, { signal: workerStartDeadline.signal }).then(() => {
+        throw new Error("Delivery worker did not start before the shutdown fixture deadline");
+      }),
+    ]).finally(() => workerStartDeadline.abort());
+
+    // server-startup-feedback-export.test.ts covers the production shutdown
+    // ordering. This fixture checks the committed effect across service restart.
+    const postDrain = createPostDrainShutdownBudget({ signal: "SIGTERM", log, budgetMs: 5_000 });
+    const lateStop = await postDrain.run("delivery_work_final_stop", () => coordinator.stop(), 50);
+    expect(lateStop).toMatchObject({ outcome: "timed_out" });
+    expect(workerSignal.aborted).toBe(true);
+    expect(log.info).toHaveBeenCalledWith(expect.objectContaining({ step: "delivery_work_final_stop" }),
+      expect.stringContaining("timed out"));
+    const closeDatabase = vi.fn(() => oldDb.$client.end({ timeout: 1 }));
+    await finalizeServerShutdown({ signal: "SIGTERM", postDrain, log, closeDatabase,
+      shutdownAppServices: undefined, stopEmbeddedPostgres: null,
+      shutdownInstrumentation: async () => {}, shutdownSentry: async () => {} });
+    expect(closeDatabase).toHaveBeenCalledOnce();
+    expect(log.info).toHaveBeenCalledWith(expect.objectContaining({ step: "database_client_close" }), "shutdown step completed");
+
+    const replacementDb = createDb(connectionString);
+    onTestFinished(() => replacementDb.$client.end({ timeout: 1 }));
+    const restarted = createTestToolGatewayService(replacementDb);
+    const replacementCoordinator = createDeliveryWorkCoordinator({ owner: replacementDb, canRun: () => true, onError });
+    onTestFinished(() => replacementCoordinator.stop());
+    await registerToolReviewRecoveryWork(replacementCoordinator, restarted, () => true).ready;
+    await expect(restarted.approveActionRequest(approval)).resolves.toMatchObject({ status: "executed" });
+    await replacementCoordinator.stop();
+    release.resolve();
+    await coordinator.stop();
+    expect(await receipts(replacementDb)).toEqual(acknowledged);
+    expect(remote.requests.filter(entry => entry.body?.method === "tools/call")).toHaveLength(1);
+    expect(readFileSync(ledger, "utf8")).toBe("effect committed\n");
+    expect(workerErrors).toEqual([]);
+    expect(log.error).not.toHaveBeenCalled();
   });
 
   it("keeps an approved MCP failure unsettled when its captured intent disappears", async () => {
