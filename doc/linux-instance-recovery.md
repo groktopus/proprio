@@ -24,7 +24,11 @@ time objective (RTO), and the maximum interval between usable recovery sets.
    reconcile it with the source database. Include object ownership, grants and
    revocations, including revocations from `PUBLIC` and changes to each
    owner's default privileges. Cover the database, schemas, tables, sequences
-   and routines. Store login credentials in separate secret custody. If
+   and routines. Record the source database's encoding, locale provider,
+   collation, character classification and collation version. Include server
+   locale or ICU dependencies and configuration overrides specific to the
+   database, role or database-role pair. Store login credentials in separate
+   secret custody. If
    storage changes independently, hold its writers too or capture an immutable
    version whose relationship to the database checkpoint you can verify.
 3. Replace inline secrets in configuration copies with references to
@@ -48,11 +52,16 @@ time objective (RTO), and the maximum interval between usable recovery sets.
 
 1. Record when the loss is declared. Keep the old source fenced from the
    database, storage and providers. Provision clean Linux storage and a
-   compatible, empty PostgreSQL database. Provision the recorded owner and
-   runtime roles, the migration role if used, and role memberships before
-   restore. Restrict access to the restore database to the provisioning,
-   restore and designated validation roles until the access checks pass.
-   Block provider egress and public ingress until cutover approval.
+   compatible, empty PostgreSQL database. Recreate the source encoding, locale
+   provider, collation and character classification. Reapply database-specific
+   and role-specific overrides. Verify these values and the collation version
+   before importing the archive. Qualify a different collation as a separate
+   migration because it can change sorting and index behavior.
+   Provision the recorded roles and memberships. Restrict database admission
+   before enabling connections on the target. Admit the provisioning and
+   restore identities first, and admit only designated validation identities
+   after applying the restored access policy. Block provider egress and public
+   ingress until cutover approval.
    Keep normal agent workers, schedulers and other background jobs paused.
    An ingress or egress block alone does not stop local job execution.
 2. Retrieve the selected set and verify the manifest. Use an administrative
@@ -138,12 +147,12 @@ work after reopening. Ambiguous publications remain held.
 
 | Item | Result |
 | --- | --- |
-| Revision | Proprio base `cc7b4ed4758715f8dea1b0a041a59772e5fb27df`. The instance drill source SHA-256 was `cd3ed918d3f76876db2ee283e909c385081b0abfb88f6c977a2078c452854335`. |
-| Topology | Ubuntu 24.04 x86-64, Node 24.24.0, two disposable PostgreSQL 18.1 clusters, separate primary, custody and recovery directories on one Linux host. A provisioning login creates the target. A non-superuser database owner without role-creation or database-creation rights restores it. Separate ordinary logins verify allowed runtime access and denied access to a routine after a `PUBLIC` revocation. |
+| Revision | Proprio base `cc7b4ed4758715f8dea1b0a041a59772e5fb27df`. The instance drill source SHA-256 was `113872143f104c3a743c84a03a82a7169cca5b79c5c79f5775e110e53e9a5654`. |
+| Topology | Ubuntu 24.04 x86-64, Node 24.24.0, two disposable PostgreSQL 18.1 clusters, separate primary, custody and recovery directories on one Linux host. A provisioning login creates the target. A non-superuser database owner without role-creation or database-creation rights restores it. Separate ordinary logins verify database admission during restore, allowed runtime access, and denied routine execution after a `PUBLIC` revocation. |
 | Backup and restore | Native `pg_dump` and `psql` 18.7. The archive reported `pg_dump` and a null fallback reason. |
-| Backup age | 17 ms from archive publication to simulated loss. |
-| Recovery point | 205 ms from the last recovered checkpoint to simulated loss. The post-capture comment was absent after restore. |
-| Recovery time | 3.987 s from simulated loss through source teardown, clean target preparation, restore and persisted output from a new agent run. |
+| Backup age | 30 ms from archive publication to simulated loss. |
+| Recovery point | 227 ms from the last recovered checkpoint to simulated loss. The post-capture comment was absent after restore. |
+| Recovery time | 3.814 s from simulated loss through source teardown, clean target preparation, restore and persisted output from a new agent run. |
 | Comparison | The fixture met the exercise targets of a 1-minute RPO and a 5-minute RTO. These pilot targets were chosen for the disposable topology. |
 | Discrepancies | The process agent logged that connection tools could not be delivered. The fixture uses no live connection or provider credentials. It exercises the Proprio service entry points with a local process and fake Slack transport. Independent backup custody, live network cutover, full service startup and deployment-owned RPO and RTO measurements remain open. |
 | Owner and cadence | Linux deployment owner. Repeat quarterly and after changes to recovery inputs or topology. |

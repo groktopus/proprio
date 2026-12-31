@@ -32,7 +32,9 @@ async function provisionRecoveryTarget(clusterUrl: string) {
     await provisioner.$client`CREATE ROLE recovery_owner LOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB PASSWORD 'recovery-fixture-owner'`;
     await provisioner.$client`CREATE ROLE recovery_runtime LOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB PASSWORD 'recovery-fixture-runtime'`;
     await provisioner.$client`CREATE ROLE recovery_denied LOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB PASSWORD 'recovery-fixture-denied'`;
-    await provisioner.$client`CREATE DATABASE recovery_target OWNER recovery_owner`;
+    await provisioner.$client`CREATE DATABASE recovery_target OWNER recovery_owner ALLOW_CONNECTIONS false`;
+    await provisioner.$client`REVOKE CONNECT ON DATABASE recovery_target FROM PUBLIC`;
+    await provisioner.$client`ALTER DATABASE recovery_target ALLOW_CONNECTIONS true`;
   } finally {
     await provisioner.$client.end({ timeout: 1 });
   }
@@ -159,6 +161,14 @@ it.skipIf(process.env.PROPRIO_LINUX_RECOVERY_DRILL !== "1")("recovers an isolate
     target = await startEmbeddedPostgresTestDatabase("proprio-recovery-target-");
     const targetUrl = await provisionRecoveryTarget(target.connectionString);
     const ownerUrl = roleUrl(targetUrl, "recovery_owner", "recovery-fixture-owner");
+    const deniedUrl = roleUrl(targetUrl, "recovery_denied", "recovery-fixture-denied");
+    denied = createDb(deniedUrl);
+    await expect(denied.$client`SELECT 1`).rejects.toMatchObject({
+      code: "42501", message: expect.stringContaining('permission denied for database "recovery_target"'),
+    });
+    await denied.$client.end({ timeout: 1 });
+    denied = undefined;
+
     restoreOwner = createDb(ownerUrl);
     expect(await restoreOwner.$client`
       SELECT roles.rolname, roles.rolsuper, roles.rolcreaterole, roles.rolcreatedb,
@@ -179,7 +189,7 @@ it.skipIf(process.env.PROPRIO_LINUX_RECOVERY_DRILL !== "1")("recovers an isolate
       await tx`GRANT EXECUTE ON FUNCTION public.recovery_policy_probe() TO recovery_runtime`;
     });
     recovered = createDb(roleUrl(targetUrl, "recovery_runtime", "recovery-fixture-runtime"));
-    denied = createDb(roleUrl(targetUrl, "recovery_denied", "recovery-fixture-denied"));
+    denied = createDb(deniedUrl);
     expect(await recovered.$client`SELECT current_user AS role, current_database() AS database`).toEqual([
       { role: "recovery_runtime", database: "recovery_target" },
     ]);
