@@ -140,5 +140,37 @@ test('rejects unanswered intervention and optional-path fields during sanitizati
   assert.throws(() => sanitizeReport(report({
     maintainerIntervened: null,
     optionalPathsExercised: null,
-  })), /maintainerIntervened must be a boolean[\s\S]*optionalPathsExercised must contain unique supported path names/);
+  }), cohort()), /maintainerIntervened must be a boolean[\s\S]*optionalPathsExercised must contain unique supported path names/);
+});
+
+test('sanitizes timestamps into coarse bands and aggregates handoffs without losing cohort binding', () => {
+  const manifest = cohort({ candidateSha: 'A'.repeat(40) });
+  const timingBoundaries = [[4, '<5m'], [5, '5–15m'], [15, '15–30m'], [30, '30–60m'], [60, '60m+']];
+  for (const [minutes, expectedBand] of timingBoundaries) {
+    const input = report({
+      candidateSha: 'A'.repeat(40),
+      endedAt: new Date(Date.parse('2027-01-02T09:00:00Z') + minutes * 60_000).toISOString(),
+    });
+    assert.equal(sanitizeReport(input, manifest).completedElapsedBand, expectedBand);
+  }
+  const reports = Array.from({ length: 10 }, (_, index) => report({
+    reportId: randomUUID(),
+    candidateSha: 'A'.repeat(40),
+    endedAt: new Date(Date.parse('2027-01-02T09:00:00Z') + (index < 5 ? 10 : 60) * 60_000).toISOString(),
+  }));
+  const handoffs = reports.map((item) => sanitizeReport(item, manifest));
+  const legacyHandoff = sanitizeReport(reports[0]);
+  assert.equal(legacyHandoff.studyWindow, reports[0].studyWindow);
+  assert.equal(legacyHandoff.candidateSha, reports[0].candidateSha.toLowerCase());
+  assert.equal(handoffs[0].studyWindow, manifest.studyWindow);
+  assert.equal(handoffs[0].candidateSha, 'a'.repeat(40));
+  assert.equal(handoffs[0].linuxProfile, manifest.linuxProfile);
+  assert.equal(handoffs[0].adapter, manifest.adapter);
+  assert.equal(handoffs[0].completedElapsedBand, '5–15m');
+  assert.equal(handoffs[5].completedElapsedBand, '60m+');
+  assert.equal('startedAt' in handoffs[0], false);
+  assert.equal('endedAt' in handoffs[0], false);
+  assert.deepEqual(aggregateReports(handoffs, manifest).completedElapsedBandCounts, { '5–15m': 5, '60m+': 5 });
+  assert.throws(() => sanitizeReport(reports[0], cohort({ candidateSha: 'b'.repeat(40) })), /does not match the announced cohort/);
+  assert.throws(() => sanitizeReport(reports[0], null), /cohort must be one JSON object/);
 });

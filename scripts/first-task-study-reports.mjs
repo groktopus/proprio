@@ -6,11 +6,11 @@ import { open, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const allowed = new Set([
+const commonReportFields = [
   'schemaVersion', 'reportId', 'studyWindow', 'candidateSha', 'linuxProfile',
-  'adapter', 'startedAt', 'endedAt', 'outcome', 'terminalStage',
-  'maintainerIntervened', 'optionalPathsExercised',
-]);
+  'adapter', 'outcome', 'terminalStage', 'maintainerIntervened', 'optionalPathsExercised',
+];
+const allowed = new Set([...commonReportFields, 'startedAt', 'endedAt', 'completedElapsedBand']);
 const profiles = new Set(['ubuntu-24.04-x86_64', 'debian-12-x86_64']);
 const adapters = new Set(['codex', 'claude', 'cursor', 'opencode', 'other']);
 const outcomes = new Set(['completed', 'stalled']);
@@ -42,7 +42,7 @@ function isRealUtcTimestamp(value) {
 function usage() {
   console.log(`Usage:
   node scripts/first-task-study-reports.mjs template --out FILE
-  node scripts/first-task-study-reports.mjs sanitize FILE --out FILE
+  node scripts/first-task-study-reports.mjs sanitize FILE --out FILE [--cohort FILE]
   node scripts/first-task-study-reports.mjs aggregate --cohort FILE REPORT... [--out FILE]
 
 Report files are JSON objects. Aggregation is local and emits aggregate values
@@ -62,7 +62,7 @@ function parseArgs(argv) {
       if (!argv[i + 1] || argv[i + 1].startsWith('--') || cohort) throw new Error('--cohort needs one file path');
       cohort = argv[++i];
     } else if (argv[i].startsWith('--')) {
-      throw new Error(`unknown option: ${argv[i]}`);
+      throw new Error('unknown option');
     } else {
       args.push(argv[i]);
     }
@@ -78,9 +78,18 @@ export function validateReport(report, label = 'report') {
   for (const key of Object.keys(report)) {
     if (!allowed.has(key)) errors.push(`${label}: contains unsupported fields`);
   }
-  const required = [...allowed];
+  const required = [...commonReportFields];
   for (const key of required) {
     if (!(key in report)) errors.push(`${label}: missing ${key}`);
+  }
+  const hasStartedAt = Object.hasOwn(report, 'startedAt');
+  const hasEndedAt = Object.hasOwn(report, 'endedAt');
+  const hasElapsedBand = Object.hasOwn(report, 'completedElapsedBand');
+  if (hasStartedAt || hasEndedAt) {
+    if (!hasStartedAt || !hasEndedAt) errors.push(`${label}: startedAt and endedAt must be provided together`);
+    if (hasElapsedBand) errors.push(`${label}: raw timestamps and completedElapsedBand cannot be combined`);
+  } else if (!hasElapsedBand) {
+    errors.push(`${label}: missing completedElapsedBand`);
   }
   if (report.schemaVersion !== 1) errors.push(`${label}: schemaVersion must be 1`);
   if (typeof report.reportId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(report.reportId)) {
@@ -99,9 +108,11 @@ export function validateReport(report, label = 'report') {
   }
   if (!profiles.has(report.linuxProfile)) errors.push(`${label}: unsupported linuxProfile`);
   if (!adapters.has(report.adapter)) errors.push(`${label}: unsupported adapter`);
-  for (const key of ['startedAt', 'endedAt']) {
-    if (!isRealUtcTimestamp(report[key])) {
-      errors.push(`${label}: ${key} must be an ISO UTC timestamp`);
+  if (hasStartedAt && hasEndedAt) {
+    for (const key of ['startedAt', 'endedAt']) {
+      if (!isRealUtcTimestamp(report[key])) {
+        errors.push(`${label}: ${key} must be an ISO UTC timestamp`);
+      }
     }
   }
   if (!outcomes.has(report.outcome)) errors.push(`${label}: outcome must be completed or stalled`);
@@ -118,15 +129,22 @@ export function validateReport(report, label = 'report') {
   if (!Array.isArray(report.optionalPathsExercised) || report.optionalPathsExercised.some((path) => !optionalPaths.has(path)) || new Set(report.optionalPathsExercised).size !== report.optionalPathsExercised.length) {
     errors.push(`${label}: optionalPathsExercised must contain unique supported path names`);
   }
-  if (typeof report.startedAt === 'string' && typeof report.endedAt === 'string' && Date.parse(report.endedAt) < Date.parse(report.startedAt)) {
+  if (hasStartedAt && hasEndedAt && typeof report.startedAt === 'string' && typeof report.endedAt === 'string' && Date.parse(report.endedAt) < Date.parse(report.startedAt)) {
     errors.push(`${label}: endedAt must not precede startedAt`);
   }
-  if (typeof report.studyWindow === 'string' && typeof report.startedAt === 'string' && typeof report.endedAt === 'string') {
+  if (hasStartedAt && hasEndedAt && typeof report.studyWindow === 'string' && typeof report.startedAt === 'string' && typeof report.endedAt === 'string') {
     const [windowStart, windowEnd] = report.studyWindow.split('..');
     for (const key of ['startedAt', 'endedAt']) {
       const day = report[key].slice(0, 10);
       if (day < windowStart || day > windowEnd) errors.push(`${label}: ${key} must fall within studyWindow`);
     }
+  }
+  if (hasElapsedBand && report.completedElapsedBand !== null && !elapsedBands.includes(report.completedElapsedBand)) {
+    errors.push(`${label}: completedElapsedBand must be a supported band or null`);
+  }
+  if (hasElapsedBand && outcomes.has(report.outcome)
+    && ((report.outcome === 'completed') !== (report.completedElapsedBand !== null))) {
+    errors.push(`${label}: completedElapsedBand must be present only for completed reports`);
   }
   return errors;
 }
@@ -152,10 +170,35 @@ function validateCohort(cohort) {
   return errors;
 }
 
-export function sanitizeReport(report) {
+function reportMatchesCohort(report, cohort) {
+  return report.studyWindow === cohort.studyWindow
+    && report.candidateSha.toLowerCase() === cohort.candidateSha.toLowerCase()
+    && report.linuxProfile === cohort.linuxProfile
+    && report.adapter === cohort.adapter;
+}
+
+export function sanitizeReport(report, cohort) {
   const errors = validateReport(report);
   if (errors.length) throw new Error(errors.join('\n'));
-  return Object.fromEntries([...allowed].map((key) => [key, report[key]]));
+  if (!Object.hasOwn(report, 'startedAt') || !Object.hasOwn(report, 'endedAt')) {
+    throw new Error('sanitization requires the original start and end timestamps');
+  }
+  if (cohort !== undefined) {
+    const cohortErrors = validateCohort(cohort);
+    if (cohortErrors.length) throw new Error(cohortErrors.join('\n'));
+    if (!reportMatchesCohort(report, cohort)) throw new Error('report does not match the announced cohort');
+  }
+  const completedElapsedBand = report.outcome === 'completed'
+    ? elapsedBand((Date.parse(report.endedAt) - Date.parse(report.startedAt)) / 1000)
+    : null;
+  return {
+    ...Object.fromEntries(commonReportFields.map((key) => [key, report[key]])),
+    studyWindow: cohort?.studyWindow ?? report.studyWindow,
+    candidateSha: (cohort?.candidateSha ?? report.candidateSha).toLowerCase(),
+    linuxProfile: cohort?.linuxProfile ?? report.linuxProfile,
+    adapter: cohort?.adapter ?? report.adapter,
+    completedElapsedBand,
+  };
 }
 
 async function loadReport(file) {
@@ -198,7 +241,19 @@ async function loadJsonFile(file, kind) {
     if (error instanceof Error && error.message.startsWith(`cannot read ${kind} file:`)) throw error;
     throw new Error(`cannot read valid JSON from ${kind} file`);
   } finally {
-    await handle?.close();
+    try {
+      await handle?.close();
+    } catch {
+      throw new Error(`cannot close ${kind} file`);
+    }
+  }
+}
+
+async function writeJsonFile(file, content, kind) {
+  try {
+    await writeFile(file, content, { flag: 'wx', mode: 0o600 });
+  } catch {
+    throw new Error(`cannot write ${kind} file`);
   }
 }
 
@@ -243,7 +298,8 @@ export function aggregateReports(reports, cohort) {
   if (reports.length < minimumReports) throw new Error(`cohort has fewer than the required ${minimumReports} reports`);
 
   const completed = reports.filter((r) => r.outcome === 'completed');
-  const elapsed = completed.map((r) => (Date.parse(r.endedAt) - Date.parse(r.startedAt)) / 1000).sort((a, b) => a - b);
+  const completedElapsedBands = completed.map((report) => report.completedElapsedBand
+    ?? elapsedBand((Date.parse(report.endedAt) - Date.parse(report.startedAt)) / 1000));
   const elapsedBandCounts = new Map();
   const stalled = reports.filter((r) => r.outcome === 'stalled');
   const stalledStageCounts = new Map();
@@ -251,8 +307,7 @@ export function aggregateReports(reports, cohort) {
   for (const report of reports) {
     for (const path of report.optionalPathsExercised) optionalCounts.set(path, (optionalCounts.get(path) ?? 0) + 1);
   }
-  for (const seconds of elapsed) {
-    const band = elapsedBand(seconds);
+  for (const band of completedElapsedBands) {
     elapsedBandCounts.set(band, (elapsedBandCounts.get(band) ?? 0) + 1);
   }
   for (const report of stalled) {
@@ -264,7 +319,7 @@ export function aggregateReports(reports, cohort) {
   const stageHasSmallCell = [...stalledStageCounts.values()].some((count) => count < MIN_PUBLISHABLE);
   const timingHasSmallCell = [...elapsedBandCounts.values()].some((count) =>
     (count > 0 && count < MIN_PUBLISHABLE)
-      || (elapsed.length - count > 0 && elapsed.length - count < MIN_PUBLISHABLE));
+      || (completedElapsedBands.length - count > 0 && completedElapsedBands.length - count < MIN_PUBLISHABLE));
   const completedPublic = privacyCount(completedCount, stalledCount);
   const stalledPublic = privacyCount(stalledCount, completedCount);
   const outcomeCountsArePublic = typeof completedPublic === 'number' && typeof stalledPublic === 'number';
@@ -319,15 +374,16 @@ async function main() {
       maintainerIntervened: null,
       optionalPathsExercised: null,
     };
-    await writeFile(out, `${JSON.stringify(template, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
+    await writeJsonFile(out, `${JSON.stringify(template, null, 2)}\n`, 'template output');
     console.log(`Wrote private report template to ${out}; replace every placeholder before sanitizing.`);
     return;
   }
   if (command === 'sanitize') {
-    if (args.length !== 1 || !out || cohort) throw new Error('sanitize requires one report file and --out FILE');
+    if (args.length !== 1 || !out) throw new Error('sanitize requires one report file and --out FILE');
+    const manifest = cohort ? await loadCohort(cohort) : undefined;
     const report = await loadReport(args[0]);
-    const sanitized = sanitizeReport(report);
-    await writeFile(out, `${JSON.stringify(sanitized, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
+    const sanitized = sanitizeReport(report, manifest);
+    await writeJsonFile(out, `${JSON.stringify(sanitized, null, 2)}\n`, 'sanitized report output');
     console.log(`Wrote sanitized report to ${out}. Send only this output, not the input file.`);
     return;
   }
@@ -337,13 +393,16 @@ async function main() {
     const manifest = await loadCohort(cohort);
     const reports = [];
     for (const file of args) reports.push(await loadReport(file));
+    if (reports.some((report) => Object.hasOwn(report, 'startedAt') || Object.hasOwn(report, 'endedAt'))) {
+      throw new Error('aggregate requires sanitized report handoffs; re-sanitize raw reports with sanitize FILE --cohort FILE --out FILE');
+    }
     const result = aggregateReports(reports, manifest);
     const output = `${JSON.stringify(result, null, 2)}\n`;
-    if (out) await writeFile(out, output, { flag: 'wx', mode: 0o600 });
+    if (out) await writeJsonFile(out, output, 'aggregate output');
     else process.stdout.write(output);
     return;
   }
-  throw new Error(`unknown command: ${command}`);
+  throw new Error('unknown command');
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
