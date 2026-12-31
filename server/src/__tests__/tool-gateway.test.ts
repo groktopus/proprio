@@ -4,6 +4,7 @@ import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFil
 import { createServer, type IncomingMessage } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import express from "express";
 import { and, eq, sql } from "drizzle-orm";
 import type { LiveEvent } from "@groktopus/shared";
@@ -1098,7 +1099,16 @@ describeEmbeddedPostgres("tool gateway acceptance", () => {
         },
         async hasPending() { return false; },
       });
-      const workerSignal = await entered.promise;
+      const workerStartDeadline = new AbortController();
+      const workerSignal = await Promise.race([
+        entered.promise,
+        delay(2_000, undefined, { signal: workerStartDeadline.signal }).then(() => {
+          throw new Error("Delivery worker did not start before the shutdown fixture deadline");
+        }),
+      ]).finally(() => workerStartDeadline.abort());
+
+      // server-startup-feedback-export.test.ts covers the production shutdown
+      // ordering. This fixture checks the committed effect across service restart.
       const postDrain = createPostDrainShutdownBudget({ signal: "SIGTERM", log, budgetMs: 5_000 });
       const lateStop = await postDrain.run("delivery_work_final_stop", () => coordinator.stop(), 50);
       expect(lateStop).toMatchObject({ outcome: "timed_out" });
