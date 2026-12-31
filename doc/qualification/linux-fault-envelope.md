@@ -71,13 +71,40 @@ Investigate workspace setup before expanding the envelope.
   Remove the delay after verifying the original is terminal and absent
   from the receipt file. One manual wake succeeded in 605 ms including
   54 ms admission and 29 ms queue. It used 55% CPU and 841 MiB RSS.
-- Verify the database data directory matches the disposable home. In a
-  separate transaction with a three-second statement timeout, acquire
+- Verify the database data directory matches the disposable home. On a
+  dedicated PostgreSQL 18 connection set a five-second session
+  transaction_timeout before BEGIN and a three-second statement_timeout
+  for acquisition. Roll back on errors and always close the connection
+  in a finally block. Acquire
   ACCESS EXCLUSIVE on heartbeat_runs, start both wakes, then commit after
-  1.5 seconds. Both succeeded within 538 ms of release. Most delay was
+  1.5 seconds. The first exercise only set the statement timeout. The
+  repeat below also enforced the transaction deadline. Both succeeded within 538 ms of release. Most delay was
   before admission, which queue age alone would miss.
 - After 4.2 more seconds the fault cohort had five terminal runs, four
   distinct receipts and zero backlog. There were no duplicate effects.
-  This exercises a slow database and a synthetic provider timeout.
+  This exercises a slow database and a local process timeout.
   Network partition, database crash, external delivery, real model costs,
   browser fan-out and sustained saturation remain outside the result.
+
+## HTTP request timeout and bounded lock repeat
+
+A fresh instance at the same server revision and profile used two process
+agents. Each fetched a separate path on a loopback HTTP stub with a one-second
+AbortSignal timeout and six-second process limit. Return ok after 250 ms,
+except delay the first path by four seconds once. Append the receipt only
+after reading ok. Exit 75 on TimeoutError and 2 for other fetch errors.
+
+- The stub observed one delayed request. The API returned one failed run
+  with exit 75 and one success. Max admission was 284 ms, queue 29 ms and
+  wave time 1,797 ms. CPU reached 93%, RSS 909 MiB and four sessions were
+  active. The failed request produced no effect.
+- Restore normal latency. The single manual retry drained in 578 ms with
+  41 ms admission, 15 ms queue and one receipt.
+- Repeat the lock procedure with both deadlines. Max admission was 1,547 ms,
+  queue 20 ms and wave time 2,019 ms. CPU reached 18%, RSS 910 MiB and
+  eleven sessions were active with ten lock waiters. Both runs finished
+  within 515 ms of closing the lock connection. After another 4.2 seconds
+  five admissions had four distinct effects and zero backlog.
+
+The stub performs no external writes. A timeout from a real provider that
+might have acted requires reconciliation before retry.
