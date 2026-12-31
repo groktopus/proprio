@@ -41,7 +41,7 @@ Run `node scripts/run-reliability.mjs < window.json` with this input shape.
 
 ```json
 {
-  "scope": "cohort",
+  "scope": "probe",
   "accepted": {
     "reconciled": true, "eligible": 2, "deadlineMs": 45000, "targetBps": 9900,
     "observations": [
@@ -58,7 +58,9 @@ Run `node scripts/run-reliability.mjs < window.json` with this input shape.
 ```
 
 Specify the target as integer basis points from 1 through 10000.
-Use separate incident keys per instance, company and scope. Only a full
+The example uses scope "probe". Use scope "cohort" only for real
+admission and interruption ledgers. Use separate incident keys per
+instance, company and scope. Only a full
 cohort evaluation with zero backlog can clear a cohort alert. Route probe
 results to a separate key and invalid input to the monitoring outage key.
 The evaluator has no delivery state. Before starting evaluation the scheduler
@@ -103,6 +105,8 @@ On Linux at cc7b4ed4758715f8dea1b0a041a59772e5fb27df with Node 24.24.0,
 embedded PostgreSQL and a loopback API, one operator used the following
 event-based probe windows on a new company. The receiver was a private
 append-only test inbox inspected locally. No external paging was exercised.
+Use scope "probe" for every drill input, including failure and recovery.
+Never route the exercise to a production receiver.
 
 - Follow the process agent and wakeup calls in
   [Linux qualification](../scripts/ci/linux-source-qualification.mjs).
@@ -123,13 +127,14 @@ append-only test inbox inspected locally. No external paging was exercised.
   line in the recovered receipt. Evaluate the new admission and completed
   recovery under scope "probe" with one good observation each, their
   measured times and zero backlog. The initial local exercise used an
-  unkeyed inbox. Replay with the separate scopes before routing alerts.
+  unkeyed inbox. Replay both on the same isolated probe key in order.
   The successful probe can clear only a prior probe alert.
 - Preserve the first report and alarm at 1/2. Its window starts just
   before the first submission and ends at the failure observation,
   before the retry. Never change this denominator. For the cumulative
   drill result open a separate window from that original start through
-  the final read after recovery. Assign a new evaluation ID. This second
+  the final read after recovery. Keep this analysis offline under a new
+  evaluation ID, outside the alert delivery stream. This second
   window includes all three admissions, one completed recovery and zero
   overdue assignments. It also breaches the target at 2/3. Do not sum
   the overlapping windows or treat this probe as a production cohort.
