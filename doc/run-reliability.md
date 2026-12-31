@@ -124,9 +124,15 @@ append-only test inbox inspected locally. No external paging was exercised.
   recovery under scope "probe" with one good observation each, their
   measured times and zero backlog. The initial local exercise used an
   unkeyed inbox. Replay with the separate scopes before routing alerts.
-  The successful probe can clear only a prior probe alert. Reevaluate the full
-  cohort with all three admissions, one completed recovery and zero
-  backlog. The cohort remains in alert at 2/3, below target.
+  The successful probe can clear only a prior probe alert.
+- Preserve the first report and alarm at 1/2. Its window starts just
+  before the first submission and ends at the failure observation,
+  before the retry. Never change this denominator. For the cumulative
+  drill result open a separate window from that original start through
+  the final read after recovery. Assign a new evaluation ID. This second
+  window includes all three admissions, one completed recovery and zero
+  overdue assignments. It also breaches the target at 2/3. Do not sum
+  the overlapping windows or treat this probe as a production cohort.
 
 This is a small operator-assisted drill. It establishes neither automatic
 restart recovery nor a production rate. For shutdown recovery see
