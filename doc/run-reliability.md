@@ -41,7 +41,9 @@ disposable file as the only external effect.
 For example, use a rolling 24-hour cohort ending five minutes ago, sampled
 every minute, with 99% good within 45 seconds for accepted work and 99%
 within five minutes for recovery. The owner sets these parameters, poll
-interval, probe frequency and destination. Use separate scheduled recovery
+interval, probe frequency and destination. For scheduled cohorts, increase
+the lag to cover the longest deadline plus observation delay before scoring.
+Use separate scheduled recovery
 probes when interruptions are rare. Do not inject faults into customer work.
 
 Run `node scripts/run-reliability.mjs < window.json` with this synthetic
@@ -81,7 +83,10 @@ including after receiver restart.
 Acknowledge exact duplicates without applying them again. Reject conflicting
 duplicates, older windows, expired evidence and out-of-order IDs. Never
 apply a clear from an unkeyed or stale report. Route scheduler or receiver
-failures to an independent monitor. Verify delivery and replay an older
+failures to an independent monitor. Track the last fresh acknowledged
+evaluation for each scheduled key there. Raise a monitoring outage when
+the next acknowledgement is overdue, even during silence. Duplicate
+acknowledgements never reset this timer. Verify delivery and replay an older
 clear after a newer alarm to confirm that the alarm stays open.
 Set reconciled to true only after checking the full admission or interruption
 ledger for that window. This confirms the denominator, even when some
