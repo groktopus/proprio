@@ -95,6 +95,13 @@ function validate(report, label) {
   if (typeof report.startedAt === 'string' && typeof report.endedAt === 'string' && Date.parse(report.endedAt) < Date.parse(report.startedAt)) {
     errors.push(`${label}: endedAt must not precede startedAt`);
   }
+  if (typeof report.studyWindow === 'string' && typeof report.startedAt === 'string' && typeof report.endedAt === 'string') {
+    const [windowStart, windowEnd] = report.studyWindow.split('..');
+    for (const key of ['startedAt', 'endedAt']) {
+      const day = report[key].slice(0, 10);
+      if (day < windowStart || day > windowEnd) errors.push(`${label}: ${key} must fall within studyWindow`);
+    }
+  }
   return errors;
 }
 
