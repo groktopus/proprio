@@ -79,8 +79,18 @@ storage layout, key custody or worker recovery behavior.
    identity. Stop if any check fails. Replace every database, listener,
    storage and callback destination with its isolated equivalent. Check roles and grants,
    direct migration access, certificate verification and runtime identity.
-   Validate the manifest and apply outstanding deletion obligations
-   before opening access. Quarantine inconsistent or unexpected files.
+   Verify actual filesystem, mount, access point, bucket, prefix and
+   object version identities against the isolated inventory. Use a
+   separate recovery identity for copying. Restrict the target runtime
+   and migration identities to the restored resources, including through
+   shared storage endpoints. Before migrations or startup verify access
+   to a harmless target canary and denial of source storage access
+   using effective policies and a read-only QA canary. Never test by
+   writing to the source. Stop if access is ambiguous.
+   Validate the manifest and reconcile deletions against independent
+   records covering the checkpoint through fencing. Keep affected data
+   quarantined if coverage is incomplete. Verify deleted records and
+   objects cannot be read or downloaded before opening ingress.
 3. Before any application startup, follow the
    [offline publication hold](database-backups.md#restoring-a-database-with-outbound-slack-publications)
    for every restored Slack connection. Verify both sides are offline.
@@ -96,7 +106,12 @@ storage layout, key custody or worker recovery behavior.
    Check readiness, task history, run artifacts, attachment bytes and
    decryption without logging plaintext. Admit one synthetic assignment,
    verify one durable receipt, then read the result back through the API.
-   Use the fresh ID for its publication. After all validation attempts
+   Send the fresh ID through the restored application's normal publication
+   path on a new connection dedicated to the stub. Verify the application
+   receipt and the stub's independent attribution to this connection.
+   Keep every restored connection and pre-loss delivery fenced. Direct
+   stub calls cannot qualify the path. If these routes cannot be separated,
+   leave the trial incomplete without sending. After all validation attempts
    settle, read the independent ledger again. Require exactly one receipt
    each for the fresh ID and the pre-loss ID. Require zero new attempts
    for the pre-loss ID and one attempt for the fresh ID. Include rejected
