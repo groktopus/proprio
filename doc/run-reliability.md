@@ -40,21 +40,26 @@ Run `node scripts/run-reliability.mjs < window.json` with this input shape.
 
 ```json
 {
+  "scope": "cohort",
   "accepted": {
-    "eligible": 2, "deadlineMs": 45000, "targetPercent": 99,
+    "eligible": 2, "deadlineMs": 45000, "targetBps": 9900,
     "observations": [
       {"sequence": 1, "visibleSuccess": true, "effects": 1, "artifactsIntact": true, "elapsedMs": 669},
       {"sequence": 2, "visibleSuccess": false}
     ]
   },
   "interrupted": {
-    "eligible": 1, "deadlineMs": 300000, "targetPercent": 99,
+    "eligible": 1, "deadlineMs": 300000, "targetBps": 9900,
     "observations": []
   },
   "backlog": 1
 }
 ```
 
+Specify the target as integer basis points from 1 through 10000.
+Use separate incident keys per instance, company and scope. Only a full
+cohort evaluation with zero backlog can clear a cohort alert. Route probe
+results to a separate key and invalid input to the monitoring outage key.
 Send stdout to the deployment's incident receiver and verify acknowledgement.
 Exit 1 means a breach, backlog or missing coverage (including an empty cohort).
 Exit 2 indicates invalid input. Treat missing output, failed delivery or a
@@ -68,7 +73,7 @@ ambiguous effects immediately to the integration owner. Fence retries until
 the original worker has stopped and the effect is reconciled. Restore the
 dependency, then resume one safe assignment. Check the board, artifacts,
 receipt count and backlog again. Verify a clear event at the receiver.
-Freeze rollout while bad events exceed eligible × (1 − target/100).
+Freeze rollout while bad events exceed eligible × (1 − targetBps/10000).
 Keep the failed window in history even when a fresh probe succeeds.
 
 ## Controlled baseline
@@ -92,9 +97,12 @@ append-only test inbox inspected locally. No external paging was exercised.
   in 246 ms. Recovery took 26,604 ms from recording failure. After two
   more seconds the API showed three terminal runs, zero pending and one
   line in the recovered receipt. Evaluate the new admission and completed
-  recovery separately with one good observation each, their measured times
-  and zero backlog. The inbox received alert=false. Across all admissions
-  the result remained 2/3, below target.
+  recovery under scope "probe" with one good observation each, their
+  measured times and zero backlog. The initial local exercise used an
+  unkeyed inbox. Replay with the separate scopes before routing alerts.
+  The successful probe clears only its own key. Reevaluate the full
+  cohort with all three admissions, one completed recovery and zero
+  backlog. The cohort remains in alert at 2/3, below target.
 
 This is a small operator-assisted drill. It establishes neither automatic
 restart recovery nor a production rate. For shutdown recovery see

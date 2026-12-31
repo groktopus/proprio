@@ -5,22 +5,23 @@ import { fileURLToPath } from "node:url";
 
 const script = fileURLToPath(new URL("../run-reliability.mjs", import.meta.url));
 const good = { sequence: 1, visibleSuccess: true, effects: 1, artifactsIntact: true, elapsedMs: 100 };
-const window = { eligible: 1, deadlineMs: 100, targetPercent: 99, observations: [good] };
+const window = { eligible: 1, deadlineMs: 100, targetBps: 9900, observations: [good] };
 
 function evaluate(changes, expected) {
   const result = spawnSync(process.execPath, [script], {
-    input: JSON.stringify({ accepted: window, interrupted: window, backlog: 0, ...changes }),
+    input: JSON.stringify({ scope: "cohort", accepted: window, interrupted: window, backlog: 0, ...changes }),
     encoding: "utf8",
   });
   assert.equal(result.status, expected, result.stderr);
   assert.doesNotMatch(result.stdout + result.stderr, /private-data/);
   const report = JSON.parse(result.stdout);
   assert.equal(report.alert, expected !== 0);
+  if (expected !== 2) assert.equal(report.scope, changes.scope ?? "cohort");
   return report;
 }
 
 test("deadline is inclusive and budget equality passes", () => {
-  evaluate({ accepted: { ...window, eligible: 2, targetPercent: 50,
+  evaluate({ accepted: { ...window, eligible: 2, targetBps: 5000,
     observations: [good, { sequence: 2, visibleSuccess: false }] } }, 0);
 });
 
@@ -34,7 +35,7 @@ test("late, duplicate, incomplete and failed journeys spend budget", () => {
 test("missing samples and unresolved backlog prevent clearance", () => {
   evaluate({ backlog: 1 }, 1);
   evaluate({ interrupted: { ...window, eligible: 0, observations: [] } }, 1);
-  const report = evaluate({ accepted: { ...window, targetPercent: 50, eligible: 2 } }, 1);
+  const report = evaluate({ accepted: { ...window, targetBps: 5000, eligible: 2 } }, 1);
   assert.equal(report.accepted.missing, 1);
   evaluate({}, 0);
 });
@@ -43,4 +44,16 @@ test("invalid or duplicate evidence fails closed without echoing input", () => {
   evaluate({ accepted: { ...window, eligible: 2, observations: [good, good] } }, 2);
   evaluate({ backlog: "private-data" }, 2);
   evaluate({ interrupted: { ...window, deadlineMs: -1 } }, 2);
+});
+
+test("compare exact basis points and isolate recovery probes", () => {
+  const observations = Array.from({ length: 10000 }, (_, i) => ({
+    ...good, sequence: i + 1, visibleSuccess: i < 9993,
+  }));
+  const accepted = { ...window, eligible: 10000, targetBps: 9993, observations };
+  evaluate({ accepted }, 0);
+  evaluate({ accepted: { ...accepted, targetBps: 9994 } }, 1);
+  evaluate({ accepted: { ...window, targetBps: 9993.1 } }, 2);
+  evaluate({ scope: "probe" }, 0);
+  evaluate({ scope: "private-data" }, 2);
 });
