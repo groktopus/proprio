@@ -10,7 +10,7 @@ time objective (RTO), and the maximum interval between usable recovery sets.
 | Input | What to retain |
 | --- | --- |
 | PostgreSQL | Keep a complete logical archive with its completion timestamp, engine, PostgreSQL versions and integrity digest. Record the Proprio build or image digest and migration revision. Use a compatible `pg_dump` and `psql`. The [database backup guide](database-backups.md) describes engine provenance and fallback. |
-| Instance configuration | Keep sanitized copies of `config.json`, the instance `.env`, and the service or Compose definition. Include mounted configuration and environment overrides, with references for values supplied from separate secret custody. Include PostgreSQL role and grant definitions. |
+| Instance configuration | Keep sanitized copies of `config.json`, the instance `.env`, and the service or Compose definition. Include mounted configuration and environment overrides, with references for values supplied from separate secret custody. Include PostgreSQL role and access-policy definitions. |
 | Files and workspaces | Inventory the actual storage directories, mounted local workspaces, unpushed Git refs and changes, run logs, and any runner or account directories needed for recovery. For object storage, retain the version or exported copy of each required bucket or prefix and verify that the restore identity can fetch it. |
 | Key material | Keep the exact local encrypted master key or the secret-manager reference and key version. Include any other deployment-managed keys required to access or decrypt restored objects, secrets or services. Apply the original restrictive file modes. |
 
@@ -19,10 +19,12 @@ time objective (RTO), and the maximum interval between usable recovery sets.
    available for the dump. Record the last durable checkpoint and time.
 2. Capture the database and the file copies during the same quiet period. The
    native dump omits ownership and privilege commands. Record the PostgreSQL
-   owner, runtime login, any separate migration login, role memberships and
-   grants from the deployment's provisioning configuration. Record required
-   database, schema, table, sequence, routine and default privileges. Store
-   login credentials through the deployment's normal secret custody. If
+   owner, runtime login, any separate migration login, and role memberships.
+   Capture the intended access policy from provisioning configuration and
+   reconcile it with the source database. Include object ownership, grants and
+   revocations, including revocations from `PUBLIC` and changes to each
+   owner's default privileges. Cover the database, schemas, tables, sequences
+   and routines. Store login credentials in separate secret custody. If
    storage changes independently, hold its writers too or capture an immutable
    version whose relationship to the database checkpoint you can verify.
 3. Replace inline secrets in configuration copies with references to
@@ -48,37 +50,44 @@ time objective (RTO), and the maximum interval between usable recovery sets.
    database, storage and providers. Provision clean Linux storage and a
    compatible, empty PostgreSQL database. Provision the recorded owner and
    runtime roles, the migration role if used, and role memberships before
-   restore. Block provider egress and public ingress until cutover approval.
+   restore. Restrict access to the restore database to the provisioning,
+   restore and designated validation roles until the access checks pass.
+   Block provider egress and public ingress until cutover approval.
    Keep normal agent workers, schedulers and other background jobs paused.
    An ingress or egress block alone does not stop local job execution.
-2. Retrieve the selected set and verify the manifest. Use the designated owner
-   for the restore so it owns the restored objects. Reapply the recorded grants
-   and default privileges for the owner, runtime and migration identities as
-   applicable. Place configuration, key material, objects and workspace files
-   at their configured paths. Resolve secret references through the recovery
-   identity and inject their values into the target runtime without logging
-   them. Supply the new target database URL and rebind host-specific paths or
-   settings. Connect with the runtime URL and check the
-   session identity and target database. Verify the runtime role can read and
-   write representative application data and obtain sequence values where
-   required. Use the target's runtime identity for the controlled run below.
-   Start with the archived Proprio revision and qualify upgrades separately.
-   Validate key file ownership and access before attempting decryption.
-3. Before restarting workers, reconcile outbound side effects and any deletion
+2. Retrieve the selected set and verify the manifest. Use an administrative
+   login for provisioning only. Restore as the designated non-superuser owner
+   of the target database, with the rights its restore objects require. Arrange
+   prerequisites that require elevated rights separately. Reapply the recorded
+   ownership, memberships, existing-object grants and revocations, and default
+   privileges. Apply explicit `PUBLIC` revocations even if the archive ran
+   successfully.
+3. Place configuration, key material, objects and workspace files at their
+   configured paths. Resolve secret references through the recovery identity
+   and inject their values into the target runtime without logging them.
+   Supply the new target database URL and rebind host-specific paths or
+   settings. Connect with the runtime URL and check the session identity and
+   target database. Test representative reads, writes, sequence access and
+   routine execution against the recorded policy. Connect as a role without
+   the corresponding grants and verify its restricted operations are denied.
+   Use the runtime identity for the controlled run below. Start with the
+   archived Proprio revision and qualify upgrades separately. Validate key file
+   ownership and access before attempting decryption.
+4. Before restarting workers, reconcile outbound side effects and any deletion
    obligations that an older archive can revive. Follow the
    [offline Slack publication cutover](database-backups.md#restoring-a-database-with-outbound-slack-publications)
    when applicable. Check each enabled connector and its separate outboxes.
    Review pending agent runs, missed schedules and durable background jobs.
    Identify the owner and disposition for each unresolved item before the
    deployment can resume processing it.
-4. Validate a historical task and its comments, download and verify an
+5. Validate a historical task and its comments, download and verify an
    attachment, read saved workspace or run data, and resolve a test secret
    without exposing its value. Keep normal queues and schedules paused while
    you run only the designated validation agent. If the deployment cannot
    isolate that execution from other background jobs, use a separate isolated
    validation copy. Confirm the designated run's successful status and
    persisted output after it finishes.
-5. Record the latest recovered checkpoint, recovery time, missing work and
+6. Record the latest recovered checkpoint, recovery time, missing work and
    discrepancies. Keep the source fenced through cutover. After the deployment
    owner accepts the result, resume only the reconciled queues and schedules.
    Keep unresolved items held and reopen egress only for approved connectors.
@@ -110,7 +119,10 @@ instance fixture uses disposable data and separate loopback PostgreSQL
 clusters. It stops the source cluster and removes the original instance
 files before it starts recovery. The retained archive, configuration, local
 objects, workspace file and master key supply all restored data. The fixture
-verifies the archived agent command, arguments and working directory. It rebinds
+uses one host and test identity for custody. This verifies that the selected
+inputs can restore an instance after source teardown. The deployment drill
+must verify independent custody and separate access to secret material.
+The fixture verifies the archived agent command, arguments and working directory. It rebinds
 the working directory to the target and runs the restored command. The
 program reads the restored workspace and emits its contents. The heartbeat service persists both the terminal status and the log.
 
@@ -126,12 +138,12 @@ work after reopening. Ambiguous publications remain held.
 
 | Item | Result |
 | --- | --- |
-| Revision | Proprio base `cc7b4ed4758715f8dea1b0a041a59772e5fb27df`. The instance drill source SHA-256 was `6a0b00efdb553b80aeb0a845ef20de8df465b93aef280357b38bbee96337b3a5`. |
-| Topology | Ubuntu 24.04 x86-64, Node 24.24.0, two disposable PostgreSQL 18.1 clusters, separate primary, custody and recovery directories on one Linux host. A restore owner and a separate non-owner runtime login test the target grants. |
+| Revision | Proprio base `cc7b4ed4758715f8dea1b0a041a59772e5fb27df`. The instance drill source SHA-256 was `cd3ed918d3f76876db2ee283e909c385081b0abfb88f6c977a2078c452854335`. |
+| Topology | Ubuntu 24.04 x86-64, Node 24.24.0, two disposable PostgreSQL 18.1 clusters, separate primary, custody and recovery directories on one Linux host. A provisioning login creates the target. A non-superuser database owner without role-creation or database-creation rights restores it. Separate ordinary logins verify allowed runtime access and denied access to a routine after a `PUBLIC` revocation. |
 | Backup and restore | Native `pg_dump` and `psql` 18.7. The archive reported `pg_dump` and a null fallback reason. |
-| Backup age | 30 ms from archive publication to simulated loss. |
-| Recovery point | 238 ms from the last recovered checkpoint to simulated loss. The post-capture comment was absent after restore. |
-| Recovery time | 3.731 s from simulated loss through source teardown, clean target preparation, restore and persisted output from a new agent run. |
+| Backup age | 17 ms from archive publication to simulated loss. |
+| Recovery point | 205 ms from the last recovered checkpoint to simulated loss. The post-capture comment was absent after restore. |
+| Recovery time | 3.987 s from simulated loss through source teardown, clean target preparation, restore and persisted output from a new agent run. |
 | Comparison | The fixture met the exercise targets of a 1-minute RPO and a 5-minute RTO. These pilot targets were chosen for the disposable topology. |
 | Discrepancies | The process agent logged that connection tools could not be delivered. The fixture uses no live connection or provider credentials. It exercises the Proprio service entry points with a local process and fake Slack transport. Independent backup custody, live network cutover, full service startup and deployment-owned RPO and RTO measurements remain open. |
 | Owner and cadence | Linux deployment owner. Repeat quarterly and after changes to recovery inputs or topology. |

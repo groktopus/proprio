@@ -7,7 +7,7 @@ import { buffer } from "node:stream/consumers";
 import { eq } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
 import {
-  agents, assets, authUsers, companies, companyMemberships, createDb, ensurePostgresDatabase,
+  agents, assets, authUsers, companies, companyMemberships, createDb,
   issueAttachments, issueComments, issues,
   runDatabaseBackup, runDatabaseRestore, startEmbeddedPostgresTestDatabase, type Db,
 } from "@groktopus/db";
@@ -18,6 +18,28 @@ import { secretService } from "../services/secrets.js";
 import { loadStorageConfig } from "../storage/config.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
+
+function roleUrl(databaseUrl: URL, username: string, password: string) {
+  const url = new URL(databaseUrl);
+  url.username = username;
+  url.password = password;
+  return url.toString();
+}
+
+async function provisionRecoveryTarget(clusterUrl: string) {
+  const provisioner = createDb(clusterUrl);
+  try {
+    await provisioner.$client`CREATE ROLE recovery_owner LOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB PASSWORD 'recovery-fixture-owner'`;
+    await provisioner.$client`CREATE ROLE recovery_runtime LOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB PASSWORD 'recovery-fixture-runtime'`;
+    await provisioner.$client`CREATE ROLE recovery_denied LOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB PASSWORD 'recovery-fixture-denied'`;
+    await provisioner.$client`CREATE DATABASE recovery_target OWNER recovery_owner`;
+  } finally {
+    await provisioner.$client.end({ timeout: 1 });
+  }
+  const url = new URL(clusterUrl);
+  url.pathname = "/recovery_target";
+  return url;
+}
 
 const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 
@@ -47,6 +69,7 @@ it.skipIf(process.env.PROPRIO_LINUX_RECOVERY_DRILL !== "1")("recovers an isolate
   let target: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
   let sourceDb: Db | undefined;
   let restoreOwner: Db | undefined;
+  let denied: Db | undefined;
   let recovered: Db | undefined;
   let heartbeat: ReturnType<typeof heartbeatService> | undefined;
   try {
@@ -105,6 +128,12 @@ it.skipIf(process.env.PROPRIO_LINUX_RECOVERY_DRILL !== "1")("recovers an isolate
     const secret = await secretService(db).create(company.id, {
       name: "Recovery secret", provider: "local_encrypted", value: secretValue,
     });
+    // The dump omits ACLs. Model one explicit PUBLIC revocation that the
+    // deployment's separate access manifest must put back.
+    await db.$client.begin(async tx => {
+      await tx`CREATE FUNCTION public.recovery_policy_probe() RETURNS int LANGUAGE sql AS 'SELECT 1'`;
+      await tx`REVOKE EXECUTE ON FUNCTION public.recovery_policy_probe() FROM PUBLIC`;
+    });
     const checkpoint = Date.now();
 
     // Writers remain quiescent until both the database and the filesystem copy are ready.
@@ -128,27 +157,37 @@ it.skipIf(process.env.PROPRIO_LINUX_RECOVERY_DRILL !== "1")("recovers an isolate
     await rm(primary, { recursive: true });
 
     target = await startEmbeddedPostgresTestDatabase("proprio-recovery-target-");
-    const targetUrl = new URL(target.connectionString);
-    targetUrl.pathname = "/recovery_target";
-    expect(await ensurePostgresDatabase(target.connectionString, "recovery_target")).toBe("created");
-    restoreOwner = createDb(targetUrl.toString());
-    await restoreOwner.$client`CREATE ROLE recovery_runtime LOGIN PASSWORD 'recovery-fixture-only'`;
+    const targetUrl = await provisionRecoveryTarget(target.connectionString);
+    const ownerUrl = roleUrl(targetUrl, "recovery_owner", "recovery-fixture-owner");
+    restoreOwner = createDb(ownerUrl);
+    expect(await restoreOwner.$client`
+      SELECT roles.rolname, roles.rolsuper, roles.rolcreaterole, roles.rolcreatedb,
+        pg_get_userbyid(databases.datdba) = current_user AS owns_database
+      FROM pg_roles roles CROSS JOIN pg_database databases
+      WHERE roles.rolname = current_user AND databases.datname = current_database()`).toEqual([
+      { rolname: "recovery_owner", rolsuper: false, rolcreaterole: false, rolcreatedb: false, owns_database: true },
+    ]);
     await cp(join(custody, "instance"), restoredHome, { recursive: true, preserveTimestamps: true });
     configure(restoredHome);
-    await runDatabaseRestore({ connectionString: targetUrl.toString(), backupFile: archive.backupFile });
+    await runDatabaseRestore({ connectionString: ownerUrl, backupFile: archive.backupFile });
     await restoreOwner.$client.begin(async tx => {
-      await tx`GRANT CONNECT ON DATABASE recovery_target TO recovery_runtime`;
-      await tx`GRANT USAGE ON SCHEMA public TO recovery_runtime`;
+      await tx`REVOKE EXECUTE ON FUNCTION public.recovery_policy_probe() FROM PUBLIC`;
+      await tx`GRANT CONNECT ON DATABASE recovery_target TO recovery_runtime, recovery_denied`;
+      await tx`GRANT USAGE ON SCHEMA public TO recovery_runtime, recovery_denied`;
       await tx`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO recovery_runtime`;
       await tx`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO recovery_runtime`;
+      await tx`GRANT EXECUTE ON FUNCTION public.recovery_policy_probe() TO recovery_runtime`;
     });
-    const runtimeUrl = new URL(targetUrl);
-    runtimeUrl.username = "recovery_runtime";
-    runtimeUrl.password = "recovery-fixture-only";
-    recovered = createDb(runtimeUrl.toString());
+    recovered = createDb(roleUrl(targetUrl, "recovery_runtime", "recovery-fixture-runtime"));
+    denied = createDb(roleUrl(targetUrl, "recovery_denied", "recovery-fixture-denied"));
     expect(await recovered.$client`SELECT current_user AS role, current_database() AS database`).toEqual([
       { role: "recovery_runtime", database: "recovery_target" },
     ]);
+    expect(await recovered.$client`SELECT public.recovery_policy_probe() AS result`).toEqual([{ result: 1 }]);
+    expect(await denied.$client`SELECT current_user AS role`).toEqual([{ role: "recovery_denied" }]);
+    await expect(denied.$client`SELECT public.recovery_policy_probe() AS result`).rejects.toMatchObject({
+      code: "42501", message: expect.stringContaining("permission denied for function recovery_policy_probe"),
+    });
     expect(readConfigFile()).toMatchObject({
       database: { mode: "postgres" }, server: { serveUi: false }, telemetry: { enabled: false },
     });
@@ -197,7 +236,7 @@ it.skipIf(process.env.PROPRIO_LINUX_RECOVERY_DRILL !== "1")("recovers an isolate
       try {
         const clients = await Promise.allSettled([
           sourceDb?.$client.end({ timeout: 1 }), restoreOwner?.$client.end({ timeout: 1 }),
-          recovered?.$client.end({ timeout: 1 }),
+          recovered?.$client.end({ timeout: 1 }), denied?.$client.end({ timeout: 1 }),
         ]);
         for (const client of clients) if (client.status === "rejected") throw client.reason;
       } finally {
