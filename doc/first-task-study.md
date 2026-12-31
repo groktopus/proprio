@@ -56,13 +56,16 @@ hardware serials, IP addresses, organization names, or custom profile text.
 ## Report format and privacy
 
 Create a report from the template in [the report tool](../scripts/first-task-study-reports.mjs),
-then validate it before sending it to the maintainer's announced handoff
-route. The route is supplied only when a cohort opens. Participation is
+fill every placeholder from the announced cohort, then sanitize it before
+sending it to the maintainer's announced handoff route. Send only the
+sanitized output, never the original input. The route is supplied only when a cohort opens. Participation is
 voluntary; operators can stop without sending a report. Do not attach task
 content, prompts, credentials, environment files, screenshots, private logs,
 stack traces, or free-form comments. Do not add identifying context to a
 report. The tool rejects fields outside its allowlist so accidental extra
-content is caught before handoff.
+content is caught before handoff. It writes a new canonical JSON file with
+only validated fields. Send that sanitized file so duplicate input keys
+cannot carry hidden earlier values into the handoff.
 
 The tool runs locally, reads only the files named on the command line, and
 does not make network requests. The maintainer keeps source reports in a
@@ -75,24 +78,40 @@ aggregate and the methodology needed to reproduce it.
 
 When a cohort is open, the maintainer provides an inclusive UTC date range, pinned
 revision, profile, adapter, minimum sample size, and private handoff route.
-Participants can generate a blank report and validate a completed file:
+Participants can generate a report template and write a canonical sanitized
+copy for handoff:
 
 ```sh
 node scripts/first-task-study-reports.mjs template --out first-task-report.json
-node scripts/first-task-study-reports.mjs validate first-task-report.json
+node scripts/first-task-study-reports.mjs sanitize first-task-report.json \
+  --out first-task-report.sanitized.json
 ```
 
-After reports arrive through the announced route, place copies in a restricted
-local directory and aggregate them without editing their source files:
+The maintainer also supplies a cohort manifest with the exact window, revision,
+profile, adapter and minimum report count:
+
+```json
+{
+  "studyWindow": "2027-01-01..2027-03-31",
+  "candidateSha": "full 40-character candidate SHA",
+  "linuxProfile": "ubuntu-24.04-x86_64",
+  "adapter": "codex",
+  "minReports": 8
+}
+```
+
+After sanitized reports arrive through the announced route, place copies in a
+restricted local directory and aggregate them against that manifest:
 
 ```sh
-node scripts/first-task-study-reports.mjs aggregate ./private-reports/*.json \
+node scripts/first-task-study-reports.mjs aggregate --cohort ./cohort.json \
+  ./private-reports/*.json \
   --out first-task-baseline.json
 ```
 
-Aggregation rejects duplicate report IDs, malformed reports, mixed cohort
-windows, revisions, profiles or adapters, and fewer than five records. Five
-is the minimum publishable cohort size. It emits no report IDs or row-level
+Aggregation rejects duplicate report IDs, malformed reports, and reports that
+do not match the manifest. It also requires the greater of five reports and
+the manifest's `minReports`. It emits no report IDs or row-level
 values. The output includes the denominator, outcome and intervention counts
 when complementary suppression permits them, completion rate when available,
 coarse median and 90th percentile timing bands, terminal-stage counts, and

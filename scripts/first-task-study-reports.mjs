@@ -38,27 +38,32 @@ function isRealUtcTimestamp(value) {
 function usage() {
   console.log(`Usage:
   node scripts/first-task-study-reports.mjs template [--out FILE]
-  node scripts/first-task-study-reports.mjs validate FILE
-  node scripts/first-task-study-reports.mjs aggregate FILE... [--out FILE]
+  node scripts/first-task-study-reports.mjs sanitize FILE --out FILE
+  node scripts/first-task-study-reports.mjs aggregate --cohort FILE REPORT... [--out FILE]
 
 Report files are JSON objects. Aggregation is local and emits aggregate values
-only. At least ${MIN_PUBLISHABLE} reports are required.`);
+only. The cohort file sets the pinned window, SHA, profile, adapter and minimum.
+At least ${MIN_PUBLISHABLE} reports are required.`);
 }
 
 function parseArgs(argv) {
   const args = [];
   let out;
+  let cohort;
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === '--out') {
       if (!argv[i + 1] || out) throw new Error('--out needs one file path');
       out = argv[++i];
+    } else if (argv[i] === '--cohort') {
+      if (!argv[i + 1] || cohort) throw new Error('--cohort needs one file path');
+      cohort = argv[++i];
     } else if (argv[i].startsWith('--')) {
       throw new Error(`unknown option: ${argv[i]}`);
     } else {
       args.push(argv[i]);
     }
   }
-  return { args, out };
+  return { args, out, cohort };
 }
 
 export function validateReport(report, label = 'report') {
@@ -122,6 +127,31 @@ export function validateReport(report, label = 'report') {
   return errors;
 }
 
+function validateCohort(cohort) {
+  const errors = [];
+  const expected = ['studyWindow', 'candidateSha', 'linuxProfile', 'adapter', 'minReports'];
+  if (!cohort || typeof cohort !== 'object' || Array.isArray(cohort)) return ['cohort must be one JSON object'];
+  if (Object.keys(cohort).some((key) => !expected.includes(key))) errors.push('cohort contains unsupported fields');
+  for (const key of expected) if (!(key in cohort)) errors.push(`cohort is missing ${key}`);
+  if (typeof cohort.studyWindow !== 'string' || !/^\d{4}-\d\d-\d\d\.\.\d{4}-\d\d-\d\d$/.test(cohort.studyWindow)) {
+    errors.push('cohort studyWindow must be an inclusive UTC date range');
+  } else {
+    const [start, end] = cohort.studyWindow.split('..');
+    if (!isRealUtcDate(start) || !isRealUtcDate(end) || start > end) errors.push('cohort studyWindow must contain valid dates in ascending order');
+  }
+  if (typeof cohort.candidateSha !== 'string' || !/^[0-9a-f]{40}$/i.test(cohort.candidateSha)) errors.push('cohort candidateSha must be a full 40-character Git SHA');
+  if (!profiles.has(cohort.linuxProfile)) errors.push('cohort linuxProfile is unsupported');
+  if (!adapters.has(cohort.adapter)) errors.push('cohort adapter is unsupported');
+  if (!Number.isSafeInteger(cohort.minReports) || cohort.minReports < 1) errors.push('cohort minReports must be a positive integer');
+  return errors;
+}
+
+export function sanitizeReport(report) {
+  const errors = validateReport(report);
+  if (errors.length) throw new Error(errors.join('\n'));
+  return Object.fromEntries([...allowed].map((key) => [key, report[key]]));
+}
+
 async function loadReport(file) {
   let parsed;
   try {
@@ -130,6 +160,18 @@ async function loadReport(file) {
     throw new Error('cannot read valid JSON from report file');
   }
   const errors = validateReport(parsed);
+  if (errors.length) throw new Error(errors.join('\n'));
+  return parsed;
+}
+
+async function loadCohort(file) {
+  let parsed;
+  try {
+    parsed = JSON.parse(await readFile(file, 'utf8'));
+  } catch {
+    throw new Error('cannot read valid JSON from cohort file');
+  }
+  const errors = validateCohort(parsed);
   if (errors.length) throw new Error(errors.join('\n'));
   return parsed;
 }
@@ -155,7 +197,9 @@ function elapsedBand(seconds) {
   return '60m+';
 }
 
-export function aggregateReports(reports) {
+export function aggregateReports(reports, cohort) {
+  const cohortErrors = validateCohort(cohort);
+  if (cohortErrors.length) throw new Error(cohortErrors.join('\n'));
   const errors = reports.flatMap((report, index) => validateReport(report, `report ${index + 1}`));
   if (errors.length) throw new Error(errors.join('\n'));
   const ids = new Set();
@@ -164,9 +208,16 @@ export function aggregateReports(reports) {
     if (ids.has(canonicalId)) throw new Error('duplicate report ID');
     ids.add(canonicalId);
   }
-  const cohortKeys = new Set(reports.map((r) => JSON.stringify([r.studyWindow, r.candidateSha, r.linuxProfile, r.adapter])));
-  if (cohortKeys.size !== 1) throw new Error('reports must share studyWindow, candidateSha, linuxProfile and adapter');
-  if (reports.length < MIN_PUBLISHABLE) throw new Error(`cohort has ${reports.length} reports; ${MIN_PUBLISHABLE} are required for a publishable aggregate`);
+  for (const report of reports) {
+    if (report.studyWindow !== cohort.studyWindow
+      || report.candidateSha.toLowerCase() !== cohort.candidateSha.toLowerCase()
+      || report.linuxProfile !== cohort.linuxProfile
+      || report.adapter !== cohort.adapter) {
+      throw new Error('report does not match the announced cohort');
+    }
+  }
+  const minimumReports = Math.max(MIN_PUBLISHABLE, cohort.minReports);
+  if (reports.length < minimumReports) throw new Error(`cohort has fewer than the required ${minimumReports} reports`);
 
   const completed = reports.filter((r) => r.outcome === 'completed');
   const elapsed = completed.map((r) => (Date.parse(r.endedAt) - Date.parse(r.startedAt)) / 1000).sort((a, b) => a - b);
@@ -190,6 +241,7 @@ export function aggregateReports(reports) {
     candidateSha: metadata.candidateSha,
     linuxProfile: metadata.linuxProfile,
     adapter: metadata.adapter,
+    minimumReports,
     denominator: reports.length,
     completed: completedPublic,
     completionRate: outcomeCountsArePublic
@@ -218,37 +270,40 @@ async function main() {
     usage();
     return;
   }
-  const { args, out } = parseArgs(rest);
+  const { args, out, cohort } = parseArgs(rest);
   if (command === 'template') {
-    if (args.length || !out) throw new Error('template requires --out FILE');
+    if (args.length || !out || cohort) throw new Error('template requires --out FILE');
     const template = {
       schemaVersion: 1,
       reportId: randomUUID(),
-      studyWindow: '2027-01-01..2027-03-31',
+      studyWindow: 'REPLACE_WITH_COHORT_UTC_DATE_RANGE',
       candidateSha: 'REPLACE_WITH_FULL_40_CHARACTER_SHA',
-      linuxProfile: 'ubuntu-24.04-x86_64',
-      adapter: 'codex',
-      startedAt: '2027-01-01T09:00:00Z',
-      endedAt: '2027-01-01T09:30:00Z',
-      outcome: 'stalled',
-      terminalStage: 'onboarding',
+      linuxProfile: 'REPLACE_WITH_COHORT_PROFILE',
+      adapter: 'REPLACE_WITH_COHORT_ADAPTER',
+      startedAt: 'REPLACE_WITH_UTC_TIMESTAMP',
+      endedAt: 'REPLACE_WITH_UTC_TIMESTAMP',
+      outcome: 'REPLACE_WITH_completed_OR_stalled',
+      terminalStage: 'REPLACE_WITH_TERMINAL_STAGE',
       maintainerIntervened: false,
       optionalPathsExercised: [],
     };
     await writeFile(out, `${JSON.stringify(template, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
-    console.log(`Wrote private report template to ${out}; replace every example value before validation.`);
+    console.log(`Wrote private report template to ${out}; replace every placeholder before sanitizing.`);
     return;
   }
-  if (command === 'validate') {
-    if (args.length !== 1 || out) throw new Error('validate requires exactly one report file');
-    await loadReport(args[0]);
-    console.log('Report is valid.');
+  if (command === 'sanitize') {
+    if (args.length !== 1 || !out || cohort) throw new Error('sanitize requires one report file and --out FILE');
+    const report = await loadReport(args[0]);
+    const sanitized = sanitizeReport(report);
+    await writeFile(out, `${JSON.stringify(sanitized, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
+    console.log(`Wrote sanitized report to ${out}. Send only this output, not the input file.`);
     return;
   }
   if (command === 'aggregate') {
-    if (!args.length) throw new Error('aggregate needs one or more report files');
+    if (!args.length || !cohort) throw new Error('aggregate requires --cohort FILE and one or more report files');
     const reports = await Promise.all(args.map(loadReport));
-    const result = aggregateReports(reports);
+    const manifest = await loadCohort(cohort);
+    const result = aggregateReports(reports, manifest);
     const output = `${JSON.stringify(result, null, 2)}\n`;
     if (out) await writeFile(out, output, { flag: 'wx', mode: 0o600 });
     else process.stdout.write(output);

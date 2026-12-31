@@ -8,7 +8,7 @@ trap 'rm -rf "$study_tmp"' EXIT
 unknown_report="$study_tmp/unknown-key.json"
 unknown_stderr="$study_tmp/unknown-key.stderr"
 printf '%s\n' '{"privateSentinel":"PRIVATE_UNKNOWN_KEY_SENTINEL"}' > "$unknown_report"
-if node "$repo_root/scripts/first-task-study-reports.mjs" validate "$unknown_report" 2> "$unknown_stderr"; then
+if node "$repo_root/scripts/first-task-study-reports.mjs" sanitize "$unknown_report" --out "$study_tmp/unknown-clean.json" 2> "$unknown_stderr"; then
   echo 'expected validation to reject an unknown field' >&2
   exit 1
 fi
@@ -21,7 +21,7 @@ grep -F 'contains unsupported fields' "$unknown_stderr" >/dev/null
 malformed_report="$study_tmp/malformed.json"
 malformed_stderr="$study_tmp/malformed.stderr"
 printf '%s\n' '{"privateSentinel":"PRIVATE_MALFORMED_JSON_SENTINEL"' > "$malformed_report"
-if node "$repo_root/scripts/first-task-study-reports.mjs" validate "$malformed_report" 2> "$malformed_stderr"; then
+if node "$repo_root/scripts/first-task-study-reports.mjs" sanitize "$malformed_report" --out "$study_tmp/malformed-clean.json" 2> "$malformed_stderr"; then
   echo 'expected validation to reject malformed JSON' >&2
   exit 1
 fi
@@ -30,5 +30,69 @@ if grep -F 'PRIVATE_MALFORMED_JSON_SENTINEL' "$malformed_stderr"; then
   exit 1
 fi
 grep -F 'cannot read valid JSON from report file' "$malformed_stderr" >/dev/null
+
+duplicate_report="$study_tmp/duplicate-key.json"
+sanitized_report="$study_tmp/sanitized-report.json"
+cat > "$duplicate_report" <<'JSON'
+{
+  "schemaVersion": 1,
+  "reportId": "12345678-1234-4abc-8def-1234567890ab",
+  "studyWindow": "2027-01-01..2027-03-31",
+  "candidateSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "linuxProfile": "ubuntu-24.04-x86_64",
+  "adapter": "PRIVATE_DUPLICATE_KEY_SENTINEL",
+  "adapter": "codex",
+  "startedAt": "2027-01-02T09:00:00Z",
+  "endedAt": "2027-01-02T09:30:00Z",
+  "outcome": "completed",
+  "terminalStage": "persisted_first_result",
+  "maintainerIntervened": false,
+  "optionalPathsExercised": []
+}
+JSON
+node "$repo_root/scripts/first-task-study-reports.mjs" sanitize "$duplicate_report" --out "$sanitized_report" >/dev/null
+if grep -F 'PRIVATE_DUPLICATE_KEY_SENTINEL' "$sanitized_report"; then
+  echo 'sanitized output retained an earlier duplicate value' >&2
+  exit 1
+fi
+[[ "$(grep -c '"adapter"' "$sanitized_report")" == 1 ]]
+
+cohort_file="$study_tmp/cohort.json"
+cohort_reports=()
+for report_number in 1 2 3 4 5; do
+  printf -v report_id '%08x-0000-4000-8000-%012x' "$report_number" "$report_number"
+  report_file="$study_tmp/cohort-$report_number.json"
+  cat > "$report_file" <<JSON
+{
+  "schemaVersion": 1,
+  "reportId": "$report_id",
+  "studyWindow": "2027-01-01..2027-03-31",
+  "candidateSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "linuxProfile": "ubuntu-24.04-x86_64",
+  "adapter": "codex",
+  "startedAt": "2027-01-02T09:00:00Z",
+  "endedAt": "2027-01-02T09:30:00Z",
+  "outcome": "completed",
+  "terminalStage": "persisted_first_result",
+  "maintainerIntervened": false,
+  "optionalPathsExercised": []
+}
+JSON
+  cohort_reports+=("$report_file")
+done
+cat > "$cohort_file" <<'JSON'
+{
+  "studyWindow": "2027-01-01..2027-03-31",
+  "candidateSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "linuxProfile": "ubuntu-24.04-x86_64",
+  "adapter": "codex",
+  "minReports": 6
+}
+JSON
+if node "$repo_root/scripts/first-task-study-reports.mjs" aggregate --cohort "$cohort_file" "${cohort_reports[@]}" 2> "$study_tmp/cohort.stderr"; then
+  echo 'expected aggregate to enforce the announced cohort minimum' >&2
+  exit 1
+fi
+grep -F 'fewer than the required 6 reports' "$study_tmp/cohort.stderr" >/dev/null
 
 echo 'CLI privacy checks passed.'

@@ -22,6 +22,17 @@ function report(overrides = {}) {
   };
 }
 
+function cohort(overrides = {}) {
+  return {
+    studyWindow: '2027-01-01..2027-03-31',
+    candidateSha: 'a'.repeat(40),
+    linuxProfile: 'ubuntu-24.04-x86_64',
+    adapter: 'codex',
+    minReports: 5,
+    ...overrides,
+  };
+}
+
 test('uses complementary suppression when totals could reveal a small outcome or stage count', () => {
   const reports = Array.from({ length: 5 }, () => report({ optionalPathsExercised: ['restore'] }));
   reports.push(report({
@@ -30,7 +41,7 @@ test('uses complementary suppression when totals could reveal a small outcome or
     endedAt: '2027-01-02T09:10:00Z',
     maintainerIntervened: true,
   }));
-  const aggregate = aggregateReports(reports);
+  const aggregate = aggregateReports(reports, cohort());
   assert.equal(aggregate.denominator, 6);
   assert.deepEqual(aggregate.completed, { suppressed: true });
   assert.deepEqual(aggregate.stalled, { suppressed: true });
@@ -50,7 +61,7 @@ test('publishes only coarse elapsed-time bands, including for completed assisted
     endedAt: new Date(Date.parse('2027-01-02T09:00:00Z') + minute * 60_000).toISOString(),
     maintainerIntervened: index === 0,
   }));
-  const aggregate = aggregateReports(reports);
+  const aggregate = aggregateReports(reports, cohort());
   assert.deepEqual(aggregate.completedElapsedBands, { median: '15–30m', p90: '60m+' });
   assert.equal('completedElapsedSeconds' in aggregate, false);
   for (const seconds of [600, 900, 1200, 1800, 3600]) {
@@ -60,13 +71,13 @@ test('publishes only coarse elapsed-time bands, including for completed assisted
 
 test('publishes completion rates for all-completed and all-stalled cohorts', () => {
   const completed = Array.from({ length: 5 }, () => report());
-  assert.equal(aggregateReports(completed).completionRate, 1);
+  assert.equal(aggregateReports(completed, cohort()).completionRate, 1);
 
   const stalled = Array.from({ length: 5 }, () => report({
     outcome: 'stalled',
     terminalStage: 'onboarding',
   }));
-  assert.equal(aggregateReports(stalled).completionRate, 0);
+  assert.equal(aggregateReports(stalled, cohort()).completionRate, 0);
 });
 
 test('rejects normalized calendar dates in cohort windows and report timestamps', () => {
@@ -78,7 +89,13 @@ test('requires canonical lowercase UUIDs and rejects duplicate report IDs', () =
   const uppercase = report({ reportId: 'A1B2C3D4-1234-4ABC-8DEF-1234567890AB' });
   assert.match(validateReport(uppercase).join('\n'), /lowercase generated UUID/);
   const duplicate = report();
-  assert.throws(() => aggregateReports([duplicate, { ...duplicate }]), /duplicate report ID/);
+  assert.throws(() => aggregateReports([duplicate, { ...duplicate }], cohort()), /duplicate report ID/);
+});
+
+test('requires reports to match the announced cohort and minimum sample size', () => {
+  const reports = Array.from({ length: 5 }, () => report());
+  assert.throws(() => aggregateReports(reports, cohort({ candidateSha: 'b'.repeat(40) })), /does not match the announced cohort/);
+  assert.throws(() => aggregateReports(reports, cohort({ minReports: 6 })), /fewer than the required 6 reports/);
 });
 
 test('rejects a separate help-request timestamp so completed timing ends at result confirmation', () => {
