@@ -18,7 +18,9 @@ storage layout, key custody or worker recovery behavior.
 1. Start with no real provider access. In the QA fixture create a task,
    a completed run, an attachment with known bytes, an encrypted test
    secret and an observable external effect against a stub with its own
-   receipt ledger. Include an uncertain publication where the stub accepted
+   receipt ledger. Record every attempt before any deduplication,
+   separately from accepted effects, keyed by unique test ID. Include
+   an uncertain publication where the stub accepted
    a send but the application lacks its acknowledgement.
 2. Drain and fence writers and schedulers across all QA replicas. Hold
    credentials and deny provider egress. Keep the stub ledger outside
@@ -46,7 +48,14 @@ storage layout, key custody or worker recovery behavior.
    to restore the QA instance to T under a new isolated identifier. In
    the restore request explicitly select the approved private QA subnet
    group, disable public access and attach only security groups that
-   restrict database ingress to the isolated recovery client. Verify the
+   restrict database ingress to the isolated recovery client. Enforce
+   default-deny outbound networking from database creation. Before
+   requesting restore, verify the effective network rules and prepare
+   restore settings that disable database-side job schedulers and
+   application background workers from first startup. If the profile
+   cannot guarantee isolation at creation, stop before restoring.
+   Confirm the resulting controls through the management plane before
+   any client connects and keep them active throughout validation. Verify the
    account, region, VPC, subnets, effective ingress rules and public access
    setting on the resulting instance before connecting. Confirm that
    the endpoint and immutable resource identity differ from the source.
@@ -78,8 +87,8 @@ storage layout, key custody or worker recovery behavior.
    Compare unresolved sends with the independent stub ledger. Preserve
    uncertain state when evidence is insufficient. A matching message
    body cannot establish identity. Before startup, record the independent
-   ledger count for the pre-loss send (exactly one) and a fresh test ID
-   (zero). Never replay to find out whether a send succeeded.
+   ledger counts for the pre-loss send (one attempt and one effect)
+   and a fresh test ID (zero of each). Never replay to find out whether a send succeeded.
 4. Reconcile queued agents, interrupted runs, missed schedules and
    background deliveries offline. Do not start a controller that could
    dispatch unrelated work. If isolation cannot be enforced, stop here.
@@ -89,7 +98,9 @@ storage layout, key custody or worker recovery behavior.
    verify one durable receipt, then read the result back through the API.
    Use the fresh ID for its publication. After all validation attempts
    settle, read the independent ledger again. Require exactly one receipt
-   each for the fresh ID and the pre-loss ID. Any duplicate fails the
+   each for the fresh ID and the pre-loss ID. Require zero new attempts
+   for the pre-loss ID and one attempt for the fresh ID. Include rejected
+   and deduplicated attempts in these counts. Any duplicate fails the
    drill. If the ledger cannot distinguish the two or outstanding attempts
    could still act, mark the result incomplete and keep delivery fenced.
    Record this time separately from first readiness. Compare time from
