@@ -156,10 +156,21 @@ it.skipIf(process.env.PROPRIO_LINUX_RECOVERY_DRILL !== "1")("recovers an isolate
     // The dump omits ACLs. Model one explicit PUBLIC revocation that the
     // deployment's separate access manifest must put back.
     await db.$client.begin(async tx => {
+      await tx`CREATE ROLE recovery_runtime NOLOGIN`;
       await tx`CREATE FUNCTION public.recovery_policy_probe() RETURNS int LANGUAGE sql AS 'SELECT 1'`;
       await tx`REVOKE EXECUTE ON FUNCTION public.recovery_policy_probe() FROM PUBLIC`;
+      await tx`GRANT EXECUTE ON FUNCTION public.recovery_policy_probe() TO recovery_runtime`;
     });
     const checkpoint = Date.now();
+    const [sourcePolicy] = await db.$client`
+      SELECT EXISTS (
+        SELECT 1 FROM pg_proc routine
+        CROSS JOIN LATERAL aclexplode(coalesce(routine.proacl, acldefault('f', routine.proowner))) permission
+        WHERE routine.oid = 'public.recovery_policy_probe()'::regprocedure
+          AND permission.grantee = 0 AND permission.privilege_type = 'EXECUTE'
+      ) AS "publicExecute",
+      has_function_privilege('recovery_runtime', 'public.recovery_policy_probe()', 'EXECUTE') AS "runtimeExecute"`;
+    expect(sourcePolicy).toEqual({ publicExecute: false, runtimeExecute: true });
 
     // Writers remain quiescent until both the database and the filesystem copy are ready.
     const archive = await runDatabaseBackup({
@@ -173,6 +184,7 @@ it.skipIf(process.env.PROPRIO_LINUX_RECOVERY_DRILL !== "1")("recovers an isolate
       recursive: true, preserveTimestamps: true, filter: source => source !== join(primary, "keys"),
     });
     await cp(join(primary, "keys"), keyCustody, { recursive: true, preserveTimestamps: true });
+    await writeFile(join(custody, "instance", "routine-access-policy.json"), JSON.stringify(sourcePolicy), { mode: 0o600 });
     await writeFile(join(custody, "manifest.json"), JSON.stringify(await fixtureDigests(custody)), { mode: 0o600 });
     const [afterCapture] = await db.insert(issueComments).values({
       companyId: company.id, issueId: issue.id, authorType: "user", body: "Committed after capture",
@@ -216,6 +228,9 @@ it.skipIf(process.env.PROPRIO_LINUX_RECOVERY_DRILL !== "1")("recovers an isolate
     await cp(join(custody, "instance"), restoredHome, { recursive: true, preserveTimestamps: true });
     await cp(keyCustody, join(restoredHome, "keys"), { recursive: true, preserveTimestamps: true });
     configure(restoredHome);
+    const restoredPolicy: unknown = JSON.parse(await readFile(join(restoredHome, "routine-access-policy.json"), "utf8"));
+    // This drill accepts one known routine policy and applies fixed statements.
+    expect(restoredPolicy).toEqual({ publicExecute: false, runtimeExecute: true });
     await restoreOwner.$client.begin(async tx => {
       await tx`REVOKE EXECUTE ON FUNCTION public.recovery_policy_probe() FROM PUBLIC`;
       await tx`GRANT CONNECT ON DATABASE recovery_target TO recovery_runtime, recovery_denied`;

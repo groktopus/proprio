@@ -13,6 +13,7 @@ time objective (RTO), and the maximum interval between usable recovery sets.
 | Instance configuration | Keep sanitized copies of `config.json`, the instance `.env`, and the service or Compose definition. Include mounted configuration and environment overrides, with references for values supplied from separate secret custody. Include PostgreSQL role and access-policy definitions. |
 | Files and workspaces | Inventory the actual storage directories, mounted local workspaces, unpushed Git refs and changes, run logs, and any runner or account directories needed for recovery. For object storage, retain the version or exported copy of each required bucket or prefix and verify that the restore identity can fetch it. |
 | Key material | Keep the exact local encrypted master key or the secret-manager reference and key version. Include any other deployment-managed keys required to access or decrypt restored objects, secrets or services. Apply the original restrictive file modes. |
+| Deletion record | Retain an authoritative deletion journal or external record that survives loss of the source and its volumes. Keep it current between database backups. Record the checkpoint or cursor that ties it to each backup. |
 
 1. Stop write admission and drain or stop Proprio, its workers and runners, and
    other writers to the database and the inventoried storage. Keep PostgreSQL
@@ -52,16 +53,16 @@ time objective (RTO), and the maximum interval between usable recovery sets.
 
 1. Record when the loss is declared. Keep the old source fenced from the
    database, storage and providers. Provision clean Linux storage and a
-   compatible, empty PostgreSQL database. Recreate the source encoding, locale
-   provider, collation and character classification. Reapply database-specific
-   and role-specific overrides. Verify these values and the collation version
-   before importing the archive. Qualify a different collation as a separate
-   migration because it can change sorting and index behavior.
-   Provision the recorded roles and memberships. Restrict database admission
-   before enabling connections on the target. Admit the provisioning and
-   restore identities first, and admit only designated validation identities
-   after applying the restored access policy. Block provider egress and public
-   ingress until cutover approval.
+   compatible, empty PostgreSQL database. Provision the recorded roles and
+   memberships while admission is restricted. Recreate the source encoding,
+   locale provider, collation and character classification. Apply the recorded
+   database and role settings after the database and roles exist. Verify these
+   values and the collation version before importing the archive. Qualify a
+   different collation as a separate migration because it can change sorting
+   and index behavior. Restrict database admission before enabling connections.
+   Admit the provisioning and restore identities first. Admit only designated
+   validation identities after applying the restored access policy. Block
+   provider egress and public ingress until cutover approval.
    Keep normal agent workers, schedulers and other background jobs paused.
    An ingress or egress block alone does not stop local job execution.
 2. Retrieve the selected set and verify the manifest. Use an administrative
@@ -82,10 +83,13 @@ time objective (RTO), and the maximum interval between usable recovery sets.
    Use the runtime identity for the controlled run below. Start with the
    archived Proprio revision and qualify upgrades separately. Validate key file
    ownership and access before attempting decryption.
-4. Before restarting workers, reconcile outbound side effects and identify
-   deletion obligations that the older archive can revive. Before reopening
-   ingress, replay required deletions or quarantine affected records and
-   objects. Verify through the application that protected data cannot be read
+4. Before restarting workers, reconcile outbound side effects. Use the
+   independently durable deletion record to identify deletions the restore can
+   undo. Verify continuous coverage from the recovered checkpoint through
+   source fencing. If there is a gap, quarantine the affected scope and keep
+   its ingress closed until you can establish coverage. Replay required
+   deletions or quarantine affected records and objects before reopening
+   ingress. Verify through the application that protected data cannot be read
    and attachments or other objects cannot be downloaded, including through
    access paths that bypass a task queue. Keep ingress closed until these
    negative checks pass. Follow the
@@ -136,8 +140,12 @@ files before it starts recovery. The retained archive, configuration, local
 objects, workspace file and master key supply all restored data. The fixture
 writes and reloads a manifest of the archive and ordinary files. It stores the
 test key in a separate directory. A deliberately incomplete copy is rejected
-before database import. The valid manifest and archive are then used for
-recovery. This manifest check is part of the disposable fixture.
+before database import. The valid manifest includes a representative routine
+access policy captured from the source. After source teardown, the drill checks
+that the restored policy matches the expected values. It applies fixed SQL
+statements and checks allowed and denied access. This manifest and policy
+check is part of the disposable fixture. The deployment's independent
+deletion record and quarantine controls need separate qualification.
 The fixture uses one host and test identity for custody. This verifies that the selected
 inputs can restore an instance after source teardown. The deployment drill
 must verify independent custody and separate access to secret material.
@@ -157,12 +165,12 @@ work after reopening. Ambiguous publications remain held.
 
 | Item | Result |
 | --- | --- |
-| Revision | Proprio base `cc7b4ed4758715f8dea1b0a041a59772e5fb27df`. The instance drill source SHA-256 was `3981f9c6d88e065b49bf00d3b5e015d5ab7bc518dcb7b04cec7a3deee3aa821b`. |
+| Revision | Proprio base `cc7b4ed4758715f8dea1b0a041a59772e5fb27df`. The instance drill source SHA-256 was `a2bba6962433bec2240147e498d45c38ef9e89ccc91bc8c782a30768003c6fd4`. |
 | Topology | Ubuntu 24.04 x86-64, Node 24.24.0, two disposable PostgreSQL 18.1 clusters, separate primary, custody and recovery directories on one Linux host. A provisioning login creates the target. A non-superuser database owner without role-creation or database-creation rights restores it. Separate ordinary logins verify database admission during restore, allowed runtime access, and denied routine execution after a `PUBLIC` revocation. |
 | Backup and restore | Native `pg_dump` and `psql` 18.7. The archive reported `pg_dump` and a null fallback reason. |
-| Backup age | 26 ms from archive publication to simulated loss. |
-| Recovery point | 269 ms from the last recovered checkpoint to simulated loss. The post-capture comment was absent after restore. |
-| Recovery time | 3.987 s from simulated loss through source teardown, clean target preparation, the negative manifest check, restore and persisted output from a new agent run. |
+| Backup age | 22 ms from archive publication to simulated loss. |
+| Recovery point | 236 ms from the last recovered checkpoint to simulated loss. The post-capture comment was absent after restore. |
+| Recovery time | 3.886 s from simulated loss through source teardown, clean target preparation, the negative manifest check, restore and persisted output from a new agent run. |
 | Comparison | The fixture met the exercise targets of a 1-minute RPO and a 5-minute RTO. These pilot targets were chosen for the disposable topology. |
 | Discrepancies | The process agent logged that connection tools could not be delivered. The fixture uses no live connection or provider credentials. It exercises the Proprio service entry points with a local process and fake Slack transport. Independent backup custody, live network cutover, full service startup and deployment-owned RPO and RTO measurements remain open. |
 | Owner and cadence | Linux deployment owner. Repeat quarterly and after changes to recovery inputs or topology. |
