@@ -42,9 +42,15 @@ Use disposable data only. Never introduce the lock below on a shared database.
    and wave averages. Short spikes can escape sampling.
 4. Use a separate empty company on the same instance for faults. Offer
    two concurrent wakes. Stop on ambiguous effects, duplicate or lost
-   receipts or failure to drain within ten seconds. Confirm no active
-   attempts before retry. Recheck after the delayed process would have
-   written its result.
+   receipts or failure to drain within ten seconds. Before either retry,
+   require terminal API state and prove that the original process and
+   every descendant have exited. Use the launcher's recorded process
+   identity and a dedicated worker scope with no remaining processes.
+   If the process tree cannot be accounted for, keep the attempt fenced
+   and mark the result ambiguous. After confirming exit, re-read the
+   receipt file. Require no original effect and no pending replacement
+   before submitting exactly one retry. Reconcile both IDs again after
+   the delayed write would have occurred.
 
 ## Observations
 
@@ -75,8 +81,7 @@ Investigate workspace setup before expanding the envelope.
 
 - Delay the first process for four seconds before append. Both requests
   were admitted. One timed out without an effect, the peer succeeded.
-  Remove the delay after verifying the original is terminal and absent
-  from the receipt file. One manual wake succeeded in 605 ms including
+  Follow the exit and receipt checks above before removing the delay. One manual wake succeeded in 605 ms including
   54 ms admission and 29 ms queue. The time spent verifying the failure
   and removing the fault was outside this interval. It used 55% CPU and 841 MiB RSS.
 - Verify the database data directory matches the disposable home. On a
@@ -89,6 +94,9 @@ Investigate workspace setup before expanding the envelope.
   before admission, which queue age alone would miss.
 - After 4.2 more seconds the fault cohort had five terminal runs, four
   distinct receipts and zero backlog. There were no duplicate effects.
+  The original trial checked terminal status and receipts but did not
+  independently attest process-tree exit before retry. Its final effect
+  count cannot establish that the retry was safe at submission time.
   This exercises a slow database and a local process timeout.
   Network partition, database crash, external delivery, real model costs,
   browser fan-out and sustained saturation remain outside the result.
@@ -105,7 +113,7 @@ after reading ok. Exit 75 on TimeoutError and 2 for other fetch errors.
   with exit 75 and one success. Max admission was 284 ms, queue 29 ms and
   wave time 1,797 ms. CPU reached 93%, RSS 909 MiB and four sessions were
   active. The failed request produced no effect.
-- Restore normal latency. The single manual retry drained in 578 ms with
+- Apply the same exit and receipt checks before restoring normal latency. The single manual retry drained in 578 ms with
   41 ms admission, 15 ms queue and one receipt.
 - Repeat the lock procedure with both deadlines. Max admission was 1,547 ms,
   queue 20 ms and wave time 2,019 ms. CPU reached 18%, RSS 910 MiB and
