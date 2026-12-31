@@ -1,8 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { buffer } from "node:stream/consumers";
 import { eq } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
@@ -45,6 +45,28 @@ async function provisionRecoveryTarget(clusterUrl: string) {
 
 const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 
+async function fixtureDigests(custody: string) {
+  const manifest: Record<string, string> = {};
+  for (const directory of ["database", "instance"]) {
+    for (const entry of await readdir(join(custody, directory), { recursive: true, withFileTypes: true })) {
+      if (entry.isDirectory()) continue;
+      const file = join(entry.parentPath, entry.name);
+      if (!entry.isFile()) throw new Error(`Unsupported recovery fixture entry: ${relative(custody, file)}`);
+      manifest[relative(custody, file)] = digest(await readFile(file));
+    }
+  }
+  return manifest;
+}
+
+async function restoreVerifiedFixture(custody: string, connectionString: string, archivePath: string) {
+  const recorded: Record<string, string> = JSON.parse(await readFile(join(custody, "manifest.json"), "utf8"));
+  const observed = await fixtureDigests(custody);
+  for (const file of new Set([...Object.keys(recorded), ...Object.keys(observed)])) {
+    if (recorded[file] !== observed[file]) throw new Error(`Recovery fixture manifest mismatch: ${file}`);
+  }
+  await runDatabaseRestore({ connectionString, backupFile: join(custody, archivePath) });
+}
+
 it.skipIf(process.env.PROPRIO_LINUX_RECOVERY_DRILL !== "1")("recovers an isolated Linux instance from its saved recovery set", async () => {
   expect(process.platform).toBe("linux");
   // The source and target must be separately owned clusters. Never accept a database URL.
@@ -52,6 +74,7 @@ it.skipIf(process.env.PROPRIO_LINUX_RECOVERY_DRILL !== "1")("recovers an isolate
   const root = await mkdtemp(join(tmpdir(), "proprio-linux-recovery-"));
   const primary = join(root, "primary");
   const custody = join(root, "custody");
+  const keyCustody = join(root, "key-custody");
   const restoredHome = join(root, "target");
   const configure = (home: string) => {
     vi.stubEnv("PROPRIO_HOME", home);
@@ -146,7 +169,11 @@ it.skipIf(process.env.PROPRIO_LINUX_RECOVERY_DRILL !== "1")("recovers an isolate
     });
     expect(archive).toMatchObject({ engine: "pg_dump", fallbackReason: null });
     const backupPublished = Date.now();
-    await cp(primary, join(custody, "instance"), { recursive: true, preserveTimestamps: true });
+    await cp(primary, join(custody, "instance"), {
+      recursive: true, preserveTimestamps: true, filter: source => source !== join(primary, "keys"),
+    });
+    await cp(join(primary, "keys"), keyCustody, { recursive: true, preserveTimestamps: true });
+    await writeFile(join(custody, "manifest.json"), JSON.stringify(await fixtureDigests(custody)), { mode: 0o600 });
     const [afterCapture] = await db.insert(issueComments).values({
       companyId: company.id, issueId: issue.id, authorType: "user", body: "Committed after capture",
     }).returning();
@@ -177,9 +204,18 @@ it.skipIf(process.env.PROPRIO_LINUX_RECOVERY_DRILL !== "1")("recovers an isolate
       WHERE roles.rolname = current_user AND databases.datname = current_database()`).toEqual([
       { rolname: "recovery_owner", rolsuper: false, rolcreaterole: false, rolcreatedb: false, owns_database: true },
     ]);
+    const archivePath = relative(custody, archive.backupFile);
+    const damaged = join(root, "damaged-custody");
+    await cp(custody, damaged, { recursive: true, preserveTimestamps: true });
+    await rm(join(damaged, "instance", "workspace", "input.txt"));
+    await expect(restoreVerifiedFixture(damaged, ownerUrl, archivePath))
+      .rejects.toThrow("Recovery fixture manifest mismatch: instance/workspace/input.txt");
+    expect(await restoreOwner.$client`SELECT to_regclass('public.issues') AS restored_table`).toEqual([{ restored_table: null }]);
+
+    await restoreVerifiedFixture(custody, ownerUrl, archivePath);
     await cp(join(custody, "instance"), restoredHome, { recursive: true, preserveTimestamps: true });
+    await cp(keyCustody, join(restoredHome, "keys"), { recursive: true, preserveTimestamps: true });
     configure(restoredHome);
-    await runDatabaseRestore({ connectionString: ownerUrl, backupFile: archive.backupFile });
     await restoreOwner.$client.begin(async tx => {
       await tx`REVOKE EXECUTE ON FUNCTION public.recovery_policy_probe() FROM PUBLIC`;
       await tx`GRANT CONNECT ON DATABASE recovery_target TO recovery_runtime, recovery_denied`;

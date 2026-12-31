@@ -82,8 +82,13 @@ time objective (RTO), and the maximum interval between usable recovery sets.
    Use the runtime identity for the controlled run below. Start with the
    archived Proprio revision and qualify upgrades separately. Validate key file
    ownership and access before attempting decryption.
-4. Before restarting workers, reconcile outbound side effects and any deletion
-   obligations that an older archive can revive. Follow the
+4. Before restarting workers, reconcile outbound side effects and identify
+   deletion obligations that the older archive can revive. Before reopening
+   ingress, replay required deletions or quarantine affected records and
+   objects. Verify through the application that protected data cannot be read
+   and attachments or other objects cannot be downloaded, including through
+   access paths that bypass a task queue. Keep ingress closed until these
+   negative checks pass. Follow the
    [offline Slack publication cutover](database-backups.md#restoring-a-database-with-outbound-slack-publications)
    when applicable. Check each enabled connector and its separate outboxes.
    Review pending agent runs, missed schedules and durable background jobs.
@@ -101,7 +106,8 @@ time objective (RTO), and the maximum interval between usable recovery sets.
    owner accepts the result, resume only the reconciled queues and schedules.
    Keep unresolved items held and reopen egress only for approved connectors.
    Confirm that resumed workers process a controlled item and that unresolved
-   items remain held before reopening public ingress.
+   items remain held. Confirm the deletion checks still pass before reopening
+   public ingress.
 
 Measure backup age from the archive publication to declared loss. Measure the
 recovery point from the last durable checkpoint recovered to declared loss.
@@ -128,7 +134,11 @@ instance fixture uses disposable data and separate loopback PostgreSQL
 clusters. It stops the source cluster and removes the original instance
 files before it starts recovery. The retained archive, configuration, local
 objects, workspace file and master key supply all restored data. The fixture
-uses one host and test identity for custody. This verifies that the selected
+writes and reloads a manifest of the archive and ordinary files. It stores the
+test key in a separate directory. A deliberately incomplete copy is rejected
+before database import. The valid manifest and archive are then used for
+recovery. This manifest check is part of the disposable fixture.
+The fixture uses one host and test identity for custody. This verifies that the selected
 inputs can restore an instance after source teardown. The deployment drill
 must verify independent custody and separate access to secret material.
 The fixture verifies the archived agent command, arguments and working directory. It rebinds
@@ -147,12 +157,12 @@ work after reopening. Ambiguous publications remain held.
 
 | Item | Result |
 | --- | --- |
-| Revision | Proprio base `cc7b4ed4758715f8dea1b0a041a59772e5fb27df`. The instance drill source SHA-256 was `113872143f104c3a743c84a03a82a7169cca5b79c5c79f5775e110e53e9a5654`. |
+| Revision | Proprio base `cc7b4ed4758715f8dea1b0a041a59772e5fb27df`. The instance drill source SHA-256 was `3981f9c6d88e065b49bf00d3b5e015d5ab7bc518dcb7b04cec7a3deee3aa821b`. |
 | Topology | Ubuntu 24.04 x86-64, Node 24.24.0, two disposable PostgreSQL 18.1 clusters, separate primary, custody and recovery directories on one Linux host. A provisioning login creates the target. A non-superuser database owner without role-creation or database-creation rights restores it. Separate ordinary logins verify database admission during restore, allowed runtime access, and denied routine execution after a `PUBLIC` revocation. |
 | Backup and restore | Native `pg_dump` and `psql` 18.7. The archive reported `pg_dump` and a null fallback reason. |
-| Backup age | 30 ms from archive publication to simulated loss. |
-| Recovery point | 227 ms from the last recovered checkpoint to simulated loss. The post-capture comment was absent after restore. |
-| Recovery time | 3.814 s from simulated loss through source teardown, clean target preparation, restore and persisted output from a new agent run. |
+| Backup age | 26 ms from archive publication to simulated loss. |
+| Recovery point | 269 ms from the last recovered checkpoint to simulated loss. The post-capture comment was absent after restore. |
+| Recovery time | 3.987 s from simulated loss through source teardown, clean target preparation, the negative manifest check, restore and persisted output from a new agent run. |
 | Comparison | The fixture met the exercise targets of a 1-minute RPO and a 5-minute RTO. These pilot targets were chosen for the disposable topology. |
 | Discrepancies | The process agent logged that connection tools could not be delivered. The fixture uses no live connection or provider credentials. It exercises the Proprio service entry points with a local process and fake Slack transport. Independent backup custody, live network cutover, full service startup and deployment-owned RPO and RTO measurements remain open. |
 | Owner and cadence | Linux deployment owner. Repeat quarterly and after changes to recovery inputs or topology. |
