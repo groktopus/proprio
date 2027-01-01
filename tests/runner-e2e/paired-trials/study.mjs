@@ -14,11 +14,20 @@ function canonical(value) {
 export const digest = value => createHash("sha256").update(JSON.stringify(canonical(value))).digest("hex");
 export const read = file => JSON.parse(readFileSync(file, "utf8"));
 export const save = (file, value) => writeFileSync(file, JSON.stringify(value, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+export function terminal(row) {
+  return !["unstarted", "unresolved", "awaiting-retry"].includes(row.disposition);
+}
+
 export function publishLedger(dir, ledger) {
+  if (!ledger.rows.every(terminal)) throw new Error("Cannot publish incomplete study");
+  publish(dir, join(dir, "ledger.json"), ledger);
+}
+
+function publish(dir, destination, value) {
   const temporary = join(dir, "..", ".paired-ledger-" + randomUUID());
-  save(temporary, ledger);
+  save(temporary, value);
   try {
-    linkSync(temporary, join(dir, "ledger.json"));
+    linkSync(temporary, destination);
   } finally {
     unlinkSync(temporary);
   }
@@ -91,7 +100,7 @@ export function replay(dir, seal, simulate) {
   // Validate the complete history before deciding which work can start.
   const history = inspect(dir, seal, spec, schedule);
   const snapshot = optional(join(dir, "ledger.json"));
-  if (snapshot !== undefined && (history.rows.some(r => ["unstarted", "unresolved"].includes(r.disposition)) || digest(snapshot) !== digest(history))) throw new Error("Ledger snapshot mismatch");
+  if (snapshot !== undefined && (!history.rows.every(terminal) || digest(snapshot) !== digest(history))) throw new Error("Ledger snapshot mismatch");
   if (!simulate || snapshot || history.rows.some(row => row.disposition === "unresolved")) return history;
   const ledger = inspect(dir, seal, spec, schedule, simulate, stamp);
   verified(dir, seal);
@@ -119,6 +128,7 @@ function inspect(dir, seal, spec, schedule, simulate, stamp) {
       if (!directory) {
         if (stopped || !simulate) {
           stopped = true;
+          if (i > 1) row.disposition = "awaiting-retry";
           break;
         }
         if (fingerprint(dir) !== stamp) throw new Error("Study seal changed during dispatch");
@@ -135,7 +145,7 @@ function inspect(dir, seal, spec, schedule, simulate, stamp) {
               !hasEvidence(result)) {
             result.outcome = "ungraded";
           }
-          save(resultFile, { attemptId, result, checksum: digest([attemptId, result]) });
+          publish(dir, resultFile, { attemptId, result, checksum: digest([attemptId, result]) });
         } catch {
           save(join(workspace, "failure.json"), { attemptId, owner: "harness",
             expected: fixture.evidenceHash, observed: null, divergence: "missing-receipt" });
@@ -190,7 +200,8 @@ export function validateReceipt(r, limits) {
       (r.turns.length && r.usage !== undefined) ||
       r.turns.some(t => !validId(t.actor) || !["production", "coordination", "verification", "rework", "unknown"].includes(t.purpose) ||
         !(t.cents === null || count(t.cents))) || (r.elapsedMs > limits.deadlineMs && r.outcome !== "timed-out") ||
-      (r.outcome === "no-effect" && r.confirmedNoEffect !== true) ||
+      (r.outcome === "no-effect" && (r.confirmedNoEffect !== true ||
+        ["artifact", "evidenceKey", "lateArtifactHash", "claimedReady"].some(k => k in r))) ||
       ["queueMs", "reviewWaitMs", "humanMs", "rescue", "requiredDecisions"].some(k => k in r && !count(r[k])) ||
       (["accepted", "rejected"].includes(r.outcome) && !hasEvidence(r)) ||
       ("attemptId" in r)) throw new Error("Invalid attempt receipt");

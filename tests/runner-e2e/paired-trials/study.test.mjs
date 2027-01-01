@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { digest, freeze, plan, read, replay } from "./study.mjs";
+import { digest, freeze, plan, read, replay, publishLedger } from "./study.mjs";
 import { summarize } from "./report.mjs";
 import { manifest, run, grade } from "./delegation.mjs";
 import { comparisonSchedule } from "../release-readiness/comparison.mjs";
@@ -205,4 +205,35 @@ test("an interrupted staged ledger leaves the receipts readable", t => {
   const result = run(dir, seal, true);
   writeFileSync(join(dir, "..", ".paired-ledger-interrupted"), "{");
   assert.deepEqual(run(dir, seal, false), result);
+});
+
+test("delivery evidence prevents retry even with a no-effect flag", t => {
+  const { dir, seal } = fixture(t);
+  let calls = 0;
+  assert.throws(() => replay(dir, seal, () => {
+    calls++;
+    return { ...receipt("no-effect"), confirmedNoEffect: true, artifact: "sent" };
+  }), /receipt/);
+  assert.equal(calls, 1);
+});
+
+test("interruption before retry keeps spend, excludes partial latency and resumes once", t => {
+  const { dir, seal, spec } = fixture(t);
+  let executions = 0;
+  const result = replay(dir, seal, () => {
+    if (++executions === 1) return { ...receipt("no-effect", 4), confirmedNoEffect: true };
+    throw new Error("interrupted");
+  });
+  // Reconstruct the directory as it was just before the second intent.
+  rmSync(join(dir, result.rows[0].attempts[1].attemptId), { recursive: true });
+  const ledger = replay(dir, seal);
+  assert.equal(ledger.rows[0].disposition, "awaiting-retry");
+  const arm = summarize(spec, ledger)[ledger.rows[0].arm];
+  assert.equal(arm.accountedCents, 4);
+  assert.equal(arm.elapsedN, 0);
+  assert.equal(arm.missedDeliveries, arm.assigned - 1);
+  assert.throws(() => publishLedger(dir, ledger), /incomplete/);
+  const resumed = replay(dir, seal, () => receipt("cancelled"));
+  assert.equal(resumed.rows[0].attempts.length, 2);
+  assert.equal(resumed.rows[0].disposition, "cancelled");
 });

@@ -1,4 +1,4 @@
-import { digest, plan, validateReceipt } from "./study.mjs";
+import { digest, plan, terminal, validateReceipt } from "./study.mjs";
 
 const sum = values => values.reduce((a, b) => a + b, 0);
 const mean = values => sum(values) / values.length;
@@ -9,7 +9,7 @@ function armSummary(rows) {
   const attempts = rows.flatMap(r => r.attempts);
   const turns = attempts.flatMap(a => a.turns);
   const priced = turns.filter(t => t.cents !== null);
-  const latency = rows.filter(r => r.attempts.length && r.disposition !== "unresolved")
+  const latency = rows.filter(r => terminal(r))
     .map(r => sum(r.attempts.map(a => a.elapsedMs))).sort((a, b) => a - b);
   const count = key => sum(attempts.map(a => a[key] ?? 0));
   const byPurpose = {};
@@ -35,8 +35,10 @@ export function summarize(spec, { rows, seal }) {
     throw new Error("Missing or mismatched scheduled row");
   }
   for (const row of rows) {
+    const last = row.attempts.at(-1)?.outcome ?? "unstarted";
+    const pending = last === "no-effect" && row.attempts.length < spec.limits.attempts;
     if (row.attempts.length > spec.limits.attempts ||
-        row.disposition !== (row.attempts.at(-1)?.outcome ?? "unstarted")) throw new Error("Invalid disposition");
+        row.disposition !== (pending ? "awaiting-retry" : last)) throw new Error("Invalid disposition");
     for (const [index, { attemptId, ...receipt }] of row.attempts.entries()) {
       if (attemptId !== digest([seal, row.trialId, index + 1]) ||
           (index && row.attempts[index - 1].outcome !== "no-effect")) throw new Error("Invalid retry chain");
