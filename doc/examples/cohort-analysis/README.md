@@ -112,7 +112,9 @@ in a temporary directory. It pins the manifest and ledger, compares the report
 with the checked-in copy, and grades the final artifacts again. It projects
 receipts directly into the notebook tables so Python and SQL can recompute
 the comparison without a server. The separate notebook example above checks
-the export format.
+the export format. The artifact digest comparison covers only these pinned
+fixtures. Other JSON values, such as floating-point numbers, can serialize
+differently across Node and Python.
 
 **Hold for both configuration and documentation edits.** Keep one agent.
 The lead, builder and verifier split eliminated two stale edits and two
@@ -131,8 +133,10 @@ agent. The two ungraded timeouts count against acceptance per assignment.
 | Accounted cents | 54 | 132 |
 | Priced turns | 18/18 | 74/76 |
 
-Grouping the two repetitions per case gives eight independent units for
-the calculation. The difference is zero percentage points with a 95%
+Grouping the two repetitions per case gives eight case averages for
+the synthetic calculation. The interval assumes independent cases. These
+constructed examples cannot establish that assumption or represent live
+work. The difference is zero percentage points with a nominal 95%
 interval of about −96 to +96 points. The lower bound misses the required
 +10 points. Extra spend, rescues and 500 ms of additional p95 latency also
 exceed the study limits. The workload reviewer should revisit this only with
