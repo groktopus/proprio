@@ -2,7 +2,7 @@ import { OPENROUTER_ATTRIBUTION_HEADERS } from "@groktopus/shared/openrouter-att
 import { createOpenAI } from "@ai-sdk/openai";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import { experimental_decide as decide, type Experimental_DecisionModel } from "ai";
-import { centsToUnits, exactCentsSchema, matchesDecisionModelIdentity, unitsToCents, type DecisionAnswer, type DecisionProvider, type DecisionRequest } from "@groktopus/shared";
+import { DECISION_MODELS, centsToUnits, exactCentsSchema, matchesDecisionModelIdentity, unitsToCents, type DecisionAnswer, type DecisionProvider, type DecisionRequest } from "@groktopus/shared";
 import { hasOnlyKeys, readObject } from "../lib/objects.js";
 import { providerRetryAfterSeconds } from "./provider-retry-after.js";
 
@@ -64,7 +64,7 @@ function rejectedResponseData(error: unknown) {
   }
   return {};
 }
-export function decisionReceipt(provider: DecisionProvider, result: unknown): DecisionProviderReceipt {
+export function decisionReceipt(provider: DecisionProvider, result: unknown, requestedModel?: string): DecisionProviderReceipt {
   const value = record(result), usage = record(value.usage), metadata = record(value.providerMetadata);
   const response = record(value.response);
   const headers = record(response.headers);
@@ -82,7 +82,8 @@ export function decisionReceipt(provider: DecisionProvider, result: unknown): De
     } };
   }
   // V1 uses the official default endpoint and bounded short text requests. Decisions has its own rate, not the chat model's rate.
-  if (provider === "openai" && inputTokens !== null && inputTokens <= 32_000) {
+  if (provider === "openai" && requestedModel === DECISION_MODELS.openai.id
+    && reportedModelIdentity(response.body) === requestedModel && inputTokens !== null && inputTokens <= 32_000) {
     return { ...base, costCents: unitsToCents(centsToUnits("10") * BigInt(inputTokens) / 1_000_000n), costStatus: "estimated",
       pricingProvenance: { source: "rate_card", version: "openai-decisions-2026-10-07", inputCentsPerMillion: "10.0000000" } };
   }
@@ -112,7 +113,7 @@ export async function runDecisionProvider(input: {
     specificationVersion: "v4", provider: native.provider, modelId: native.modelId, supportedQuestionTypes: native.supportedQuestionTypes,
     async doDecide(args) {
       const response = await ("doDecide" in native ? native.doDecide(args) : native.doEvaluate(args));
-      receipt = decisionReceipt(input.provider, response);
+      receipt = decisionReceipt(input.provider, response, input.model);
       // OpenAI can fill response.modelId with the requested alias. Only the
       // model in the original provider body establishes a reported identity.
       reportedModel = reportedModelIdentity(response.response?.body);
@@ -143,12 +144,13 @@ export async function runDecisionProvider(input: {
     // SDKs can reject refusals or malformed answers before normalized usage.
     // Keep only validated accounting fields, even in this failure path.
     const data = errorIsAbortReason ? {} : rejectedResponseData(error);
-    if (status === undefined || status === 200) reportedModel ??= reportedModelIdentity(data);
+    const responseBody = status === undefined || status === 200 ? data : undefined;
+    reportedModel ??= reportedModelIdentity(responseBody);
     const rawUsage = record(data.usage);
     if (!errorIsAbortReason) {
       const errorReceipt = decisionReceipt(input.provider, { usage: { inputTokens: rawUsage.input_tokens, outputTokens: rawUsage.output_tokens },
         providerMetadata: { openrouter: { usage: { cost: rawUsage.cost } } },
-        response: { id: data.id, headers: record(error).responseHeaders } });
+        response: { id: data.id, headers: record(error).responseHeaders, body: responseBody } }, input.model);
       receipt = receiptCaptured ? mergeReceipts(receipt, errorReceipt) : errorReceipt;
     }
     const rawAnswers = Array.isArray(data.answers) ? data.answers : Object.values(record(data.answers));

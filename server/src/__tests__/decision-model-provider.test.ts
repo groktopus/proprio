@@ -46,12 +46,18 @@ describe("decision provider contract", () => {
     else expect(result.answers?.billing).toMatchObject({ type: "boolean", probability: 0.99 });
     expect(result.receipt).toMatchObject({ costStatus: "reported", costCents: "0.0005166", providerRequestId: "decision-fixture" });
   });
-  it("does not treat the OpenAI SDK's requested-model fallback as provider identity", async () => {
-    const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ ...openaiResponse(), model: undefined }));
+  it.each([
+    [undefined, "provider_model_identity_missing"],
+    ["gpt-unexpected", "provider_model_mismatch"],
+  ])("keeps OpenAI usage unpriced when the wire model is %s", async (model, errorCode) => {
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ ...openaiResponse(), model },
+      { headers: { "x-request-id": "openai-fixture" } }));
     const result = await runDecisionProvider({ provider: "openai", model: DECISION_MODELS.openai.id,
       apiKey: "fixture-key", request: DECISION_TEST_REQUEST, signal: new AbortController().signal }, { fetch: transport });
-    expect(result).toMatchObject({ errorCode: "provider_model_identity_missing", receipt: { inputTokens: 123, costCents: "0.0012300" } });
-    expect(result.reportedModel).toBeUndefined();
+    expect(result).toMatchObject({ errorCode, receipt: { inputTokens: 123, outputTokens: 0,
+      providerRequestId: "openai-fixture", costStatus: "unpriced", costCents: null, pricingProvenance: { source: "unknown" },
+    } });
+    expect(result.reportedModel).toBe(model);
     expect(result.answers).toBeUndefined();
   });
   it("keeps usage for a charged refusal and never treats it as an answer", async () => {
@@ -395,7 +401,9 @@ describe("decision provider contract", () => {
   });
   it("does not invent prices when usage or a supported rate is missing", () => {
     expect(decisionReceipt("openai", {}).costCents).toBeNull();
-    expect(decisionReceipt("openai", { usage: { inputTokens: 100_000 } }).costStatus).toBe("unpriced");
+    expect(decisionReceipt("openai", {
+      usage: { inputTokens: 100_000 }, response: { body: { model: DECISION_MODELS.openai.id } },
+    }, DECISION_MODELS.openai.id).costStatus).toBe("unpriced");
     expect(decisionReceipt("openrouter", { usage: { inputTokens: 1 } }).costCents).toBeNull();
     expect(decisionReceipt("openrouter", { providerMetadata: { openrouter: { usage: { cost: 0 } } } }).costStatus).toBe("reported");
   });
