@@ -312,6 +312,7 @@ describe("company decision service", () => {
     expect(result).toMatchObject({ status: "failed", errorCode: "provider_model_mismatch", reportedModel: "gpt-other",
       usage: { inputTokens: 101, costStatus: "unpriced", costCents: null } });
     expect(result).not.toHaveProperty("answers");
+    if (f.context.actor.type !== "board") throw new Error("Expected a board user for history");
     const history = await service.history(f.companyId, f.context.actor);
     expect(history).toHaveLength(2);
     expect(history).toEqual(expect.arrayContaining([
