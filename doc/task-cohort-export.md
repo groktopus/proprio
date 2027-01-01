@@ -2,10 +2,17 @@
 
 `proprio company task-export <companyId>` freezes company task data for analysis.
 The command requires an inclusive `--from` and exclusive `--to` ISO 8601 task
-creation window, writes a `manifest.json` and NDJSON datasets under `--out`, and
-verifies each file's row count and SHA-256 before reporting success. Optional
-filters are `--status` and `--project-id`. Use `--supersedes-export-id` to make
-a corrected freeze linked to an earlier export with the same selection.
+creation window, reserves a new private output directory under `--out`, writes a
+`manifest.json` and NDJSON datasets, and verifies each file's row count and
+SHA-256 before reporting success. Optional filters are `--status` and
+`--project-id`. Use `--supersedes-export-id` to make a corrected freeze linked
+to an earlier export with the same selection. Retrying that same correction
+request returns its already-created freeze, which recovers from a lost POST
+response without consuming a second correction slot. Use `--resume-export-id`
+to download a known export ID again after a download or local write failure;
+when resuming a correction, also provide its `--supersedes-export-id` so the
+predecessor is checked against the manifest. Both recovery paths validate the
+company, window, filters, and correction predecessor against the manifest.
 
 Schema version 1 uses these files:
 

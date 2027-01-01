@@ -132,6 +132,14 @@ describeEmbeddedPostgres("company task cohort export routes", () => {
     expect(correction.status).toBe(201);
     expect(correction.body.supersedesExportId).toBe(manifest.exportId);
     expect(correction.body.revision).toBe(manifest.revision + 1);
+    const retriedCorrection = await request(app).post(`/api/companies/${companyId}/task-exports`).send({
+      from: from.toISOString(), to: to.toISOString(), supersedesExportId: manifest.exportId,
+    });
+    expect(retriedCorrection.status).toBe(201);
+    expect(retriedCorrection.body.exportId).toBe(correction.body.exportId);
+    const resumedManifest = await request(app).get(`/api/companies/${companyId}/task-exports/${correction.body.exportId}`);
+    expect(resumedManifest.status).toBe(200);
+    expect(resumedManifest.body).toEqual(correction.body);
 
     const tasks = await request(app).get(`/api/companies/${companyId}/task-exports/${manifest.exportId}/files/tasks.ndjson?limit=1`);
     const attempts = await request(app).get(`/api/companies/${companyId}/task-exports/${manifest.exportId}/files/attempts.ndjson?limit=1`);

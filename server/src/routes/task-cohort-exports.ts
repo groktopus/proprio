@@ -15,7 +15,7 @@ import {
   taskCohortExports,
   type Db,
 } from "@groktopus/db";
-import { TASK_COHORT_EXPORT_FILES, taskCohortExportRequestSchema, type TaskCohortExportFileName } from "@groktopus/shared";
+import { TASK_COHORT_EXPORT_FILES, taskCohortExportRequestSchema, type TaskCohortExportFileName, type TaskCohortExportManifest } from "@groktopus/shared";
 import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 import { issueEvidenceReadSqlCondition } from "../services/authorization.js";
 import { heartbeatRunReadSqlCondition } from "../services/heartbeat-run-privacy.js";
@@ -115,9 +115,32 @@ export function taskCohortExportRoutes(db: Db) {
         if (!previous || previous.createdByUserId !== createdByUserId
           || previous.windowFrom.getTime() !== from.getTime() || previous.windowTo.getTime() !== to.getTime()
           || !sameSelection(previous.selection, selection)) throw notFound("Task export not found");
-        const [alreadySuperseded] = await tx.select({ id: taskCohortExports.id }).from(taskCohortExports)
+        const [alreadySuperseded] = await tx.select().from(taskCohortExports)
           .where(eq(taskCohortExports.supersedesExportId, previous.id)).limit(1);
-        if (alreadySuperseded) throw conflict("This export already has a linked correction");
+        if (alreadySuperseded) {
+          if (alreadySuperseded.createdByUserId !== createdByUserId
+            || alreadySuperseded.windowFrom.getTime() !== from.getTime()
+            || alreadySuperseded.windowTo.getTime() !== to.getTime()
+            || !sameSelection(alreadySuperseded.selection, selection)) {
+            throw conflict("This export already has a linked correction");
+          }
+          if (alreadySuperseded.invalidated || alreadySuperseded.membershipCleared || alreadySuperseded.expiresAt <= cutoff) {
+            throw conflict("This correction is no longer available; create a correction from the latest export");
+          }
+          const visibleIssues = alreadySuperseded.issueIds.length ? await tx.select({ id: issues.id }).from(issues).where(and(
+            eq(issues.companyId, companyId), inArray(issues.id, alreadySuperseded.issueIds), issueEvidenceReadSqlCondition(actor),
+          )) : [];
+          const visibleRuns = alreadySuperseded.runIds.length ? await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+            eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, alreadySuperseded.runIds),
+            heartbeatRunReadSqlCondition(tx, actor, companyId, heartbeatRuns.id),
+          )) : [];
+          if (visibleIssues.length !== alreadySuperseded.issueIds.length || visibleRuns.length !== alreadySuperseded.runIds.length) {
+            await tx.update(taskCohortExports).set({ invalidated: true, membershipCleared: true, issueIds: [], runIds: [], files: {} })
+              .where(eq(taskCohortExports.id, alreadySuperseded.id));
+            throw notFound("Task export not found");
+          }
+          return alreadySuperseded.manifest as TaskCohortExportManifest;
+        }
         revision = previous.revision + 1;
         if (!previous.invalidated && !previous.membershipCleared && previous.expiresAt > cutoff) {
           const previousIssues = previous.issueIds.length ? await tx.select({ id: issues.id }).from(issues).where(and(
@@ -283,6 +306,37 @@ export function taskCohortExportRoutes(db: Db) {
     }, { isolationLevel: "repeatable read" });
     publications.forEach(publishActivity);
     res.status(201).json(created);
+  });
+
+  router.get("/:companyId/task-exports/:exportId", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    await assertTaskCohortAnalysisAccess(db, req, companyId);
+    const exportId = req.params.exportId as string;
+    const snapshot = await db.select().from(taskCohortExports).where(and(
+      eq(taskCohortExports.id, exportId), eq(taskCohortExports.companyId, companyId),
+    )).limit(1).then(rows => rows[0]);
+    if (!snapshot || snapshot.invalidated || snapshot.membershipCleared || snapshot.createdByUserId !== req.actor.userId) {
+      throw notFound("Task export not found");
+    }
+    if (snapshot.expiresAt <= new Date()) {
+      await db.update(taskCohortExports).set({ membershipCleared: true, issueIds: [], runIds: [], files: {} })
+        .where(and(eq(taskCohortExports.id, exportId), eq(taskCohortExports.companyId, companyId)));
+      throw notFound("Task export not found");
+    }
+    const actor = req.actor;
+    const visibleIssues = snapshot.issueIds.length ? await db.select({ id: issues.id }).from(issues).where(and(
+      eq(issues.companyId, companyId), inArray(issues.id, snapshot.issueIds), issueEvidenceReadSqlCondition(actor),
+    )) : [];
+    const visibleRuns = snapshot.runIds.length ? await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, snapshot.runIds),
+      heartbeatRunReadSqlCondition(db, actor, companyId, heartbeatRuns.id),
+    )) : [];
+    if (visibleIssues.length !== snapshot.issueIds.length || visibleRuns.length !== snapshot.runIds.length) {
+      await db.update(taskCohortExports).set({ invalidated: true, membershipCleared: true, issueIds: [], runIds: [], files: {} })
+        .where(and(eq(taskCohortExports.id, exportId), eq(taskCohortExports.companyId, companyId)));
+      throw notFound("Task export not found");
+    }
+    res.json(snapshot.manifest);
   });
 
   router.get("/:companyId/task-exports/:exportId/files/:fileName", async (req, res) => {

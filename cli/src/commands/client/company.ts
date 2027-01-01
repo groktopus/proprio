@@ -1,6 +1,6 @@
 import { Command } from "commander";
 import { createHash } from "node:crypto";
-import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, open, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import * as p from "@clack/prompts";
 import pc from "picocolors";
@@ -86,6 +86,7 @@ interface TaskCohortExportOptions extends BaseClientOptions {
   status?: string;
   projectId?: string;
   supersedesExportId?: string;
+  resumeExportId?: string;
 }
 
 interface CompanyFeedbackOptions extends BaseClientOptions {
@@ -211,6 +212,28 @@ function parseAgents(input: string | undefined): "all" | string[] {
 function parseCsvValues(input: string | undefined): string[] {
   if (!input || !input.trim()) return [];
   return Array.from(new Set(input.split(",").map((part) => part.trim()).filter(Boolean)));
+}
+
+function assertTaskCohortExportMatchesRequest(
+  manifest: TaskCohortExportManifest,
+  companyId: string,
+  opts: TaskCohortExportOptions,
+) {
+  const requestedFrom = new Date(opts.from!).toISOString();
+  const requestedTo = new Date(opts.to!).toISOString();
+  const statuses = parseCsvValues(opts.status).sort();
+  const selection = manifest.selection;
+  if (manifest.companyId !== companyId
+    || (opts.resumeExportId !== undefined && manifest.exportId !== opts.resumeExportId)
+    || Date.parse(manifest.window.from) !== Date.parse(requestedFrom)
+    || Date.parse(manifest.window.to) !== Date.parse(requestedTo)
+    || manifest.supersedesExportId !== (opts.supersedesExportId ?? null)
+    || selection.rule !== "issue-created-in-window"
+    || selection.projectId !== (opts.projectId ?? null)
+    || selection.order !== "issueId-ascending"
+    || JSON.stringify(selection.statuses ?? null) !== JSON.stringify(statuses.length ? statuses : null)) {
+    throw new Error("Task export manifest did not match the requested company, window, filters, or correction predecessor");
+  }
 }
 
 function isInteractiveTerminal(): boolean {
@@ -1517,63 +1540,82 @@ export function registerCompanyCommands(program: Command): void {
       .option("--status <values>", "Comma-separated issue statuses")
       .option("--project-id <id>", "Limit tasks to a project ID")
       .option("--supersedes-export-id <id>", "Create a linked correction freeze for a prior export with the same cohort selection")
+      .option("--resume-export-id <id>", "Resume downloading an already-created export by its ID")
       .action(async (companyId: string, opts: TaskCohortExportOptions) => {
+        let outputDirectory: string | null = null;
+        let outputReserved = false;
         try {
           const ctx = resolveCommandContext(opts);
-          const response = await ctx.api.post<unknown>(
-            apiPath`/api/companies/${companyId}/task-exports`,
-            {
-              from: opts.from,
-              to: opts.to,
-              statuses: opts.status ? parseCsvValues(opts.status) : undefined,
-              projectId: opts.projectId,
-              supersedesExportId: opts.supersedesExportId,
-            },
-          );
-          const created: TaskCohortExportManifest = taskCohortExportManifestSchema.parse(response);
-          const outputDirectory = path.resolve(opts.out!);
+          outputDirectory = path.resolve(opts.out!);
           await mkdir(path.dirname(outputDirectory), { recursive: true });
           await mkdir(outputDirectory, { recursive: false, mode: 0o700 });
+          outputReserved = true;
           try {
+            const response = opts.resumeExportId
+              ? await ctx.api.get<unknown>(apiPath`/api/companies/${companyId}/task-exports/${opts.resumeExportId}`)
+              : await ctx.api.post<unknown>(
+                apiPath`/api/companies/${companyId}/task-exports`,
+                {
+                  from: opts.from,
+                  to: opts.to,
+                  statuses: opts.status ? parseCsvValues(opts.status) : undefined,
+                  projectId: opts.projectId,
+                  supersedesExportId: opts.supersedesExportId,
+                },
+              );
+            const created: TaskCohortExportManifest = taskCohortExportManifestSchema.parse(response);
+            assertTaskCohortExportMatchesRequest(created, companyId, opts);
             const downloaded: string[] = [];
             for (const file of created.files) {
-              const rows: unknown[] = [];
+              const destination = await open(path.join(outputDirectory, file.name), "wx", 0o600);
+              const digest = createHash("sha256");
+              let downloadedRows = 0;
               let offset = 0;
-              while (true) {
-                const page = await ctx.api.get<{
-                  exportId: string; fileName: string; rows: unknown[]; offset: number;
-                  nextOffset: number | null; rowCount: number; sha256: string;
-                }>(apiPath`/api/companies/${companyId}/task-exports/${created.exportId}/files/${file.name}?offset=${offset}&limit=500`);
-                if (!page || page.exportId !== created.exportId || page.fileName !== file.name || page.offset !== offset
-                  || page.rowCount !== file.rowCount || page.sha256 !== file.sha256 || !Array.isArray(page.rows)) {
-                  throw new Error(`Task export ${file.name} page did not match its manifest`);
+              try {
+                while (true) {
+                  const page = await ctx.api.get<{
+                    exportId: string; fileName: string; rows: unknown[]; offset: number;
+                    nextOffset: number | null; rowCount: number; sha256: string;
+                  }>(apiPath`/api/companies/${companyId}/task-exports/${created.exportId}/files/${file.name}?offset=${offset}&limit=500`);
+                  if (!page || page.exportId !== created.exportId || page.fileName !== file.name || page.offset !== offset
+                    || page.rowCount !== file.rowCount || page.sha256 !== file.sha256 || !Array.isArray(page.rows)
+                    || page.rows.length > 500 || page.rows.length > file.rowCount - downloadedRows) {
+                    throw new Error(`Task export ${file.name} page did not match its manifest`);
+                  }
+                  for (const row of page.rows) {
+                    const bytes = Buffer.from(`${JSON.stringify(row)}\n`, "utf8");
+                    await destination.writeFile(bytes);
+                    digest.update(bytes);
+                    downloadedRows += 1;
+                  }
+                  const next = page.nextOffset;
+                  if (next === null) {
+                    if (downloadedRows !== file.rowCount) throw new Error(`Task export ${file.name} ended before its declared row count`);
+                    break;
+                  }
+                  if (!Number.isSafeInteger(next) || next !== offset + page.rows.length || next <= offset
+                    || next >= file.rowCount || page.rows.length === 0) {
+                    throw new Error(`Task export ${file.name} returned a nonadvancing or out-of-range page offset`);
+                  }
+                  offset = next;
                 }
-                rows.push(...page.rows);
-                const next = page.nextOffset;
-                if (next === null) {
-                  if (offset + page.rows.length !== file.rowCount) throw new Error(`Task export ${file.name} ended before its declared row count`);
-                  break;
+                if (digest.digest("hex") !== file.sha256) {
+                  throw new Error(`Task export ${file.name} failed manifest verification`);
                 }
-                if (!Number.isSafeInteger(next) || next !== offset + page.rows.length || next <= offset || page.rows.length === 0) {
-                  throw new Error(`Task export ${file.name} returned a nonadvancing page offset`);
-                }
-                offset = next;
+              } finally {
+                await destination.close();
               }
-              const content = rows.length ? `${rows.map(row => JSON.stringify(row)).join("\n")}\n` : "";
-              const digest = createHash("sha256").update(content, "utf8").digest("hex");
-              if (rows.length !== file.rowCount || digest !== file.sha256) {
-                throw new Error(`Task export ${file.name} failed manifest verification`);
-              }
-              await writeFile(path.join(outputDirectory, file.name), content, { encoding: "utf8", flag: "wx", mode: 0o600 });
               downloaded.push(file.name);
             }
             await writeFile(path.join(outputDirectory, "manifest.json"), `${JSON.stringify(created, null, 2)}\n`, { encoding: "utf8", flag: "wx", mode: 0o600 });
             printOutput({ ok: true, exportId: created.exportId, out: outputDirectory, files: downloaded, schemaVersion: created.schemaVersion }, { json: ctx.json });
           } catch (error) {
             await rm(outputDirectory, { recursive: true, force: true });
+            outputReserved = false;
             throw error;
           }
         } catch (err) {
+          if (outputReserved && outputDirectory) await rm(outputDirectory, { recursive: true, force: true });
           handleCommandError(err);
         }
       }),
