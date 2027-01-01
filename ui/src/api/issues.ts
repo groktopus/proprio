@@ -1,3 +1,4 @@
+import type { CreateQualityAssessment, QualityAssessment } from "@groktopus/shared";
 import type { IssueInboxArchiveFilter, SetIssueTitle } from "@groktopus/shared";
 import { ISSUE_CHAT_BOOTSTRAP_MAX_IDS, ISSUE_LIST_NEXT_AFTER_UPDATED_HEADER, ISSUE_SUMMARIES_MAX_IDS, type CompactIssueUpdatedPage, type IssueChatBootstrap } from "@groktopus/shared";
 import type { RunForIssue } from "./activity";
@@ -779,6 +780,9 @@ export const issuesApi = {
     api.delete<IssueComment>(`/issues/${id}/comments/${commentId}?mode=cancel`),
   deleteComment: (id: string, commentId: string) =>
     api.delete<IssueComment>(`/issues/${id}/comments/${commentId}`),
+  listQualityAssessments: (id: string) => api.get<QualityAssessment[]>(`/issues/${id}/quality-assessments`),
+  recordQualityAssessment: (id: string, payload: CreateQualityAssessment) =>
+    api.post<QualityAssessment>(`/issues/${id}/quality-assessments`, payload),
   listDocuments: (id: string, options?: { includeSystem?: boolean }) =>
     api.get<IssueDocument[]>(
       `/issues/${id}/documents${options?.includeSystem ? "?includeSystem=true" : ""}`,
