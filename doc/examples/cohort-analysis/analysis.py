@@ -12,7 +12,7 @@ import subprocess
 
 HERE = Path(__file__).resolve().parent
 ROW_KEYS = {"tasks": ("issueId",), "attempts": ("heartbeatRunId",), "costs": ("costEventId",),
-            "dispositions": ("id",), "approvals": ("issueId", "approvalId"), "artifacts": ("artifactId",), "assessments": ("id",)}
+            "dispositions": ("id",), "approvals": ("issueId", "approvalId"), "artifacts": ("artifactId", "runId", "backupId"), "assessments": ("id",)}
 ARMS = ("baseline", "candidate")
 COST_SCALE = 10_000_000  # integer units of one ten-millionth of a cent
 
@@ -35,12 +35,14 @@ def index_unique(rows, *keys):
     return indexed
 
 
-def load_dataset(folder):
-    manifest_path = folder / "manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf8"))
+def load_dataset(folder, *, manifest_bytes=None):
+    if manifest_bytes is None:
+        manifest_bytes = (folder / "manifest.json").read_bytes()
+    manifest = json.loads(manifest_bytes)
     require(manifest["schemaVersion"] == 1, "unsupported cohort export version")
     require(manifest["audience"] == "company-and-current-source-readable", "unsupported export audience")
     entries = index_unique(manifest["files"], "name")
+    require(entries.keys() == {(f"{name}.ndjson",) for name in ROW_KEYS}, "export file set does not match schema v1")
     rows = {}
     for (name,), entry in entries.items():
         require(name == Path(name).name and name.endswith(".ndjson"), "invalid export file name")
@@ -50,7 +52,6 @@ def load_dataset(folder):
         dataset = [json.loads(line) for line in content.decode("utf8").splitlines()]
         require(len(dataset) == entry["rowCount"], f"count mismatch: {name}")
         rows[name.removesuffix(".ndjson")] = dataset
-    require(ROW_KEYS.keys() <= rows.keys(), "missing required dataset")
     company = manifest["companyId"]
     require(all(row["companyId"] == company for dataset in rows.values() for row in dataset), "mixed company scope")
     for dataset, key in ROW_KEYS.items():
@@ -58,8 +59,10 @@ def load_dataset(folder):
     return manifest, rows
 
 
-def load_study(path, manifest, rows):
-    study = json.loads(path.read_text(encoding="utf8"))
+def load_study(path, manifest, rows, *, study_bytes=None):
+    if study_bytes is None:
+        study_bytes = path.read_bytes()
+    study = json.loads(study_bytes)
     require(study["exportId"] == manifest["exportId"], "study index refers to another export")
     assignments = study["assignments"]
     index_unique(assignments, "pairId", "arm")
@@ -67,6 +70,7 @@ def load_study(path, manifest, rows):
     require(by_issue.keys() == index_unique(rows["tasks"], "issueId").keys(), "assignment/task population mismatch")
     pair_arms = defaultdict(set)
     for assignment in assignments:
+        require(assignment.get("delivery") in ("on_time", "late", "missing"), "unsupported assignment delivery")
         pair_arms[assignment["pairId"]].add(assignment["arm"])
     require(pair_arms and all(arms == set(ARMS) for arms in pair_arms.values()), "incomplete pair")
     require(study["reviewPair"] in pair_arms, "review pair is outside the cohort")
@@ -106,8 +110,29 @@ def project(manifest, rows, study):
             continue
         require(row["disposition"] in {"accepted", "rejected", "inconclusive"}, "unknown assessment disposition")
         selected.append(row)
-    superseded = {row["supersedesId"] for row in selected if row.get("supersedesId")}
-    selected = [row for row in selected if row["id"] not in superseded]
+    histories = ("companyId", "issueId", "runId", "evidenceKey", "rubricKey", "rubricVersion", "reviewerType", "reviewerId")
+    assessments = index_unique(selected, "id")
+    replacements = {}
+    for row in selected:
+        target_id = row.get("supersedesId")
+        if target_id is None:
+            continue
+        target = assessments.get((target_id,))
+        require(target is not None and all(row[field] == target[field] for field in histories),
+                "assessment supersession crosses review histories or lacks a target")
+        require(target_id not in replacements, "assessment has multiple replacements")
+        replacements[target_id] = row["id"]
+
+    visited = set()
+    for start in replacements:
+        chain = set()
+        current = start
+        while current in replacements and current not in visited:
+            require(current not in chain, "assessment supersession cycle")
+            chain.add(current)
+            current = replacements[current]
+        visited.update(chain)
+    selected = [row for row in selected if row["id"] not in replacements]
     index_unique(selected, "issueId", "reviewerType", "reviewerId")
 
     return {
@@ -279,8 +304,10 @@ def reproduce(fixture, study_path, output):
     require(platform.python_implementation() == "CPython" and
             platform.python_version() == (HERE / ".python-version").read_text(encoding="utf8").strip(),
             "use the CPython release pinned in .python-version")
-    manifest, rows = load_dataset(fixture)
-    study = load_study(study_path, manifest, rows)
+    manifest_bytes = (fixture / "manifest.json").read_bytes()
+    study_bytes = study_path.read_bytes()
+    manifest, rows = load_dataset(fixture, manifest_bytes=manifest_bytes)
+    study = load_study(study_path, manifest, rows, study_bytes=study_bytes)
     data = project(manifest, rows, study)
     result = python_summary(data)
     sql = sql_summary(data)
@@ -292,8 +319,8 @@ def reproduce(fixture, study_path, output):
     (output / "report.md").write_text(render(result), encoding="utf8")
     write_json(output / "sql-result.json", sql)
     write_json(output / "reproduction.json", {
-        "analysisCommit": commit, "datasetSnapshot": manifest["exportId"], "datasetManifestSha256": digest(fixture / "manifest.json"),
-        "studyIndexSha256": digest(study_path), "dependencyLock": ".python-version",
+        "analysisCommit": commit, "datasetSnapshot": manifest["exportId"], "datasetManifestSha256": sha256(manifest_bytes).hexdigest(),
+        "studyIndexSha256": sha256(study_bytes).hexdigest(), "dependencyLock": ".python-version",
         "dependencyLockSha256": digest(HERE / ".python-version"),
         "parameters": {"acceptance": "all selected current reviewers agree", "requiredReviewers": study["requiredReviewers"],
                        "rubricKey": study["rubricKey"], "rubricVersion": study["rubricVersion"], "p95": "nearest rank",

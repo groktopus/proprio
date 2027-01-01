@@ -1,11 +1,13 @@
 import copy
+import json
 from pathlib import Path
 import shutil
 import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-from analysis import COST_SCALE, HERE, load_dataset, load_study, project, python_summary, sql_summary
+from analysis import COST_SCALE, HERE, digest, load_dataset, load_study, project, python_summary, reproduce, sql_summary
 
 
 class CohortAnalysisTest(unittest.TestCase):
@@ -58,6 +60,64 @@ class CohortAnalysisTest(unittest.TestCase):
                 handle.write("\n")
             with self.assertRaisesRegex(ValueError, "hash mismatch"):
                 load_dataset(copy_path)
+
+    def test_required_empty_exports_must_exist(self):
+        with TemporaryDirectory() as directory:
+            fixture = Path(directory) / "fixture"
+            shutil.copytree(HERE / "fixture", fixture)
+            for name in ("dispositions.ndjson", "approvals.ndjson", "artifacts.ndjson"):
+                with self.subTest(name=name):
+                    path = fixture / name
+                    self.assertEqual(path.read_bytes(), b"")
+                    path.unlink()
+                    with self.assertRaises(FileNotFoundError):
+                        load_dataset(fixture)
+                    path.touch()
+
+    def test_correction_cannot_remove_another_reviewers_judgment(self):
+        correction = next(row for row in self.rows["assessments"] if row["supersedesId"])
+        replacement_target = next(row for row in self.rows["assessments"]
+                                  if row["issueId"] == correction["issueId"]
+                                  and row["evidenceKey"] == correction["evidenceKey"]
+                                  and row["reviewerId"] != correction["reviewerId"])
+        correction["supersedesId"] = replacement_target["id"]
+        with self.assertRaisesRegex(ValueError, "crosses review histories"):
+            self.summarize()
+
+    def test_assignment_requires_explicit_valid_delivery(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "study.json"
+            for assignment in ({"delivery": None}, {"delivery": "on-time"}, {}):
+                with self.subTest(assignment=assignment):
+                    invalid = copy.deepcopy(self.study)
+                    original = invalid["assignments"][0]
+                    original.pop("delivery")
+                    original.update(assignment)
+                    path.write_text(json.dumps(invalid), encoding="utf8")
+                    with self.assertRaisesRegex(ValueError, "unsupported assignment delivery"):
+                        load_study(path, self.manifest, self.rows)
+
+    def test_reproduction_hashes_the_analyzed_bytes(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture = root / "fixture"
+            shutil.copytree(HERE / "fixture", fixture)
+            manifest = fixture / "manifest.json"
+            study = root / "study.json"
+            shutil.copyfile(HERE / "study.json", study)
+            expected = (digest(manifest), digest(study))
+
+            def summarize_after_input_changes(projected):
+                manifest.write_bytes(b"changed after parsing")
+                study.write_bytes(b"changed after parsing")
+                return python_summary(projected)
+
+            output = root / "report"
+            with patch("analysis.python_summary", side_effect=summarize_after_input_changes), \
+                 patch("analysis.subprocess.check_output", side_effect=["fixture-commit", ""]):
+                reproduce(fixture, study, output)
+            recorded = json.loads((output / "reproduction.json").read_bytes())
+            self.assertEqual((recorded["datasetManifestSha256"], recorded["studyIndexSha256"]), expected)
 
     def test_duplicate_receipts_cannot_expand_spend(self):
         self.rows["costs"].append(self.rows["costs"][0])

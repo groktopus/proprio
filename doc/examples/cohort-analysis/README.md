@@ -47,11 +47,14 @@ The [frozen export](fixture/manifest.json) contains two tasks per arm. One is
 unstarted. The started task has a failed attempt followed by a retry. Two
 current reviewers agree on the selected evidence revision. A replaced evidence
 revision and a superseded assessment show why the evidence revision and current
-reviewer judgments matter. The approvals, runner artifact references, and persisted status-decision files are empty in this fixture.
+reviewer judgments matter. A correction must point to a judgment in the same
+review history. The tracked approvals, runner artifact references, and persisted
+status-decision files each contain zero rows.
 
 The [study index](study.json) supplies pair and arm assignments, exact selected
 evidence, delivery observations, and timings. These fields belong to the
-paired study. They are separate from cohort export rows. The example gives
+paired study. They are separate from cohort export rows. Record delivery as
+`on_time`, `late`, or `missing`. The example gives
 each pair equal weight and uses one independent case per pair.
 
 Each started task has three receipts for 2, 3, and 5 cents. The baseline
