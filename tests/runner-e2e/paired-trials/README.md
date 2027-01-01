@@ -38,6 +38,10 @@ separate. Do not pool its results with this comparison.
 Each planned row starts unstarted. An exclusive intent precedes execution.
 Only confirmed non-delivery can cause a second attempt. Cancellation,
 late delivery, missing grades and unresolved attempts never earn acceptance.
+Recovery covers process interruption with intact storage. It does not cover
+host crashes, lost directories or hostile edits. Replay verifies a contiguous
+intent history before dispatch. A published ledger closes the study. Repeating
+run checks that snapshot against the receipts without writing it again.
 After interruption use report to inspect the ledger. An intent without a
 receipt stops dispatch, including after restart. Retain its attempt ID and
 reconcile independently before resuming. Never delete an intent or regenerate

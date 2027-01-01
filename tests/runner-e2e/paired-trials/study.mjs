@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readdirSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ordered } from "./order.mjs";
 
@@ -63,6 +63,17 @@ function verified(dir, seal) {
 // Exclusive creation also fences concurrent replays. A torn file fails closed.
 export function replay(dir, seal, simulate) {
   const { spec, schedule } = verified(dir, seal);
+  // Validate the complete history before deciding which work can start.
+  const history = inspect(dir, seal, spec, schedule);
+  const snapshot = optional(join(dir, "ledger.json"));
+  if (snapshot === null && readdirSync(dir).includes("ledger.json")) throw new Error("Invalid ledger snapshot");
+  if (snapshot !== null && digest(snapshot) !== digest(history)) throw new Error("Ledger snapshot mismatch");
+  if (!simulate || snapshot || history.rows.some(row => row.disposition === "unresolved")) return history;
+  return inspect(dir, seal, spec, schedule, simulate);
+}
+
+function inspect(dir, seal, spec, schedule, simulate) {
+  const pending = new Set(readdirSync(dir).filter(name => !["manifest.json", "schedule.json", "ledger.json"].includes(name)));
   const rows = [];
   let stopped = false;
   for (const cell of schedule) {
@@ -79,8 +90,11 @@ export function replay(dir, seal, simulate) {
       const directory = optionalDirectory(workspace);
       const existing = optional(intentFile);
       if (directory && !existing) throw new Error("Unowned workspace or missing intent");
-      if (!existing) {
-        if (stopped || !simulate) break;
+      if (!directory) {
+        if (stopped || !simulate) {
+          stopped = true;
+          break;
+        }
         verified(dir, seal);
         mkdirSync(workspace, { mode: 0o700 });
         save(intentFile, intent);
@@ -94,7 +108,7 @@ export function replay(dir, seal, simulate) {
           save(join(workspace, "failure.json"), { attemptId, owner: "harness",
             expected: fixture.evidenceHash, observed: null, divergence: "missing-receipt" });
         }
-      } else if (stopped || digest(existing) !== digest(intent)) {
+      } else if (!pending.delete(attemptId) || stopped || digest(existing) !== digest(intent)) {
         throw new Error("Dispatch after stop or invalid intent");
       }
       const receipt = optional(resultFile);
@@ -114,6 +128,7 @@ export function replay(dir, seal, simulate) {
       if (r.outcome !== "no-effect") break;
     }
   }
+  if (pending.size) throw new Error("Unexpected or orphaned attempt directory");
   return { seal, rows };
 }
 

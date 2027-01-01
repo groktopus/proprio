@@ -135,3 +135,23 @@ test("a modified disposition cannot promote an unstarted assignment", t => {
   ledger.rows[0].disposition = "accepted";
   assert.throws(() => summarize(spec, ledger), /disposition/);
 });
+
+test("restart refuses a hole before any new work starts", t => {
+  const { dir, seal } = fixture(t);
+  const ledger = replay(dir, seal, () => receipt("accepted"));
+  rmSync(join(dir, ledger.rows[0].attempts[0].attemptId), { recursive: true });
+  let calls = 0;
+  assert.throws(() => replay(dir, seal, () => { calls++; }), /after stop/);
+  assert.equal(calls, 0);
+});
+
+test("a published ledger must match the receipts", t => {
+  const { dir, seal } = fixture(t);
+  const ledger = replay(dir, seal, () => receipt("cancelled"));
+  const path = join(dir, "ledger.json");
+  writeFileSync(path, JSON.stringify(ledger));
+  assert.deepEqual(replay(dir, seal, assert.fail), ledger);
+  ledger.rows.pop();
+  writeFileSync(path, JSON.stringify(ledger));
+  assert.throws(() => replay(dir, seal, assert.fail), /snapshot/);
+});
