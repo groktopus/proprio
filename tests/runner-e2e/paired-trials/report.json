@@ -1,0 +1,155 @@
+{
+  "seal": "aa9c67e9000b713bfeb08673fa5e8eeb2e45bd5d87f102ab661b587d60edfd33",
+  "population": "delegation-v1",
+  "cases": 8,
+  "pairs": 16,
+  "incomplete": 2,
+  "candidateOnly": 4,
+  "baselineOnly": 2,
+  "difference": 0,
+  "interval95": [
+    -0.9603227913199207,
+    0.9603227913199207
+  ],
+  "unknownBounds": [
+    0,
+    0.125
+  ],
+  "baseline": {
+    "assigned": 16,
+    "accepted": 12,
+    "unknown": 0,
+    "dispositions": {
+      "accepted": 12,
+      "rejected": 4
+    },
+    "attempts": 18,
+    "retries": 2,
+    "turns": 18,
+    "priced": 18,
+    "missingUsageAttempts": 0,
+    "accountedCents": 54,
+    "byPurpose": {
+      "production": 54
+    },
+    "elapsedP95Ms": 600,
+    "elapsedN": 16,
+    "elapsedMs": 5400,
+    "queueMs": 360,
+    "reviewWaitMs": 0,
+    "humanMs": 0,
+    "rescue": 0,
+    "requiredDecisions": 0,
+    "missedDeliveries": 0,
+    "stale": 2,
+    "omitted": 2,
+    "unwarranted": 0,
+    "duplicateWork": 0,
+    "extraReview": 0,
+    "reworkTurns": 0
+  },
+  "candidate": {
+    "assigned": 16,
+    "accepted": 12,
+    "unknown": 2,
+    "dispositions": {
+      "accepted": 12,
+      "rejected": 2,
+      "timed-out": 2
+    },
+    "attempts": 18,
+    "retries": 2,
+    "turns": 76,
+    "priced": 74,
+    "missingUsageAttempts": 0,
+    "accountedCents": 132,
+    "byPurpose": {
+      "coordination": 34,
+      "production": 54,
+      "verification": 28,
+      "rework": 16
+    },
+    "elapsedP95Ms": 1100,
+    "elapsedN": 16,
+    "elapsedMs": 9400,
+    "queueMs": 360,
+    "reviewWaitMs": 640,
+    "humanMs": 420,
+    "rescue": 4,
+    "requiredDecisions": 8,
+    "missedDeliveries": 2,
+    "stale": 0,
+    "omitted": 0,
+    "unwarranted": 2,
+    "duplicateWork": 4,
+    "extraReview": 4,
+    "reworkTurns": 8
+  },
+  "failures": [
+    {
+      "trialId": "e6457b3cbb926e39f023d4d8e3f4de9f6a8e67498e5023aa4c4a5c55ec10d0ea",
+      "attemptId": "9b12a275cf8e34481e70e594380912dd49ac227570bba18afeef672a40ab8c62",
+      "owner": "harness",
+      "divergence": "timed-out",
+      "expected": "4a078a83c2bd442f4856cba6b5c3158cf357e3291c0b6cab934c50d7b1d1542e",
+      "observed": "b8826d7c6244c7ef4b326d93f7e5a7d06a6dc78b963a02e9012ad28c3cbf67c9"
+    },
+    {
+      "trialId": "5b96ecd33d1632a6025c74bf17545b890df0f3080dfbd27b33f07d1a84dacb79",
+      "attemptId": "11e38de3c31f24e4e383249649f67db19e646c07eb03a8ae328ad5f970649293",
+      "owner": "harness",
+      "divergence": "rejected",
+      "expected": "4a078a83c2bd442f4856cba6b5c3158cf357e3291c0b6cab934c50d7b1d1542e",
+      "observed": "a50cc13babade8b0e05b8dba3674de19a6ebbc384afe3d1eaf3c3628485bb39a"
+    },
+    {
+      "trialId": "f193bf00f8bbefd4bea014232bfbd520a41944fbf3a046e008e4a261830d85e9",
+      "attemptId": "621917072534c7198c7e58989078794e5b2484d7cbc9355de7290d7a016ce448",
+      "owner": "harness",
+      "divergence": "rejected",
+      "expected": "4a078a83c2bd442f4856cba6b5c3158cf357e3291c0b6cab934c50d7b1d1542e",
+      "observed": "b8826d7c6244c7ef4b326d93f7e5a7d06a6dc78b963a02e9012ad28c3cbf67c9"
+    },
+    {
+      "trialId": "a913daef5deea28dacd78f0f0b7acc45079c6658847adc1f7fba2633c3b6872e",
+      "attemptId": "b182584da86b65eadbc68a82ade9c751c504166f4f32958661f6eb098273fb13",
+      "owner": "harness",
+      "divergence": "rejected",
+      "expected": "4a078a83c2bd442f4856cba6b5c3158cf357e3291c0b6cab934c50d7b1d1542e",
+      "observed": "f470500bbd804076a6e36cb351f51f07fca79d5c2e32a5e0fefe83add43c5e6f"
+    },
+    {
+      "trialId": "d08ac9d7b4fbfb5f0e21a99d9d52d5bbd7ac166f90a55497428f1319d616c534",
+      "attemptId": "620354fcf2ca6b200fa2a064b92f1f9eb0b4489de66df7d51d2d43da90ecde35",
+      "owner": "harness",
+      "divergence": "timed-out",
+      "expected": "22498f10db61096fcbda82897aa385cbb44bdacdc2d24bf25b32dc887a2dddc0",
+      "observed": "605890d2136acd38a95bb12bc505a157afd7aad86bf885e4aa87441601c0dad4"
+    },
+    {
+      "trialId": "86b198a2c6cf2bcceacd6f98140627e9b7acadb8874b51bb8e2bec7a34987c2e",
+      "attemptId": "d040297dbddb6a0a123248a955cbaa13ae912a1c1d30370c38e58cede571aaec",
+      "owner": "harness",
+      "divergence": "rejected",
+      "expected": "22498f10db61096fcbda82897aa385cbb44bdacdc2d24bf25b32dc887a2dddc0",
+      "observed": "605890d2136acd38a95bb12bc505a157afd7aad86bf885e4aa87441601c0dad4"
+    },
+    {
+      "trialId": "8d4cb64e779cd763733afb42b0796e5c5d14583e5906801bf79db6656d7938cd",
+      "attemptId": "cf671b0566b556495b976204af06107084f85b6b8ac0add4ad4cfca09ccdeb32",
+      "owner": "harness",
+      "divergence": "rejected",
+      "expected": "22498f10db61096fcbda82897aa385cbb44bdacdc2d24bf25b32dc887a2dddc0",
+      "observed": "8166a9cb8ad5b8a4d618c80a6632a335e1d74244c504c7ee8ccebee318fe43bc"
+    },
+    {
+      "trialId": "ff6e874a44bfc7860313a2749975511c8fbd49407244c2c6d4a02faf4291e236",
+      "attemptId": "2ee365bb7b4a0fe5b3839c7561f14de727a45c938a8addbfdf462639d4956b41",
+      "owner": "harness",
+      "divergence": "rejected",
+      "expected": "22498f10db61096fcbda82897aa385cbb44bdacdc2d24bf25b32dc887a2dddc0",
+      "observed": "93608b921cfc52aa04c30d137fc9d8abed0c79a846fe7edc09901a66a871280e"
+    }
+  ],
+  "decision": "hold: synthetic only"
+}
