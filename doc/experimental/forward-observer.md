@@ -29,7 +29,12 @@ for judgment. Start with opt-in. Require evidence of incremental value
 before expanding.
 
 On a task, run, artifact, offer or check transition, persist the source
-version before scheduling reconciliation. Keep a durable next deadline for
+version and the reconciliation job in one transaction. A rolled back
+write publishes neither. A crash after commit but before wake must leave
+the job due. On replay, upsert the obligation by source revision and
+acknowledge the job in the same transaction. Repeated recovery of this
+crash case must yield one deadline and at most one finding. Ignore older
+versions after a superseding transition. Keep a durable next deadline for
 each open obligation. On restart or periodic recovery of overdue records,
 read the latest authorized versions, including missing event intervals.
 Re-arm while a transition is still due. Stop scheduling at settlement.
@@ -101,7 +106,11 @@ references and versions, last run and retry state, observed artifact
 digest, due time, uncertainty, impact, proposed check, authority needed,
 triage owner and next acknowledgement deadline. Use references rather
 than copied private text. Recheck access to every source on reads, offers
-and decisions. If recipients cannot see the combined evidence, split
+and decisions. Immediately before delivering any queued notice, including
+retries and retractions, recheck every grant for that recipient. Suppress
+the entire notice on revocation or uncertainty, including titles and links.
+Return to authorized triage without exposing why to the former recipient.
+If recipients cannot see the combined evidence, split
 the review by scope or withhold it. Keep deduplication inside that boundary.
 
 For the child above, propose finding F1 revision 1, child A2, artifact
