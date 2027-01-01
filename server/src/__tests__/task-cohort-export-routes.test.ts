@@ -5,11 +5,13 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   agents,
   activityLog,
+  companyMemberships,
   companies,
   costEvents,
   createDb,
   heartbeatRuns,
   issues,
+  principalPermissionGrants,
   taskCohortExportPageAccess,
   taskCohortExports,
 } from "@groktopus/db";
@@ -37,6 +39,8 @@ describeEmbeddedPostgres("company task cohort export routes", () => {
     await db.delete(heartbeatRuns);
     await db.delete(issues);
     await db.delete(agents);
+    await db.delete(principalPermissionGrants);
+    await db.delete(companyMemberships);
     await db.delete(companies);
   });
 
@@ -57,6 +61,16 @@ describeEmbeddedPostgres("company task cohort export routes", () => {
     await db.insert(companies).values([
       { id: companyId, name: "Export Co", issuePrefix: "EXP", requireBoardApprovalForNewAgents: false },
       { id: otherCompanyId, name: "Other Co", issuePrefix: "OTH", requireBoardApprovalForNewAgents: false },
+    ]);
+    await db.insert(companyMemberships).values([
+      { companyId, principalType: "user", principalId: "export-user", membershipRole: "operator", status: "active" },
+      { companyId: otherCompanyId, principalType: "user", principalId: "export-user", membershipRole: "operator", status: "active" },
+      { companyId, principalType: "user", principalId: "other-reader", membershipRole: "operator", status: "active" },
+    ]);
+    await db.insert(principalPermissionGrants).values([
+      { companyId, principalType: "user", principalId: "export-user", permissionKey: "audit:view_agent_actions" },
+      { companyId: otherCompanyId, principalType: "user", principalId: "export-user", permissionKey: "audit:view_agent_actions" },
+      { companyId, principalType: "user", principalId: "other-reader", permissionKey: "audit:view_agent_actions" },
     ]);
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer" });
     await db.insert(issues).values({ id: issueId, companyId, title: "Retry task", status: "done", createdAt: new Date(now.getTime() - 30_000) });
@@ -89,6 +103,22 @@ describeEmbeddedPostgres("company task cohort export routes", () => {
     const manifest = created.body;
     const substituted = await request(app).get(`/api/companies/${otherCompanyId}/task-exports/${manifest.exportId}/files/tasks.ndjson`);
     expect(substituted.status).toBe(404);
+    const secondReaderApp = express();
+    secondReaderApp.use(express.json());
+    secondReaderApp.use((req, _res, next) => {
+      req.actor = { type: "board", userId: "other-reader", source: "session", companyIds: [companyId],
+        memberships: [{ companyId, membershipRole: "admin", status: "active" }] };
+      next();
+    });
+    secondReaderApp.use("/api/companies", companyRoutes(db));
+    secondReaderApp.use(errorHandler);
+    const otherReader = await request(secondReaderApp).get(`/api/companies/${companyId}/task-exports/${manifest.exportId}/files/tasks.ndjson`);
+    expect(otherReader.status).toBe(404);
+    const otherCorrection = await request(secondReaderApp).post(`/api/companies/${companyId}/task-exports`).send({
+      from: from.toISOString(), to: to.toISOString(), supersedesExportId: manifest.exportId,
+    });
+    expect(otherCorrection.status).toBe(404);
+    expect((await db.select({ invalidated: taskCohortExports.invalidated }).from(taskCohortExports).where(eq(taskCohortExports.id, manifest.exportId)))[0]?.invalidated).toBe(false);
 
     await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, issueId));
     await db.insert(costEvents).values({
@@ -101,6 +131,7 @@ describeEmbeddedPostgres("company task cohort export routes", () => {
     });
     expect(correction.status).toBe(201);
     expect(correction.body.supersedesExportId).toBe(manifest.exportId);
+    expect(correction.body.revision).toBe(manifest.revision + 1);
 
     const tasks = await request(app).get(`/api/companies/${companyId}/task-exports/${manifest.exportId}/files/tasks.ndjson?limit=1`);
     const attempts = await request(app).get(`/api/companies/${companyId}/task-exports/${manifest.exportId}/files/attempts.ndjson?limit=1`);

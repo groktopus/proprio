@@ -1,0 +1,2 @@
+ALTER TABLE "task_cohort_exports" ADD COLUMN "revision" integer DEFAULT 1 NOT NULL;--> statement-breakpoint
+CREATE UNIQUE INDEX "task_cohort_exports_supersedes_uq" ON "task_cohort_exports" USING btree ("supersedes_export_id") WHERE "task_cohort_exports"."supersedes_export_id" is not null;

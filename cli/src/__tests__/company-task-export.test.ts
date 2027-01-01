@@ -36,11 +36,12 @@ describe("company task-export CLI", () => {
     const output = path.join(tempRoot, "bundle");
     const manifest = {
       schemaVersion: 1,
+      revision: 1,
       exportId,
       companyId,
       window: { from: "2026-01-01T00:00:00.000Z", to: "2026-02-01T00:00:00.000Z" },
       cutoff: "2026-02-01T00:00:00.000Z",
-      audience: "company-and-current-source-readable",
+      audience: "company-analysis-permission-and-current-source-readable",
       expiresAt: "2026-02-02T00:00:00.000Z",
       supersedesExportId: null,
       selection: { rule: "issue-created-in-window" },

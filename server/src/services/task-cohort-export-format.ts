@@ -49,6 +49,7 @@ export function serializeTaskCohortRows(rows: readonly unknown[]): SerializedTas
 
 export function buildTaskCohortManifest(input: {
   exportId: string;
+  revision: number;
   companyId: string;
   from: Date;
   to: Date;
@@ -60,11 +61,12 @@ export function buildTaskCohortManifest(input: {
 }): TaskCohortExportManifest {
   return {
     schemaVersion: TASK_COHORT_EXPORT_SCHEMA_VERSION,
+    revision: input.revision,
     exportId: input.exportId,
     companyId: input.companyId,
     window: { from: input.from.toISOString(), to: input.to.toISOString() },
     cutoff: input.cutoff.toISOString(),
-    audience: "company-and-current-source-readable",
+    audience: "company-analysis-permission-and-current-source-readable",
     expiresAt: input.expiresAt.toISOString(),
     supersedesExportId: input.supersedesExportId,
     selection: input.selection,

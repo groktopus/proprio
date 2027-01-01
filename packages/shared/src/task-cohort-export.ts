@@ -19,11 +19,12 @@ export const taskCohortExportFileSchema = z.object({
 
 export const taskCohortExportManifestSchema = z.object({
   schemaVersion: z.literal(TASK_COHORT_EXPORT_SCHEMA_VERSION),
+  revision: z.number().int().positive(),
   exportId: z.string().uuid(),
   companyId: z.string().uuid(),
   window: z.object({ from: z.string().datetime(), to: z.string().datetime() }).strict(),
   cutoff: z.string().datetime(),
-  audience: z.literal("company-and-current-source-readable"),
+  audience: z.literal("company-analysis-permission-and-current-source-readable"),
   expiresAt: z.string().datetime(),
   supersedesExportId: z.string().uuid().nullable(),
   selection: z.record(z.string(), z.unknown()),

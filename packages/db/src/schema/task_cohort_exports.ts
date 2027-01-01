@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { boolean, index, integer, jsonb, pgPolicy, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
+import { boolean, index, integer, jsonb, pgPolicy, pgTable, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
 import { companies } from "./companies.js";
 
 export interface TaskCohortExportFile {
@@ -20,6 +20,7 @@ export const taskCohortExports = pgTable("task_cohort_exports", {
   manifest: jsonb("manifest").$type<Record<string, unknown>>().notNull(),
   files: jsonb("files").$type<Record<string, TaskCohortExportFile>>().notNull(),
   supersedesExportId: uuid("supersedes_export_id"),
+  revision: integer("revision").notNull().default(1),
   issueIds: uuid("issue_ids").array().notNull(),
   runIds: uuid("run_ids").array().notNull(),
   invalidated: boolean("invalidated").notNull().default(false),
@@ -30,6 +31,7 @@ export const taskCohortExports = pgTable("task_cohort_exports", {
   index("task_cohort_exports_company_expiry_idx").on(table.companyId, table.expiresAt),
   index("task_cohort_exports_company_uncleared_expiry_idx").on(table.companyId, table.expiresAt, table.id)
     .where(sql`not ${table.membershipCleared}`),
+  uniqueIndex("task_cohort_exports_supersedes_uq").on(table.supersedesExportId).where(sql`${table.supersedesExportId} is not null`),
 ]);
 
 export const taskCohortExportPageAccess = pgTable("task_cohort_export_page_access", {

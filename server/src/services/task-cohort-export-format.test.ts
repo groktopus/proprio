@@ -18,6 +18,7 @@ describe("task cohort export format", () => {
     const file = serializeTaskCohortRows([]);
     const manifest = buildTaskCohortManifest({
       exportId: "00000000-0000-4000-8000-000000000001",
+      revision: 1,
       companyId: "00000000-0000-4000-8000-000000000002",
       from: new Date("2026-01-01T00:00:00.000Z"),
       to: new Date("2026-02-01T00:00:00.000Z"),

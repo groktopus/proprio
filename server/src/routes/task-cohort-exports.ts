@@ -16,16 +16,25 @@ import {
   type Db,
 } from "@groktopus/db";
 import { TASK_COHORT_EXPORT_FILES, taskCohortExportRequestSchema, type TaskCohortExportFileName } from "@groktopus/shared";
-import { badRequest, forbidden, notFound } from "../errors.js";
+import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 import { issueEvidenceReadSqlCondition } from "../services/authorization.js";
 import { heartbeatRunReadSqlCondition } from "../services/heartbeat-run-privacy.js";
-import { logActivity, publishActivity, type ActivityPublication } from "../services/index.js";
+import { accessService, logActivity, publishActivity, type ActivityPublication } from "../services/index.js";
 import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
 import { buildTaskCohortManifest, projectTaskCohortCostAttribution, serializeTaskCohortRows, taskCohortPage } from "../services/task-cohort-export-format.js";
 
 const EXPORT_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_PAGE_SIZE = 500;
 const FILE_NAMES = new Set<string>(TASK_COHORT_EXPORT_FILES);
+
+async function assertTaskCohortAnalysisAccess(db: Db, req: import("express").Request, companyId: string) {
+  assertCompanyAccess(req, companyId);
+  assertBoard(req);
+  if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return;
+  if (!req.actor.userId || !await accessService(db).canUser(companyId, req.actor.userId, "audit:view_agent_actions")) {
+    throw forbidden("Missing permission: audit:view_agent_actions");
+  }
+}
 
 function sameSelection(previous: unknown, next: { rule: string; statuses: string[] | null; projectId: string | null; order: string }) {
   if (!previous || typeof previous !== "object" || Array.isArray(previous)) return false;
@@ -73,8 +82,7 @@ export function taskCohortExportRoutes(db: Db) {
 
   router.post("/:companyId/task-exports", async (req, res) => {
     const companyId = req.params.companyId as string;
-    assertCompanyAccess(req, companyId);
-    assertBoard(req);
+    await assertTaskCohortAnalysisAccess(db, req, companyId);
     const body = taskCohortExportRequestSchema.parse(req.body);
     const from = new Date(body.from);
     const to = new Date(body.to);
@@ -99,12 +107,18 @@ export function taskCohortExportRoutes(db: Db) {
         membershipCleared: true, issueIds: [], runIds: [], files: {},
       }).where(inArray(taskCohortExports.id, expired.map(row => row.id)));
       let supersedesExportId: string | null = null;
+      let revision = 1;
       if (body.supersedesExportId) {
         const previous = await tx.select().from(taskCohortExports).where(and(
           eq(taskCohortExports.id, body.supersedesExportId), eq(taskCohortExports.companyId, companyId),
         )).limit(1).then(rows => rows[0]);
-        if (!previous || previous.windowFrom.getTime() !== from.getTime() || previous.windowTo.getTime() !== to.getTime()
+        if (!previous || previous.createdByUserId !== createdByUserId
+          || previous.windowFrom.getTime() !== from.getTime() || previous.windowTo.getTime() !== to.getTime()
           || !sameSelection(previous.selection, selection)) throw notFound("Task export not found");
+        const [alreadySuperseded] = await tx.select({ id: taskCohortExports.id }).from(taskCohortExports)
+          .where(eq(taskCohortExports.supersedesExportId, previous.id)).limit(1);
+        if (alreadySuperseded) throw conflict("This export already has a linked correction");
+        revision = previous.revision + 1;
         if (!previous.invalidated && !previous.membershipCleared && previous.expiresAt > cutoff) {
           const previousIssues = previous.issueIds.length ? await tx.select({ id: issues.id }).from(issues).where(and(
             eq(issues.companyId, companyId), inArray(issues.id, previous.issueIds), issueEvidenceReadSqlCondition(actor),
@@ -255,10 +269,10 @@ export function taskCohortExportRoutes(db: Db) {
           supersedesId: row.supersedesId, createdAt: row.createdAt.toISOString(),
         }))),
       };
-      const manifest = buildTaskCohortManifest({ exportId, companyId, from, to, cutoff, expiresAt, supersedesExportId, selection, files });
+      const manifest = buildTaskCohortManifest({ exportId, companyId, revision, from, to, cutoff, expiresAt, supersedesExportId, selection, files });
       await tx.insert(taskCohortExports).values({
         id: exportId, companyId, createdByUserId, cutoff, windowFrom: from, windowTo: to, selection,
-        manifest, files, supersedesExportId, issueIds, runIds, expiresAt,
+        manifest, files, supersedesExportId, revision, issueIds, runIds, expiresAt,
       });
       await logActivity(tx as unknown as Db, {
         companyId, actorType: actorInfo.actorType, actorId: actorInfo.actorId, agentId: actorInfo.agentId, action: "company.task_export_created",
@@ -273,8 +287,7 @@ export function taskCohortExportRoutes(db: Db) {
 
   router.get("/:companyId/task-exports/:exportId/files/:fileName", async (req, res) => {
     const companyId = req.params.companyId as string;
-    assertCompanyAccess(req, companyId);
-    assertBoard(req);
+    await assertTaskCohortAnalysisAccess(db, req, companyId);
     const exportId = req.params.exportId as string;
     const fileName = req.params.fileName as TaskCohortExportFileName;
     if (!FILE_NAMES.has(fileName)) throw badRequest("Unknown task export file");
@@ -289,6 +302,7 @@ export function taskCohortExportRoutes(db: Db) {
       eq(taskCohortExports.id, exportId), eq(taskCohortExports.companyId, companyId),
     )).limit(1).then(rows => rows[0]);
     if (!snapshot || snapshot.invalidated || snapshot.membershipCleared) throw notFound("Task export not found");
+    if (snapshot.createdByUserId !== req.actor.userId) throw notFound("Task export not found");
     if (snapshot.expiresAt <= new Date()) {
       await db.update(taskCohortExports).set({ membershipCleared: true, issueIds: [], runIds: [], files: {} })
         .where(and(eq(taskCohortExports.id, exportId), eq(taskCohortExports.companyId, companyId)));

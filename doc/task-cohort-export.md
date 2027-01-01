@@ -21,8 +21,8 @@ Schema version 1 uses these files:
 
 Rows use deterministic key ordering and stable ID order. File hashes cover the
 exact UTF-8 bytes, including each row's trailing LF. The manifest records the
-window, snapshot cutoff, audience, expiry, selection, row counts, hashes, and
-optional superseded export ID. All rows come from one repeatable-read database
+window, snapshot cutoff, audience, expiry, revision, selection, row counts,
+hashes, and optional superseded export ID. All rows come from one repeatable-read database
 snapshot. Later changes do not alter the frozen bytes.
 
 The candidate is an issue created in `[from, to)` and present by the cutoff,
@@ -40,16 +40,21 @@ is nullable when no readable run supplies that state. For a cost whose task is
 readable but whose run is not, run IDs and run usage fields are redacted while
 the task-level amount/status can remain in the cohort.
 
-The creating actor must have board and company access and can read every task
-in the selected snapshot. Every file page rechecks current company, task, and
-run access. If a source becomes unreadable, the export is invalidated and its
+The creating actor must have board and company access, the
+`audit:view_agent_actions` permission, and read access to every task in the
+selected snapshot. The creator alone can retrieve files or create a correction,
+so another analyst cannot invalidate the owner's freeze. Every file page
+rechecks current company, task, and run access. If a source becomes unreadable, the export is invalidated and its
 stored membership and file content are cleared; the API returns not found
 without returning prior counts. Exports expire after 24 hours. The next export
-can link a same-selection correction with `supersedesExportId`; an expired
+can link a same-selection correction with `supersedesExportId`; the correction's
+revision increments from its predecessor. An expired
 original remains explicitly unavailable after its retained file content is
 cleared.
 
 Assessment evidence keys use the #146 contract: `document:<revision UUID>`,
 `artifact:<sha256>`, or `state:<sha256>`. Reviewer disposition values are
 `accepted`, `rejected`, or `inconclusive`. Cost status values are `reported`,
-`estimated`, and `unpriced`.
+`estimated`, and `unpriced`. Exported reviewer rows preserve original grades
+and corrections for authorized analysis. Ordinary task assessment reads keep
+their reviewer-specific blinding rules.
