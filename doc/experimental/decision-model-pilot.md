@@ -25,20 +25,19 @@ or explicitly approved, sanitized examples. No production hook or background
 sponsorship is needed. Keep the [existing creation contract](../../packages/shared/src/validators/issue.ts)
 unchanged, including intentional duplicate overrides.
 
-1. Sample 100 held-out intake examples after exact checks, 40 duplicates and
-   60 distinct requests, including at least 20 close but distinct requests.
-   Split by underlying task family before tuning. Keep one pair per family.
-   Two reviewers independently label whether completing the older task fully
-   satisfies the new request. Resolve disagreements before freezing. If the
-   evidence cannot support a label, replace the pair before sealing and report
-   exclusions. Do not infer equivalence from assignment or closure alone.
-2. For each new title, pick the highest token-set Jaccard match among earlier
+1. Freeze the intake pool and split by task family before tuning. For each held-out title, pick the highest token-set Jaccard match among earlier
    open tasks in the same company, project and parent within 48 hours. Require
    current read permission for both. Exclude hidden tasks, generated titles,
    explicit overrides and replayed keys. Lowercase, split on non-alphanumeric
    boundaries, remove empty tokens, and break ties by most recent creation
-   then stable ID. Freeze pairs before grading. This measures classification
+   then ascending ID. Freeze the top pair for each intake before labeling. Count intakes without candidates. This measures classification
    conditional on retrieval, so it cannot establish overall duplicate recall.
+2. Label the frozen retrieved pairs. Sample 100 with a fixed seed, 40 duplicates and
+   60 distinct requests, including at least 20 close but distinct requests.
+   Keep one pair per family. Report exclusions and stop if quotas cannot be met.
+   Two reviewers independently label whether completing the older task fully
+   satisfies the new request. Resolve disagreements before sampling. Exclude ambiguous pairs and
+   record their count before applying quotas. Do not infer equivalence from assignment or closure alone.
 3. Compare three paths on the same pairs. Current behavior adds no flags.
    A deterministic rule flags similarity of at least 0.7. A single model
    answers a typed Choice of same, distinct or unsure. Ask whether the older
@@ -53,7 +52,8 @@ unchanged, including intentional duplicate overrides.
 5. Freeze the [paired evaluation](../../tests/runner-e2e/paired-trials/)
    criteria before dispatch. Compare paired correct flags, false flags,
    abstentions, p95 elapsed time, covered charges and manual review minutes.
-   Count every assignment. A missing or unsure answer adds no flag. Reviewers
+   Count every assignment. Missing, invalid, late and unsure answers each count as an abstention
+   with no flag. Include timeouts at the deadline in p95. Reviewers
    time the same queue unaided and with proposed flags in counterbalanced
    order, with different reviewers per pair across conditions. Shadow outputs
    stay invisible to task creators and cannot suppress, merge, assign or wake work.
