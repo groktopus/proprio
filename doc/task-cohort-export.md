@@ -4,7 +4,9 @@
 The command requires an inclusive `--from` and exclusive `--to` ISO 8601 task
 creation window, reserves a new private output directory under `--out`, writes a
 `manifest.json` and NDJSON datasets, and verifies each file's row count and
-SHA-256 before reporting success. Optional filters are `--status` and
+SHA-256 before reporting success. The parent directory must already exist and
+must not be writable by other users unless it is a sticky directory such as
+`/tmp`. Optional filters are `--status` and
 `--project-id`. Use `--supersedes-export-id` to make a corrected freeze linked
 to an earlier export with the same selection. Retrying that same correction
 request returns its already-created freeze, which recovers from a lost POST

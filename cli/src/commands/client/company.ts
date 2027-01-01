@@ -1,6 +1,6 @@
 import { Command } from "commander";
 import { createHash } from "node:crypto";
-import { mkdir, open, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, realpath, readdir, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import * as p from "@clack/prompts";
 import pc from "picocolors";
@@ -223,16 +223,63 @@ function assertTaskCohortExportMatchesRequest(
   const requestedTo = new Date(opts.to!).toISOString();
   const statuses = parseCsvValues(opts.status).sort();
   const selection = manifest.selection;
-  if (manifest.companyId !== companyId
-    || (opts.resumeExportId !== undefined && manifest.exportId !== opts.resumeExportId)
+  const manifestPredecessor = manifest.supersedesExportId === null
+    ? null : normalizeUuid(manifest.supersedesExportId, "manifest supersedesExportId");
+  const manifestProjectId = selection.projectId === null
+    ? null : typeof selection.projectId === "string" ? normalizeUuid(selection.projectId, "manifest projectId") : undefined;
+  if (normalizeUuid(manifest.companyId, "manifest companyId") !== companyId
+    || (opts.resumeExportId !== undefined && normalizeUuid(manifest.exportId, "manifest exportId") !== opts.resumeExportId)
     || Date.parse(manifest.window.from) !== Date.parse(requestedFrom)
     || Date.parse(manifest.window.to) !== Date.parse(requestedTo)
-    || manifest.supersedesExportId !== (opts.supersedesExportId ?? null)
+    || manifestPredecessor !== (opts.supersedesExportId ?? null)
     || selection.rule !== "issue-created-in-window"
-    || selection.projectId !== (opts.projectId ?? null)
+    || manifestProjectId !== (opts.projectId ?? null)
     || selection.order !== "issueId-ascending"
     || JSON.stringify(selection.statuses ?? null) !== JSON.stringify(statuses.length ? statuses : null)) {
     throw new Error("Task export manifest did not match the requested company, window, filters, or correction predecessor");
+  }
+}
+
+function normalizeUuid(value: string, name: string): string {
+  if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value)) {
+    throw new Error(`${name} must be a UUID`);
+  }
+  return value.toLowerCase();
+}
+
+async function assertTrustedTaskExportParent(parentPath: string): Promise<string> {
+  const resolvedParent = await realpath(parentPath);
+  const parsed = path.parse(resolvedParent);
+  const parts = resolvedParent.slice(parsed.root.length).split(path.sep).filter(Boolean);
+  let current = parsed.root;
+  for (const part of parts) {
+    current = path.join(current, part);
+    const info = await lstat(current);
+    if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("Task export output parent must use real directories");
+    const writableByOther = Boolean(info.mode & 0o022);
+    const sticky = Boolean(info.mode & 0o1000);
+    if (writableByOther && !sticky) {
+      throw new Error("Task export output parent must not be writable by other users unless it is a sticky directory");
+    }
+  }
+  return resolvedParent;
+}
+
+async function assertReservedTaskExportDirectory(outputDirectory: string, device: number, inode: number) {
+  const current = await lstat(outputDirectory);
+  if (!current.isDirectory() || current.isSymbolicLink() || current.dev !== device || current.ino !== inode) {
+    throw new Error("Task export output directory changed during download; no files were written to the replacement path");
+  }
+}
+
+async function removeReservedTaskExportDirectory(outputDirectory: string, device: number, inode: number) {
+  try {
+    await assertReservedTaskExportDirectory(outputDirectory, device, inode);
+    await rm(outputDirectory, { recursive: true, force: true });
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return;
+    if (error instanceof Error && error.message.startsWith("Task export output directory changed")) return;
+    throw error;
   }
 }
 
@@ -1544,79 +1591,96 @@ export function registerCompanyCommands(program: Command): void {
       .action(async (companyId: string, opts: TaskCohortExportOptions) => {
         let outputDirectory: string | null = null;
         let outputReserved = false;
+        let outputIdentity: { device: number; inode: number } | null = null;
+        let knownExportId: string | null = null;
         try {
           const ctx = resolveCommandContext(opts);
-          outputDirectory = path.resolve(opts.out!);
-          await mkdir(path.dirname(outputDirectory), { recursive: true });
-          await mkdir(outputDirectory, { recursive: false, mode: 0o700 });
+          const normalizedCompanyId = normalizeUuid(companyId, "companyId");
+          const normalizedOpts: TaskCohortExportOptions = {
+            ...opts,
+            projectId: opts.projectId ? normalizeUuid(opts.projectId, "projectId") : undefined,
+            supersedesExportId: opts.supersedesExportId ? normalizeUuid(opts.supersedesExportId, "supersedesExportId") : undefined,
+            resumeExportId: opts.resumeExportId ? normalizeUuid(opts.resumeExportId, "resumeExportId") : undefined,
+          };
+          const requestedOutput = path.resolve(opts.out!);
+          const trustedParent = await assertTrustedTaskExportParent(path.dirname(requestedOutput));
+          const reservedDirectory = path.join(trustedParent, path.basename(requestedOutput));
+          outputDirectory = reservedDirectory;
+          await mkdir(reservedDirectory, { recursive: false, mode: 0o700 });
+          const reservation = await lstat(reservedDirectory);
+          const reservationIdentity = { device: reservation.dev, inode: reservation.ino };
+          outputIdentity = reservationIdentity;
           outputReserved = true;
-          try {
-            const response = opts.resumeExportId
-              ? await ctx.api.get<unknown>(apiPath`/api/companies/${companyId}/task-exports/${opts.resumeExportId}`)
-              : await ctx.api.post<unknown>(
-                apiPath`/api/companies/${companyId}/task-exports`,
-                {
-                  from: opts.from,
-                  to: opts.to,
-                  statuses: opts.status ? parseCsvValues(opts.status) : undefined,
-                  projectId: opts.projectId,
-                  supersedesExportId: opts.supersedesExportId,
-                },
-              );
-            const created: TaskCohortExportManifest = taskCohortExportManifestSchema.parse(response);
-            assertTaskCohortExportMatchesRequest(created, companyId, opts);
-            const downloaded: string[] = [];
-            for (const file of created.files) {
-              const destination = await open(path.join(outputDirectory, file.name), "wx", 0o600);
-              const digest = createHash("sha256");
-              let downloadedRows = 0;
-              let offset = 0;
-              try {
-                while (true) {
-                  const page = await ctx.api.get<{
-                    exportId: string; fileName: string; rows: unknown[]; offset: number;
-                    nextOffset: number | null; rowCount: number; sha256: string;
-                  }>(apiPath`/api/companies/${companyId}/task-exports/${created.exportId}/files/${file.name}?offset=${offset}&limit=500`);
-                  if (!page || page.exportId !== created.exportId || page.fileName !== file.name || page.offset !== offset
-                    || page.rowCount !== file.rowCount || page.sha256 !== file.sha256 || !Array.isArray(page.rows)
-                    || page.rows.length > 500 || page.rows.length > file.rowCount - downloadedRows) {
-                    throw new Error(`Task export ${file.name} page did not match its manifest`);
-                  }
-                  for (const row of page.rows) {
-                    const bytes = Buffer.from(`${JSON.stringify(row)}\n`, "utf8");
-                    await destination.writeFile(bytes);
-                    digest.update(bytes);
-                    downloadedRows += 1;
-                  }
-                  const next = page.nextOffset;
-                  if (next === null) {
-                    if (downloadedRows !== file.rowCount) throw new Error(`Task export ${file.name} ended before its declared row count`);
-                    break;
-                  }
-                  if (!Number.isSafeInteger(next) || next !== offset + page.rows.length || next <= offset
-                    || next >= file.rowCount || page.rows.length === 0) {
-                    throw new Error(`Task export ${file.name} returned a nonadvancing or out-of-range page offset`);
-                  }
-                  offset = next;
+          const response = normalizedOpts.resumeExportId
+            ? await ctx.api.get<unknown>(apiPath`/api/companies/${normalizedCompanyId}/task-exports/${normalizedOpts.resumeExportId}`)
+            : await ctx.api.post<unknown>(
+              apiPath`/api/companies/${normalizedCompanyId}/task-exports`,
+              {
+                from: normalizedOpts.from,
+                to: normalizedOpts.to,
+                statuses: normalizedOpts.status ? parseCsvValues(normalizedOpts.status) : undefined,
+                projectId: normalizedOpts.projectId,
+                supersedesExportId: normalizedOpts.supersedesExportId,
+              },
+            );
+          const created: TaskCohortExportManifest = taskCohortExportManifestSchema.parse(response);
+          assertTaskCohortExportMatchesRequest(created, normalizedCompanyId, normalizedOpts);
+          knownExportId = normalizeUuid(created.exportId, "manifest exportId");
+          const downloaded: string[] = [];
+          for (const file of created.files) {
+            await assertReservedTaskExportDirectory(reservedDirectory, reservationIdentity.device, reservationIdentity.inode);
+            const destination = await open(path.join(reservedDirectory, file.name), "wx", 0o600);
+            const digest = createHash("sha256");
+            let downloadedRows = 0;
+            let offset = 0;
+            try {
+              while (true) {
+                const page = await ctx.api.get<{
+                  exportId: string; fileName: string; rows: unknown[]; offset: number;
+                  nextOffset: number | null; rowCount: number; sha256: string;
+                }>(apiPath`/api/companies/${normalizedCompanyId}/task-exports/${knownExportId}/files/${file.name}?offset=${offset}&limit=500`);
+                if (!page || normalizeUuid(page.exportId, "page exportId") !== knownExportId || page.fileName !== file.name || page.offset !== offset
+                  || page.rowCount !== file.rowCount || page.sha256 !== file.sha256 || !Array.isArray(page.rows)
+                  || page.rows.length > 500 || page.rows.length > file.rowCount - downloadedRows) {
+                  throw new Error(`Task export ${file.name} page did not match its manifest`);
                 }
-                if (digest.digest("hex") !== file.sha256) {
-                  throw new Error(`Task export ${file.name} failed manifest verification`);
+                for (const row of page.rows) {
+                  const bytes = Buffer.from(`${JSON.stringify(row)}\n`, "utf8");
+                  await destination.writeFile(bytes);
+                  digest.update(bytes);
+                  downloadedRows += 1;
                 }
-              } finally {
-                await destination.close();
+                const next = page.nextOffset;
+                if (next === null) {
+                  if (downloadedRows !== file.rowCount) throw new Error(`Task export ${file.name} ended before its declared row count`);
+                  break;
+                }
+                if (!Number.isSafeInteger(next) || next !== offset + page.rows.length || next <= offset
+                  || next >= file.rowCount || page.rows.length === 0) {
+                  throw new Error(`Task export ${file.name} returned a nonadvancing or out-of-range page offset`);
+                }
+                offset = next;
               }
-              downloaded.push(file.name);
+              if (digest.digest("hex") !== file.sha256) {
+                throw new Error(`Task export ${file.name} failed manifest verification`);
+              }
+            } finally {
+              await destination.close();
             }
-            await writeFile(path.join(outputDirectory, "manifest.json"), `${JSON.stringify(created, null, 2)}\n`, { encoding: "utf8", flag: "wx", mode: 0o600 });
-            printOutput({ ok: true, exportId: created.exportId, out: outputDirectory, files: downloaded, schemaVersion: created.schemaVersion }, { json: ctx.json });
-          } catch (error) {
-            await rm(outputDirectory, { recursive: true, force: true });
-            outputReserved = false;
-            throw error;
+            downloaded.push(file.name);
           }
+          await assertReservedTaskExportDirectory(reservedDirectory, reservationIdentity.device, reservationIdentity.inode);
+          await writeFile(path.join(reservedDirectory, "manifest.json"), `${JSON.stringify(created, null, 2)}\n`, { encoding: "utf8", flag: "wx", mode: 0o600 });
+          printOutput({ ok: true, exportId: created.exportId, out: reservedDirectory, files: downloaded, schemaVersion: created.schemaVersion }, { json: ctx.json });
         } catch (err) {
-          if (outputReserved && outputDirectory) await rm(outputDirectory, { recursive: true, force: true });
-          handleCommandError(err);
+          if (outputReserved && outputDirectory && outputIdentity) {
+            await removeReservedTaskExportDirectory(outputDirectory, outputIdentity.device, outputIdentity.inode);
+          }
+          const message = err instanceof Error ? err.message : String(err);
+          const recoveryHint = knownExportId
+            ? `Export ${knownExportId} remains available. Retry with --resume-export-id ${knownExportId}. `
+            : "";
+          handleCommandError(new Error(`${recoveryHint}${message}`));
         }
       }),
   );

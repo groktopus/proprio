@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Command } from "commander";
@@ -258,5 +258,141 @@ describe("company task-export CLI", () => {
     expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
     expect(await readFile(path.join(output, "manifest.json"), "utf8")).toContain(exportId);
     expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it("prints the validated export ID and resume hint after a page failure", async () => {
+    tempRoot = await mkdtemp(path.join(tmpdir(), "proprio-task-export-cli-"));
+    const output = path.join(tempRoot, "bundle");
+    const manifest = {
+      schemaVersion: 1,
+      revision: 1,
+      exportId,
+      companyId,
+      window: { from: "2026-01-01T00:00:00.000Z", to: "2026-02-01T00:00:00.000Z" },
+      cutoff: "2026-02-01T00:00:00.000Z",
+      audience: "company-analysis-permission-and-current-source-readable",
+      expiresAt: "2026-02-02T00:00:00.000Z",
+      supersedesExportId: null,
+      selection: { rule: "issue-created-in-window", statuses: null, projectId: null, order: "issueId-ascending" },
+      files: fileNames.map(name => ({ name, rowCount: 0, sha256: emptyHash })),
+    };
+    fetchMock.mockImplementation(async (_input: string | URL | Request, init?: RequestInit) =>
+      init?.method === "POST" ? jsonResponse(manifest, 201) : jsonResponse({ error: "page unavailable" }, 500));
+    vi.stubGlobal("fetch", fetchMock);
+    process.env = { ...originalEnv };
+    delete process.env.PROPRIO_API_URL;
+    delete process.env.PROPRIO_API_KEY;
+    const program = new Command();
+    program.exitOverride();
+    program.configureOutput({ writeOut: () => undefined, writeErr: () => undefined });
+    registerCompanyCommands(program);
+    vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
+
+    await program.parseAsync([
+      "company", "task-export", companyId,
+      "--from", manifest.window.from, "--to", manifest.window.to,
+      "--out", output, "--api-base", "http://proprio.test", "--api-key", "fixture-key", "--json",
+    ], { from: "user" });
+
+    expect(errorSpy.mock.calls.flat().join(" ")).toContain(`Export ${exportId} remains available`);
+    expect(errorSpy.mock.calls.flat().join(" ")).toContain(`--resume-export-id ${exportId}`);
+    await expect(stat(output)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("does not write through or recursively remove a replaced output directory", async () => {
+    tempRoot = await mkdtemp(path.join(tmpdir(), "proprio-task-export-cli-"));
+    const output = path.join(tempRoot, "bundle");
+    const outside = path.join(tempRoot, "outside");
+    await mkdir(outside);
+    const manifest = {
+      schemaVersion: 1,
+      revision: 1,
+      exportId,
+      companyId,
+      window: { from: "2026-01-01T00:00:00.000Z", to: "2026-02-01T00:00:00.000Z" },
+      cutoff: "2026-02-01T00:00:00.000Z",
+      audience: "company-analysis-permission-and-current-source-readable",
+      expiresAt: "2026-02-02T00:00:00.000Z",
+      supersedesExportId: null,
+      selection: { rule: "issue-created-in-window", statuses: null, projectId: null, order: "issueId-ascending" },
+      files: fileNames.map(name => ({ name, rowCount: 0, sha256: emptyHash })),
+    };
+    fetchMock.mockImplementation(async (_input: string | URL | Request, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        await rm(output, { recursive: true });
+        await symlink(outside, output);
+        return jsonResponse(manifest, 201);
+      }
+      return jsonResponse({ error: "unexpected page request" }, 500);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    process.env = { ...originalEnv };
+    delete process.env.PROPRIO_API_URL;
+    delete process.env.PROPRIO_API_KEY;
+    const program = new Command();
+    program.exitOverride();
+    program.configureOutput({ writeOut: () => undefined, writeErr: () => undefined });
+    registerCompanyCommands(program);
+    vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
+
+    await program.parseAsync([
+      "company", "task-export", companyId,
+      "--from", manifest.window.from, "--to", manifest.window.to,
+      "--out", output, "--api-base", "http://proprio.test", "--api-key", "fixture-key", "--json",
+    ], { from: "user" });
+
+    expect(errorSpy.mock.calls.flat().join(" ")).toContain("output directory changed");
+    expect((await lstat(output)).isSymbolicLink()).toBe(true);
+    expect(await readdir(outside)).toEqual([]);
+  });
+
+  it("normalizes mixed-case UUIDs before sending and matching the manifest", async () => {
+    tempRoot = await mkdtemp(path.join(tmpdir(), "proprio-task-export-cli-"));
+    const output = path.join(tempRoot, "bundle");
+    const predecessorId = "66666666-6666-4666-8666-666666666666";
+    const projectId = "77777777-7777-4777-8777-777777777777";
+    const manifest = {
+      schemaVersion: 1,
+      revision: 2,
+      exportId,
+      companyId,
+      window: { from: "2026-01-01T00:00:00.000Z", to: "2026-02-01T00:00:00.000Z" },
+      cutoff: "2026-02-01T00:00:00.000Z",
+      audience: "company-analysis-permission-and-current-source-readable",
+      expiresAt: "2026-02-02T00:00:00.000Z",
+      supersedesExportId: predecessorId,
+      selection: { rule: "issue-created-in-window", statuses: null, projectId, order: "issueId-ascending" },
+      files: fileNames.map(name => ({ name, rowCount: 0, sha256: emptyHash })),
+    };
+    fetchMock.mockImplementation(async (input: string | URL | Request, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        expect(String(input)).toContain(`/api/companies/${companyId}/task-exports`);
+        const body = JSON.parse(String(init.body));
+        expect(body).toMatchObject({ projectId, supersedesExportId: predecessorId });
+        return jsonResponse(manifest, 201);
+      }
+      const url = new URL(String(input));
+      const fileName = url.pathname.split("/").at(-1);
+      const file = manifest.files.find(entry => entry.name === fileName)!;
+      return jsonResponse({ exportId, fileName, rows: [], offset: 0, nextOffset: null, rowCount: 0, sha256: file.sha256 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    process.env = { ...originalEnv };
+    delete process.env.PROPRIO_API_URL;
+    delete process.env.PROPRIO_API_KEY;
+    const program = new Command();
+    program.exitOverride();
+    program.configureOutput({ writeOut: () => undefined, writeErr: () => undefined });
+    registerCompanyCommands(program);
+
+    await program.parseAsync([
+      "company", "task-export", companyId.toUpperCase(),
+      "--from", manifest.window.from, "--to", manifest.window.to,
+      "--project-id", projectId.toUpperCase(), "--supersedes-export-id", predecessorId.toUpperCase(),
+      "--out", output, "--api-base", "http://proprio.test", "--api-key", "fixture-key", "--json",
+    ], { from: "user" });
+
+    expect(errorSpy).not.toHaveBeenCalled();
+    expect(await readFile(path.join(output, "manifest.json"), "utf8")).toContain(exportId);
   });
 });
