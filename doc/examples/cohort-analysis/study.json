@@ -1,0 +1,47 @@
+{
+  "assignments": [
+    {
+      "arm": "baseline",
+      "delivery": "on_time",
+      "elapsedMs": 900,
+      "evidenceKey": "document:5829b936-d947-5264-a765-25bd8452ee69",
+      "interventionMinutes": 0,
+      "issueId": "dab3f404-dbea-5743-9e10-9b5aeae07b4f",
+      "pairId": "paired-retry"
+    },
+    {
+      "arm": "baseline",
+      "delivery": "missing",
+      "elapsedMs": null,
+      "evidenceKey": null,
+      "interventionMinutes": null,
+      "issueId": "b8cbbc65-51f1-5f9c-9e18-7809c3d5f8a9",
+      "pairId": "paired-unstarted"
+    },
+    {
+      "arm": "candidate",
+      "delivery": "on_time",
+      "elapsedMs": 1200,
+      "evidenceKey": "document:62987d3e-d7b5-5f24-8de8-66b950854566",
+      "interventionMinutes": 2,
+      "issueId": "5e41d82c-7c6c-58b3-954d-4fd0dd864643",
+      "pairId": "paired-retry"
+    },
+    {
+      "arm": "candidate",
+      "delivery": "missing",
+      "elapsedMs": null,
+      "evidenceKey": null,
+      "interventionMinutes": null,
+      "issueId": "5207dbaf-ab71-572c-a22e-771c09885229",
+      "pairId": "paired-unstarted"
+    }
+  ],
+  "exportId": "daa85d8b-328c-5a4a-9402-3389347ea0e7",
+  "requiredReviewers": 2,
+  "reviewPair": "paired-retry",
+  "revision": "synthetic-v1",
+  "rubricKey": "exact-evidence",
+  "rubricVersion": "1",
+  "workload": "Synthetic retry and review cohort"
+}

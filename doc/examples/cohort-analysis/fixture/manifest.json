@@ -1,0 +1,57 @@
+{
+  "audience": "company-analysis-permission-and-current-source-readable",
+  "companyId": "be824943-6bbf-5a92-82df-72af431dbbde",
+  "cutoff": "2026-11-02T11:00:00.000Z",
+  "expiresAt": "2026-11-03T11:00:00.000Z",
+  "exportId": "daa85d8b-328c-5a4a-9402-3389347ea0e7",
+  "files": [
+    {
+      "name": "tasks.ndjson",
+      "rowCount": 4,
+      "sha256": "570362990b73a5b8f97800de9abdf8bdf13ebbde40a16088a7ade3838780f669"
+    },
+    {
+      "name": "attempts.ndjson",
+      "rowCount": 4,
+      "sha256": "29443fb24793b6494abcccc4c1fca595756dcea9baec64de90055f749b4cff8d"
+    },
+    {
+      "name": "costs.ndjson",
+      "rowCount": 6,
+      "sha256": "f99b1749663f079f46d589468418edb2d475625860ca6e32d6ce39c24cdb813b"
+    },
+    {
+      "name": "dispositions.ndjson",
+      "rowCount": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "approvals.ndjson",
+      "rowCount": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "artifacts.ndjson",
+      "rowCount": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "assessments.ndjson",
+      "rowCount": 7,
+      "sha256": "c96699d2dcb3dc6c93c7c4d4875415b51505baa4f1bf441d7806625355f21e00"
+    }
+  ],
+  "revision": 1,
+  "schemaVersion": 1,
+  "selection": {
+    "order": "issueId-ascending",
+    "projectId": null,
+    "rule": "issue-created-in-window",
+    "statuses": null
+  },
+  "supersedesExportId": null,
+  "window": {
+    "from": "2026-11-02T09:00:00.000Z",
+    "to": "2026-11-02T10:00:00.000Z"
+  }
+}
