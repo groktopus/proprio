@@ -28,6 +28,12 @@ Prefer a projection over existing signals and send only ambiguous patterns
 for judgment. Start with opt-in. Require evidence of incremental value
 before expanding.
 
+On enrollment or expanded access, checkpoint the source event position,
+backfill the newly readable obligations under current permissions, then
+replay changes since the checkpoint. Keep coverage incomplete until caught
+up. Never overwrite a newer revision or resurrect a deletion from a stale
+page. Revoke derived visibility when grants shrink.
+
 On a task, run, artifact, offer or check transition, persist the source
 version and the reconciliation job in one transaction. A rolled back
 write publishes neither. A crash after commit but before wake must leave
@@ -106,7 +112,10 @@ references and versions, last run and retry state, observed artifact
 digest, due time, uncertainty, impact, proposed check, authority needed,
 triage owner and next acknowledgement deadline. Use references rather
 than copied private text. Recheck access to every source on reads, offers
-and decisions. Immediately before delivering any queued notice, including
+and decisions. Keep details inside an authenticated inbox that rechecks
+every source grant when opened. External notifications may contain only a
+generic prompt to visit the inbox. Suppress even that prompt if the
+existence of a finding could disclose private activity. Immediately before delivering any queued notice, including
 retries and retractions, recheck every grant for that recipient. Suppress
 the entire notice on revocation or uncertainty, including titles and links.
 Return to authorized triage without exposing why to the former recipient.
