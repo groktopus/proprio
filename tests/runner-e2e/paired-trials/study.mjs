@@ -66,8 +66,7 @@ export function replay(dir, seal, simulate) {
   // Validate the complete history before deciding which work can start.
   const history = inspect(dir, seal, spec, schedule);
   const snapshot = optional(join(dir, "ledger.json"));
-  if (snapshot === null && readdirSync(dir).includes("ledger.json")) throw new Error("Invalid ledger snapshot");
-  if (snapshot !== null && digest(snapshot) !== digest(history)) throw new Error("Ledger snapshot mismatch");
+  if (snapshot !== undefined && (history.rows.some(r => ["unstarted", "unresolved"].includes(r.disposition)) || digest(snapshot) !== digest(history))) throw new Error("Ledger snapshot mismatch");
   if (!simulate || snapshot || history.rows.some(row => row.disposition === "unresolved")) return history;
   return inspect(dir, seal, spec, schedule, simulate);
 }
@@ -103,6 +102,10 @@ function inspect(dir, seal, spec, schedule, simulate) {
             ...cell, attemptId, ordinal: i, workspace, session: attemptId,
             input: fixture.input, config: spec.variants[cell.arm], limits: spec.limits,
           }));
+          if (["accepted", "rejected"].includes(result?.outcome) &&
+              (!result.artifact || result.evidenceKey !== digest(result.artifact))) {
+            result.outcome = "ungraded";
+          }
           save(resultFile, { attemptId, result, checksum: digest([attemptId, result]) });
         } catch {
           save(join(workspace, "failure.json"), { attemptId, owner: "harness",
@@ -112,12 +115,13 @@ function inspect(dir, seal, spec, schedule, simulate) {
         throw new Error("Dispatch after stop or invalid intent");
       }
       const receipt = optional(resultFile);
-      if (!receipt) {
+      if (receipt === undefined) {
         row.disposition = "unresolved";
         attempts.push({ attemptId, outcome: "unresolved", turns: [], elapsedMs: null });
         stopped = true;
         break;
       }
+      if (!receipt || typeof receipt !== "object") throw new Error("Invalid attempt receipt");
       const r = receipt.result;
       if (receipt.attemptId !== attemptId || receipt.checksum !== digest([attemptId, r])) {
         throw new Error("Invalid receipt identity or checksum");
@@ -134,7 +138,7 @@ function inspect(dir, seal, spec, schedule, simulate) {
 
 function optional(file) {
   try { return read(file); } catch (error) {
-    if (error.code === "ENOENT") return null;
+    if (error.code === "ENOENT") return undefined;
     throw error;
   }
 }
@@ -157,5 +161,6 @@ export function validateReceipt(r, limits) {
         !(t.cents === null || count(t.cents))) || (r.elapsedMs > limits.deadlineMs && r.outcome !== "timed-out") ||
       (r.outcome === "no-effect" && r.confirmedNoEffect !== true) ||
       ["queueMs", "reviewWaitMs", "humanMs", "rescue", "requiredDecisions"].some(k => k in r && !count(r[k])) ||
+      (["accepted", "rejected"].includes(r.outcome) && (!r.artifact || r.evidenceKey !== digest(r.artifact))) ||
       ("attemptId" in r)) throw new Error("Invalid attempt receipt");
 }

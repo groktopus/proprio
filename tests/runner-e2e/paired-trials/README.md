@@ -21,7 +21,7 @@ node ../release-readiness/evidence.test.mjs
 Use a new version for each changed experiment. Pass a JSON manifest like
 `manifest()` to `freeze`. Record the returned seal independently before
 dispatch. The expected seal for this example is
-`545a4f4c93efd951856a011f5991372c161fdc895232e4965f8fa86cf516868a`.
+`aa9c67e9000b713bfeb08673fa5e8eeb2e45bd5d87f102ab661b587d60edfd33`.
 It binds inputs, independent expectations, variants, versions, limits,
 policy and the entire blocked schedule. Keep the study directory private
 and use a single writer. Checksums detect changes relative to the retained
@@ -105,4 +105,4 @@ independent cases. No live recommendation follows from this replay.
 
 An independent Python aggregation by Sol matched the paired difference,
 interval, counts, p95, human time and priced totals. The regenerated ledger
-SHA-256 is `91531323f88986d90ce7641f989fe729e0387f108c86cc4692c6d2449c15a0dd`.
+SHA-256 is `1c1224a27c16df34eb6b3899132ae35e23039b5ae7ac8e16b1bb35259f739098`.

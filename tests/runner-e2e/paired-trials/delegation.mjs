@@ -16,7 +16,7 @@ export function manifest() {
       const draft = structuredClone(expected);
       if (condition === "stale") draft.revision = 1;
       if (condition === "omitted") draft.lines.pop();
-      const input = { brief: f.brief, revision: 2, original: expected.lines, draft,
+      const input = { brief: f.brief, revision: 2, original: [block === "change" ? "retries=1" : "proprio doctro", f.invariant], draft,
         suggestion: condition === "optional" ? "Add a verbose mode" : null };
       return { id: block + "-" + condition, block, input, inputHash: digest(input),
         expected, evidenceHash: digest(expected) };
@@ -57,7 +57,7 @@ function perform({ input, config, repeat, ordinal }) {
     if (missing || stale) {
       add("builder", "rework", 2);
       draft.revision = input.revision;
-      draft.lines = [...input.original];
+      draft.lines = [draft.lines[0], input.original[1]];
       meta.requiredDecisions = 1;
       meta.humanMs = 30;
     } else if (input.suggestion) {
@@ -69,7 +69,7 @@ function perform({ input, config, repeat, ordinal }) {
     }
     add("lead", "coordination", 1);
   }
-  if (!split && missing && repeat === 2) draft.lines = [...input.original];
+  if (!split && missing && repeat === 2) draft.lines = [draft.lines[0], input.original[1]];
   if (!split && stale && repeat === 1) draft.revision = input.revision;
   if (input.suggestion && repeat === 2 && split) {
     return { ...meta, outcome: "timed-out", elapsedMs: 1100, lateArtifactHash: digest(draft) };
@@ -117,7 +117,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   if (command === "freeze") console.log(freeze(dir, manifest()));
   else if (command === "run" || command === "report") {
     const { ledger, summary } = run(dir, seal, command === "run");
-    if (command === "run" && !existsSync(join(dir, "ledger.json"))) save(join(dir, "ledger.json"), ledger);
+    if (command === "run" && !ledger.rows.some(r => ["unresolved", "unstarted"].includes(r.disposition)) && !existsSync(join(dir, "ledger.json"))) save(join(dir, "ledger.json"), ledger);
     console.log(JSON.stringify(summary, null, 2));
   } else throw new Error("Use freeze DIR, run DIR SEAL or report DIR SEAL");
 }

@@ -93,7 +93,7 @@ test("retains cancellations, missing grades, late replies, zero price and unavai
 test("retry needs affirmative non-delivery and keeps the original attempt charges", t => {
   const { dir, spec, seal } = fixture(t);
   const ledger = replay(dir, seal, cell => cell.ordinal === 1
-    ? { ...receipt("no-effect", 2), confirmedNoEffect: true } : receipt("accepted", 3));
+    ? { ...receipt("no-effect", 2), confirmedNoEffect: true } : { ...receipt("accepted", 3), artifact: "done", evidenceKey: digest("done") });
   const { baseline } = summarize(spec, ledger);
   assert.equal(baseline.accountedCents, 80);
   assert.equal(baseline.accepted, 16);
@@ -154,4 +154,12 @@ test("a published ledger must match the receipts", t => {
   ledger.rows.pop();
   writeFileSync(path, JSON.stringify(ledger));
   assert.throws(() => replay(dir, seal, assert.fail), /snapshot/);
+});
+
+test("unsubstantiated success is ungraded and a null file is invalid", t => {
+  const { dir, seal } = fixture(t);
+  const ledger = replay(dir, seal, () => receipt("accepted"));
+  assert.ok(ledger.rows.every(r => r.disposition === "ungraded"));
+  writeFileSync(join(dir, ledger.rows[0].attempts[0].attemptId, "receipt.json"), "null");
+  assert.throws(() => replay(dir, seal), /Invalid attempt receipt/);
 });
