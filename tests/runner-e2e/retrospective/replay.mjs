@@ -66,12 +66,14 @@ export function group(rows) {
   return results;
 }
 
-function score(proposals) {
+export function score(proposals) {
   const matches = new Set();
   let references = 0;
   for (const { signal, outcome, support, against } of proposals) {
     references += support.length + against.length;
-    const index = patterns.findIndex(p => hash(p) === hash({ signal, outcome, support, against }));
+    if (new Set([...support, ...against]).size !== support.length + against.length) continue;
+    const key = hash({ signal, outcome, support: [...support].sort(), against: [...against].sort() });
+    const index = patterns.findIndex(p => hash(p) === key);
     if (index !== -1) matches.add(index);
   }
   return { supported: matches.size, falseOrDuplicate: proposals.length - matches.size,

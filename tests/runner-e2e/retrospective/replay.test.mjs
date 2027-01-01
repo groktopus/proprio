@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { candidate, freeze, group, review, source } from "./replay.mjs";
+import { candidate, freeze, group, review, score, source } from "./replay.mjs";
 
 test("only current permitted outcomes reach the desk and model", () => {
   const rows = freeze(source);
@@ -32,4 +32,9 @@ test("loss of support or counterevidence withdraws the frozen proposal", () => {
 test("disabled does not read the input and an empty cohort yields no proposal", () => {
   assert.deepEqual(review(null, false), { state: "disabled" });
   assert.deepEqual(review([], true), { state: "empty" });
+});
+
+test("citation order is immaterial but a duplicate is not new evidence", () => {
+  assert.deepEqual(score([{ ...candidate, support: ["B@1", "A@1"], against: ["I@2", "C@1"] }]), score([candidate]));
+  assert.equal(score([{ ...candidate, support: ["A@1", "A@1"] }]).falseOrDuplicate, 1);
 });
