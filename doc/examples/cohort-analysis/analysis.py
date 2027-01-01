@@ -12,7 +12,7 @@ import subprocess
 
 HERE = Path(__file__).resolve().parent
 ROW_KEYS = {"tasks": ("issueId",), "attempts": ("heartbeatRunId",), "costs": ("costEventId",),
-            "approvals": ("issueId", "approvalId"), "assessments": ("id",)}
+            "dispositions": ("id",), "approvals": ("issueId", "approvalId"), "assessments": ("id",)}
 ARMS = ("baseline", "candidate")
 COST_SCALE = 10_000_000  # integer units of one ten-millionth of a cent
 
