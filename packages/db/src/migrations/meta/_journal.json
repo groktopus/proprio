@@ -3655,6 +3655,13 @@
       "when": 1798762521394,
       "tag": "0523_wealthy_agent_zero",
       "breakpoints": true
+    },
+    {
+      "idx": 524,
+      "version": "7",
+      "when": 1798763666987,
+      "tag": "0524_shiny_rictor",
+      "breakpoints": true
     }
   ]
 }

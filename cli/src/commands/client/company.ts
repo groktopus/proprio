@@ -1,6 +1,6 @@
 import { Command } from "commander";
 import { createHash } from "node:crypto";
-import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import * as p from "@clack/prompts";
 import pc from "picocolors";
@@ -12,7 +12,9 @@ import type {
   CompanyPortabilityInclude,
   CompanyPortabilityPreviewResult,
   CompanyPortabilityImportResult,
+  TaskCohortExportManifest,
 } from "@groktopus/shared";
+import { taskCohortExportManifestSchema } from "@groktopus/shared";
 import {
   buildAlreadyImportedMessage,
   companyImportTransferApplyPath,
@@ -75,6 +77,15 @@ interface CompanyExportOptions extends BaseClientOptions {
   projectIssues?: string;
   expandReferencedSkills?: boolean;
   force?: boolean;
+}
+
+interface TaskCohortExportOptions extends BaseClientOptions {
+  from?: string;
+  to?: string;
+  out?: string;
+  status?: string;
+  projectId?: string;
+  supersedesExportId?: string;
 }
 
 interface CompanyFeedbackOptions extends BaseClientOptions {
@@ -1494,6 +1505,79 @@ export function registerCompanyCommands(program: Command): void {
   addCompanyJsonPost(company, "export:api", "Export a company through the raw API route", "exports");
   addCompanyJsonPost(company, "import:preview", "Preview a safe company import through the raw API route", "imports/preview");
   addCompanyJsonPost(company, "import:apply", "Apply a safe company import through the raw API route", "imports/apply");
+
+  addCommonClientOptions(
+    company
+      .command("task-export")
+      .description("Freeze and download a reproducible company task, attempt, cost, and assessment cohort")
+      .argument("<companyId>", "Company ID")
+      .requiredOption("--from <timestamp>", "Inclusive task creation start (ISO 8601)")
+      .requiredOption("--to <timestamp>", "Exclusive task creation end (ISO 8601)")
+      .requiredOption("--out <path>", "Output directory for manifest and NDJSON files")
+      .option("--status <values>", "Comma-separated issue statuses")
+      .option("--project-id <id>", "Limit tasks to a project ID")
+      .option("--supersedes-export-id <id>", "Create a linked correction freeze for a prior export with the same cohort selection")
+      .action(async (companyId: string, opts: TaskCohortExportOptions) => {
+        try {
+          const ctx = resolveCommandContext(opts);
+          const response = await ctx.api.post<unknown>(
+            apiPath`/api/companies/${companyId}/task-exports`,
+            {
+              from: opts.from,
+              to: opts.to,
+              statuses: opts.status ? parseCsvValues(opts.status) : undefined,
+              projectId: opts.projectId,
+              supersedesExportId: opts.supersedesExportId,
+            },
+          );
+          const created: TaskCohortExportManifest = taskCohortExportManifestSchema.parse(response);
+          const outputDirectory = path.resolve(opts.out!);
+          await mkdir(path.dirname(outputDirectory), { recursive: true });
+          await mkdir(outputDirectory, { recursive: false, mode: 0o700 });
+          try {
+            const downloaded: string[] = [];
+            for (const file of created.files) {
+              const rows: unknown[] = [];
+              let offset = 0;
+              while (true) {
+                const page = await ctx.api.get<{
+                  exportId: string; fileName: string; rows: unknown[]; offset: number;
+                  nextOffset: number | null; rowCount: number; sha256: string;
+                }>(apiPath`/api/companies/${companyId}/task-exports/${created.exportId}/files/${file.name}?offset=${offset}&limit=500`);
+                if (!page || page.exportId !== created.exportId || page.fileName !== file.name || page.offset !== offset
+                  || page.rowCount !== file.rowCount || page.sha256 !== file.sha256 || !Array.isArray(page.rows)) {
+                  throw new Error(`Task export ${file.name} page did not match its manifest`);
+                }
+                rows.push(...page.rows);
+                const next = page.nextOffset;
+                if (next === null) {
+                  if (offset + page.rows.length !== file.rowCount) throw new Error(`Task export ${file.name} ended before its declared row count`);
+                  break;
+                }
+                if (!Number.isSafeInteger(next) || next !== offset + page.rows.length || next <= offset || page.rows.length === 0) {
+                  throw new Error(`Task export ${file.name} returned a nonadvancing page offset`);
+                }
+                offset = next;
+              }
+              const content = rows.length ? `${rows.map(row => JSON.stringify(row)).join("\n")}\n` : "";
+              const digest = createHash("sha256").update(content, "utf8").digest("hex");
+              if (rows.length !== file.rowCount || digest !== file.sha256) {
+                throw new Error(`Task export ${file.name} failed manifest verification`);
+              }
+              await writeFile(path.join(outputDirectory, file.name), content, { encoding: "utf8", flag: "wx", mode: 0o600 });
+              downloaded.push(file.name);
+            }
+            await writeFile(path.join(outputDirectory, "manifest.json"), `${JSON.stringify(created, null, 2)}\n`, { encoding: "utf8", flag: "wx", mode: 0o600 });
+            printOutput({ ok: true, exportId: created.exportId, out: outputDirectory, files: downloaded, schemaVersion: created.schemaVersion }, { json: ctx.json });
+          } catch (error) {
+            await rm(outputDirectory, { recursive: true, force: true });
+            throw error;
+          }
+        } catch (err) {
+          handleCommandError(err);
+        }
+      }),
+  );
 
   addCommonClientOptions(
     company
