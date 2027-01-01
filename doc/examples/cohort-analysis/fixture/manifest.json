@@ -1,0 +1,37 @@
+{
+  "companyId": "be824943-6bbf-5a92-82df-72af431dbbde",
+  "cutoff": "2026-11-02T11:00:00.000Z",
+  "exportId": "daa85d8b-328c-5a4a-9402-3389347ea0e7",
+  "files": [
+    {
+      "name": "approvals.ndjson",
+      "rowCount": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "assessments.ndjson",
+      "rowCount": 7,
+      "sha256": "d3f64869bf42d1d5b93063aa16123097118ffc8417fc2f70cc748bfc5c7bf434"
+    },
+    {
+      "name": "attempts.ndjson",
+      "rowCount": 4,
+      "sha256": "22e571b866d069dc81e9303a11d69a41f02fe8da47855427f3fd965de55d5bd4"
+    },
+    {
+      "name": "costs.ndjson",
+      "rowCount": 6,
+      "sha256": "1369767787069a8dd07fc045d9933a9696df56275a186df68268306903871eb5"
+    },
+    {
+      "name": "tasks.ndjson",
+      "rowCount": 4,
+      "sha256": "2cdf38405736459c828f03714e4734ce3150a938e48b1aeea4cfebf128e10111"
+    }
+  ],
+  "schemaVersion": 1,
+  "window": {
+    "from": "2026-11-02T09:00:00.000Z",
+    "to": "2026-11-02T10:00:00.000Z"
+  }
+}
