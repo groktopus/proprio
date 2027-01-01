@@ -219,6 +219,7 @@ export function decisionModelService(db: Db, options: { provider?: typeof runDec
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, invocation.companyId);
       await tx.update(decisionInvocations).set({ status: outcome.answers ? "succeeded" : receipt.costStatus === "unpriced" ? "unknown" : "failed",
         errorCode: outcome.errorCode ?? null, costEventId: event.id, providerRequestId: receipt.providerRequestId ?? current.providerRequestId,
+        reportedModel: outcome.reportedModel ?? current.reportedModel,
         inputTokens: receipt.inputTokens ?? current.inputTokens, outputTokens: receipt.outputTokens ?? current.outputTokens, finishedAt, durationMs: Math.max(0, finishedAt.getTime() - invocation.startedAt.getTime()),
       }).where(and(eq(decisionInvocations.companyId, invocation.companyId), eq(decisionInvocations.id, invocation.id)));
       if (receipt.costStatus !== "unpriced") await tx.update(budgetReservations).set({ state: outcome.noProviderWork ? "released" : "settled", settledAt: finishedAt }).where(and(
@@ -302,8 +303,9 @@ export function decisionModelService(db: Db, options: { provider?: typeof runDec
     await settle(invocation, outcome);
     const { inputTokens, outputTokens, costCents, costStatus } = outcome.receipt;
     const usage = { inputTokens, outputTokens, costCents, costStatus };
-    return outcome.answers ? { status: "succeeded", invocationId: invocation.id, answers: outcome.answers, usage }
-      : { status: "failed", invocationId: invocation.id, errorCode: outcome.errorCode ?? "provider_failed",
+    const reportedModel = outcome.reportedModel ?? null;
+    return outcome.answers ? { status: "succeeded", invocationId: invocation.id, reportedModel, answers: outcome.answers, usage }
+      : { status: "failed", invocationId: invocation.id, reportedModel, errorCode: outcome.errorCode ?? "provider_failed",
         ...(outcome.retryAfterSeconds !== undefined ? { retryAfterSeconds: outcome.retryAfterSeconds } : {}), usage };
   }
   async function recoverInterrupted() {
@@ -328,7 +330,7 @@ export function decisionModelService(db: Db, options: { provider?: typeof runDec
         projectId: issue.projectId, parentIssueId: issue.parentId, assigneeAgentId: issue.assigneeAgentId, assigneeUserId: issue.assigneeUserId, status: issue.status } })).allowed;
       return { id: row.id, feature: row.feature, actorType: row.actorType, responsibleUserId: row.responsibleUserId, userName: cost.userName,
         issueId: visible ? issue.id : null, issueIdentifier: visible ? issue.identifier : null, agentId: row.agentId, runId: visible ? row.runId : null,
-        connectionId: row.connectionId, provider: row.provider, model: row.model, status: row.status, errorCode: row.errorCode,
+        connectionId: row.connectionId, provider: row.provider, model: row.model, reportedModel: row.reportedModel, status: row.status, errorCode: row.errorCode,
         startedAt: row.startedAt.toISOString(), finishedAt: row.finishedAt?.toISOString() ?? null, durationMs: row.durationMs,
         inputTokens: row.inputTokens, outputTokens: row.outputTokens,
         costCents: cost.costStatus === "unpriced" ? null : cost.costCents, costStatus: cost.costStatus };

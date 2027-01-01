@@ -12576,7 +12576,7 @@ registerCurrentRoute({
 registerCurrentRoute({
   method: "get", path: "/api/companies/{companyId}/decision-model/history", tags: ["decision-models"],
   description: companyModelServiceSettingsPage("Decision model"),
-  summary: "List decision metadata and charges with authorized task links",
+  summary: "List requested and provider-reported models, charges, and authorized task links",
   query: costReportQuerySchema.extend({ limit: z.coerce.number().int().min(1).max(500).optional() }),
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
 });

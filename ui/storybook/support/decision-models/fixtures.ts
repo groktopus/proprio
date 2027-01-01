@@ -10,12 +10,12 @@ export const choices: DecisionConnectionChoice[] = ["openai", "openrouter"].map(
 }));
 export const unconfigured: DecisionModelSettings = { companyId, enabled: false, allowBackground: true, connectionId: null, grantId: null, provider: null, model: null };
 export const configured: DecisionModelSettings = { ...unconfigured, enabled: true, connectionId: choices[0]!.id, grantId: choices[0]!.grantId, provider: "openai", model: "gpt-6-luna" };
-export const result: DecisionResult = { status: "succeeded", invocationId: "decision-fixture", answers: {
+export const result: DecisionResult = { status: "succeeded", invocationId: "decision-fixture", reportedModel: "gpt-6-luna", answers: {
   billing: { type: "boolean", probability: 0.99 }, team: { type: "choice", choice: "billing", probabilities: { billing: 0.98, technical: 0.02 } }, severity: { type: "score", score: 0.08 },
 }, usage: { inputTokens: 140, outputTokens: 0, costCents: "0.0014000", costStatus: "estimated" } };
 export const entry: DecisionHistoryEntry = {
   id: "decision-fixture", feature: "settings.test", actorType: "user", responsibleUserId: "user-board", userName: "Board Operator",
-  issueId: null, issueIdentifier: null, agentId: null, runId: null, connectionId: choices[0]!.id, provider: "openai", model: "gpt-6-luna",
+  issueId: null, issueIdentifier: null, agentId: null, runId: null, connectionId: choices[0]!.id, provider: "openai", model: "gpt-6-luna", reportedModel: "gpt-6-luna",
   status: "succeeded", errorCode: null, startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(), durationMs: 423,
   inputTokens: 140, outputTokens: 0, costCents: "0.0014000", costStatus: "estimated",
 };

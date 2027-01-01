@@ -7,14 +7,14 @@ describe("decision test response contract", () => {
     for (const costStatus of COST_STATUSES) {
       expect(decisionResultSchema.parse({
         status: "succeeded",
-        invocationId: "decision-test",
+        invocationId: "decision-test", reportedModel: null,
         answers: { billing: { type: "boolean", probability: 0.9 } },
         usage: { inputTokens: 1, outputTokens: 2, costCents: "0.0001", costStatus },
       })).toMatchObject({ status: "succeeded", usage: { costStatus } });
 
       expect(decisionResultSchema.parse({
         status: "failed",
-        invocationId: "decision-test",
+        invocationId: "decision-test", reportedModel: null,
         errorCode: "provider_failed",
         usage: { inputTokens: null, outputTokens: null, costCents: null, costStatus },
       })).toMatchObject({ status: "failed", usage: { costStatus } });
@@ -27,7 +27,7 @@ describe("decision test response contract", () => {
   it("bounds the optional failed-result retry delay to the shared 24-hour limit", () => {
     const result = {
       status: "failed",
-      invocationId: "decision-test",
+      invocationId: "decision-test", reportedModel: null,
       errorCode: "provider_in_flight_budget",
       usage: { inputTokens: 0, outputTokens: 0, costCents: "0", costStatus: "estimated" },
     };

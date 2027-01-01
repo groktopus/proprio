@@ -291,6 +291,25 @@ describe("company decision service", () => {
     expect((await costService(db).byAgent(f.companyId))[0].agentId).toBeNull();
     expect((await db.select().from(budgetReservations).where(eq(budgetReservations.companyId, f.companyId)))[0].state).toBe("settled");
   });
+  it("records an unexpected reported model without changing the requested model or discarding its charge", async () => {
+    const f = await fixture();
+    f.provider.mockResolvedValueOnce({
+      errorCode: "provider_model_mismatch", reportedModel: "gpt-other",
+      receipt: { inputTokens: 100, outputTokens: 0, providerRequestId: "mismatch-receipt",
+        costCents: "0.0010000", costStatus: "estimated", pricingProvenance: { source: "rate_card" } },
+    });
+    const result = await f.service.decide(f.context, DECISION_TEST_REQUEST);
+    expect(result).toMatchObject({ status: "failed", errorCode: "provider_model_mismatch", reportedModel: "gpt-other" });
+    expect(result).not.toHaveProperty("answers");
+    // A row with no provider identity must retain a null instead of inheriting the requested alias.
+    await f.service.decide(f.context, DECISION_TEST_REQUEST);
+    const history = await f.service.history(f.companyId, f.context.actor);
+    expect(history).toHaveLength(2);
+    expect(history).toEqual(expect.arrayContaining([
+      expect.objectContaining({ status: "failed", model: "gpt-6-luna", reportedModel: "gpt-other", costCents: "0.0010000" }),
+      expect.objectContaining({ status: "succeeded", model: "gpt-6-luna", reportedModel: null }),
+    ]));
+  });
   it("allows real background use, preserves explicit off, and never sponsors a denied human", async () => {
     const f = await fixture();
     const context: DecisionContext = { companyId: f.companyId, feature: backgroundFeature, actor: { type: "system" } };

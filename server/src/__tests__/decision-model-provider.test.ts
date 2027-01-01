@@ -32,6 +32,28 @@ describe("decision provider contract", () => {
     expect(JSON.stringify(result.receipt)).not.toContain("customer");
     expect(JSON.parse(String(options?.body)).model).toBe(DECISION_MODELS[provider].id);
   });
+  it.each([
+    ["typesafe/jev-1.13-20260917", undefined],
+    ["typesafe/jev-1.13-20260918", "provider_model_mismatch"],
+    [undefined, "provider_model_identity_missing"],
+  ])("validates OpenRouter identity %s separately from billing", async (model, errorCode) => {
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ ...openrouterResponse(), model }));
+    const result = await runDecisionProvider({ provider: "openrouter", model: DECISION_MODELS.openrouter.id,
+      apiKey: "fixture-key", request: DECISION_TEST_REQUEST, signal: new AbortController().signal }, { fetch: transport });
+    expect(result.reportedModel).toBe(model);
+    expect(result.errorCode).toBe(errorCode);
+    if (errorCode) expect(result.answers).toBeUndefined();
+    else expect(result.answers?.billing).toMatchObject({ type: "boolean", probability: 0.99 });
+    expect(result.receipt).toMatchObject({ costStatus: "reported", costCents: "0.0005166", providerRequestId: "decision-fixture" });
+  });
+  it("does not treat the OpenAI SDK's requested-model fallback as provider identity", async () => {
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ ...openaiResponse(), model: undefined }));
+    const result = await runDecisionProvider({ provider: "openai", model: DECISION_MODELS.openai.id,
+      apiKey: "fixture-key", request: DECISION_TEST_REQUEST, signal: new AbortController().signal }, { fetch: transport });
+    expect(result).toMatchObject({ errorCode: "provider_model_identity_missing", receipt: { inputTokens: 123, costCents: "0.0012300" } });
+    expect(result.reportedModel).toBeUndefined();
+    expect(result.answers).toBeUndefined();
+  });
   it("keeps usage for a charged refusal and never treats it as an answer", async () => {
     const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ ...openaiResponse(), answers: [{ type: "refusal", name: null }] }));
     const result = await runDecisionProvider({ provider: "openai", model: "gpt-6-luna", apiKey: "key", request: DECISION_TEST_REQUEST, signal: new AbortController().signal }, { fetch: transport });

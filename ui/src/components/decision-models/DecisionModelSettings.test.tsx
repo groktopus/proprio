@@ -29,7 +29,7 @@ it.each([
     grantId: choices[1]!.grantId, model: choices[1]!.decisionModel };
   try {
     await act(async () => root.render(<MemoryRouter><DecisionModelSettingsView settings={settings} choices={choices}
-      result={{ status: "failed", invocationId: "decision-fixture", errorCode,
+      result={{ status: "failed", invocationId: "decision-fixture", reportedModel: null, errorCode,
         usage: reportedCents !== undefined ? { inputTokens: 123, outputTokens: 4, costCents: reportedCents, costStatus: "reported" }
           : noRetry ? { inputTokens: null, outputTokens: null, costCents: null, costStatus: "unpriced" }
           : { inputTokens: 0, outputTokens: 0, costCents: "0.0000000", costStatus: "estimated" } }}
@@ -52,7 +52,7 @@ it.each([
     grantId: choices[1]!.grantId, model: choices[1]!.decisionModel };
   try {
     await act(async () => root.render(<MemoryRouter><DecisionModelSettingsView settings={settings} choices={choices}
-      result={{ status: "failed", invocationId: "decision-fixture", errorCode: "provider_failed",
+      result={{ status: "failed", invocationId: "decision-fixture", reportedModel: null, errorCode: "provider_failed",
         usage: { inputTokens: 123, outputTokens: 4, costCents: "0.0000000", costStatus: "reported" } }}
       onSave={vi.fn()} onTest={vi.fn()} onAdd={vi.fn()} /></MemoryRouter>));
     const alert = container.querySelector('[role="alert"]')?.textContent ?? "";
@@ -65,70 +65,70 @@ it.each([
 const billingStateCases: { name: string; result: DecisionResult; expected: string[]; forbidden?: RegExp }[] = [
   {
     name: "directs a held unpriced 403 to Costs",
-    result: { status: "failed", invocationId: "decision-fixture", errorCode: "provider_auth_failed",
+    result: { status: "failed", invocationId: "decision-fixture", reportedModel: null, errorCode: "provider_auth_failed",
       usage: { inputTokens: 123, outputTokens: 4, costCents: null, costStatus: "unpriced" } },
     expected: ["The provider rejected the connection, but its usage has no usable price.", "Billing is unresolved.", "Review Costs for this test."],
     forbidden: /reconnect|try again|retry/i,
   },
   {
     name: "directs a held unpriced 429 to Costs",
-    result: { status: "failed", invocationId: "decision-fixture", errorCode: "provider_rate_limited",
+    result: { status: "failed", invocationId: "decision-fixture", reportedModel: null, errorCode: "provider_rate_limited",
       usage: { inputTokens: 123, outputTokens: 4, costCents: null, costStatus: "unpriced" } },
     expected: ["The provider rate-limited this test, but its usage has no usable price.", "Billing is unresolved.", "Review Costs for this test."],
     forbidden: /try again|wait|later|retry/i,
   },
   {
     name: "preserves no-work authentication guidance",
-    result: { status: "failed", invocationId: "decision-fixture", errorCode: "provider_auth_failed",
+    result: { status: "failed", invocationId: "decision-fixture", reportedModel: null, errorCode: "provider_auth_failed",
       usage: { inputTokens: 0, outputTokens: 0, costCents: "0.0000000", costStatus: "estimated" } },
     expected: ["Reconnect it and try again."],
     forbidden: /Billing is unresolved|Review Costs for this test/i,
   },
   {
     name: "preserves no-work rate-limit guidance",
-    result: { status: "failed", invocationId: "decision-fixture", errorCode: "provider_rate_limited",
+    result: { status: "failed", invocationId: "decision-fixture", reportedModel: null, errorCode: "provider_rate_limited",
       usage: { inputTokens: 0, outputTokens: 0, costCents: "0.0000000", costStatus: "estimated" } },
     expected: ["Try again later."],
     forbidden: /Billing is unresolved|Review Costs for this test/i,
   },
   {
     name: "retains timeout wording when billing is unresolved",
-    result: { status: "failed", invocationId: "decision-fixture", errorCode: "timeout",
+    result: { status: "failed", invocationId: "decision-fixture", reportedModel: null, errorCode: "timeout",
       usage: { inputTokens: null, outputTokens: null, costCents: null, costStatus: "unpriced" } },
     expected: ["The provider did not respond in time.", "Billing is unresolved.", "Review Costs for this test."],
     forbidden: /try again|retry/i,
   },
   {
     name: "directs an ambiguous usage-bearing provider rejection to Costs without asserting its cause",
-    result: { status: "failed", invocationId: "decision-fixture", errorCode: "provider_billing_unresolved",
+    result: { status: "failed", invocationId: "decision-fixture", reportedModel: null, errorCode: "provider_billing_unresolved",
       usage: { inputTokens: 123, outputTokens: 4, costCents: null, costStatus: "unpriced" } },
     expected: ["OpenRouter did not provide enough information to confirm the test cost.", "Billing is unresolved.", "Review Costs for this test."],
     forbidden: /insufficient credits|too large|add credits|spending limit|choose another supported|run the test again/i,
   },
   {
     name: "directs another unpriced provider failure to Costs",
-    result: { status: "failed", invocationId: "decision-fixture", errorCode: "provider_failed",
+    result: { status: "failed", invocationId: "decision-fixture", reportedModel: null, errorCode: "provider_failed",
       usage: { inputTokens: 123, outputTokens: 4, costCents: null, costStatus: "unpriced" } },
     expected: ["The decision could not be completed.", "Billing is unresolved.", "Review Costs for this test."],
     forbidden: /try again|retry/i,
   },
   {
     name: "directs an unpriced refusal to Costs instead of connection retry advice",
-    result: { status: "failed", invocationId: "decision-fixture", errorCode: "refused",
+    result: { status: "failed", invocationId: "decision-fixture", reportedModel: null, errorCode: "refused",
       usage: { inputTokens: 123, outputTokens: 4, costCents: null, costStatus: "unpriced" } },
     expected: ["The model declined the test.", "Billing is unresolved.", "Review Costs for this test."],
     forbidden: /review the connection|try again/i,
   },
   {
     name: "reports a confirmed 403 charge instead of suggesting reconnect",
-    result: { status: "failed", invocationId: "decision-fixture", errorCode: "provider_auth_failed",
+    result: { status: "failed", invocationId: "decision-fixture", reportedModel: null, errorCode: "provider_auth_failed",
       usage: { inputTokens: 123, outputTokens: 4, costCents: "0.0005166", costStatus: "reported" } },
     expected: ["The provider rejected the connection.", "The provider reported a charge.", "Review Costs for this test."],
     forbidden: /reconnect|try again|unresolved/i,
   },
   {
     name: "reports a confirmed 429 zero instead of suggesting retry",
-    result: { status: "failed", invocationId: "decision-fixture", errorCode: "provider_rate_limited",
+    result: { status: "failed", invocationId: "decision-fixture", reportedModel: null, errorCode: "provider_rate_limited",
       usage: { inputTokens: 123, outputTokens: 4, costCents: "0.0000000", costStatus: "reported" } },
     expected: ["The provider rate-limited this test.", "The provider-reported cost rounds to zero at ledger precision.", "Review Costs for this test."],
     forbidden: /try again|later|unresolved/i,
@@ -164,7 +164,7 @@ it("keeps timeout copy neutral when billing is only estimated", async () => {
     grantId: choices[1]!.grantId, model: choices[1]!.decisionModel };
   try {
     await act(async () => root.render(<MemoryRouter><DecisionModelSettingsView settings={settings} choices={choices}
-      result={{ status: "failed", invocationId: "decision-fixture", errorCode: "timeout",
+      result={{ status: "failed", invocationId: "decision-fixture", reportedModel: null, errorCode: "timeout",
         usage: { inputTokens: 0, outputTokens: 0, costCents: "0.0000000", costStatus: "estimated" } }}
       onSave={vi.fn()} onTest={vi.fn()} onAdd={vi.fn()} /></MemoryRouter>));
     const alert = container.querySelector('[role="alert"]')?.textContent ?? "";
@@ -184,7 +184,7 @@ it.each([
     grantId: choices[1]!.grantId, model: choices[1]!.decisionModel };
   try {
     await act(async () => root.render(<MemoryRouter><DecisionModelSettingsView settings={settings} choices={choices}
-      result={{ status: "failed", invocationId: "decision-fixture", errorCode: "provider_in_flight_budget",
+      result={{ status: "failed", invocationId: "decision-fixture", reportedModel: null, errorCode: "provider_in_flight_budget",
         ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
         usage: { inputTokens: 0, outputTokens: 0, costCents: "0.0000000", costStatus: "estimated" } }}
       onSave={vi.fn()} onTest={vi.fn()} onAdd={vi.fn()} /></MemoryRouter>));

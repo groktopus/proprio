@@ -23,6 +23,8 @@ const failureMessages: Record<string, string> = {
   provider_payload_too_large: "OpenRouter rejected the setup sample because it was too large. Choose another supported decision connection and run the test again.",
   provider_rate_limited: "The provider is rate limited. Try again later.",
   timeout: "The provider did not respond in time. Review Costs for this test.",
+  provider_model_identity_missing: "The provider did not identify the model it used.",
+  provider_model_mismatch: "The provider reported an unexpected model. Review Decision history.",
   refused: "The model declined the test. Review the connection and try again.",
 };
 function decisionFailureReason(errorCode: string) {
@@ -31,6 +33,7 @@ function decisionFailureReason(errorCode: string) {
   if (errorCode === "provider_rate_limited") return "The provider rate-limited this test.";
   if (errorCode === "provider_billing_unresolved") return "OpenRouter did not provide enough information to confirm the test cost.";
   if (errorCode === "refused") return "The model declined the test.";
+  if (errorCode === "provider_model_identity_missing" || errorCode === "provider_model_mismatch") return failureMessages[errorCode];
   return "The decision could not be completed.";
 }
 function decisionTestFeedback(result: DecisionResult | null | undefined) {

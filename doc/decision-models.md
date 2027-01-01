@@ -48,6 +48,8 @@ OpenRouter's confirmed pre-inference 402 (insufficient credits or quota) and 413
 
 OpenRouter-reported USD costs are converted to fractional cents. OpenAI uses a dedicated, versioned Decisions rate snapshot: $0.10 per million input tokens for the bounded short requests at the native default endpoint. No chat-model price is substituted. Missing usage or an unsupported rate stays unknown; it is never displayed as a free request. The ledger retains seven decimal places in cents. Pricing provenance accompanies the cost event and remains available to accounting corrections.
 
+The invocation's `model` is the configured request alias. `reportedModel` records the identity in the provider response, including on a mismatch. OpenAI accepts an exact match. OpenRouter accepts an exact match or the [documented Jev revision](https://openrouter.ai/docs/api/api-reference/alphadecisions/submit-a-decisions-request) `typesafe/jev-1.13-20260917` for `typesafe/jev-1.13`. Both providers withhold answers when the identity is absent or unexpected. The SDK's requested-alias fallback does not supply identity evidence. Identity failures retain the receipt and use normal accounting settlement. Earlier history rows show a null reported identity.
+
 History follows company cost visibility and rechecks task access before returning task/run links. It shows the latest 100 requests in the selected date window. State, question wording and criteria, and answer contents are not included in Decision history.
 
 ## HTTP surface
