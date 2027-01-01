@@ -50,19 +50,21 @@ export type QualityEvidence = z.infer<typeof qualityEvidenceSchema>;
 export type QualityDisposition = z.infer<typeof qualityDispositionSchema>;
 export type CreateQualityAssessment = z.input<typeof createQualityAssessmentSchema>;
 
-export interface QualityAssessment {
-  id: string;
-  companyId: string;
-  issueId: string;
-  runId: string | null;
-  evidenceKey: string;
-  evidence: QualityEvidence;
-  rubricKey: string;
-  rubricVersion: string;
-  reviewerId: string;
-  reviewerType: "user" | "agent";
-  disposition: QualityDisposition;
-  criteria: QualityCriterion[];
-  supersedesId: string | null;
-  createdAt: string;
-}
+export const qualityAssessmentSchema = z.object({
+  id: z.string().uuid(),
+  companyId: z.string().uuid(),
+  issueId: z.string().uuid(),
+  runId: z.string().uuid().nullable(),
+  evidenceKey: z.string(),
+  evidence: qualityEvidenceSchema,
+  rubricKey: z.string(),
+  rubricVersion: z.string(),
+  reviewerId: z.string(),
+  reviewerType: z.enum(["user", "agent"]),
+  disposition: qualityDispositionSchema,
+  criteria: z.array(qualityCriterionSchema),
+  supersedesId: z.string().uuid().nullable(),
+  createdAt: z.string().datetime(),
+}).strict();
+
+export type QualityAssessment = z.infer<typeof qualityAssessmentSchema>;

@@ -38,6 +38,9 @@ The analysis join uses `companyId` and `issueId` for the assigned task,
 optional `runId` for the attempt, and `evidenceKey` for the revision or digest.
 `reviewerType`, `reviewerId`, `rubricKey`, and `rubricVersion` identify
 independent grading. `createdAt` is the time the grade was recorded.
-`supersedesId` identifies the original row for a correction. When analyzing
-current agreement, exclude rows superseded by a correction within the selected
-cutoff. Keep them for historical reconstruction.
+`supersedesId` identifies the prior row for a correction. For blinded agreement,
+use each reviewer's original grade within the cutoff. Its `supersedesId` is null.
+Once they submit, reviewers can see peer grades, so later corrections do not
+count as independent judgments. For a separate current-resolution analysis,
+use the latest correction within the cutoff and label the result as corrected.
+Retain all rows for historical reconstruction.

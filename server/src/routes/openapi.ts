@@ -1,4 +1,4 @@
-import { createQualityAssessmentSchema } from "@groktopus/shared";
+import { createQualityAssessmentSchema, qualityAssessmentSchema } from "@groktopus/shared";
 import { githubNativeManagedSetupSchema, githubNativeSetupSchema } from "@groktopus/shared";
 import { BUDGET_POLICY_EXISTS_ERROR_CODE, nativeCompletionHistorySchema, PROJECT_FINANCIAL_HISTORY_CODE } from "@groktopus/shared";
 import { catalogTeamInstallSchema, catalogTeamPreviewSchema, updateWorkspacePreferenceSchema, issueDocumentBatchQuerySchema } from "@groktopus/shared";
@@ -4898,7 +4898,7 @@ registry.registerPath({
   summary: "List task quality assessments visible to the reviewer",
   description: "Returns the reviewer's own rows and peer rows for evidence and rubric versions the reviewer already assessed. Task read access is required.",
   request: { params: z.object({ id: z.string() }) },
-  responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
+  responses: { 200: r.ok(z.array(qualityAssessmentSchema)), 401: r.unauthorized, 404: r.notFound },
 });
 
 registry.registerPath({
@@ -4908,7 +4908,7 @@ registry.registerPath({
   summary: "Record a task quality assessment",
   description: "Appends an attributable grade or a correction. A repeated submission key with matching content returns the saved grade.",
   request: { params: z.object({ id: z.string() }), body: jsonBody(createQualityAssessmentSchema) },
-  responses: { 200: r.ok(), 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
+  responses: { 200: r.ok(qualityAssessmentSchema), 201: r.ok(qualityAssessmentSchema), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
 });
 
 registry.registerPath({

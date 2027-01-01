@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { activityLog, agents, companies, createDb, documentRevisions, documents, heartbeatRuns, issueDocuments, issues } from "@groktopus/db";
-import { createQualityAssessmentSchema, type CreateQualityAssessment } from "@groktopus/shared";
+import { createQualityAssessmentSchema, qualityAssessmentSchema, type CreateQualityAssessment } from "@groktopus/shared";
 import { eq } from "drizzle-orm";
 import { qualityAssessmentService } from "../services/quality-assessments.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -64,7 +64,7 @@ describe.skipIf(!support.supported)("task quality assessments", () => {
       service.record(f.scope, grader, input, authorized),
       service.record(f.scope, peer, { ...input, disposition: "inconclusive" }, authorized),
     ]);
-    expect(first.assessment.id).toBe(retry.assessment.id);
+    expect(qualityAssessmentSchema.parse(first.assessment)).toEqual(retry.assessment);
     expect(Number(first.created) + Number(retry.created)).toBe(1);
     expect(second.assessment.id).not.toBe(first.assessment.id);
     expect(await service.list(f.scope, outsider)).toEqual([]);

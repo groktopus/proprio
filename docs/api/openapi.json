@@ -46022,8 +46022,211 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "additionalProperties": {}
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "format": "uuid"
+                      },
+                      "companyId": {
+                        "type": "string",
+                        "format": "uuid"
+                      },
+                      "issueId": {
+                        "type": "string",
+                        "format": "uuid"
+                      },
+                      "runId": {
+                        "type": "string",
+                        "format": "uuid",
+                        "nullable": true
+                      },
+                      "evidenceKey": {
+                        "type": "string"
+                      },
+                      "evidence": {
+                        "oneOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "kind": {
+                                "type": "string",
+                                "enum": [
+                                  "document"
+                                ]
+                              },
+                              "revisionId": {
+                                "type": "string",
+                                "format": "uuid"
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "revisionId"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "kind": {
+                                "type": "string",
+                                "enum": [
+                                  "artifact"
+                                ]
+                              },
+                              "digest": {
+                                "type": "string",
+                                "pattern": "^[a-f0-9]{64}$"
+                              },
+                              "reference": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 500
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "digest",
+                              "reference"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "kind": {
+                                "type": "string",
+                                "enum": [
+                                  "state"
+                                ]
+                              },
+                              "digest": {
+                                "type": "string",
+                                "pattern": "^[a-f0-9]{64}$"
+                              },
+                              "reference": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 500
+                              },
+                              "verification": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 2000
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "digest",
+                              "reference",
+                              "verification"
+                            ],
+                            "additionalProperties": false
+                          }
+                        ]
+                      },
+                      "rubricKey": {
+                        "type": "string"
+                      },
+                      "rubricVersion": {
+                        "type": "string"
+                      },
+                      "reviewerId": {
+                        "type": "string"
+                      },
+                      "reviewerType": {
+                        "type": "string",
+                        "enum": [
+                          "user",
+                          "agent"
+                        ]
+                      },
+                      "disposition": {
+                        "type": "string",
+                        "enum": [
+                          "accepted",
+                          "rejected",
+                          "inconclusive"
+                        ]
+                      },
+                      "criteria": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "key": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 80
+                            },
+                            "basis": {
+                              "type": "string",
+                              "enum": [
+                                "requirement",
+                                "policy",
+                                "preference"
+                              ]
+                            },
+                            "requirement": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 500
+                            },
+                            "verdict": {
+                              "type": "string",
+                              "enum": [
+                                "met",
+                                "unmet",
+                                "inconclusive"
+                              ]
+                            },
+                            "reason": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 2000
+                            }
+                          },
+                          "required": [
+                            "key",
+                            "basis",
+                            "requirement",
+                            "verdict",
+                            "reason"
+                          ],
+                          "additionalProperties": false
+                        }
+                      },
+                      "supersedesId": {
+                        "type": "string",
+                        "format": "uuid",
+                        "nullable": true
+                      },
+                      "createdAt": {
+                        "type": "string",
+                        "format": "date-time"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "companyId",
+                      "issueId",
+                      "runId",
+                      "evidenceKey",
+                      "evidence",
+                      "rubricKey",
+                      "rubricVersion",
+                      "reviewerId",
+                      "reviewerType",
+                      "disposition",
+                      "criteria",
+                      "supersedesId",
+                      "createdAt"
+                    ],
+                    "additionalProperties": false
+                  }
                 }
               }
             }
@@ -46097,7 +46300,207 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "additionalProperties": {}
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "companyId": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "issueId": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "runId": {
+                      "type": "string",
+                      "format": "uuid",
+                      "nullable": true
+                    },
+                    "evidenceKey": {
+                      "type": "string"
+                    },
+                    "evidence": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "properties": {
+                            "kind": {
+                              "type": "string",
+                              "enum": [
+                                "document"
+                              ]
+                            },
+                            "revisionId": {
+                              "type": "string",
+                              "format": "uuid"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "revisionId"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "kind": {
+                              "type": "string",
+                              "enum": [
+                                "artifact"
+                              ]
+                            },
+                            "digest": {
+                              "type": "string",
+                              "pattern": "^[a-f0-9]{64}$"
+                            },
+                            "reference": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 500
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "digest",
+                            "reference"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "kind": {
+                              "type": "string",
+                              "enum": [
+                                "state"
+                              ]
+                            },
+                            "digest": {
+                              "type": "string",
+                              "pattern": "^[a-f0-9]{64}$"
+                            },
+                            "reference": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 500
+                            },
+                            "verification": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 2000
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "digest",
+                            "reference",
+                            "verification"
+                          ],
+                          "additionalProperties": false
+                        }
+                      ]
+                    },
+                    "rubricKey": {
+                      "type": "string"
+                    },
+                    "rubricVersion": {
+                      "type": "string"
+                    },
+                    "reviewerId": {
+                      "type": "string"
+                    },
+                    "reviewerType": {
+                      "type": "string",
+                      "enum": [
+                        "user",
+                        "agent"
+                      ]
+                    },
+                    "disposition": {
+                      "type": "string",
+                      "enum": [
+                        "accepted",
+                        "rejected",
+                        "inconclusive"
+                      ]
+                    },
+                    "criteria": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "key": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 80
+                          },
+                          "basis": {
+                            "type": "string",
+                            "enum": [
+                              "requirement",
+                              "policy",
+                              "preference"
+                            ]
+                          },
+                          "requirement": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 500
+                          },
+                          "verdict": {
+                            "type": "string",
+                            "enum": [
+                              "met",
+                              "unmet",
+                              "inconclusive"
+                            ]
+                          },
+                          "reason": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 2000
+                          }
+                        },
+                        "required": [
+                          "key",
+                          "basis",
+                          "requirement",
+                          "verdict",
+                          "reason"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "supersedesId": {
+                      "type": "string",
+                      "format": "uuid",
+                      "nullable": true
+                    },
+                    "createdAt": {
+                      "type": "string",
+                      "format": "date-time"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "companyId",
+                    "issueId",
+                    "runId",
+                    "evidenceKey",
+                    "evidence",
+                    "rubricKey",
+                    "rubricVersion",
+                    "reviewerId",
+                    "reviewerType",
+                    "disposition",
+                    "criteria",
+                    "supersedesId",
+                    "createdAt"
+                  ],
+                  "additionalProperties": false
                 }
               }
             }
@@ -46108,7 +46511,207 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "additionalProperties": {}
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "companyId": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "issueId": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "runId": {
+                      "type": "string",
+                      "format": "uuid",
+                      "nullable": true
+                    },
+                    "evidenceKey": {
+                      "type": "string"
+                    },
+                    "evidence": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "properties": {
+                            "kind": {
+                              "type": "string",
+                              "enum": [
+                                "document"
+                              ]
+                            },
+                            "revisionId": {
+                              "type": "string",
+                              "format": "uuid"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "revisionId"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "kind": {
+                              "type": "string",
+                              "enum": [
+                                "artifact"
+                              ]
+                            },
+                            "digest": {
+                              "type": "string",
+                              "pattern": "^[a-f0-9]{64}$"
+                            },
+                            "reference": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 500
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "digest",
+                            "reference"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "kind": {
+                              "type": "string",
+                              "enum": [
+                                "state"
+                              ]
+                            },
+                            "digest": {
+                              "type": "string",
+                              "pattern": "^[a-f0-9]{64}$"
+                            },
+                            "reference": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 500
+                            },
+                            "verification": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 2000
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "digest",
+                            "reference",
+                            "verification"
+                          ],
+                          "additionalProperties": false
+                        }
+                      ]
+                    },
+                    "rubricKey": {
+                      "type": "string"
+                    },
+                    "rubricVersion": {
+                      "type": "string"
+                    },
+                    "reviewerId": {
+                      "type": "string"
+                    },
+                    "reviewerType": {
+                      "type": "string",
+                      "enum": [
+                        "user",
+                        "agent"
+                      ]
+                    },
+                    "disposition": {
+                      "type": "string",
+                      "enum": [
+                        "accepted",
+                        "rejected",
+                        "inconclusive"
+                      ]
+                    },
+                    "criteria": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "key": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 80
+                          },
+                          "basis": {
+                            "type": "string",
+                            "enum": [
+                              "requirement",
+                              "policy",
+                              "preference"
+                            ]
+                          },
+                          "requirement": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 500
+                          },
+                          "verdict": {
+                            "type": "string",
+                            "enum": [
+                              "met",
+                              "unmet",
+                              "inconclusive"
+                            ]
+                          },
+                          "reason": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 2000
+                          }
+                        },
+                        "required": [
+                          "key",
+                          "basis",
+                          "requirement",
+                          "verdict",
+                          "reason"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "supersedesId": {
+                      "type": "string",
+                      "format": "uuid",
+                      "nullable": true
+                    },
+                    "createdAt": {
+                      "type": "string",
+                      "format": "date-time"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "companyId",
+                    "issueId",
+                    "runId",
+                    "evidenceKey",
+                    "evidence",
+                    "rubricKey",
+                    "rubricVersion",
+                    "reviewerId",
+                    "reviewerType",
+                    "disposition",
+                    "criteria",
+                    "supersedesId",
+                    "createdAt"
+                  ],
+                  "additionalProperties": false
                 }
               }
             }
