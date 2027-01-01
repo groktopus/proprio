@@ -19,8 +19,8 @@ function armSummary(rows) {
     dispositions: Object.fromEntries([...new Set(rows.map(r => r.disposition))].sort()
       .map(k => [k, rows.filter(r => r.disposition === k).length])),
     attempts: attempts.length, retries: attempts.length - rows.filter(r => r.attempts.length).length,
-    turns: turns.length, priced: priced.length, missingUsageAttempts: attempts.filter(a => !a.turns.length).length,
-    accountedCents: priced.length ? sum(priced.map(t => t.cents)) : null, byPurpose,
+    turns: turns.length, priced: priced.length, missingUsageAttempts: attempts.filter(a => a.usage === "missing" || a.outcome === "unresolved").length,
+    accountedCents: priced.length || attempts.some(a => a.usage === "zero") ? sum(priced.map(t => t.cents)) : null, byPurpose,
     elapsedP95Ms: latency[Math.ceil(latency.length * .95) - 1] ?? null, elapsedN: latency.length,
     elapsedMs: sum(latency), queueMs: count("queueMs"), reviewWaitMs: count("reviewWaitMs"),
     humanMs: count("humanMs"), rescue: count("rescue"), requiredDecisions: count("requiredDecisions"),

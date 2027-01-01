@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readdirSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, renameSync, readdirSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ordered } from "./order.mjs";
 
@@ -68,7 +68,9 @@ export function replay(dir, seal, simulate) {
   const snapshot = optional(join(dir, "ledger.json"));
   if (snapshot !== undefined && (history.rows.some(r => ["unstarted", "unresolved"].includes(r.disposition)) || digest(snapshot) !== digest(history))) throw new Error("Ledger snapshot mismatch");
   if (!simulate || snapshot || history.rows.some(row => row.disposition === "unresolved")) return history;
-  return inspect(dir, seal, spec, schedule, simulate);
+  const ledger = inspect(dir, seal, spec, schedule, simulate);
+  verified(dir, seal);
+  return ledger;
 }
 
 function inspect(dir, seal, spec, schedule, simulate) {
@@ -95,8 +97,10 @@ function inspect(dir, seal, spec, schedule, simulate) {
           break;
         }
         verified(dir, seal);
-        mkdirSync(workspace, { mode: 0o700 });
-        save(intentFile, intent);
+        // A process exit before rename leaves only an unpublished sibling.
+        const staged = mkdtempSync(join(dir, "..", ".paired-intent-"));
+        save(join(staged, "intent.json"), intent);
+        renameSync(staged, workspace);
         try {
           const result = simulate(structuredClone({
             ...cell, attemptId, ordinal: i, workspace, session: attemptId,
@@ -156,7 +160,9 @@ function optionalDirectory(path) {
 export function validateReceipt(r, limits) {
   const count = n => Number.isSafeInteger(n) && n >= 0;
   if (!r || !["accepted", "rejected", "ungraded", "cancelled", "timed-out", "no-effect"].includes(r.outcome) ||
-      !count(r.elapsedMs) || !Array.isArray(r.turns) || !r.turns.length || r.turns.length > limits.turns ||
+      !count(r.elapsedMs) || !Array.isArray(r.turns) || r.turns.length > limits.turns ||
+      (!r.turns.length && !["missing", "zero"].includes(r.usage)) ||
+      (r.turns.length && r.usage !== undefined) ||
       r.turns.some(t => !validId(t.actor) || !["production", "coordination", "verification", "rework", "unknown"].includes(t.purpose) ||
         !(t.cents === null || count(t.cents))) || (r.elapsedMs > limits.deadlineMs && r.outcome !== "timed-out") ||
       (r.outcome === "no-effect" && r.confirmedNoEffect !== true) ||

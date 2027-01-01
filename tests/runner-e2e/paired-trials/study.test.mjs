@@ -163,3 +163,33 @@ test("unsubstantiated success is ungraded and a null file is invalid", t => {
   writeFileSync(join(dir, ledger.rows[0].attempts[0].attemptId, "receipt.json"), "null");
   assert.throws(() => replay(dir, seal), /Invalid attempt receipt/);
 });
+
+test("unpublished staging cannot claim a launched attempt", t => {
+  const { dir, seal } = fixture(t);
+  writeFileSync(join(dir, "..", ".paired-intent-interrupted"), "partial");
+  const result = replay(dir, seal, () => receipt("cancelled"));
+  assert.ok(result.rows.every(r => r.disposition === "cancelled"));
+});
+
+test("verifies the seal after the last adapter returns", t => {
+  const { dir, seal, spec } = fixture(t);
+  let remaining = plan(spec).length;
+  assert.throws(() => replay(dir, seal, () => {
+    if (!--remaining) writeFileSync(join(dir, "schedule.json"), "[]");
+    return receipt("cancelled");
+  }), /seal/);
+  assert.equal(remaining, 0);
+});
+
+test("known cancellation with unavailable usage differs from measured zero", t => {
+  const { dir, seal, spec } = fixture(t);
+  const ledger = replay(dir, seal, ({ arm }) => ({
+    outcome: "cancelled", elapsedMs: 10, turns: [], usage: arm === "baseline" ? "zero" : "missing",
+  }));
+  const { baseline, candidate } = summarize(spec, ledger);
+  assert.equal(baseline.accountedCents, 0);
+  assert.equal(baseline.missingUsageAttempts, 0);
+  assert.equal(candidate.accountedCents, null);
+  assert.equal(candidate.missingUsageAttempts, 16);
+  assert.equal(candidate.dispositions.cancelled, 16);
+});
