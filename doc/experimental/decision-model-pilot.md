@@ -21,12 +21,14 @@ These are hypotheses. No labeled production set or measured benefit is assumed.
 
 The maintainer owns the go/no-go decision. A company connection manager would
 authorize the test data and spend. Start with a frozen offline set of synthetic
-or explicitly approved, sanitized examples. No production hook or background
+examples only. Never upload real titles. No production hook or background
 sponsorship is needed. Keep the [existing creation contract](../../packages/shared/src/validators/issue.ts)
 unchanged, including intentional duplicate overrides.
 
 1. Freeze the intake pool and split by task family before tuning. Apply
-   existing idempotency and title checks first. Count and remove resolved
+   existing idempotency and title checks first. Use the snapshot at intake
+   for all titles, status, visibility, project, parent and permissions.
+   Count and exclude incomplete snapshots. Count and remove resolved
    intakes from every arm. Exclude hidden tasks, generated titles, explicit
    overrides and replayed keys. For each remaining held-out title, pick
    the highest token-set Jaccard match among earlier open tasks in the same
@@ -64,14 +66,17 @@ unchanged, including intentional duplicate overrides.
    Count every assignment. On clear pairs, missing, invalid, late and unsure answers
    each count as an abstention with no flag. Include timeouts at the deadline in p95. Reviewers
    time the same queue unaided, with rule flags and with model flags in
-   counterbalanced order. Assign different reviewers per pair across
+   counterbalanced order. Balance workloads by reviewer and condition.
+   Assign different reviewers per pair across
    conditions. Hide the flag source and keep labelers separate. Report
    paired time differences against both baselines. Shadow outputs
    stay invisible to task creators and cannot suppress, merge, assign or wake work.
 
 ## Limits and decision
 
-Use one separately qualified provider profile, one request per pair, no
+Use one separately qualified provider profile with approved routing and
+fallback recipients. If these cannot be enforced, skip dispatch.
+Allow one request per pair, no
 retries, at most 100 requests and US$1 total including any reservations.
 Admit only when the remaining cap covers a conservative per-call bound
 and company and project budgets allow it. If no reliable bound exists,
