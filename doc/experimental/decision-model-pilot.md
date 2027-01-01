@@ -1,0 +1,87 @@
+# Decision models at task intake
+
+**Recommend a shadow comparison for duplicate suggestions, pending maintainer approval.**
+Keep current behavior until the comparison earns a separate product decision.
+This proposal authorizes no calls, UI changes or task mutations.
+
+## Where a judgment could help
+
+Rank reflects likely value, label quality, exposure, integration work and cost of error.
+These are hypotheses. No labeled production set or measured benefit is assumed.
+
+| Rank | Existing path and missing judgment | Evidence and downside |
+| --- | --- | --- |
+| 1. Duplicate at intake | [Task creation](../../server/src/services/issues.ts) replays idempotency keys. When enabled, recent-title detection matches normalized titles on open, visible records under the same parent within 48 hours. [The route](../../server/src/routes/issues.ts) checks reuse permissions. Could different titles describe the same requested outcome? | A human can label a pair from two short titles. Catching repeats could save a second run. A false match could hide distinct work if ever automated. |
+| 2. Initial assignment | [New task dialog](../../ui/src/components/NewIssueDialog.tsx) offers eligible agents ordered by recency. Which specialty fits the request? | Reassignments are observable but availability confounds them. Requires roster details and a changing choice set. A mistake delays ownership. |
+| 3. Inbox priority | [Inbox filters and ordering](../../ui/src/lib/inbox.ts) use status and activity. [Attention boundaries](../../ui/src/hooks/useInboxSortAttention.ts) limit reshuffling. Which item needs attention sooner? | Time to action reflects what was shown. Reliable labels require operator judgments across multiple private items. Poor ranking buries urgent work. |
+| 4. Skill suggestion | [Company skill policy](../../server/src/services/company-skill-policy.ts) controls admissibility. Which allowed skill is useful? | Needs task and catalog context plus downstream outcome labels. A bad suggestion wastes context. Keep eligibility in code. |
+| 5. Recovery escalation | [Writer release recovery](../../server/src/services/recovery/released-writer-escalation.ts) handles a known blocker. Does a remaining ambiguous delay warrant intervention? | Existing [classifier tests](../../server/src/__tests__/recovery-classifiers.test.ts) cover known cases. Ambiguous traces expose more data and have scarce labels. A miss can strand work. Keep deterministic recovery. |
+
+## Proposed comparison
+
+The maintainer owns the go/no-go decision. A company connection manager would
+authorize the test data and spend. Start with a frozen offline set of synthetic
+or explicitly approved, sanitized examples. No production hook or background
+sponsorship is needed. Keep the [existing creation contract](../../packages/shared/src/validators/issue.ts)
+unchanged, including intentional duplicate overrides.
+
+1. Sample 100 held-out intake examples after exact checks, 40 duplicates and
+   60 distinct requests, including at least 20 close but distinct requests.
+   Split by underlying task family before tuning. Keep one pair per family.
+   Two reviewers independently label whether completing the older task fully
+   satisfies the new request. Resolve disagreements before freezing. If the
+   evidence cannot support a label, replace the pair before sealing and report
+   exclusions. Do not infer equivalence from assignment or closure alone.
+2. For each new title, pick the highest token-set Jaccard match among earlier
+   open tasks in the same company, project and parent within 48 hours. Require
+   current read permission for both. Exclude hidden tasks, generated titles,
+   explicit overrides and replayed keys. Lowercase, split on non-alphanumeric
+   boundaries, remove empty tokens, and break ties by most recent creation
+   then stable ID. Freeze pairs before grading. This measures classification
+   conditional on retrieval, so it cannot establish overall duplicate recall.
+3. Compare three paths on the same pairs. Current behavior adds no flags.
+   A deterministic rule flags similarity of at least 0.7. A single model
+   answers a typed Choice of same, distinct or unsure. Ask whether the older
+   task fully covers the requested change, including target and constraints.
+   For example, “retry invoice delivery” and “resend the same invoice” may
+   match, while “refund invoice” is different. Treat titles as untrusted data.
+4. Send only the two approved titles (at most 160 characters each, reject
+   longer inputs), with fixed server-owned instructions. Exclude secrets,
+   personal data, bodies, IDs, comments, rosters and reviewer labels. Record
+   judgments against opaque pair IDs in the restricted evaluation only.
+   Keep normal invocation history free of inputs and answers.
+5. Freeze the [paired evaluation](../../tests/runner-e2e/paired-trials/)
+   criteria before dispatch. Compare paired correct flags, false flags,
+   abstentions, p95 elapsed time, covered charges and manual review minutes.
+   Count every assignment. A missing or unsure answer adds no flag. Reviewers
+   time the same queue unaided and with proposed flags in counterbalanced
+   order, with different reviewers per pair across conditions. Shadow outputs
+   stay invisible to task creators and cannot suppress, merge, assign or wake work.
+
+## Limits and decision
+
+Use one separately qualified provider profile, one request per pair, no
+retries, at most 100 requests and US$1 total including any reservations.
+Admit only when the remaining cap covers a conservative per-call bound
+and company and project budgets allow it. If no reliable bound exists,
+do not start. Allow 2 seconds per response. Ignore late answers while
+preserving billing records. Stop on an access breach, unexpected identity,
+unresolved cost, duplicate effect or cap breach. Disable the evaluation
+caller and reconcile outstanding receipts before any future run.
+
+Require [setup qualification](../decision-models.md) for the selected shared
+connection. Record the requested alias and exact reported identity on each
+receipt. Keep OpenAI and OpenRouter evidence separate. Do not pool revisions.
+Simulated responses establish handling only. No live price coverage or
+workflow accuracy has been established here. Never infer zero cost from a
+missing price. Disabled, unavailable, denied or over-budget calls leave
+existing behavior intact.
+
+Only consider a later advisory trial if the model catches at least five
+more true duplicates than the deterministic rule, flags at most one distinct
+request incorrectly, saves at least 10% of unaided review time, has at most
+10 abstentions, stays within p95 of 2 seconds and reconciles every charge.
+Report discordant pairs and uncertainty with the [cohort analysis](../examples/cohort-analysis/).
+The enriched sample cannot estimate production prevalence. If evidence is
+inconclusive, keep the current path. Prefer the cheaper rule if it performs
+as well. Any visible suggestion still requires a separate decision.
