@@ -13,14 +13,15 @@ function canonical(value) {
 }
 export const digest = value => createHash("sha256").update(JSON.stringify(canonical(value))).digest("hex");
 export const read = file => JSON.parse(readFileSync(file, "utf8"));
-export const save = (file, value) => writeFileSync(file, JSON.stringify(value, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+const save = (file, value) => writeFileSync(file, JSON.stringify(value, null, 2) + "\n", { flag: "wx", mode: 0o600 });
 export function terminal(row) {
   return !["unstarted", "unresolved", "awaiting-retry"].includes(row.disposition);
 }
 
-export function publishLedger(dir, ledger) {
+export function publishLedger(dir, seal) {
+  const ledger = replay(dir, seal);
   if (!ledger.rows.every(terminal)) throw new Error("Cannot publish incomplete study");
-  publish(dir, join(dir, "ledger.json"), ledger);
+  if (optional(join(dir, "ledger.json")) === undefined) publish(dir, join(dir, "ledger.json"), ledger);
 }
 
 function publish(dir, destination, value) {

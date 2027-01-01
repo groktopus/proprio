@@ -232,8 +232,27 @@ test("interruption before retry keeps spend, excludes partial latency and resume
   assert.equal(arm.accountedCents, 4);
   assert.equal(arm.elapsedN, 0);
   assert.equal(arm.missedDeliveries, arm.assigned - 1);
-  assert.throws(() => publishLedger(dir, ledger), /incomplete/);
+  assert.throws(() => publishLedger(dir, seal), /incomplete/);
   const resumed = replay(dir, seal, () => receipt("cancelled"));
   assert.equal(resumed.rows[0].attempts.length, 2);
   assert.equal(resumed.rows[0].disposition, "cancelled");
+});
+
+test("publication derives only from verified receipts", t => {
+  const { dir, seal } = fixture(t);
+  assert.throws(() => publishLedger(dir, { rows: [] }), /seal/);
+  const result = run(dir, seal, true);
+  publishLedger(dir, seal);
+  publishLedger(dir, seal);
+  assert.deepEqual(read(join(dir, "ledger.json")), result.ledger);
+});
+
+test("summaries reject invented usage or a later attempt after loss of supervision", t => {
+  const { dir, seal, spec } = fixture(t);
+  const ledger = replay(dir, seal, () => { throw new Error("stop"); });
+  ledger.rows[0].attempts[0].humanMs = 1;
+  assert.throws(() => summarize(spec, ledger), /unresolved/);
+  delete ledger.rows[0].attempts[0].humanMs;
+  ledger.rows[1].attempts.push(receipt("cancelled"));
+  assert.throws(() => summarize(spec, ledger), /after stop/);
 });

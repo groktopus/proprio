@@ -34,7 +34,10 @@ export function summarize(spec, { rows, seal }) {
       schedule.some((cell, i) => Object.keys(cell).some(k => cell[k] !== rows[i]?.[k]))) {
     throw new Error("Missing or mismatched scheduled row");
   }
+  let stopped = false;
   for (const row of rows) {
+    if (stopped && row.attempts.length) throw new Error("Attempt after stop");
+    if (!terminal(row)) stopped = true;
     const last = row.attempts.at(-1)?.outcome ?? "unstarted";
     const pending = last === "no-effect" && row.attempts.length < spec.limits.attempts;
     if (row.attempts.length > spec.limits.attempts ||
@@ -42,7 +45,11 @@ export function summarize(spec, { rows, seal }) {
     for (const [index, { attemptId, ...receipt }] of row.attempts.entries()) {
       if (attemptId !== digest([seal, row.trialId, index + 1]) ||
           (index && row.attempts[index - 1].outcome !== "no-effect")) throw new Error("Invalid retry chain");
-      if (receipt.outcome !== "unresolved") validateReceipt(receipt, spec.limits);
+      if (receipt.outcome === "unresolved") {
+        if (digest(receipt) !== digest({ outcome: "unresolved", turns: [], elapsedMs: null })) {
+          throw new Error("Invalid unresolved attempt");
+        }
+      } else validateReceipt(receipt, spec.limits);
     }
   }
   const baseline = rows.filter(r => r.arm === "baseline");

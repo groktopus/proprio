@@ -1,4 +1,3 @@
-import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { digest, freeze, read, replay, publishLedger, terminal } from "./study.mjs";
@@ -117,7 +116,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   if (command === "freeze") console.log(freeze(dir, manifest()));
   else if (command === "run" || command === "report") {
     const { ledger, summary } = run(dir, seal, command === "run");
-    if (command === "run" && ledger.rows.every(terminal) && !existsSync(join(dir, "ledger.json"))) publishLedger(dir, ledger);
+    if (command === "run" && ledger.rows.every(terminal)) publishLedger(dir, seal);
     console.log(JSON.stringify(summary, null, 2));
   } else throw new Error("Use freeze DIR, run DIR SEAL or report DIR SEAL");
 }
