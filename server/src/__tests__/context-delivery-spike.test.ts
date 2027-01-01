@@ -129,7 +129,10 @@ it.skipIf(!enabled)("captures native Codex session messages for cold, resumed an
     const controlPlane: ControlPlanePort = {
       async openRun() {}, async checkpointSession() {},
       async loadSessionCheckpoint() { return mode === "resume" ? snapshot : null; },
-      async appendEvent(item) { return { cursor: item.sourceSeq, highestContiguousSourceSeq: item.sourceSeq, disposition: "committed" }; },
+      async appendEvent(item) {
+        const sequence = "sourceSeq" in item ? item.sourceSeq : item.sequence;
+        return { cursor: sequence, highestContiguousSourceSeq: sequence, disposition: "committed" };
+      },
       async replayEvents() { return { events: [], highestContiguousSourceSeq: 0 }; },
       async completeRun() {},
     };
@@ -169,10 +172,14 @@ it.skipIf(!enabled)("captures legacy Claude ACPX messages and MCP attachment cha
     }));
     const sessionIds: Array<string | undefined> = [];
     const prompts: string[] = [];
-    const configuredServers: string[][] = [];
+    const configuredServers: unknown[] = [];
+    const expectedMcpServer = {
+      type: "http", name: "proprio-assigned", url: "https://example.invalid/mcp",
+      headers: [{ name: "Authorization", value: "Bearer synthetic" }],
+    };
     const execute = createClaudeAcpExecutor({
       createRuntime: options => {
-        configuredServers.push((options.mcpServers ?? []).map(server => server.name));
+        configuredServers.push(options.mcpServers);
         return {
           async ensureSession(input: { resumeSessionId?: string; sessionKey: string; cwd?: string }) {
             sessionIds.push(input.resumeSessionId);
@@ -207,10 +214,11 @@ it.skipIf(!enabled)("captures legacy Claude ACPX messages and MCP attachment cha
         onLog: async () => {},
       };
       prior = await execute(context);
-      expect(prior.exitCode, prior.errorMessage).toBe(0);
+      expect(prior.exitCode, prior.errorMessage ?? undefined).toBe(0);
       const text = prompts.at(-1)!;
       hasBrief(text);
-      expect(configuredServers.at(-1)).toEqual(mode === "changed" ? [] : ["proprio-assigned"]);
+      const expectedServers = mode === "changed" ? [] : [expectedMcpServer];
+      expect(configuredServers.at(-1)).toEqual(expectedServers);
       const root = text.match(/Skill root: (\S+)/)?.[1];
       expect(root).toBeDefined();
       const delivered = await Promise.all(visible.map(async skill => {
@@ -222,7 +230,7 @@ it.skipIf(!enabled)("captures legacy Claude ACPX messages and MCP attachment cha
       if (mode === "changed") await expect(readFile(join(root!, "verify", "SKILL.md"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
       console.info(JSON.stringify({ lane: "legacy-claude-acpx", mode, prompt: record(text),
         fixturePathNormalizedSha256: sha(text.replaceAll(home, "/fixture-home")), resumed: Boolean(sessionIds.at(-1)),
-        servers: configuredServers.at(-1), deliveredSkills: delivered }));
+        servers: expectedServers.map(server => server.name), deliveredSkills: delivered }));
     }
     expect(sessionIds[0]).toBeUndefined();
     expect(sessionIds[1]).toBe("legacy-provider-session");
@@ -244,7 +252,7 @@ function probe(
   resolveExact: (key: string) => IndexedTool | undefined,
   skills: Skill[],
   requests: string[],
-  wantedSkills: Pick<Skill, "name" | "revision">[],
+  wantedSkills: Skill[],
 ) {
   const started = performance.now();
   const schemas: IndexedTool["schema"][] = [];
@@ -267,7 +275,9 @@ function probe(
   }
   const references = wantedSkills.flatMap(wanted => {
     const matches = skills.filter(skill => skill.name === wanted.name);
-    return matches.length === 1 && matches[0]?.revision === wanted.revision ? matches : [];
+    const [match] = matches;
+    return matches.length === 1 && match?.revision === wanted.revision && match.reference === wanted.reference
+      ? matches : [];
   });
   const missedPrerequisites = missing.length + wantedSkills.length - references.length;
   const exactTools = selected.length === requiredToolKeys.size
@@ -319,8 +329,8 @@ it.skipIf(!enabled)("compares real scoped schemas to a deterministic on-demand i
       const index = catalog.map(({ key, revision }) => ({ key, revision }));
       const requested = ["tool_0004", "tool_0005"];
       const wantedSkills = [
-        { name: "inspect", revision: sha(skillBodies.inspect) },
-        { name: "verify", revision: sha(skillBodies.verify) },
+        { name: "inspect", revision: sha(skillBodies.inspect), reference: "skills/inspect/SKILL.md" },
+        { name: "verify", revision: sha(skillBodies.verify), reference: "skills/verify/SKILL.md" },
       ];
       const current = JSON.stringify({ brief, tools: catalog.map(({ key, schema }) => ({ key, schema })), skills });
       const eagerInput = JSON.parse(current) as { tools: Omit<IndexedTool, "revision">[]; skills: Skill[] };
@@ -334,7 +344,8 @@ it.skipIf(!enabled)("compares real scoped schemas to a deterministic on-demand i
         probe(compactInput.index, resolveExact, suppliedSkills, requests, requirements);
       const positive = runCompact();
       expect(positive.schemas).toEqual(eager.schemas);
-      expect(positive.references).toEqual(eager.references);
+      expect(eager.references).toEqual(wantedSkills);
+      expect(positive.references).toEqual(wantedSkills);
       expect(positive.accepted).toBe(eager.accepted);
       expect(positive).toMatchObject({ accepted: true, missedPrerequisites: 0, selected: requested });
       expect(positive.schemas).toHaveLength(2);
@@ -347,6 +358,8 @@ it.skipIf(!enabled)("compares real scoped schemas to a deterministic on-demand i
       const verify = compactInput.skills.find(skill => skill.name === "verify")!;
       expect(runCompact(requested, [inspect])).toMatchObject({ accepted: false, references: [inspect], missedPrerequisites: 1 });
       expect(runCompact(requested, [{ ...inspect, revision: sha("old inspect") }, verify]))
+        .toMatchObject({ accepted: false, references: [verify], missedPrerequisites: 1 });
+      expect(runCompact(requested, [{ ...inspect, reference: verify.reference }, verify]))
         .toMatchObject({ accepted: false, references: [verify], missedPrerequisites: 1 });
       expect(runCompact(requested, [inspect, inspect, verify]))
         .toMatchObject({ accepted: false, references: [verify], missedPrerequisites: 1 });
@@ -403,7 +416,7 @@ it.skipIf(!enabled)("compares real scoped schemas to a deterministic on-demand i
           definitions: record(JSON.stringify(nativeDefinitions)), twoSchemaReplies: record(JSON.stringify(retrievedSchemas)),
           schemaMs, changedSchemaRemainsPinned: true,
         },
-        negatives: ["ambiguous", "missing-tool", "omitted-tool", "duplicate-tool", "missing-skill", "stale-skill", "duplicate-skill", "revoked", "stale"], providerSpendingCents: 0 }));
+        negatives: ["ambiguous", "missing-tool", "omitted-tool", "duplicate-tool", "missing-skill", "stale-skill", "duplicate-skill", "wrong-skill-reference", "revoked", "stale"], providerSpendingCents: 0 }));
       assignedTools.close();
       assigned = undefined;
     }
