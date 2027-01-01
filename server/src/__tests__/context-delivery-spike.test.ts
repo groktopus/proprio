@@ -16,7 +16,7 @@ import {
 } from "../../../packages/proprio-runner/src/contracts/runtime-context.js";
 import { executeNativeSession } from "../../../packages/proprio-runner/src/native-session-runtime.js";
 import type { PrpEvent, PrpStructuredRunResult, PrpTerminalState } from "../../../packages/proprio-runner/src/protocol/replay-contract.js";
-import { createAssignedMcpTools } from "../services/native-runtime/assigned-mcp-tools.js";
+import { assignedToolName, createAssignedMcpTools } from "../services/native-runtime/assigned-mcp-tools.js";
 import { createToolGatewayService } from "../services/tool-gateway.js";
 import { createListingFixture } from "./helpers/tool-gateway-listing-fixture.js";
 
@@ -115,13 +115,16 @@ it.skipIf(!enabled)("captures native Codex session messages for cold, resumed an
       async result() { return { result: settled, terminal, turnId: "spike-turn" }; },
       async snapshot() { return snapshot; }, async close() {},
     };
+    const openSession = vi.fn<NativeSessionBackend["openSession"]>(async () => session);
+    const recoverSession = vi.fn<NonNullable<NativeSessionBackend["recoverSession"]>>(
+      async () => ({ recovered: true, session }),
+    );
     const backend: NativeSessionBackend = {
       async descriptor() {
         return { kind: "mock", name: "offline-codex", version: "1", capabilities,
           runtimeContextCapabilities: { instructions: "native", skills: "native", mcp: "native" } };
       },
-      async openSession() { return session; },
-      async recoverSession() { return { recovered: true, session }; },
+      openSession, recoverSession,
     };
     const controlPlane: ControlPlanePort = {
       async openRun() {}, async checkpointSession() {},
@@ -135,11 +138,20 @@ it.skipIf(!enabled)("captures native Codex session messages for cold, resumed an
     const text = started[0]!;
     hasBrief(text);
     const sent = JSON.parse(text);
-    if (mode === "resume") expect(sent.schema).toBe("proprio.native-continuation.v1");
-    else expect(sent.requestedSkills).toEqual(mode === "cold" ? ["inspect", "verify"] : ["inspect"]);
+    if (mode === "resume") {
+      expect(openSession).not.toHaveBeenCalled();
+      expect(recoverSession).toHaveBeenCalledExactlyOnceWith({ ...snapshot, cursor: "0" }, expect.any(Object));
+      expect(sent.schema).toBe("proprio.native-continuation.v1");
+      expect(sent).not.toHaveProperty("requestedSkills");
+    } else {
+      expect(recoverSession).not.toHaveBeenCalled();
+      expect(openSession).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ identity, workingDirectory: "/fixture" }));
+      expect(sent.requestedSkills).toEqual(mode === "cold" ? ["inspect", "verify"] : ["inspect"]);
+    }
     console.info(JSON.stringify({ lane: "native-codex-session", mode, schema: sent.schema, prompt: record(text),
-      requestedSkills: sent.requestedSkills ?? null, admissionVersion: input.runtimeContext.mcp.assignmentSetId,
-      admittedSkills: input.runtimeContext.skills.map(skill => [skill.runtimeName, skill.versionId]) }));
+      requestedSkills: sent.requestedSkills ?? null, backendPath: mode === "resume" ? "recover" : "open",
+      fixtureCatalog: input.runtimeContext.mcp.assignmentSetId,
+      fixtureSkills: input.runtimeContext.skills.map(skill => [skill.runtimeName, skill.versionId]) }));
   }
 });
 
@@ -225,6 +237,7 @@ type IndexedTool = { key: string; schema: { name: string; description: string | 
 type Skill = { name: string; revision: string; reference: string };
 
 type ToolIndexEntry = Pick<IndexedTool, "key" | "revision">;
+const requiredToolKeys = new Set(["tool_0004", "tool_0005"]);
 
 function probe(
   tools: ToolIndexEntry[],
@@ -257,7 +270,10 @@ function probe(
     return matches.length === 1 && matches[0]?.revision === wanted.revision ? matches : [];
   });
   const missedPrerequisites = missing.length + wantedSkills.length - references.length;
-  return { schemas, references, selected, missing, missedPrerequisites, accepted: missedPrerequisites === 0,
+  const exactTools = selected.length === requiredToolKeys.size
+    && new Set(selected).size === requiredToolKeys.size
+    && selected.every(key => requiredToolKeys.has(key));
+  return { schemas, references, selected, missing, missedPrerequisites, accepted: exactTools && missedPrerequisites === 0,
     elapsedMs: Number((performance.now() - started).toFixed(3)) };
 }
 
@@ -269,6 +285,10 @@ it.skipIf(!enabled)("compares real scoped schemas to a deterministic on-demand i
   try {
     for (const entries of [6, 96]) {
       const fixture = await createListingFixture(db, entries);
+      await db.update(toolCatalogEntries).set({
+        inputSchema: { type: "object", properties: { query: { type: "string", description: "Match text. ".repeat(40) } } },
+        versionHash: sha("match-fixture-v1"), schemaHash: sha("match-fixture-schema-v1"),
+      }).where(eq(toolCatalogEntries.id, fixture.entries[5]!.id));
       await db.insert(connectionGrants).values({
         companyId: fixture.company.id, connectionId: fixture.connection.id, kind: "organization", status: "active", isDefault: true,
       });
@@ -321,6 +341,8 @@ it.skipIf(!enabled)("compares real scoped schemas to a deterministic on-demand i
       expect(positive.references).toHaveLength(2);
       expect(runCompact(["tool_000"], undefined, [])).toMatchObject({ accepted: false, missing: ["ambiguous"], schemas: [] });
       expect(runCompact(["not-present"], undefined, [])).toMatchObject({ accepted: false, missing: ["missing"], schemas: [] });
+      expect(runCompact(["tool_0004"])).toMatchObject({ accepted: false, selected: ["tool_0004"] });
+      expect(runCompact(["tool_0004", "tool_0004"])).toMatchObject({ accepted: false, selected: ["tool_0004", "tool_0004"] });
       const inspect = compactInput.skills.find(skill => skill.name === "inspect")!;
       const verify = compactInput.skills.find(skill => skill.name === "verify")!;
       expect(runCompact(requested, [inspect])).toMatchObject({ accepted: false, references: [inspect], missedPrerequisites: 1 });
@@ -338,10 +360,15 @@ it.skipIf(!enabled)("compares real scoped schemas to a deterministic on-demand i
       expect(nativeDefinitions.map(tool => tool.name)).toEqual(["proprio_search_assigned_tools", "proprio_call_assigned_tool"]);
       const readSchema = (name: string) => assignedTools.execute({ tool: "proprio_search_assigned_tools",
         arguments: { query: "", schemaTool: lookup.get(name)!.schema.name } });
+      expect(lookup.get(requested[0]!)!.schema.inputSchema).not.toEqual(lookup.get(requested[1]!)!.schema.inputSchema);
       const schemaStart = performance.now();
       const retrievedSchemas = await Promise.all(requested.map(readSchema));
       const schemaMs = Math.round(performance.now() - schemaStart);
-      for (const schema of retrievedSchemas) expect(schema).toMatchObject({ schemaJson: expect.any(String), nextSchemaOffset: null });
+      for (const [index, reply] of retrievedSchemas.entries()) {
+        const expected = lookup.get(requested[index]!)!.schema;
+        expect(reply).toMatchObject({ name: assignedToolName(expected.name), schemaJson: expect.any(String), nextSchemaOffset: null });
+        expect(JSON.parse((reply as { schemaJson: string }).schemaJson)).toEqual(expected.inputSchema);
+      }
 
       const revokedTool = fixture.entries[4]!;
       const call = () => assignedTools.execute({ tool: "proprio_call_assigned_tool",
@@ -376,7 +403,7 @@ it.skipIf(!enabled)("compares real scoped schemas to a deterministic on-demand i
           definitions: record(JSON.stringify(nativeDefinitions)), twoSchemaReplies: record(JSON.stringify(retrievedSchemas)),
           schemaMs, changedSchemaRemainsPinned: true,
         },
-        negatives: ["ambiguous", "missing-tool", "missing-skill", "stale-skill", "duplicate-skill", "revoked", "stale"], providerSpendingCents: 0 }));
+        negatives: ["ambiguous", "missing-tool", "omitted-tool", "duplicate-tool", "missing-skill", "stale-skill", "duplicate-skill", "revoked", "stale"], providerSpendingCents: 0 }));
       assignedTools.close();
       assigned = undefined;
     }
