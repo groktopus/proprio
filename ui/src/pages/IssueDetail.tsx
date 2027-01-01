@@ -241,6 +241,7 @@ import { workModeMetaFor } from "../lib/work-mode-meta";
 import { IssueContinuationHandoff } from "../components/IssueContinuationHandoff";
 import { IssueAttachmentsSection } from "../components/IssueAttachmentsSection";
 import { IssueDocumentsSection } from "../components/IssueDocumentsSection";
+import { QualityAssessmentSection } from "../components/QualityAssessmentSection";
 import { IssuePlanDecompositionsSection } from "../components/IssuePlanDecompositionsSection";
 import { IssueOutputSection } from "../components/issue-output/IssueOutputSection";
 import { isImageAttachment, isVideoAttachment } from "../lib/issue-attachments";
@@ -8343,6 +8344,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               agentMap={agentMap}
             />
           ) : null}
+
+          <QualityAssessmentSection key={`${issue.companyId}:${issue.id}:${session?.user?.id ?? ""}`}
+            issue={issue} reviewerId={session?.user?.id ?? null} />
 
           {/* Flag ON: attachments/work products/workspace live in the properties
           pane (Artifacts tab) — the center column belongs to the thread. */}
