@@ -69,13 +69,18 @@ unchanged, including intentional duplicate overrides.
    counterbalanced order. Balance workloads by reviewer and condition.
    Assign different reviewers per pair across
    conditions. Hide the flag source and keep labelers separate. Report
-   paired time differences against both baselines. Shadow outputs
+   paired time differences against both baselines. Score final reviewer
+   decisions against the sealed labels on all 90 clear pairs. Count a
+   skipped decision as incorrect. Accept time savings only if model-assisted
+   reviewers make no more errors or false duplicate calls than either
+   baseline. Shadow outputs
    stay invisible to task creators and cannot suppress, merge, assign or wake work.
 
 ## Limits and decision
 
-Use one separately qualified provider profile with approved routing and
-fallback recipients. If these cannot be enforced, skip dispatch.
+Use one separately qualified provider profile and one approved upstream.
+Disable automatic retries and fallback throughout the route. Skip dispatch
+if a single upstream attempt and maximum charge cannot be guaranteed.
 Allow one request per pair, no
 retries, at most 100 requests and US$1 total including any reservations.
 Admit only when the remaining cap covers a conservative per-call bound
