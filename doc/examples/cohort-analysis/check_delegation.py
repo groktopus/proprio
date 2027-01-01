@@ -38,7 +38,7 @@ def project_trials(manifest, rows):
             artifact = last["artifact"]
             evidence = artifact_digest(artifact)
             require(last["evidenceKey"] == evidence, "artifact revision mismatch")
-            verdict = "accepted" if artifact == cases[case] else "rejected"
+            verdict = "accepted" if evidence == artifact_digest(cases[case]) else "rejected"
             require(verdict == row["disposition"], "independent grade mismatch")
             data["reviews"].append((issue, issue, last["attemptId"], evidence, "oracle", "exact", verdict))
         else:
@@ -62,6 +62,10 @@ def project_trials(manifest, rows):
 def check(manifest, ledger, report):
     require(ledger["seal"] == report["seal"] == SEAL, "wrong study")
     tables = project_trials(manifest, ledger["rows"])
+    for arm in ("baseline", "candidate"):
+        attempts = [a for row in ledger["rows"] if row["arm"] == arm for a in row["attempts"]]
+        for key in ("reviewWaitMs", "rescue", "humanMs", "requiredDecisions", "queueMs"):
+            require(sum(a[key] for a in attempts) == report[arm][key], f"{key} mismatch")
     sql = sql_summary(tables)
     python = python_summary(tables)
     for result in (sql, python):
