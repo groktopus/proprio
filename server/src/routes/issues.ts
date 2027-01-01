@@ -1,3 +1,5 @@
+import { createQualityAssessmentSchema } from "@groktopus/shared";
+import { qualityAssessmentService } from "../services/quality-assessments.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
 import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
@@ -11313,6 +11315,28 @@ export function issueRoutes(
     });
     await recordAgentChildTaskRead(db, req, issue);
     res.json(docs);
+  });
+
+  router.get("/issues/:id/quality-assessments", async (req, res) => {
+    const issue = await getAccessibleResource(req, res, getIssueById(req, req.params.id as string), "Issue not found");
+    if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
+    const scope = { companyId: issue.companyId, issueId: issue.id };
+    res.json(await qualityAssessmentService(db).list(scope, getActorInfo(req)));
+  });
+
+  router.post("/issues/:id/quality-assessments", validate(createQualityAssessmentSchema), async (req, res) => {
+    const issue = await getAccessibleResource(req, res, getIssueById(req, req.params.id as string), "Issue not found");
+    if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
+    const scope = { companyId: issue.companyId, issueId: issue.id };
+    const actor = getActorInfo(req);
+    if (actor.actorId === "board" || actor.actorId === "unknown-agent") throw forbidden("A named reviewer is required");
+    const result = await qualityAssessmentService(db).record(scope, actor, req.body, async (current, database) => {
+      const policy = accessService(database);
+      const read = await decideIssueAccess(req, current, "issue:read", policy);
+      const review = read.allowed && (await decideIssueAccess(req, current, "issue:mutate", policy)).allowed;
+      return review;
+    });
+    res.status(result.created ? 201 : 200).json(result.assessment);
   });
 
   router.get("/issues/:id/documents/:key", async (req, res) => {
