@@ -3172,6 +3172,7 @@ export { githubNativeRepositorySchema, githubNativeOperationSchema, githubNative
 export type { GitHubNativeEligibility, GitHubNativeGrantSummary, GitHubNativeManagedGrantSummary, GitHubNativeOperation, GitHubNativeRequest, GitHubNativeSetupInput, GitHubNativeManagedSetupInput } from "./github-native-git.js";
 export {
   createQualityAssessmentSchema,
+  qualityAssessmentSchema,
   qualityDispositionSchema,
   qualityEvidenceSchema,
   type CreateQualityAssessment,
