@@ -47,7 +47,7 @@ The [frozen export](fixture/manifest.json) contains two tasks per arm. One is
 unstarted. The started task has a failed attempt followed by a retry. Two
 current reviewers agree on the selected evidence revision. A replaced evidence
 revision and a superseded assessment show why the evidence revision and current
-reviewer judgments matter. The approvals and persisted status-decision files are empty in this fixture.
+reviewer judgments matter. The approvals, runner artifact references, and persisted status-decision files are empty in this fixture.
 
 The [study index](study.json) supplies pair and arm assignments, exact selected
 evidence, delivery observations, and timings. These fields belong to the
