@@ -1,3 +1,4 @@
+import { ordered } from "../paired-trials/order.mjs";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
@@ -14,13 +15,6 @@ const qualificationControls = new Map(frozenCapture("release-readiness-qualifica
 function isEvidenceList(list) {
   return Array.isArray(list) && list.every(source => typeof source === "string" && source.length > 0) &&
     new Set(list).size === list.length;
-}
-
-function ordered(items, seed, key) {
-  return [...items].sort((a, b) => {
-    const order = value => createHash("sha256").update(JSON.stringify([seed, key(value)])).digest("hex");
-    return order(a).localeCompare(order(b));
-  });
 }
 
 export function comparisonSchedule(cases, seed) {
