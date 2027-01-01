@@ -1,6 +1,6 @@
 import { Command } from "commander";
 import { createHash } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
+import { constants as fsConstants, type Stats } from "node:fs";
 import { lstat, mkdir, open, readFile, realpath, readdir, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import * as p from "@clack/prompts";
@@ -268,10 +268,10 @@ async function assertTrustedTaskExportParent(parentPath: string): Promise<string
   return resolvedParent;
 }
 
-function assertTrustedTaskExportDirectoryInfo(info: Awaited<ReturnType<typeof lstat>>) {
+function assertTrustedTaskExportDirectoryInfo(info: Stats) {
   const uid = typeof process.getuid === "function" ? process.getuid() : info.uid;
   const sticky = Boolean(info.mode & 0o1000);
-  if ((info.uid !== uid && !sticky) || (Boolean(info.mode & 0o022) && !sticky)) {
+  if ((info.uid !== uid && !(info.uid === 0 && sticky)) || (Boolean(info.mode & 0o022) && !sticky)) {
     throw new Error("Task export output parent must be owned by the current user or sticky, and not writable by other users");
   }
 }
@@ -1597,7 +1597,6 @@ export function registerCompanyCommands(program: Command): void {
       .action(async (companyId: string, opts: TaskCohortExportOptions) => {
         let outputDirectory: string | null = null;
         let outputReserved = false;
-        let outputIdentity: { device: number; inode: number } | null = null;
         let outputDirectoryHandle: Awaited<ReturnType<typeof open>> | null = null;
         let knownExportId: string | null = null;
         try {
@@ -1627,9 +1626,9 @@ export function registerCompanyCommands(program: Command): void {
             await parentHandle.close();
           }
           outputDirectoryHandle = directoryHandle;
-          const reservation = await lstat(reservedDirectory);
+          const reservation = await directoryHandle.stat();
           const reservationIdentity = { device: reservation.dev, inode: reservation.ino };
-          outputIdentity = reservationIdentity;
+          await assertReservedTaskExportDirectory(reservedDirectory, reservation.dev, reservation.ino);
           outputReserved = true;
           const response = normalizedOpts.resumeExportId
             ? await ctx.api.get<unknown>(apiPath`/api/companies/${normalizedCompanyId}/task-exports/${normalizedOpts.resumeExportId}`)
