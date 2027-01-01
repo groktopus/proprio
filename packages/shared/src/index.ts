@@ -3170,3 +3170,13 @@ export type { TailscaleConnection, TailscaleDeviceLogin } from "./types/tailscal
 
 export { githubNativeRepositorySchema, githubNativeOperationSchema, githubNativeRequestSchema, githubNativeSetupSchema, githubNativeManagedSetupSchema } from "./github-native-git.js";
 export type { GitHubNativeEligibility, GitHubNativeGrantSummary, GitHubNativeManagedGrantSummary, GitHubNativeOperation, GitHubNativeRequest, GitHubNativeSetupInput, GitHubNativeManagedSetupInput } from "./github-native-git.js";
+export {
+  createQualityAssessmentSchema,
+  qualityDispositionSchema,
+  qualityEvidenceSchema,
+  type CreateQualityAssessment,
+  type QualityAssessment,
+  type QualityCriterion,
+  type QualityDisposition,
+  type QualityEvidence,
+} from "./validators/quality-assessment.js";

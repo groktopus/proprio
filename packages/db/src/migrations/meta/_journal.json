@@ -3648,6 +3648,13 @@
       "when": 1797168924788,
       "tag": "0522_aromatic_firestar",
       "breakpoints": true
+    },
+    {
+      "idx": 523,
+      "version": "7",
+      "when": 1798762521394,
+      "tag": "0523_wealthy_agent_zero",
+      "breakpoints": true
     }
   ]
 }

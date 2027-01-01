@@ -310,3 +310,4 @@ export { nativeProviderArtifacts, nativeProviderArtifactReferences } from "./nat
 export { linkPreviews } from "./link_previews.js";
 export { toolConnectionContentDeletions } from "./tool_connection_content_deletions.js";
 export * from "./plugin_connector_legacy_access.js";
+export { qualityAssessments } from "./quality_assessments.js";
