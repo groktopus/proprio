@@ -33,6 +33,7 @@ export const decisionInvocations = pgTable("decision_invocations", {
   grantId: uuid("grant_id").notNull(),
   provider: text("provider").notNull(),
   model: text("model").notNull(),
+  reportedModel: text("reported_model"),
   questionTypes: jsonb("question_types").$type<string[]>().notNull(),
   status: text("status").notNull().default("running"),
   errorCode: text("error_code"),

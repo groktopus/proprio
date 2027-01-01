@@ -32,6 +32,34 @@ describe("decision provider contract", () => {
     expect(JSON.stringify(result.receipt)).not.toContain("customer");
     expect(JSON.parse(String(options?.body)).model).toBe(DECISION_MODELS[provider].id);
   });
+  it.each([
+    ["typesafe/jev-1.13-20260917", undefined],
+    ["typesafe/jev-1.13-20260918", "provider_model_mismatch"],
+    [undefined, "provider_model_identity_missing"],
+  ])("validates OpenRouter identity %s separately from billing", async (model, errorCode) => {
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ ...openrouterResponse(), model }));
+    const result = await runDecisionProvider({ provider: "openrouter", model: DECISION_MODELS.openrouter.id,
+      apiKey: "fixture-key", request: DECISION_TEST_REQUEST, signal: new AbortController().signal }, { fetch: transport });
+    expect(result.reportedModel).toBe(model);
+    expect(result.errorCode).toBe(errorCode);
+    if (errorCode) expect(result.answers).toBeUndefined();
+    else expect(result.answers?.billing).toMatchObject({ type: "boolean", probability: 0.99 });
+    expect(result.receipt).toMatchObject({ costStatus: "reported", costCents: "0.0005166", providerRequestId: "decision-fixture" });
+  });
+  it.each([
+    [undefined, "provider_model_identity_missing"],
+    ["gpt-unexpected", "provider_model_mismatch"],
+  ])("keeps OpenAI usage unpriced when the wire model is %s", async (model, errorCode) => {
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ ...openaiResponse(), model },
+      { headers: { "x-request-id": "openai-fixture" } }));
+    const result = await runDecisionProvider({ provider: "openai", model: DECISION_MODELS.openai.id,
+      apiKey: "fixture-key", request: DECISION_TEST_REQUEST, signal: new AbortController().signal }, { fetch: transport });
+    expect(result).toMatchObject({ errorCode, receipt: { inputTokens: 123, outputTokens: 0,
+      providerRequestId: "openai-fixture", costStatus: "unpriced", costCents: null, pricingProvenance: { source: "unknown" },
+    } });
+    expect(result.reportedModel).toBe(model);
+    expect(result.answers).toBeUndefined();
+  });
   it("keeps usage for a charged refusal and never treats it as an answer", async () => {
     const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ ...openaiResponse(), answers: [{ type: "refusal", name: null }] }));
     const result = await runDecisionProvider({ provider: "openai", model: "gpt-6-luna", apiKey: "key", request: DECISION_TEST_REQUEST, signal: new AbortController().signal }, { fetch: transport });
@@ -373,7 +401,9 @@ describe("decision provider contract", () => {
   });
   it("does not invent prices when usage or a supported rate is missing", () => {
     expect(decisionReceipt("openai", {}).costCents).toBeNull();
-    expect(decisionReceipt("openai", { usage: { inputTokens: 100_000 } }).costStatus).toBe("unpriced");
+    expect(decisionReceipt("openai", {
+      usage: { inputTokens: 100_000 }, response: { body: { model: DECISION_MODELS.openai.id } },
+    }, DECISION_MODELS.openai.id).costStatus).toBe("unpriced");
     expect(decisionReceipt("openrouter", { usage: { inputTokens: 1 } }).costCents).toBeNull();
     expect(decisionReceipt("openrouter", { providerMetadata: { openrouter: { usage: { cost: 0 } } } }).costStatus).toBe("reported");
   });

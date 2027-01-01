@@ -7,6 +7,12 @@ export const DECISION_MODELS = {
   openrouter: { id: "typesafe/jev-1.13", name: "Jev 1.13" },
 } as const;
 export type DecisionProvider = keyof typeof DECISION_MODELS;
+/** Match provider evidence against the configured model and known alias resolutions. */
+export function matchesDecisionModelIdentity(provider: DecisionProvider, requested: string, reported: string | null): boolean {
+  return reported !== null && (requested === reported || (provider === "openrouter"
+    && requested === DECISION_MODELS.openrouter.id
+    && reported === "typesafe/jev-1.13-20260917"));
+}
 export const updateDecisionModelSchema = z.object({
   enabled: z.boolean(),
   connectionId: z.string().uuid().nullable(),
@@ -58,6 +64,7 @@ export const decisionResultSchema = z.discriminatedUnion("status", [
   z.object({
     status: z.literal("succeeded"),
     invocationId: z.string(),
+    reportedModel: z.string().nullable(),
     answers: z.record(z.string(), decisionAnswerSchema),
     usage: decisionUsageSchema,
   }).strict(),
@@ -69,6 +76,7 @@ export const decisionResultSchema = z.discriminatedUnion("status", [
   z.object({
     status: z.literal("failed"),
     invocationId: z.string(),
+    reportedModel: z.string().nullable(),
     errorCode: z.string(),
     retryAfterSeconds: z.number().int().min(1).max(PROVIDER_RETRY_AFTER_MAX_SECONDS).optional(),
     usage: decisionUsageSchema,
@@ -78,7 +86,7 @@ export type DecisionResult = z.infer<typeof decisionResultSchema>;
 export interface DecisionHistoryEntry {
   id: string; feature: string; actorType: string; responsibleUserId: string | null; userName: string | null;
   issueId: string | null; issueIdentifier: string | null; agentId: string | null; runId: string | null;
-  connectionId: string; provider: string; model: string; status: string; errorCode: string | null;
+  connectionId: string; provider: string; model: string; reportedModel: string | null; status: string; errorCode: string | null;
   startedAt: string; finishedAt: string | null; durationMs: number | null;
   inputTokens: number | null; outputTokens: number | null; costCents: string | null; costStatus: string | null;
 }

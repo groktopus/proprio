@@ -48,7 +48,7 @@ export type FastResponseTestResult =
       usage: DecisionUsage;
     }
   | { status: "unavailable" | "failed"; reason: string; invocationId?: string };
-export type FastResponseHistoryEntry = DecisionHistoryEntry & {
+export type FastResponseHistoryEntry = Omit<DecisionHistoryEntry, "reportedModel"> & {
   publicationStatus: string;
   connectionName: string | null;
 };

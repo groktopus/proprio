@@ -31,7 +31,9 @@ let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
 let db: ReturnType<typeof createDb>;
 let home: string;
 const backgroundFeature = defineDecisionFeature("test.background", { background: true });
-const outcome: DecisionProviderOutcome = { answers: { billing: { type: "boolean", probability: 0.9 } }, receipt: decisionReceipt("openai", { usage: { inputTokens: 100, outputTokens: 0 } }) };
+const outcome: DecisionProviderOutcome = { answers: { billing: { type: "boolean", probability: 0.9 } }, receipt: decisionReceipt("openai", {
+  usage: { inputTokens: 100, outputTokens: 0 }, response: { body: { model: DECISION_MODELS.openai.id } },
+}, DECISION_MODELS.openai.id) };
 beforeAll(async () => {
   home = await realpath(await mkdtemp(path.join(os.tmpdir(), "proprio-decisions-")));
   vi.stubEnv("PROPRIO_HOME", home);
@@ -290,6 +292,39 @@ describe("company decision service", () => {
     expect((await costService(db).byUser(f.companyId)).rows.find(r => r.userId === "alice")?.costCentsExact).toBe("0.0010000");
     expect((await costService(db).byAgent(f.companyId))[0].agentId).toBeNull();
     expect((await db.select().from(budgetReservations).where(eq(budgetReservations.companyId, f.companyId)))[0].state).toBe("settled");
+  });
+  it("records a model mismatch and holds an unverified OpenAI charge for reconciliation", async () => {
+    const f = await fixture();
+    // A historical row with no reported identity keeps null instead of inheriting the requested alias.
+    await f.service.decide(f.context, DECISION_TEST_REQUEST);
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
+      model: "gpt-other", usage: { input_tokens: 101, output_tokens: 0 },
+      answers: [
+        { type: "predicate", name: "billing", probability: 0.99 },
+        { type: "choice", name: "team", choice: "billing", confidence: 0.9,
+          probabilities: [{ value: "billing", probability: 0.9 }, { value: "technical", probability: 0.1 }] },
+        { type: "score", name: "severity", score: 0.1,
+          probabilities: [{ value: 0, probability: 0.9 }, { value: 1, probability: 0.1 }, { value: 2, probability: 0 }] },
+      ],
+    }, { headers: { "x-request-id": "mismatch-receipt" } }));
+    const service = decisionModelService(db, { provider: input => runDecisionProvider(input, { fetch: transport }) });
+    const result = await service.decide(f.context, DECISION_TEST_REQUEST);
+    expect(result).toMatchObject({ status: "failed", errorCode: "provider_model_mismatch", reportedModel: "gpt-other",
+      usage: { inputTokens: 101, costStatus: "unpriced", costCents: null } });
+    expect(result).not.toHaveProperty("answers");
+    if (f.context.actor.type !== "board") throw new Error("Expected a board user for history");
+    const history = await service.history(f.companyId, f.context.actor);
+    expect(history).toHaveLength(2);
+    expect(history).toEqual(expect.arrayContaining([
+      expect.objectContaining({ status: "unknown", model: "gpt-6-luna", reportedModel: "gpt-other",
+        inputTokens: 101, costStatus: "unpriced", costCents: null }),
+      expect.objectContaining({ status: "succeeded", model: "gpt-6-luna", reportedModel: null }),
+    ]));
+    const [invocation] = await db.select().from(decisionInvocations).where(and(eq(decisionInvocations.companyId, f.companyId),
+      eq(decisionInvocations.errorCode, "provider_model_mismatch")));
+    expect(invocation).toMatchObject({ providerRequestId: "mismatch-receipt" });
+    const [reservation] = await db.select().from(budgetReservations).where(eq(budgetReservations.decisionInvocationId, invocation.id));
+    expect(reservation.state).toBe("held");
   });
   it("allows real background use, preserves explicit off, and never sponsors a denied human", async () => {
     const f = await fixture();

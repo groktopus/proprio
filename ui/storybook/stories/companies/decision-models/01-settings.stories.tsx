@@ -30,19 +30,19 @@ export const Reconnect: Story = { args: { choices: [{ ...choices[0]!, status: "n
 export const Revoked: Story = { args: { choices: [] } };
 export const Testing: Story = { args: { testing: true } };
 export const Results: Story = { args: { result } };
-export const Failure: Story = { args: { result: { status: "failed", invocationId: "decision-failure", errorCode: "provider_auth_failed", usage: { inputTokens: 0, outputTokens: 0, costCents: "0", costStatus: "estimated" } } } };
+export const Failure: Story = { args: { result: { status: "failed", invocationId: "decision-failure", reportedModel: null, errorCode: "provider_auth_failed", usage: { inputTokens: 0, outputTokens: 0, costCents: "0", costStatus: "estimated" } } } };
 const openRouter = choices[1]!;
 const openRouterSettings = { ...configured, connectionId: openRouter.id, grantId: openRouter.grantId, provider: "openrouter" as const, model: openRouter.decisionModel };
 const estimatedUsage: DecisionUsage = { inputTokens: 0, outputTokens: 0, costCents: "0", costStatus: "estimated" };
 const openRouterFailure = (errorCode: string, usage: DecisionUsage = estimatedUsage): Story => ({ args: {
   settings: openRouterSettings,
-  result: { status: "failed", invocationId: "decision-rejection", errorCode,
+  result: { status: "failed", invocationId: "decision-rejection", reportedModel: null, errorCode,
     usage },
 } });
 export const OpenRouterInsufficientCredits: Story = { ...openRouterFailure("provider_insufficient_credits") };
 export const OpenRouterInFlightBudgetWait: Story = { args: {
   settings: openRouterSettings,
-  result: { status: "failed", invocationId: "decision-rejection", errorCode: "provider_in_flight_budget", retryAfterSeconds: 60, usage: estimatedUsage },
+  result: { status: "failed", invocationId: "decision-rejection", reportedModel: null, errorCode: "provider_in_flight_budget", retryAfterSeconds: 60, usage: estimatedUsage },
 } };
 export const OpenRouterPayloadTooLarge: Story = { ...openRouterFailure("provider_payload_too_large") };
 const unpricedUsage: DecisionUsage = { inputTokens: null, outputTokens: null, costCents: null, costStatus: "unpriced" };

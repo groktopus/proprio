@@ -2,7 +2,7 @@ import { OPENROUTER_ATTRIBUTION_HEADERS } from "@groktopus/shared/openrouter-att
 import { createOpenAI } from "@ai-sdk/openai";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import { experimental_decide as decide, type Experimental_DecisionModel } from "ai";
-import { centsToUnits, exactCentsSchema, unitsToCents, type DecisionAnswer, type DecisionProvider, type DecisionRequest } from "@groktopus/shared";
+import { DECISION_MODELS, centsToUnits, exactCentsSchema, matchesDecisionModelIdentity, unitsToCents, type DecisionAnswer, type DecisionProvider, type DecisionRequest } from "@groktopus/shared";
 import { hasOnlyKeys, readObject } from "../lib/objects.js";
 import { providerRetryAfterSeconds } from "./provider-retry-after.js";
 
@@ -12,13 +12,18 @@ export interface DecisionProviderReceipt {
   pricingProvenance: { source: "provider_reported" | "rate_card" | "unknown"; version?: string; evidence?: string; inputCentsPerMillion?: string };
 }
 export interface DecisionProviderOutcome {
-  noProviderWork?: boolean; answers?: Record<string, DecisionAnswer>; errorCode?: string; retryAfterSeconds?: number; receipt: DecisionProviderReceipt;
+  reportedModel?: string; noProviderWork?: boolean; answers?: Record<string, DecisionAnswer>; errorCode?: string; retryAfterSeconds?: number; receipt: DecisionProviderReceipt;
 }
 const record = (value: unknown): Record<string, unknown> => readObject(value) ?? {};
 const tokenCount = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && v <= 2_147_483_647 ? v : null;
 function providerRequestId(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value.slice(0, 250) : null;
 }
+function reportedModelIdentity(body: unknown): string | undefined {
+  const model = record(body).model;
+  return typeof model === "string" && model.length <= 200 && /^[a-zA-Z0-9]/.test(model) && !/[^a-zA-Z0-9_.:/-]/.test(model) ? model : undefined;
+}
+
 function hasProviderReportedCost(receipt: DecisionProviderReceipt): boolean {
   return receipt.pricingProvenance.source === "provider_reported";
 }
@@ -59,7 +64,7 @@ function rejectedResponseData(error: unknown) {
   }
   return {};
 }
-export function decisionReceipt(provider: DecisionProvider, result: unknown): DecisionProviderReceipt {
+export function decisionReceipt(provider: DecisionProvider, result: unknown, requestedModel?: string): DecisionProviderReceipt {
   const value = record(result), usage = record(value.usage), metadata = record(value.providerMetadata);
   const response = record(value.response);
   const headers = record(response.headers);
@@ -77,7 +82,8 @@ export function decisionReceipt(provider: DecisionProvider, result: unknown): De
     } };
   }
   // V1 uses the official default endpoint and bounded short text requests. Decisions has its own rate, not the chat model's rate.
-  if (provider === "openai" && inputTokens !== null && inputTokens <= 32_000) {
+  if (provider === "openai" && requestedModel === DECISION_MODELS.openai.id
+    && reportedModelIdentity(response.body) === requestedModel && inputTokens !== null && inputTokens <= 32_000) {
     return { ...base, costCents: unitsToCents(centsToUnits("10") * BigInt(inputTokens) / 1_000_000n), costStatus: "estimated",
       pricingProvenance: { source: "rate_card", version: "openai-decisions-2026-10-07", inputCentsPerMillion: "10.0000000" } };
   }
@@ -101,12 +107,16 @@ export async function runDecisionProvider(input: {
     ? createOpenAI({ apiKey: input.apiKey, fetch: options.fetch }).decisionModel(input.model)
     : createOpenRouter({ apiKey: input.apiKey, fetch: options.fetch, headers: OPENROUTER_ATTRIBUTION_HEADERS }).evaluationModel(input.model);
   let receipt = decisionReceipt(input.provider, null), receiptCaptured = false;
-  // Capture only accounting metadata before SDK answer validation/refusal errors.
+  let reportedModel: string | undefined;
+  // Capture bounded metadata before SDK answer validation and refusal handling.
   const model: Exclude<Experimental_DecisionModel, string> = {
     specificationVersion: "v4", provider: native.provider, modelId: native.modelId, supportedQuestionTypes: native.supportedQuestionTypes,
     async doDecide(args) {
       const response = await ("doDecide" in native ? native.doDecide(args) : native.doEvaluate(args));
-      receipt = decisionReceipt(input.provider, response);
+      receipt = decisionReceipt(input.provider, response, input.model);
+      // OpenAI can fill response.modelId with the requested alias. Only the
+      // model in the original provider body establishes a reported identity.
+      reportedModel = reportedModelIdentity(response.response?.body);
       receiptCaptured = true;
       return { ...response, warnings: [] };
     },
@@ -114,13 +124,17 @@ export async function runDecisionProvider(input: {
   try {
     const result = await decide({ model, ...input.request, maxRetries: 0, abortSignal: input.signal,
       telemetry: { isEnabled: false, recordInputs: false, recordOutputs: false } });
+    if (!reportedModel) return { errorCode: "provider_model_identity_missing", receipt };
+    if (!matchesDecisionModelIdentity(input.provider, input.model, reportedModel)) {
+      return { errorCode: "provider_model_mismatch", reportedModel, receipt };
+    }
     const metadata = record(result.providerMetadata);
     const answers = Object.fromEntries(Object.entries(result.answers).map(([id, answer]) => {
       const confidence = input.provider === "openai" ? record(record(metadata.openai).confidence)[id]
         : record(record(record(metadata.openrouter).answers)[id]).confidence;
       return [id, { ...answer, ...(typeof confidence === "number" && confidence >= 0 && confidence <= 1 ? { confidence } : {}) }];
     }));
-    return { answers, receipt };
+    return { answers, reportedModel, receipt };
   } catch (error) {
     // Never expose provider error messages/bodies; they may contain inputs or credentials.
     const name = error instanceof Error ? error.name : "";
@@ -130,11 +144,13 @@ export async function runDecisionProvider(input: {
     // SDKs can reject refusals or malformed answers before normalized usage.
     // Keep only validated accounting fields, even in this failure path.
     const data = errorIsAbortReason ? {} : rejectedResponseData(error);
+    const responseBody = status === undefined || status === 200 ? data : undefined;
+    reportedModel ??= reportedModelIdentity(responseBody);
     const rawUsage = record(data.usage);
     if (!errorIsAbortReason) {
       const errorReceipt = decisionReceipt(input.provider, { usage: { inputTokens: rawUsage.input_tokens, outputTokens: rawUsage.output_tokens },
         providerMetadata: { openrouter: { usage: { cost: rawUsage.cost } } },
-        response: { id: data.id, headers: record(error).responseHeaders } });
+        response: { id: data.id, headers: record(error).responseHeaders, body: responseBody } }, input.model);
       receipt = receiptCaptured ? mergeReceipts(receipt, errorReceipt) : errorReceipt;
     }
     const rawAnswers = Array.isArray(data.answers) ? data.answers : Object.values(record(data.answers));
@@ -160,6 +176,7 @@ export async function runDecisionProvider(input: {
     const retryAfter = errorCode === "provider_in_flight_budget" ? retryAfterSeconds(error) : undefined;
     return {
       errorCode, receipt, noProviderWork,
+      ...(reportedModel !== undefined ? { reportedModel } : {}),
       ...(retryAfter !== undefined ? { retryAfterSeconds: retryAfter } : {}),
     };
   }
