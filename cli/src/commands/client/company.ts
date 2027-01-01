@@ -1592,7 +1592,7 @@ export function registerCompanyCommands(program: Command): void {
       .argument("<companyId>", "Company ID")
       .requiredOption("--from <timestamp>", "Inclusive task creation start (ISO 8601)")
       .requiredOption("--to <timestamp>", "Exclusive task creation end (ISO 8601)")
-      .requiredOption("--out <path>", "Output directory for manifest and NDJSON files")
+      .requiredOption("--out <path>", "New output directory under a physical parent path without symlinks")
       .option("--status <values>", "Comma-separated issue statuses")
       .option("--project-id <id>", "Limit tasks to a project ID")
       .option("--supersedes-export-id <id>", "Create a linked correction freeze for a prior export with the same cohort selection")
@@ -1604,12 +1604,15 @@ export function registerCompanyCommands(program: Command): void {
         let knownExportId: string | null = null;
         try {
           const ctx = resolveCommandContext(opts);
+          if (opts.status !== undefined && !opts.status.split(",").some(value => value.trim())) {
+            throw new Error("--status requires at least one task status");
+          }
           const normalizedCompanyId = normalizeUuid(companyId, "companyId");
           const normalizedOpts: TaskCohortExportOptions = {
             ...opts,
-            projectId: opts.projectId ? normalizeUuid(opts.projectId, "projectId") : undefined,
-            supersedesExportId: opts.supersedesExportId ? normalizeUuid(opts.supersedesExportId, "supersedesExportId") : undefined,
-            resumeExportId: opts.resumeExportId ? normalizeUuid(opts.resumeExportId, "resumeExportId") : undefined,
+            projectId: opts.projectId !== undefined ? normalizeUuid(opts.projectId, "projectId") : undefined,
+            supersedesExportId: opts.supersedesExportId !== undefined ? normalizeUuid(opts.supersedesExportId, "supersedesExportId") : undefined,
+            resumeExportId: opts.resumeExportId !== undefined ? normalizeUuid(opts.resumeExportId, "resumeExportId") : undefined,
           };
           const requestedOutput = path.resolve(opts.out!);
           const trustedParent = await assertTrustedTaskExportParent(path.dirname(requestedOutput));
@@ -1718,6 +1721,7 @@ export function registerCompanyCommands(program: Command): void {
           // Publish only a closed, complete manifest without replacing another file.
           await link(pendingManifest, taskExportDirectoryPath(directoryHandle, reservedDirectory, "manifest.json"));
           await rm(pendingManifest);
+          await assertReservedTaskExportDirectory(reservedDirectory, reservation.dev, reservation.ino);
           await directoryHandle.close();
           outputDirectoryHandle = null;
           printOutput({ ok: true, exportId: created.exportId, out: reservedDirectory, files: downloaded, schemaVersion: created.schemaVersion }, { json: ctx.json });

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, realpath, readFile, readdir, rm, stat, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Command } from "commander";
@@ -41,7 +41,7 @@ describe("company task-export CLI", () => {
   });
 
   it("validates the manifest, paginates and verifies bytes, and writes a private exclusive bundle", async () => {
-    tempRoot = await mkdtemp(path.join(tmpdir(), "proprio-task-export-cli-"));
+    tempRoot = await mkdtemp(path.join(await realpath(tmpdir()), "proprio-task-export-cli-"));
     const output = path.join(tempRoot, "bundle");
     const manifest = {
       schemaVersion: 1,
@@ -104,7 +104,7 @@ describe("company task-export CLI", () => {
   });
 
   it("rejects a well-formed manifest for another requested window before requesting pages", async () => {
-    tempRoot = await mkdtemp(path.join(tmpdir(), "proprio-task-export-cli-"));
+    tempRoot = await mkdtemp(path.join(await realpath(tmpdir()), "proprio-task-export-cli-"));
     const output = path.join(tempRoot, "bundle");
     const manifest = {
       schemaVersion: 1,
@@ -143,7 +143,7 @@ describe("company task-export CLI", () => {
   });
 
   it("reserves the output path before creating a freeze", async () => {
-    tempRoot = await mkdtemp(path.join(tmpdir(), "proprio-task-export-cli-"));
+    tempRoot = await mkdtemp(path.join(await realpath(tmpdir()), "proprio-task-export-cli-"));
     const output = path.join(tempRoot, "existing");
     await mkdir(output);
     vi.stubGlobal("fetch", fetchMock);
@@ -167,8 +167,33 @@ describe("company task-export CLI", () => {
     expect(errorSpy).toHaveBeenCalled();
   });
 
+  it.each(["--project-id", "--resume-export-id", "--supersedes-export-id", "--status"])("rejects explicit empty %s before freezing", async (option) => {
+    tempRoot = await mkdtemp(path.join(await realpath(tmpdir()), "proprio-task-export-cli-"));
+    const output = path.join(tempRoot, "existing");
+
+    vi.stubGlobal("fetch", fetchMock);
+    process.env = { ...originalEnv };
+    delete process.env.PROPRIO_API_URL;
+    delete process.env.PROPRIO_API_KEY;
+    const program = new Command();
+    program.exitOverride();
+    program.configureOutput({ writeOut: () => undefined, writeErr: () => undefined });
+    registerCompanyCommands(program);
+    vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
+
+    await program.parseAsync([
+      "company", "task-export", companyId,
+      "--from", "2026-01-01T00:00:00.000Z", "--to", "2026-02-01T00:00:00.000Z",
+      option, "", "--out", output, "--api-base", "http://proprio.test", "--api-key", "fixture-key", "--json",
+    ], { from: "user" });
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    await expect(lstat(output)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(errorSpy).toHaveBeenCalled();
+  });
+
   it("rejects a symlink parent before creating a freeze", async () => {
-    tempRoot = await mkdtemp(path.join(tmpdir(), "proprio-task-export-cli-"));
+    tempRoot = await mkdtemp(path.join(await realpath(tmpdir()), "proprio-task-export-cli-"));
     const alias = path.join(tempRoot, "alias");
     await symlink(tempRoot, alias);
     const output = path.join(alias, "redirected");
@@ -194,7 +219,7 @@ describe("company task-export CLI", () => {
   });
 
   it("rejects a nonfinal page that reaches the manifest row count", async () => {
-    tempRoot = await mkdtemp(path.join(tmpdir(), "proprio-task-export-cli-"));
+    tempRoot = await mkdtemp(path.join(await realpath(tmpdir()), "proprio-task-export-cli-"));
     const output = path.join(tempRoot, "bundle");
     const manifest = {
       schemaVersion: 1,
@@ -245,7 +270,7 @@ describe("company task-export CLI", () => {
   });
 
   it("resumes an existing export by ID without creating another freeze", async () => {
-    tempRoot = await mkdtemp(path.join(tmpdir(), "proprio-task-export-cli-"));
+    tempRoot = await mkdtemp(path.join(await realpath(tmpdir()), "proprio-task-export-cli-"));
     const output = path.join(tempRoot, "bundle");
     const manifest = {
       schemaVersion: 1,
@@ -291,7 +316,7 @@ describe("company task-export CLI", () => {
   });
 
   it("prints the validated export ID and resume hint after a page failure", async () => {
-    tempRoot = await mkdtemp(path.join(tmpdir(), "proprio-task-export-cli-"));
+    tempRoot = await mkdtemp(path.join(await realpath(tmpdir()), "proprio-task-export-cli-"));
     const output = path.join(tempRoot, "bundle");
     const manifest = {
       schemaVersion: 1,
@@ -331,7 +356,7 @@ describe("company task-export CLI", () => {
   });
 
   it("does not write through or recursively remove a replaced output directory", async () => {
-    tempRoot = await mkdtemp(path.join(tmpdir(), "proprio-task-export-cli-"));
+    tempRoot = await mkdtemp(path.join(await realpath(tmpdir()), "proprio-task-export-cli-"));
     const output = path.join(tempRoot, "bundle");
     const outside = path.join(tempRoot, "outside");
     await mkdir(outside);
@@ -379,7 +404,7 @@ describe("company task-export CLI", () => {
   });
 
   it("normalizes mixed-case UUIDs before sending and matching the manifest", async () => {
-    tempRoot = await mkdtemp(path.join(tmpdir(), "proprio-task-export-cli-"));
+    tempRoot = await mkdtemp(path.join(await realpath(tmpdir()), "proprio-task-export-cli-"));
     const output = path.join(tempRoot, "bundle");
     const mixedCaseCompanyId = "abcdefab-cdef-4abc-8def-abcdefabcdef";
     const predecessorId = "abcdefab-cdef-4def-8abc-abcdefabcdef";
