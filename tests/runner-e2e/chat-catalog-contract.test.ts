@@ -36,7 +36,8 @@ describe("catalog oracle contract", () => {
     // execution-environments.choose-capable-target: the second computer is a saved SSH target advertised for Claude Code but never tested.
     // questions-and-approvals.necessary-question: the answer may shape the saved deliverable as well as the brief.
     // tasks.assignment-conflict: the query names the Website task, since "this task" in a chat can mean the chat.
-    expect(chatCatalogInventoryDigest).toBe("ce790541ea5969983f5faf0fafc00a63413684929a2fbd342423224c3ee4b12c");
+    // Proprio bootstrap 53a40fec shipped these 244 scenario files with a stale pre-bootstrap digest.
+    expect(chatCatalogInventoryDigest).toBe("da3aebe2d2d9726eaf7f14ed8d063d4de525128e35395ae5a55485af312455a1");
     for (const implementation of chatCatalogCases) expect(chatCatalogScenarios.some(row => row.id === implementation.scenarioId)).toBe(true);
   });
 });

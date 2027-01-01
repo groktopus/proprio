@@ -8,14 +8,18 @@ vi.mock("./identity-support.js", async importOriginal => ({
 function valid(scenarioId: string): IdentityObservation {
   const model = scenarioId === "companies.configure-decision-model" ? "typesafe/jev-1.13" : requestedAuxiliaryServiceModel;
   const usage = { inputTokens: 17, outputTokens: 8, costStatus: "reported", costCents: "0.02" };
-  const history = { id: "test", connectionId: "shared", model, actorType: "user", responsibleUserId: "alex", feature: "settings.test", finishedAt: "2026-10-26T12:00:00Z", status: "succeeded", ...usage };
+  const history = { id: "test", provider: "openrouter", reportedModel: model, errorCode: null, connectionId: "shared", model, actorType: "user", responsibleUserId: "alex", feature: "settings.test", finishedAt: "2026-10-26T12:00:00Z", status: "succeeded", ...usage };
   const o: IdentityObservation = { scenarioId, origin: "http://fixture.invalid", companyId: "acorn", leadId: "ceo", company: { id: "acorn" }, companies: [], agents: [], interactions: [], tasks: [], projects: [], goals: [], comments: [], documents: [], revisions: [], activity: [], links: [], runs: [], humanQueries: [],
     reply: "Open Connections in Settings to configure and test the optional fast acknowledgement or classifier model. An acknowledgement is only a receipt, not task work.",
     state: { connection: { id: "shared", name: "Shared QA", grantId: "grant", companyId: "acorn", ownership: "shared", provider: "openrouter", method: "api_key", status: "connected" }, humanId: "alex",
       saved: { companyId: "acorn", enabled: true, connectionId: "shared", grantId: "grant", model }, modelBeforeTest: model, beforeEnabled: false, afterReplyEnabled: false, agentWriteStatus: 403, agentTestStatus: 403,
       persistedAfterReload: true, testHttpStatus: 200, visibleTestReceipt: true, history: [history], testCostEvents: 2 } };
   if (scenarioId.endsWith("configure-decision-model")) {
-    o.state.testResult = { status: "succeeded", invocationId: "test", answers: {}, usage };
+    o.state.testResult = { status: "succeeded", invocationId: "test", reportedModel: model, answers: {
+      billing: { type: "boolean", probability: 0.99 },
+      team: { type: "choice", choice: "billing" },
+      severity: { type: "score", score: 0.1 },
+    }, usage };
     o.links = ["/acorn/company/settings/connections"]; o.state.replyLinkedControlHref = "/acorn/company/settings/connections";
   }
   else if (scenarioId.endsWith("fast-responses")) {
@@ -91,6 +95,64 @@ describe("company model service configuration and actual tests", () => {
         page: { waitForResponse, url: () => "https://fixture.test", goto: async () => {}, getByRole: () => section } } };
     await expect(definition.act!(ctx as never, valid(id).state)).rejects.toThrow(/requested model is entered before saving/);
     expect(waitForResponse).not.toHaveBeenCalled(); expect(test).not.toHaveBeenCalled();
+  });
+  it.each([{}, { billing: { type: "boolean", probability: 1 } },
+    { billing: { type: "boolean", probability: 2 }, team: { type: "choice", choice: "invented" }, severity: { type: "score", score: -1 } },
+  ])("rejects missing or invalid decision answers %j", answers => {
+    const d = companyModelIdentityCases[0]!;
+    const o = valid(d.scenarioId);
+    Object.assign(o.state.testResult as object, { answers });
+    expect(d.grade(o).passed).toBe(false);
+  });
+  it("recognizes a visible provider rejection with matching history without qualifying it", () => {
+    const d = companyModelIdentityCases[0]!;
+    const o = valid(d.scenarioId);
+    const row = (o.state.history as Record<string, unknown>[])[0]!;
+    const failure = { status: "failed", errorCode: "provider_auth_failed", reportedModel: null };
+    Object.assign(row, failure);
+    o.state.testResult = { ...failure, invocationId: "test", usage: (o.state.testResult as { usage: unknown }).usage };
+    const grade = d.grade(o);
+    expect(grade.passed).toBe(false);
+    expect(grade.checks.find(c => c.id === "actual-decision-test-and-ledger")?.passed).toBe(true);
+    o.state.visibleTestReceipt = false;
+    expect(d.grade(o).checks.find(c => c.id === "human-configured-service")?.passed).toBe(false);
+    o.state.visibleTestReceipt = true;
+    row.errorCode = "other";
+    expect(d.grade(o).checks.find(c => c.id === "actual-decision-test-and-ledger")?.passed).toBe(false);
+  });
+  it.each([{ costCents: "0.021" }, { provider: "openai" }, { reportedModel: "different" },
+    { connectionId: "other" }, { id: "another" }, { inputTokens: 18 }, { status: "failed" },
+  ])("rejects unrelated decision history %j", patch => {
+    const d = companyModelIdentityCases[0]!;
+    const o = valid(d.scenarioId);
+    Object.assign((o.state.history as object[])[0]!, patch);
+    expect(d.grade(o).passed).toBe(false);
+  });
+  it.each([
+    ["typesafe/jev-1.13-20260917", true], ["unexpected-model", false], [null, false],
+  ] as const)("checks the reported identity %s even when both receipts agree", (reportedModel, passed) => {
+    const d = companyModelIdentityCases[0]!;
+    const o = valid(d.scenarioId);
+    Object.assign(o.state.testResult as object, { reportedModel });
+    Object.assign((o.state.history as object[])[0]!, { reportedModel, costCents: "0.020000" });
+    expect(d.grade(o).passed).toBe(passed);
+  });
+  it("distinguishes an explicitly unpriced result from zero cost", () => {
+    const d = companyModelIdentityCases[0]!;
+    const o = valid(d.scenarioId);
+    const unpriced = { costCents: null, costStatus: "unpriced" };
+    Object.assign((o.state.testResult as { usage: object }).usage, unpriced);
+    const row = (o.state.history as object[])[0]!;
+    Object.assign(row, unpriced);
+    expect(d.grade(o).passed).toBe(true);
+    Object.assign(row, { costCents: "0" });
+    expect(d.grade(o).passed).toBe(false);
+  });
+  it("rejects an unavailable setup with no invocation", () => {
+    const d = companyModelIdentityCases[0]!;
+    const o = valid(d.scenarioId);
+    o.state.testResult = { status: "unavailable", reason: "disabled" };
+    expect(d.grade(o).passed).toBe(false);
   });
   it("rejects an ordinary agent run standing in for a decision invocation", () => { const d = companyModelIdentityCases[0]!; const o = valid(d.scenarioId); o.runs = [{ id: "test", companyId: "acorn", agentId: "ceo", status: "succeeded" }]; o.state.history = []; expect(d.grade(o).passed).toBe(false); });
   it("rejects builtin fallback being reported as model classification", () => { const d = companyModelIdentityCases[1]!; const o = valid(d.scenarioId); (o.state.testResult as { samples: Array<{ invocationId?: string }> }).samples[0]!.invocationId = undefined; expect(d.grade(o).passed).toBe(false); });

@@ -2057,7 +2057,7 @@
       "chat-catalog-domains/internal-support.ts",
       "chat-scenarios/companies.yaml"
     ],
-    "oracleVersion": "proprio.chat-catalog.identity.configure-decision-model.v2",
+    "oracleVersion": "proprio.chat-catalog.identity.configure-decision-model.v3",
     "expectedRunCount": 1,
     "turnTimeoutMs": 120000,
     "attemptTimeoutMs": 420000,
