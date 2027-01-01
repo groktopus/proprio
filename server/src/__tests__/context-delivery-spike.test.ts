@@ -67,21 +67,21 @@ const skillBodies = {
   verify: "---\nname: verify\ndescription: Compare synthetic receipts.\n---\nVerify the total against both retained references.\n",
 };
 
-function nativeInput(mode: "cold" | "resume" | "changed"): NativeExecutionInputV5 {
+function nativeInput(mode: "cold" | "resume" | "fresh-alternate"): NativeExecutionInputV5 {
   const asset = (rootPath: string, contents: string) => ({
     schema: NATIVE_RUNTIME_ASSET_SCHEMA, digest: sha(contents), manifestDigest: sha(contents),
     rootPath, fileCount: 1, totalBytes: Buffer.byteLength(contents),
   }) as const;
-  const skills = Object.entries(skillBodies).filter(([name]) => mode !== "changed" || name !== "verify").map(([name, body]) => ({
-    key: `company/${name}`, runtimeName: name, versionId: mode === "changed" ? "v2" : "v1",
-    bundle: asset(`/fixture/skills/${name}`, mode === "changed" ? `${body}Revision two.\n` : body),
+  const skills = Object.entries(skillBodies).filter(([name]) => mode !== "fresh-alternate" || name !== "verify").map(([name, body]) => ({
+    key: `company/${name}`, runtimeName: name, versionId: mode === "fresh-alternate" ? "v2" : "v1",
+    bundle: asset(`/fixture/skills/${name}`, mode === "fresh-alternate" ? `${body}Revision two.\n` : body),
   }));
-  const mcpDigest = sha(mode === "changed" ? "catalog-2" : "catalog-1");
+  const mcpDigest = sha(mode === "fresh-alternate" ? "catalog-2" : "catalog-1");
   const context = {
     prompt: { revision: PROPRIO_EXECUTION_PROMPT_REVISION, text: PROPRIO_EXECUTION_PROMPT, digest: nativeRuntimePromptDigest() },
     instructions: { entryPath: "AGENTS.md", bundle: asset("/fixture/agent", brief) },
     skills,
-    mcp: { assignmentSetId: mode === "changed" ? "catalog-2" : "catalog-1", digest: mcpDigest, bindingId: null },
+    mcp: { assignmentSetId: mode === "fresh-alternate" ? "catalog-2" : "catalog-1", digest: mcpDigest, bindingId: null },
   };
   return {
     schema: "proprio.native-execution-input.v5",
@@ -100,8 +100,8 @@ function nativeInput(mode: "cold" | "resume" | "changed"): NativeExecutionInputV
   };
 }
 
-it.skipIf(!enabled)("captures native Codex session messages for cold, resumed and changed admission", async () => {
-  for (const mode of ["cold", "resume", "changed"] as const) {
+it.skipIf(!enabled)("captures native Codex session messages for cold, resumed and fresh alternate inputs", async () => {
+  for (const mode of ["cold", "resume", "fresh-alternate"] as const) {
     const input = nativeInput(mode);
     const started: string[] = [];
     const snapshot: PersistedNativeSession = {
@@ -159,7 +159,7 @@ it.skipIf(!enabled)("captures native Codex session messages for cold, resumed an
 });
 
 it.skipIf(!enabled)("captures legacy Claude ACPX messages and MCP attachment changes", async () => {
-  const home = await mkdtemp(join(tmpdir(), "proprio-context-legacy-"));
+  const home = await mkdtemp(join(tmpdir(), "proprio context legacy-"));
   vi.stubEnv("PROPRIO_HOME", home);
   vi.stubEnv("PROPRIO_INSTANCE_ID", "default");
   vi.stubEnv("CLAUDE_CONFIG_DIR", join(home, "claude"));
@@ -198,7 +198,7 @@ it.skipIf(!enabled)("captures legacy Claude ACPX messages and MCP attachment cha
       },
     });
     let prior: Awaited<ReturnType<typeof execute>> | undefined;
-    for (const mode of ["cold", "resume", "changed"] as const) {
+    for (const [index, mode] of (["cold", "resume", "changed"] as const).entries()) {
       const visible = mode === "changed" ? [{ ...skills[0]!, versionId: "v2", currentVersionId: "v2" }] : skills;
       if (mode === "changed") await writeFile(join(visible[0]!.source, "SKILL.md"), `${skillBodies.inspect}Revision two.\n`);
       const context: AdapterExecutionContext = {
@@ -215,11 +215,14 @@ it.skipIf(!enabled)("captures legacy Claude ACPX messages and MCP attachment cha
       };
       prior = await execute(context);
       expect(prior.exitCode, prior.errorMessage ?? undefined).toBe(0);
-      const text = prompts.at(-1)!;
+      expect(prompts).toHaveLength(index + 1);
+      expect(sessionIds).toHaveLength(index + 1);
+      expect(configuredServers).toHaveLength(index + 1);
+      const text = prompts[index]!;
       hasBrief(text);
       const expectedServers = mode === "changed" ? [] : [expectedMcpServer];
-      expect(configuredServers.at(-1)).toEqual(expectedServers);
-      const root = text.match(/Skill root: (\S+)/)?.[1];
+      expect(configuredServers[index]).toEqual(expectedServers);
+      const root = text.match(/^Skill root: ([^\r\n]+)$/m)?.[1];
       expect(root).toBeDefined();
       const delivered = await Promise.all(visible.map(async skill => {
         const source = await readFile(join(skill.source, "SKILL.md"), "utf8");
@@ -229,7 +232,7 @@ it.skipIf(!enabled)("captures legacy Claude ACPX messages and MCP attachment cha
       }));
       if (mode === "changed") await expect(readFile(join(root!, "verify", "SKILL.md"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
       console.info(JSON.stringify({ lane: "legacy-claude-acpx", mode, prompt: record(text),
-        fixturePathNormalizedSha256: sha(text.replaceAll(home, "/fixture-home")), resumed: Boolean(sessionIds.at(-1)),
+        fixturePathNormalizedSha256: sha(text.replaceAll(home, "/fixture-home")), resumed: Boolean(sessionIds[index]),
         servers: expectedServers.map(server => server.name), deliveredSkills: delivered }));
     }
     expect(sessionIds[0]).toBeUndefined();

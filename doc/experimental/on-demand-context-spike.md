@@ -11,13 +11,13 @@ PROPRIO_CONTEXT_SPIKE=1 pnpm exec vitest run --disableConsoleIntercept src/__tes
 
 ## Context sent by the adapters
 
-The fixture asserts that goal, acceptance, authority, owner and unresolved effects survive delivery. The native session captures the actual turn message and the backend open or recover call. Native catalog and skill versions label the fixture supplied to the runner. The backend boundary in this test observes the turn envelope and session arguments. The legacy Claude ACP executor captures the actual prompt, session and assigned MCP attachment, and hashes the copied skill files. It checks the attachment URL and authentication with synthetic values and logs only the server name. Both stop at injected provider boundaries.
+The fixture asserts that goal, acceptance, authority, owner and unresolved effects survive delivery. The native session captures the actual turn message and the backend open or recover call. Native catalog and skill versions label the fixture supplied to the runner. The backend boundary in this test observes the turn envelope and session arguments. Native recovery uses the original fixture inputs and the saved checkpoint. The alternate native case opens without a checkpoint to measure a fresh envelope for the alternate catalog. The legacy changed case supplies the prior session and checks that the executor starts a fresh one. The legacy Claude ACP executor captures the actual prompt, session and assigned MCP attachment, and hashes the copied skill files. It checks the attachment URL and authentication with synthetic values and logs only the server name. Both stop at injected provider boundaries.
 
 | Adapter and state | Prompt bytes | Approximate tokens | Skills and policy |
 | --- | ---: | ---: | --- |
 | Native Codex cold | 744 | 186 | Fresh open. The envelope requests inspect and verify with catalog 1 as fixture input |
 | Native Codex resume | 548 | 137 | Recovery from the saved provider checkpoint. The continuation omits the requested skill list |
-| Native Codex changed | 735 | 184 | Fresh open. The envelope requests inspect with catalog 2 as fixture input |
+| Native Codex fresh alternate | 735 | 184 | Fresh open. The envelope requests inspect with catalog 2 as fixture input |
 | Legacy Claude ACP cold | 1,586 | 397 | Copies inspect and verify v1 and attaches assigned MCP |
 | Legacy Claude ACP resume | 1,586 | 397 | Reuses the provider session with the same files and attachment |
 | Legacy Claude ACP changed | 1,373 | 344 | Starts a new provider session, copies inspect v2 and removes assigned MCP |
