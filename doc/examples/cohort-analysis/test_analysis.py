@@ -84,6 +84,15 @@ class CohortAnalysisTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "crosses review histories"):
             self.summarize()
 
+    def test_assessment_run_must_belong_to_its_issue(self):
+        assessment = self.rows["assessments"][0]
+        other_issue_attempt = next(row for row in self.rows["attempts"] if row["issueId"] != assessment["issueId"])
+        for run_id in (other_issue_attempt["heartbeatRunId"], "missing-run"):
+            with self.subTest(run_id=run_id):
+                assessment["runId"] = run_id
+                with self.assertRaisesRegex(ValueError, "assessment run does not belong to its issue"):
+                    self.summarize()
+
     def test_assignment_requires_explicit_valid_delivery(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "study.json"

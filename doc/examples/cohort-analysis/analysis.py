@@ -104,6 +104,11 @@ def project(manifest, rows, study):
         costs.append((row["costEventId"], run, cost_units(amount) if priced else None))
     selected = []
     for row in rows["assessments"]:
+        run_id = row["runId"]
+        if run_id is not None:
+            attempt = attempts.get((run_id,))
+            require(attempt is not None and attempt["issueId"] == row["issueId"],
+                    "assessment run does not belong to its issue")
         assignment = assignments.get((row["issueId"],))
         if not assignment or not assignment["evidenceKey"] or row["evidenceKey"] != assignment["evidenceKey"]:
             continue
