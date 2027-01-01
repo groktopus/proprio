@@ -16,7 +16,7 @@ vi.mock("./MarkdownBody", () => ({ MarkdownBody: ({ children }: { children: Reac
 
 it("focuses the correction form and preserves the draft and retry key after a recoverable error", async ({ onTestFinished }) => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  onTestFinished(() => vi.unstubAllGlobals());
+  onTestFinished(() => { vi.unstubAllGlobals(); });
   const revisionId = "b28a0ef0-a533-42f2-a94f-d0a5012498fb";
   const original: QualityAssessment = {
     id: "0877493a-f4b9-4ccb-abf9-d2404126ee9f", companyId: "company", issueId: "task", runId: null,
