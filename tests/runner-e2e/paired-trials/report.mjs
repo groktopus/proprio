@@ -24,7 +24,7 @@ function armSummary(rows) {
     elapsedP95Ms: latency[Math.ceil(latency.length * .95) - 1] ?? null, elapsedN: latency.length,
     elapsedMs: sum(latency), queueMs: count("queueMs"), reviewWaitMs: count("reviewWaitMs"),
     humanMs: count("humanMs"), rescue: count("rescue"), requiredDecisions: count("requiredDecisions"),
-    missedDeliveries: rows.filter(r => ["unstarted", "timed-out", "cancelled", "unresolved", "no-effect"].includes(r.disposition)).length,
+    missedDeliveries: rows.filter(r => ["unstarted", "awaiting-retry", "timed-out", "cancelled", "unresolved", "no-effect"].includes(r.disposition)).length,
   };
 }
 

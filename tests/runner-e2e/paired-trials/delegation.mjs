@@ -103,7 +103,7 @@ export function run(dir, seal, execute) {
     summary[arm].reworkTurns = attempts.flatMap(a => a.turns).filter(t => t.purpose === "rework").length;
   }
   summary.failures = ledger.rows.filter(r => r.disposition !== "accepted").map(r => ({
-    trialId: r.trialId, owner: "harness", divergence: r.disposition,
+    trialId: r.trialId, attemptId: r.attempts.at(-1)?.attemptId ?? null, owner: "harness", divergence: r.disposition,
     expected: spec.cases.find(c => c.id === r.caseId).evidenceHash,
     observed: r.attempts.at(-1)?.evidenceKey ?? r.attempts.at(-1)?.lateArtifactHash ?? null,
   }));

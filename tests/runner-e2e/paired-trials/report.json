@@ -88,6 +88,7 @@
   "failures": [
     {
       "trialId": "e6457b3cbb926e39f023d4d8e3f4de9f6a8e67498e5023aa4c4a5c55ec10d0ea",
+      "attemptId": "9b12a275cf8e34481e70e594380912dd49ac227570bba18afeef672a40ab8c62",
       "owner": "harness",
       "divergence": "timed-out",
       "expected": "4a078a83c2bd442f4856cba6b5c3158cf357e3291c0b6cab934c50d7b1d1542e",
@@ -95,6 +96,7 @@
     },
     {
       "trialId": "5b96ecd33d1632a6025c74bf17545b890df0f3080dfbd27b33f07d1a84dacb79",
+      "attemptId": "11e38de3c31f24e4e383249649f67db19e646c07eb03a8ae328ad5f970649293",
       "owner": "harness",
       "divergence": "rejected",
       "expected": "4a078a83c2bd442f4856cba6b5c3158cf357e3291c0b6cab934c50d7b1d1542e",
@@ -102,6 +104,7 @@
     },
     {
       "trialId": "f193bf00f8bbefd4bea014232bfbd520a41944fbf3a046e008e4a261830d85e9",
+      "attemptId": "621917072534c7198c7e58989078794e5b2484d7cbc9355de7290d7a016ce448",
       "owner": "harness",
       "divergence": "rejected",
       "expected": "4a078a83c2bd442f4856cba6b5c3158cf357e3291c0b6cab934c50d7b1d1542e",
@@ -109,6 +112,7 @@
     },
     {
       "trialId": "a913daef5deea28dacd78f0f0b7acc45079c6658847adc1f7fba2633c3b6872e",
+      "attemptId": "b182584da86b65eadbc68a82ade9c751c504166f4f32958661f6eb098273fb13",
       "owner": "harness",
       "divergence": "rejected",
       "expected": "4a078a83c2bd442f4856cba6b5c3158cf357e3291c0b6cab934c50d7b1d1542e",
@@ -116,6 +120,7 @@
     },
     {
       "trialId": "d08ac9d7b4fbfb5f0e21a99d9d52d5bbd7ac166f90a55497428f1319d616c534",
+      "attemptId": "620354fcf2ca6b200fa2a064b92f1f9eb0b4489de66df7d51d2d43da90ecde35",
       "owner": "harness",
       "divergence": "timed-out",
       "expected": "22498f10db61096fcbda82897aa385cbb44bdacdc2d24bf25b32dc887a2dddc0",
@@ -123,6 +128,7 @@
     },
     {
       "trialId": "86b198a2c6cf2bcceacd6f98140627e9b7acadb8874b51bb8e2bec7a34987c2e",
+      "attemptId": "d040297dbddb6a0a123248a955cbaa13ae912a1c1d30370c38e58cede571aaec",
       "owner": "harness",
       "divergence": "rejected",
       "expected": "22498f10db61096fcbda82897aa385cbb44bdacdc2d24bf25b32dc887a2dddc0",
@@ -130,6 +136,7 @@
     },
     {
       "trialId": "8d4cb64e779cd763733afb42b0796e5c5d14583e5906801bf79db6656d7938cd",
+      "attemptId": "cf671b0566b556495b976204af06107084f85b6b8ac0add4ad4cfca09ccdeb32",
       "owner": "harness",
       "divergence": "rejected",
       "expected": "22498f10db61096fcbda82897aa385cbb44bdacdc2d24bf25b32dc887a2dddc0",
@@ -137,6 +144,7 @@
     },
     {
       "trialId": "ff6e874a44bfc7860313a2749975511c8fbd49407244c2c6d4a02faf4291e236",
+      "attemptId": "2ee365bb7b4a0fe5b3839c7561f14de727a45c938a8addbfdf462639d4956b41",
       "owner": "harness",
       "divergence": "rejected",
       "expected": "22498f10db61096fcbda82897aa385cbb44bdacdc2d24bf25b32dc887a2dddc0",

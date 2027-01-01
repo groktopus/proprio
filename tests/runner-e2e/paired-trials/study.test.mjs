@@ -231,7 +231,7 @@ test("interruption before retry keeps spend, excludes partial latency and resume
   const arm = summarize(spec, ledger)[ledger.rows[0].arm];
   assert.equal(arm.accountedCents, 4);
   assert.equal(arm.elapsedN, 0);
-  assert.equal(arm.missedDeliveries, arm.assigned - 1);
+  assert.equal(arm.missedDeliveries, arm.assigned);
   assert.throws(() => publishLedger(dir, seal), /incomplete/);
   const resumed = replay(dir, seal, () => receipt("cancelled"));
   assert.equal(resumed.rows[0].attempts.length, 2);
