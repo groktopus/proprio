@@ -11,8 +11,8 @@ import sqlite3
 import subprocess
 
 HERE = Path(__file__).resolve().parent
-ROW_KEYS = {"tasks": "issueId", "attempts": "heartbeatRunId", "costs": "costEventId",
-            "approvals": "approvalId", "assessments": "id"}
+ROW_KEYS = {"tasks": ("issueId",), "attempts": ("heartbeatRunId",), "costs": ("costEventId",),
+            "approvals": ("issueId", "approvalId"), "assessments": ("id",)}
 ARMS = ("baseline", "candidate")
 COST_SCALE = 10_000_000  # integer units of one ten-millionth of a cent
 
@@ -39,6 +39,7 @@ def load_dataset(folder):
     manifest_path = folder / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf8"))
     require(manifest["schemaVersion"] == 1, "unsupported cohort export version")
+    require(manifest["audience"] == "company-and-current-source-readable", "unsupported export audience")
     entries = index_unique(manifest["files"], "name")
     rows = {}
     for (name,), entry in entries.items():
@@ -53,7 +54,7 @@ def load_dataset(folder):
     company = manifest["companyId"]
     require(all(row["companyId"] == company for dataset in rows.values() for row in dataset), "mixed company scope")
     for dataset, key in ROW_KEYS.items():
-        index_unique(rows[dataset], key)
+        index_unique(rows[dataset], *key)
     return manifest, rows
 
 
