@@ -11,6 +11,7 @@ from analysis import COST_SCALE, python_summary, sql_summary, require
 
 STUDY = Path(__file__).resolve().parents[3] / "tests/runner-e2e/paired-trials"
 SEAL = "aa9c67e9000b713bfeb08673fa5e8eeb2e45bd5d87f102ab661b587d60edfd33"
+MANIFEST = "8fbc011b1ae4ea1d01d17f02c84c0744f780cc92e5e58d86b3caf11ca6d8a9f9"
 LEDGER = "1c1224a27c16df34eb6b3899132ae35e23039b5ae7ac8e16b1bb35259f739098"
 
 
@@ -105,7 +106,9 @@ def main():
         require(report == execute("report", directory, SEAL) == (STUDY / "report.json").read_text(), "report drift")
         raw = (directory / "ledger.json").read_bytes()
         require(hashlib.sha256(raw).hexdigest() == LEDGER, "ledger drift")
-        check(json.loads((directory / "manifest.json").read_text()), json.loads(raw), json.loads(report))
+        manifest = (directory / "manifest.json").read_bytes()
+        require(hashlib.sha256(manifest).hexdigest() == MANIFEST, "manifest bytes changed")
+        check(json.loads(manifest), json.loads(raw), json.loads(report))
         print(f"Verified synthetic delegation report with SQL and Python. Ledger SHA-256 {LEDGER}")
 
 
