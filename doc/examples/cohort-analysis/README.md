@@ -97,3 +97,51 @@ Record the second analyst's hash comparison on the review task. Keep the
 result withheld when the report fails reproduction or material decision evidence
 is missing. The synthetic fixture can qualify the workflow and has withheld
 decision eligibility.
+
+## Cross-check delegation outcomes
+
+With Node 24 on PATH, run the optional offline comparison from this directory.
+
+```sh
+python3.12 check_delegation.py
+python3.12 -m unittest delegation_test
+```
+
+The checker regenerates the [paired study](../../../tests/runner-e2e/paired-trials/)
+in a temporary directory. It pins the manifest and ledger, compares the report
+with the checked-in copy, and grades the final artifacts again. It projects
+receipts directly into the notebook tables so Python and SQL can recompute
+the comparison without a server. The separate notebook example above checks
+the export format.
+
+**Hold for both configuration and documentation edits.** Keep one agent.
+The lead, builder and verifier split eliminated two stale edits and two
+omissions but introduced two unnecessary edits and missed two deliveries.
+Across 14 fully graded pairs, four favored the split and two favored one
+agent. The two ungraded timeouts count against acceptance per assignment.
+
+| Synthetic measure | One agent | Split |
+| --- | ---: | ---: |
+| Accepted | 12/16 | 12/16 |
+| Attempts including retries | 18 | 18 |
+| p95 elapsed | 600 ms | 1100 ms |
+| Review wait | 0 ms | 640 ms |
+| Human effort | 0 ms | 420 ms |
+| Rescues | 0 | 4 |
+| Accounted cents | 54 | 132 |
+| Priced turns | 18/18 | 74/76 |
+
+Grouping the two repetitions per case gives eight independent units for
+the calculation. The difference is zero percentage points with a 95%
+interval of about −96 to +96 points. The lower bound misses the required
++10 points. Extra spend, rescues and 500 ms of additional p95 latency also
+exceed the study limits. The workload reviewer should revisit this only with
+authorized live evidence, complete prices and enough independent cases.
+The earlier [readiness pilot](../../experimental/release-readiness-pilot.md)
+remains on hold separately.
+
+If a check fails, withdraw the affected report. Restore the last verified
+inputs and code together, rerun both commands and compare the ledger digest
+before republishing. Identify any corrected report by its new revision and
+link the superseded one. The second command rehearses a false acceptance
+and verifies recovery with the original grade.
