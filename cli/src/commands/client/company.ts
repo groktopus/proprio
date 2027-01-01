@@ -1,6 +1,7 @@
 import { Command } from "commander";
 import { createHash } from "node:crypto";
-import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { constants as fsConstants, type Stats } from "node:fs";
+import { link, lstat, mkdir, open, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import * as p from "@clack/prompts";
 import pc from "picocolors";
@@ -12,7 +13,9 @@ import type {
   CompanyPortabilityInclude,
   CompanyPortabilityPreviewResult,
   CompanyPortabilityImportResult,
+  TaskCohortExportManifest,
 } from "@groktopus/shared";
+import { taskCohortExportManifestSchema } from "@groktopus/shared";
 import {
   buildAlreadyImportedMessage,
   companyImportTransferApplyPath,
@@ -75,6 +78,16 @@ interface CompanyExportOptions extends BaseClientOptions {
   projectIssues?: string;
   expandReferencedSkills?: boolean;
   force?: boolean;
+}
+
+interface TaskCohortExportOptions extends BaseClientOptions {
+  from?: string;
+  to?: string;
+  out?: string;
+  status?: string;
+  projectId?: string;
+  supersedesExportId?: string;
+  resumeExportId?: string;
 }
 
 interface CompanyFeedbackOptions extends BaseClientOptions {
@@ -200,6 +213,83 @@ function parseAgents(input: string | undefined): "all" | string[] {
 function parseCsvValues(input: string | undefined): string[] {
   if (!input || !input.trim()) return [];
   return Array.from(new Set(input.split(",").map((part) => part.trim()).filter(Boolean)));
+}
+
+function assertTaskCohortExportMatchesRequest(
+  manifest: TaskCohortExportManifest,
+  companyId: string,
+  opts: TaskCohortExportOptions,
+) {
+  const requestedFrom = new Date(opts.from!).toISOString();
+  const requestedTo = new Date(opts.to!).toISOString();
+  const statuses = parseCsvValues(opts.status).sort();
+  const selection = manifest.selection;
+  const manifestPredecessor = manifest.supersedesExportId === null
+    ? null : normalizeUuid(manifest.supersedesExportId, "manifest supersedesExportId");
+  const manifestProjectId = selection.projectId === null
+    ? null : typeof selection.projectId === "string" ? normalizeUuid(selection.projectId, "manifest projectId") : undefined;
+  if (normalizeUuid(manifest.companyId, "manifest companyId") !== companyId
+    || (opts.resumeExportId !== undefined && normalizeUuid(manifest.exportId, "manifest exportId") !== opts.resumeExportId)
+    || Date.parse(manifest.window.from) !== Date.parse(requestedFrom)
+    || Date.parse(manifest.window.to) !== Date.parse(requestedTo)
+    || manifestPredecessor !== (opts.supersedesExportId ?? null)
+    || selection.rule !== "issue-created-in-window"
+    || manifestProjectId !== (opts.projectId ?? null)
+    || selection.order !== "issueId-ascending"
+    || JSON.stringify(selection.statuses ?? null) !== JSON.stringify(statuses.length ? statuses : null)) {
+    throw new Error("Task export manifest did not match the requested company, window, filters, or correction predecessor");
+  }
+}
+
+function normalizeUuid(value: string, name: string): string {
+  if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value)) {
+    throw new Error(`${name} must be a UUID`);
+  }
+  return value.toLowerCase();
+}
+
+async function assertTrustedTaskExportParent(parentPath: string): Promise<string> {
+  const resolvedParent = path.resolve(parentPath);
+  const parsed = path.parse(resolvedParent);
+  const parts = resolvedParent.slice(parsed.root.length).split(path.sep).filter(Boolean);
+  let current = parsed.root;
+  for (const part of parts) {
+    current = path.join(current, part);
+    const info = await lstat(current);
+    if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("Task export output parent must use real directories");
+    if (process.getuid && info.uid !== 0 && info.uid !== process.getuid()) {
+      throw new Error("Task export path contains a directory owned by another user");
+    }
+    const writableByOther = Boolean(info.mode & 0o022);
+    const sticky = Boolean(info.mode & 0o1000);
+    if (writableByOther && !sticky) {
+      throw new Error("Task export output parent must not be writable by other users unless it is a sticky directory");
+    }
+  }
+  const parent = await lstat(resolvedParent);
+  assertTrustedTaskExportDirectoryInfo(parent);
+  return resolvedParent;
+}
+
+function assertTrustedTaskExportDirectoryInfo(info: Stats) {
+  const uid = typeof process.getuid === "function" ? process.getuid() : info.uid;
+  const sticky = Boolean(info.mode & 0o1000);
+  if ((info.uid !== uid && !(info.uid === 0 && sticky)) || (Boolean(info.mode & 0o022) && !sticky)) {
+    throw new Error("Task export output parent must be owned by the current user or sticky, and not writable by other users");
+  }
+}
+
+function taskExportDirectoryPath(directoryHandle: Awaited<ReturnType<typeof open>>, fallbackDirectory: string, name: string) {
+  return process.platform === "linux"
+    ? `/proc/self/fd/${directoryHandle.fd}/${name}`
+    : path.join(fallbackDirectory, name);
+}
+
+async function assertReservedTaskExportDirectory(outputDirectory: string, device: number, inode: number) {
+  const current = await lstat(outputDirectory);
+  if (!current.isDirectory() || current.isSymbolicLink() || current.dev !== device || current.ino !== inode) {
+    throw new Error("Task export output directory changed during download; no files were written to the replacement path");
+  }
 }
 
 function isInteractiveTerminal(): boolean {
@@ -1494,6 +1584,169 @@ export function registerCompanyCommands(program: Command): void {
   addCompanyJsonPost(company, "export:api", "Export a company through the raw API route", "exports");
   addCompanyJsonPost(company, "import:preview", "Preview a safe company import through the raw API route", "imports/preview");
   addCompanyJsonPost(company, "import:apply", "Apply a safe company import through the raw API route", "imports/apply");
+
+  addCommonClientOptions(
+    company
+      .command("task-export")
+      .description("Freeze and download a reproducible company task, attempt, cost, and assessment cohort")
+      .argument("<companyId>", "Company ID")
+      .requiredOption("--from <timestamp>", "Inclusive task creation start (ISO 8601)")
+      .requiredOption("--to <timestamp>", "Exclusive task creation end (ISO 8601)")
+      .requiredOption("--out <path>", "New output directory under a physical parent path without symlinks")
+      .option("--status <values>", "Comma-separated issue statuses")
+      .option("--project-id <id>", "Limit tasks to a project ID")
+      .option("--supersedes-export-id <id>", "Create a linked correction freeze for a prior export with the same cohort selection")
+      .option("--resume-export-id <id>", "Resume downloading an already-created export by its ID")
+      .action(async (companyId: string, opts: TaskCohortExportOptions) => {
+        let outputDirectory: string | null = null;
+        let outputReserved = false;
+        let outputDirectoryHandle: Awaited<ReturnType<typeof open>> | null = null;
+        let knownExportId: string | null = null;
+        try {
+          const ctx = resolveCommandContext(opts);
+          if (opts.status !== undefined && !opts.status.split(",").some(value => value.trim())) {
+            throw new Error("--status requires at least one task status");
+          }
+          const normalizedCompanyId = normalizeUuid(companyId, "companyId");
+          const normalizedOpts: TaskCohortExportOptions = {
+            ...opts,
+            projectId: opts.projectId !== undefined ? normalizeUuid(opts.projectId, "projectId") : undefined,
+            supersedesExportId: opts.supersedesExportId !== undefined ? normalizeUuid(opts.supersedesExportId, "supersedesExportId") : undefined,
+            resumeExportId: opts.resumeExportId !== undefined ? normalizeUuid(opts.resumeExportId, "resumeExportId") : undefined,
+          };
+          const requestedOutput = path.resolve(opts.out!);
+          const trustedParent = await assertTrustedTaskExportParent(path.dirname(requestedOutput));
+          const reservedDirectory = path.join(trustedParent, path.basename(requestedOutput));
+          outputDirectory = reservedDirectory;
+          const parentHandle = await open(trustedParent, fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0) | (fsConstants.O_NOFOLLOW ?? 0));
+          let directoryHandle: Awaited<ReturnType<typeof open>>;
+          try {
+            assertTrustedTaskExportDirectoryInfo(await parentHandle.stat());
+            const outputPathFromParent = taskExportDirectoryPath(parentHandle, trustedParent, path.basename(reservedDirectory));
+            await mkdir(outputPathFromParent, { recursive: false, mode: 0o700 });
+            directoryHandle = await open(
+              outputPathFromParent,
+              fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0) | (fsConstants.O_NOFOLLOW ?? 0),
+            );
+          } finally {
+            await parentHandle.close();
+          }
+          outputDirectoryHandle = directoryHandle;
+          const reservation = await directoryHandle.stat();
+          const reservationIdentity = { device: reservation.dev, inode: reservation.ino };
+          await assertReservedTaskExportDirectory(reservedDirectory, reservation.dev, reservation.ino);
+          outputReserved = true;
+          const response = normalizedOpts.resumeExportId
+            ? await ctx.api.get<unknown>(apiPath`/api/companies/${normalizedCompanyId}/task-exports/${normalizedOpts.resumeExportId}`)
+            : await ctx.api.post<unknown>(
+              apiPath`/api/companies/${normalizedCompanyId}/task-exports`,
+              {
+                from: normalizedOpts.from,
+                to: normalizedOpts.to,
+                statuses: normalizedOpts.status ? parseCsvValues(normalizedOpts.status) : undefined,
+                projectId: normalizedOpts.projectId,
+                supersedesExportId: normalizedOpts.supersedesExportId,
+              },
+            );
+          const created: TaskCohortExportManifest = taskCohortExportManifestSchema.parse(response);
+          assertTaskCohortExportMatchesRequest(created, normalizedCompanyId, normalizedOpts);
+          knownExportId = normalizeUuid(created.exportId, "manifest exportId");
+          const downloaded: string[] = [];
+          for (const file of created.files) {
+            await assertReservedTaskExportDirectory(reservedDirectory, reservationIdentity.device, reservationIdentity.inode);
+            const destination = await open(
+              taskExportDirectoryPath(directoryHandle, reservedDirectory, file.name),
+              fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0),
+              0o600,
+            );
+            const digest = createHash("sha256");
+            let downloadedRows = 0;
+            let offset = 0;
+            let downloadFailure: unknown;
+            try {
+              while (true) {
+                const page = await ctx.api.get<{
+                  exportId: string; fileName: string; rows: unknown[]; offset: number;
+                  nextOffset: number | null; rowCount: number; sha256: string;
+                }>(apiPath`/api/companies/${normalizedCompanyId}/task-exports/${knownExportId}/files/${file.name}?offset=${offset}&limit=500`);
+                if (!page || normalizeUuid(page.exportId, "page exportId") !== knownExportId || page.fileName !== file.name || page.offset !== offset
+                  || page.rowCount !== file.rowCount || page.sha256 !== file.sha256 || !Array.isArray(page.rows)
+                  || page.rows.length > 500 || page.rows.length > file.rowCount - downloadedRows) {
+                  throw new Error(`Task export ${file.name} page did not match its manifest`);
+                }
+                for (const row of page.rows) {
+                  const bytes = Buffer.from(`${JSON.stringify(row)}\n`, "utf8");
+                  await destination.writeFile(bytes);
+                  digest.update(bytes);
+                  downloadedRows += 1;
+                }
+                const next = page.nextOffset;
+                if (next === null) {
+                  if (downloadedRows !== file.rowCount) throw new Error(`Task export ${file.name} ended before its declared row count`);
+                  break;
+                }
+                if (!Number.isSafeInteger(next) || next !== offset + page.rows.length || next <= offset
+                  || next >= file.rowCount || page.rows.length === 0) {
+                  throw new Error(`Task export ${file.name} returned a nonadvancing or out-of-range page offset`);
+                }
+                offset = next;
+              }
+              if (digest.digest("hex") !== file.sha256) {
+                throw new Error(`Task export ${file.name} failed manifest verification`);
+              }
+            } catch (error) {
+              downloadFailure = error;
+              throw error;
+            } finally {
+              try {
+                await destination.close();
+              } catch (closeError) {
+                if (downloadFailure === undefined) throw closeError;
+              }
+            }
+            downloaded.push(file.name);
+          }
+          await assertReservedTaskExportDirectory(reservedDirectory, reservationIdentity.device, reservationIdentity.inode);
+          const pendingManifest = taskExportDirectoryPath(directoryHandle, reservedDirectory, ".manifest.pending");
+          const manifestFile = await open(
+            pendingManifest,
+            fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0),
+            0o600,
+          );
+          try {
+            await manifestFile.writeFile(`${JSON.stringify(created, null, 2)}\n`, "utf8");
+          } finally {
+            await manifestFile.close();
+          }
+          // Publish only a closed, complete manifest without replacing another file.
+          await link(pendingManifest, taskExportDirectoryPath(directoryHandle, reservedDirectory, "manifest.json"));
+          await rm(pendingManifest);
+          await assertReservedTaskExportDirectory(reservedDirectory, reservation.dev, reservation.ino);
+          await directoryHandle.close();
+          outputDirectoryHandle = null;
+          printOutput({ ok: true, exportId: created.exportId, out: reservedDirectory, files: downloaded, schemaVersion: created.schemaVersion }, { json: ctx.json });
+        } catch (err) {
+          let closeWarning = "";
+          if (outputDirectoryHandle) {
+            try {
+              await outputDirectoryHandle.close();
+            } catch (closeError) {
+              const closeMessage = closeError instanceof Error ? closeError.message : String(closeError);
+              closeWarning = ` Could not close the output directory handle: ${closeMessage}.`;
+            }
+            outputDirectoryHandle = null;
+          }
+          const message = err instanceof Error ? err.message : String(err);
+          const recoveryHint = knownExportId
+            ? `Export ${knownExportId} remains available. Retry with a new --out directory and --resume-export-id ${knownExportId}. `
+            : "";
+          const leftover = outputReserved && outputDirectory
+            ? ` Incomplete output is preserved at ${outputDirectory}; inspect or remove it manually if needed.`
+            : "";
+          handleCommandError(new Error(`${recoveryHint}${message}${leftover}${closeWarning}`));
+        }
+      }),
+  );
 
   addCommonClientOptions(
     company
