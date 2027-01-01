@@ -1,7 +1,7 @@
 import { Command } from "commander";
 import { createHash } from "node:crypto";
 import { constants as fsConstants, type Stats } from "node:fs";
-import { link, lstat, mkdir, open, readFile, realpath, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, open, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import * as p from "@clack/prompts";
 import pc from "picocolors";
@@ -249,7 +249,7 @@ function normalizeUuid(value: string, name: string): string {
 }
 
 async function assertTrustedTaskExportParent(parentPath: string): Promise<string> {
-  const resolvedParent = await realpath(parentPath);
+  const resolvedParent = path.resolve(parentPath);
   const parsed = path.parse(resolvedParent);
   const parts = resolvedParent.slice(parsed.root.length).split(path.sep).filter(Boolean);
   let current = parsed.root;
@@ -1734,7 +1734,7 @@ export function registerCompanyCommands(program: Command): void {
           }
           const message = err instanceof Error ? err.message : String(err);
           const recoveryHint = knownExportId
-            ? `Export ${knownExportId} remains available. Retry with --resume-export-id ${knownExportId}. `
+            ? `Export ${knownExportId} remains available. Retry with a new --out directory and --resume-export-id ${knownExportId}. `
             : "";
           const leftover = outputReserved && outputDirectory
             ? ` Incomplete output is preserved at ${outputDirectory}; inspect or remove it manually if needed.`

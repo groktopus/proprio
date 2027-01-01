@@ -167,6 +167,32 @@ describe("company task-export CLI", () => {
     expect(errorSpy).toHaveBeenCalled();
   });
 
+  it("rejects a symlink parent before creating a freeze", async () => {
+    tempRoot = await mkdtemp(path.join(tmpdir(), "proprio-task-export-cli-"));
+    const alias = path.join(tempRoot, "alias");
+    await symlink(tempRoot, alias);
+    const output = path.join(alias, "redirected");
+    vi.stubGlobal("fetch", fetchMock);
+    process.env = { ...originalEnv };
+    delete process.env.PROPRIO_API_URL;
+    delete process.env.PROPRIO_API_KEY;
+    const program = new Command();
+    program.exitOverride();
+    program.configureOutput({ writeOut: () => undefined, writeErr: () => undefined });
+    registerCompanyCommands(program);
+    vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
+
+    await program.parseAsync([
+      "company", "task-export", companyId,
+      "--from", "2026-01-01T00:00:00.000Z", "--to", "2026-02-01T00:00:00.000Z",
+      "--out", output, "--api-base", "http://proprio.test", "--api-key", "fixture-key", "--json",
+    ], { from: "user" });
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    await expect(lstat(output)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(errorSpy).toHaveBeenCalled();
+  });
+
   it("rejects a nonfinal page that reaches the manifest row count", async () => {
     tempRoot = await mkdtemp(path.join(tmpdir(), "proprio-task-export-cli-"));
     const output = path.join(tempRoot, "bundle");
@@ -299,6 +325,7 @@ describe("company task-export CLI", () => {
     ], { from: "user" });
 
     expect(errorSpy.mock.calls.flat().join(" ")).toContain(`Export ${exportId} remains available`);
+    expect(errorSpy.mock.calls.flat().join(" ")).toContain("new --out");
     expect(errorSpy.mock.calls.flat().join(" ")).toContain(`--resume-export-id ${exportId}`);
     expect((await stat(output)).isDirectory()).toBe(true);
   });
