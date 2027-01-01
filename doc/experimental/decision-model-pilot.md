@@ -25,19 +25,25 @@ or explicitly approved, sanitized examples. No production hook or background
 sponsorship is needed. Keep the [existing creation contract](../../packages/shared/src/validators/issue.ts)
 unchanged, including intentional duplicate overrides.
 
-1. Freeze the intake pool and split by task family before tuning. For each held-out title, pick the highest token-set Jaccard match among earlier
-   open tasks in the same company, project and parent within 48 hours. Require
-   current read permission for both. Exclude hidden tasks, generated titles,
-   explicit overrides and replayed keys. Lowercase, split on non-alphanumeric
-   boundaries, remove empty tokens, and break ties by most recent creation
-   then ascending ID. Freeze the top pair for each intake before labeling. Count intakes without candidates. This measures classification
-   conditional on retrieval, so it cannot establish overall duplicate recall.
-2. Label the frozen retrieved pairs. Sample 100 with a fixed seed, 40 duplicates and
-   60 distinct requests, including at least 20 close but distinct requests.
-   Keep one pair per family. Report exclusions and stop if quotas cannot be met.
-   Two reviewers independently label whether completing the older task fully
-   satisfies the new request. Resolve disagreements before sampling. Exclude ambiguous pairs and
-   record their count before applying quotas. Do not infer equivalence from assignment or closure alone.
+1. Freeze the intake pool and split by task family before tuning. Apply
+   existing idempotency and title checks first. Count and remove resolved
+   intakes from every arm. Exclude hidden tasks, generated titles, explicit
+   overrides and replayed keys. For each remaining held-out title, pick
+   the highest token-set Jaccard match among earlier open tasks in the same
+   company, project and parent within 48 hours. Require current read permission
+   for both. Lowercase, split on non-alphanumeric boundaries, remove empty
+   tokens and skip empty sets. Break ties by most recent creation then
+   ascending ID. Freeze the top pair per intake before labeling and count
+   intakes without candidates. This measures classification after retrieval.
+   It cannot establish overall duplicate recall.
+2. Two reviewers independently judge whether completing the older task fully
+   satisfies the new request. Resolve disagreements before sampling. Mark
+   insufficient evidence as ambiguous. Use a fixed seed and one pair per
+   family to select 40 duplicates, 50 distinct requests (at least 20 closely
+   related) and 10 ambiguous pairs. Report exclusions and stop if quotas
+   cannot be met. Score duplicate accuracy on the 90 clear pairs only.
+   Report the ambiguous set separately and require an explicit unsure answer
+   on all ten. A missing response cannot satisfy this check.
 3. Compare three paths on the same pairs. Current behavior adds no flags.
    A deterministic rule flags similarity of at least 0.7. A single model
    answers a typed Choice of same, distinct or unsure. Ask whether the older
@@ -52,8 +58,8 @@ unchanged, including intentional duplicate overrides.
 5. Freeze the [paired evaluation](../../tests/runner-e2e/paired-trials/)
    criteria before dispatch. Compare paired correct flags, false flags,
    abstentions, p95 elapsed time, covered charges and manual review minutes.
-   Count every assignment. Missing, invalid, late and unsure answers each count as an abstention
-   with no flag. Include timeouts at the deadline in p95. Reviewers
+   Count every assignment. On clear pairs, missing, invalid, late and unsure answers
+   each count as an abstention with no flag. Include timeouts at the deadline in p95. Reviewers
    time the same queue unaided and with proposed flags in counterbalanced
    order, with different reviewers per pair across conditions. Shadow outputs
    stay invisible to task creators and cannot suppress, merge, assign or wake work.
@@ -80,7 +86,9 @@ existing behavior intact.
 Only consider a later advisory trial if the model catches at least five
 more true duplicates than the deterministic rule, flags at most one distinct
 request incorrectly, saves at least 10% of unaided review time, has at most
-10 abstentions, stays within p95 of 2 seconds and reconciles every charge.
+10 abstentions on clear pairs, meets the ambiguous-set requirement and
+reconciles every charge. Across all 100 calls require a deadline-capped p95
+wait of at most 1.8 seconds and no more than two missed deadlines.
 Report discordant pairs and uncertainty with the [cohort analysis](../examples/cohort-analysis/).
 The enriched sample cannot estimate production prevalence. If evidence is
 inconclusive, keep the current path. Prefer the cheaper rule if it performs
