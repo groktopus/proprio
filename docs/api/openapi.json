@@ -122242,6 +122242,10 @@
                         "invocationId": {
                           "type": "string"
                         },
+                        "reportedModel": {
+                          "type": "string",
+                          "nullable": true
+                        },
                         "answers": {
                           "type": "object",
                           "additionalProperties": {
@@ -122363,6 +122367,7 @@
                       "required": [
                         "status",
                         "invocationId",
+                        "reportedModel",
                         "answers",
                         "usage"
                       ],
@@ -122412,6 +122417,10 @@
                         "invocationId": {
                           "type": "string"
                         },
+                        "reportedModel": {
+                          "type": "string",
+                          "nullable": true
+                        },
                         "errorCode": {
                           "type": "string"
                         },
@@ -122456,6 +122465,7 @@
                       "required": [
                         "status",
                         "invocationId",
+                        "reportedModel",
                         "errorCode",
                         "usage"
                       ],
@@ -122515,7 +122525,7 @@
         "tags": [
           "decision-models"
         ],
-        "summary": "List decision metadata and charges with authorized task links",
+        "summary": "List requested and provider-reported models, charges, and authorized task links",
         "description": "People who manage connections configure, enable and test this in the Decision model section of the company-prefixed /company/settings/connections page; link it as a Markdown link to /<prefix>/company/settings/connections, not the general /company/settings page. Agent credentials cannot change or test it.",
         "responses": {
           "200": {
