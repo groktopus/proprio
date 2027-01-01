@@ -1,5 +1,6 @@
 import { Command } from "commander";
 import { createHash } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
 import { lstat, mkdir, open, readFile, realpath, readdir, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import * as p from "@clack/prompts";
@@ -262,24 +263,29 @@ async function assertTrustedTaskExportParent(parentPath: string): Promise<string
       throw new Error("Task export output parent must not be writable by other users unless it is a sticky directory");
     }
   }
+  const parent = await lstat(resolvedParent);
+  assertTrustedTaskExportDirectoryInfo(parent);
   return resolvedParent;
+}
+
+function assertTrustedTaskExportDirectoryInfo(info: Awaited<ReturnType<typeof lstat>>) {
+  const uid = typeof process.getuid === "function" ? process.getuid() : info.uid;
+  const sticky = Boolean(info.mode & 0o1000);
+  if ((info.uid !== uid && !sticky) || (Boolean(info.mode & 0o022) && !sticky)) {
+    throw new Error("Task export output parent must be owned by the current user or sticky, and not writable by other users");
+  }
+}
+
+function taskExportDirectoryPath(directoryHandle: Awaited<ReturnType<typeof open>>, fallbackDirectory: string, name: string) {
+  return process.platform === "linux"
+    ? `/proc/self/fd/${directoryHandle.fd}/${name}`
+    : path.join(fallbackDirectory, name);
 }
 
 async function assertReservedTaskExportDirectory(outputDirectory: string, device: number, inode: number) {
   const current = await lstat(outputDirectory);
   if (!current.isDirectory() || current.isSymbolicLink() || current.dev !== device || current.ino !== inode) {
     throw new Error("Task export output directory changed during download; no files were written to the replacement path");
-  }
-}
-
-async function removeReservedTaskExportDirectory(outputDirectory: string, device: number, inode: number) {
-  try {
-    await assertReservedTaskExportDirectory(outputDirectory, device, inode);
-    await rm(outputDirectory, { recursive: true, force: true });
-  } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") return;
-    if (error instanceof Error && error.message.startsWith("Task export output directory changed")) return;
-    throw error;
   }
 }
 
@@ -1592,6 +1598,7 @@ export function registerCompanyCommands(program: Command): void {
         let outputDirectory: string | null = null;
         let outputReserved = false;
         let outputIdentity: { device: number; inode: number } | null = null;
+        let outputDirectoryHandle: Awaited<ReturnType<typeof open>> | null = null;
         let knownExportId: string | null = null;
         try {
           const ctx = resolveCommandContext(opts);
@@ -1606,7 +1613,20 @@ export function registerCompanyCommands(program: Command): void {
           const trustedParent = await assertTrustedTaskExportParent(path.dirname(requestedOutput));
           const reservedDirectory = path.join(trustedParent, path.basename(requestedOutput));
           outputDirectory = reservedDirectory;
-          await mkdir(reservedDirectory, { recursive: false, mode: 0o700 });
+          const parentHandle = await open(trustedParent, fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0) | (fsConstants.O_NOFOLLOW ?? 0));
+          let directoryHandle: Awaited<ReturnType<typeof open>>;
+          try {
+            assertTrustedTaskExportDirectoryInfo(await parentHandle.stat());
+            const outputPathFromParent = taskExportDirectoryPath(parentHandle, trustedParent, path.basename(reservedDirectory));
+            await mkdir(outputPathFromParent, { recursive: false, mode: 0o700 });
+            directoryHandle = await open(
+              outputPathFromParent,
+              fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0) | (fsConstants.O_NOFOLLOW ?? 0),
+            );
+          } finally {
+            await parentHandle.close();
+          }
+          outputDirectoryHandle = directoryHandle;
           const reservation = await lstat(reservedDirectory);
           const reservationIdentity = { device: reservation.dev, inode: reservation.ino };
           outputIdentity = reservationIdentity;
@@ -1629,10 +1649,15 @@ export function registerCompanyCommands(program: Command): void {
           const downloaded: string[] = [];
           for (const file of created.files) {
             await assertReservedTaskExportDirectory(reservedDirectory, reservationIdentity.device, reservationIdentity.inode);
-            const destination = await open(path.join(reservedDirectory, file.name), "wx", 0o600);
+            const destination = await open(
+              taskExportDirectoryPath(directoryHandle, reservedDirectory, file.name),
+              fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0),
+              0o600,
+            );
             const digest = createHash("sha256");
             let downloadedRows = 0;
             let offset = 0;
+            let downloadFailure: unknown;
             try {
               while (true) {
                 const page = await ctx.api.get<{
@@ -1664,23 +1689,51 @@ export function registerCompanyCommands(program: Command): void {
               if (digest.digest("hex") !== file.sha256) {
                 throw new Error(`Task export ${file.name} failed manifest verification`);
               }
+            } catch (error) {
+              downloadFailure = error;
+              throw error;
             } finally {
-              await destination.close();
+              try {
+                await destination.close();
+              } catch (closeError) {
+                if (downloadFailure === undefined) throw closeError;
+              }
             }
             downloaded.push(file.name);
           }
           await assertReservedTaskExportDirectory(reservedDirectory, reservationIdentity.device, reservationIdentity.inode);
-          await writeFile(path.join(reservedDirectory, "manifest.json"), `${JSON.stringify(created, null, 2)}\n`, { encoding: "utf8", flag: "wx", mode: 0o600 });
+          const manifestFile = await open(
+            taskExportDirectoryPath(directoryHandle, reservedDirectory, "manifest.json"),
+            fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0),
+            0o600,
+          );
+          try {
+            await manifestFile.writeFile(`${JSON.stringify(created, null, 2)}\n`, "utf8");
+          } finally {
+            await manifestFile.close();
+          }
+          await directoryHandle.close();
+          outputDirectoryHandle = null;
           printOutput({ ok: true, exportId: created.exportId, out: reservedDirectory, files: downloaded, schemaVersion: created.schemaVersion }, { json: ctx.json });
         } catch (err) {
-          if (outputReserved && outputDirectory && outputIdentity) {
-            await removeReservedTaskExportDirectory(outputDirectory, outputIdentity.device, outputIdentity.inode);
+          let closeWarning = "";
+          if (outputDirectoryHandle) {
+            try {
+              await outputDirectoryHandle.close();
+            } catch (closeError) {
+              const closeMessage = closeError instanceof Error ? closeError.message : String(closeError);
+              closeWarning = ` Could not close the output directory handle: ${closeMessage}.`;
+            }
+            outputDirectoryHandle = null;
           }
           const message = err instanceof Error ? err.message : String(err);
           const recoveryHint = knownExportId
             ? `Export ${knownExportId} remains available. Retry with --resume-export-id ${knownExportId}. `
             : "";
-          handleCommandError(new Error(`${recoveryHint}${message}`));
+          const leftover = outputReserved && outputDirectory
+            ? ` Incomplete output is preserved at ${outputDirectory}; inspect or remove it manually if needed.`
+            : "";
+          handleCommandError(new Error(`${recoveryHint}${message}${leftover}${closeWarning}`));
         }
       }),
   );

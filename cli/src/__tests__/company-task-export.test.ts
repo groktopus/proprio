@@ -135,7 +135,8 @@ describe("company task-export CLI", () => {
     ], { from: "user" });
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    await expect(stat(output)).rejects.toMatchObject({ code: "ENOENT" });
+    expect((await stat(output)).isDirectory()).toBe(true);
+    expect(await readdir(output)).toEqual([]);
     expect(errorSpy).toHaveBeenCalled();
   });
 
@@ -210,7 +211,8 @@ describe("company task-export CLI", () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(fetchMock.mock.calls.every(([url]) => !String(url).includes("tasks.ndjson?offset=1"))).toBe(true);
-    await expect(stat(output)).rejects.toMatchObject({ code: "ENOENT" });
+    expect((await stat(output)).isDirectory()).toBe(true);
+    await expect(readFile(path.join(output, "manifest.json"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
     expect(errorSpy).toHaveBeenCalled();
   });
 
@@ -296,7 +298,7 @@ describe("company task-export CLI", () => {
 
     expect(errorSpy.mock.calls.flat().join(" ")).toContain(`Export ${exportId} remains available`);
     expect(errorSpy.mock.calls.flat().join(" ")).toContain(`--resume-export-id ${exportId}`);
-    await expect(stat(output)).rejects.toMatchObject({ code: "ENOENT" });
+    expect((await stat(output)).isDirectory()).toBe(true);
   });
 
   it("does not write through or recursively remove a replaced output directory", async () => {
@@ -342,6 +344,7 @@ describe("company task-export CLI", () => {
     ], { from: "user" });
 
     expect(errorSpy.mock.calls.flat().join(" ")).toContain("output directory changed");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
     expect((await lstat(output)).isSymbolicLink()).toBe(true);
     expect(await readdir(outside)).toEqual([]);
   });
@@ -349,13 +352,14 @@ describe("company task-export CLI", () => {
   it("normalizes mixed-case UUIDs before sending and matching the manifest", async () => {
     tempRoot = await mkdtemp(path.join(tmpdir(), "proprio-task-export-cli-"));
     const output = path.join(tempRoot, "bundle");
-    const predecessorId = "66666666-6666-4666-8666-666666666666";
-    const projectId = "77777777-7777-4777-8777-777777777777";
+    const mixedCaseCompanyId = "abcdefab-cdef-4abc-8def-abcdefabcdef";
+    const predecessorId = "abcdefab-cdef-4def-8abc-abcdefabcdef";
+    const projectId = "fedcba98-7654-4321-8abc-fedcba987654";
     const manifest = {
       schemaVersion: 1,
       revision: 2,
       exportId,
-      companyId,
+      companyId: mixedCaseCompanyId,
       window: { from: "2026-01-01T00:00:00.000Z", to: "2026-02-01T00:00:00.000Z" },
       cutoff: "2026-02-01T00:00:00.000Z",
       audience: "company-analysis-permission-and-current-source-readable",
@@ -366,7 +370,7 @@ describe("company task-export CLI", () => {
     };
     fetchMock.mockImplementation(async (input: string | URL | Request, init?: RequestInit) => {
       if (init?.method === "POST") {
-        expect(String(input)).toContain(`/api/companies/${companyId}/task-exports`);
+        expect(String(input)).toContain(`/api/companies/${mixedCaseCompanyId}/task-exports`);
         const body = JSON.parse(String(init.body));
         expect(body).toMatchObject({ projectId, supersedesExportId: predecessorId });
         return jsonResponse(manifest, 201);
@@ -386,7 +390,7 @@ describe("company task-export CLI", () => {
     registerCompanyCommands(program);
 
     await program.parseAsync([
-      "company", "task-export", companyId.toUpperCase(),
+      "company", "task-export", mixedCaseCompanyId.toUpperCase(),
       "--from", manifest.window.from, "--to", manifest.window.to,
       "--project-id", projectId.toUpperCase(), "--supersedes-export-id", predecessorId.toUpperCase(),
       "--out", output, "--api-base", "http://proprio.test", "--api-key", "fixture-key", "--json",
