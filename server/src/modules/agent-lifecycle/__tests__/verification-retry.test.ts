@@ -438,6 +438,38 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(runHost).toHaveBeenCalledTimes(calls + 1);
   });
 
+  it("retries a dependency-race verification with a bounded deadline without making the agent ready", async () => {
+    let dependencyStable = false;
+    const runHost = vi.fn(async (agent: LifecycleAgent) => agent.lifecycleState !== "verifying" || dependencyStable
+      ? "complete" as const : "pending" as const);
+    const work = configureAgentLifecycle(db, {
+      requiredPluginIds: async () => [],
+      runPlugin: async () => "complete" as const,
+      runHost,
+    });
+    workers.push(work);
+    const agent = await createAgentLifecycle(db).requestHire(companyId, { name: "Dependency retry", adapterType: "process" });
+    await work.process(agent.id);
+    const held = await current(agent.id);
+    expect(held).toMatchObject({ lifecycleState: "verifying", status: "paused",
+      lifecycleOperation: { pendingReason: "host_step_pending", pendingPasses: 1 } });
+    expect(held.lifecycleOperation).not.toHaveProperty("waitingForSignal");
+    const retryDelay = Date.parse(held.lifecycleOperation!.retryAt!) - Date.now();
+    expect(retryDelay).toBeGreaterThan(0);
+    expect(retryDelay).toBeLessThanOrEqual(60_000);
+    expect(await createLifecycleStore(db, createAgentLifecycleEffects()).pending(100, new Date(Date.now() + 60_000)))
+      .toContain(agent.id);
+    const calls = runHost.mock.calls.length;
+    await work.process(agent.id);
+    expect(runHost).toHaveBeenCalledTimes(calls);
+    expect((await current(agent.id)).lifecycleState).toBe("verifying");
+
+    dependencyStable = true;
+    await db.update(agents).set({ lifecycleOperation: sql`${agents.lifecycleOperation} - 'retryAt'` }).where(eq(agents.id, agent.id));
+    await work.process(agent.id);
+    expect(await current(agent.id)).toMatchObject({ lifecycleState: "ready", status: "idle" });
+  });
+
   it("does not rearm a parked wait after a company or version mismatch, pause or required manual repair", async () => {
     const { agent, work } = await eventWaitFixture();
     await db.transaction(async tx => {

@@ -149,6 +149,25 @@ describe("AgentActionButtons", () => {
     expect(mockNavigate).toHaveBeenCalledWith(expect.stringContaining(`runner=${adapterType === "proprio_runner" ? "proprio" : "legacy"}`));
     expect(mockAgentsApi.resume).not.toHaveBeenCalled();
   });
+  it.each(["auto", "legacy"] as const)("preserves Claude's saved %s intent when reopening setup", async runner => {
+    render(makeAgent({
+      adapterType: "claude_local",
+      status: "paused",
+      lifecycleState: "paused",
+      pauseReason: "setup",
+      metadata: { setupRunnerChoice: runner },
+    }));
+    await flushReact();
+    const finish = [...container.querySelectorAll("button")].find(button => button.textContent === "Finish setup");
+    await act(() => finish!.click());
+    const params = new URL(mockNavigate.mock.calls[0][0], "http://local").searchParams;
+    expect(Object.fromEntries(params)).toMatchObject({
+      adapterType: "claude_local",
+      runnerProvider: "claude",
+      runner,
+      setupAgentId: "agent-1",
+    });
+  });
   it("reopens the saved pending Antigravity choice while its execution adapter remains held", async () => {
     render(makeAgent({ adapterType: "process", adapterConfig: {}, status: "paused", lifecycleState: "paused", pauseReason: "setup",
       metadata: { setupAdapterPending: true, setupAdapterChoice: { adapterType: "proprio_runner", runnerProvider: "antigravity", runner: "auto" } } }));

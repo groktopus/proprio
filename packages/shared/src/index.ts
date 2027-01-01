@@ -1042,6 +1042,7 @@ export type {
   AdapterEnvironmentCheckLevel,
   AdapterEnvironmentTestStatus,
   AdapterEnvironmentCheck,
+  AdapterEnvironmentVerification,
   AdapterEnvironmentTestResult,
   AdapterAuthSignal,
   AdapterAuthSignalResponse,

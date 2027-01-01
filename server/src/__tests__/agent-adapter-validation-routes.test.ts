@@ -954,12 +954,16 @@ describe("agent routes adapter validation", () => {
     const originalCreate = mockAgentService.create.getMockImplementation()!;
     mockAgentService.create.mockImplementation(async (...args) => ({ ...await originalCreate(...args), lifecycleHolds: ["setup"] }));
     const app = await createApp();
-    const input = { name: "OpenCode draft", adapterType: "opencode_local", adapterConfig: {} };
+    const input = { name: "OpenCode draft", adapterType: "opencode_local", runner: "auto", adapterConfig: {} };
     const draft = await requestApp(app, baseUrl => request(baseUrl).post("/api/companies/company-1/agents")
       .send({ ...input, setupId: "00000000-0000-4000-8000-000000000092" }));
     expect(draft.status, JSON.stringify(draft.body)).toBe(201);
     expect(mockAgentService.create.mock.calls.at(-1)?.[1]).toMatchObject({ adapterType: "proprio_runner", adapterConfig: { provider: "opencode", model: "" } });
-    expect(mockAgentService.create.mock.calls.at(-1)?.[2]).toMatchObject({ setupOnly: true, runnerResolved: true });
+    expect(mockAgentService.create.mock.calls.at(-1)?.[2]).toMatchObject({
+      setupOnly: true,
+      setupRunnerChoice: "auto",
+      runnerResolved: true,
+    });
     mockAgentService.create.mockClear();
     const active = await requestApp(app, baseUrl => request(baseUrl).post("/api/companies/company-1/agents")
       .send({ ...input, setupOnly: true }));

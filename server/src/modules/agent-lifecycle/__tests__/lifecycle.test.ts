@@ -30,6 +30,7 @@ import type { LifecycleAgent, LifecycleDriver } from "../application/ports.js";
 import { budgetService } from "../../../services/budgets.js";
 import { agentConfigurationRevision } from "../../../lib/agent-configuration-revision.js";
 import { lockAgentOnboardingReadiness } from "../../../lib/agent-onboarding-readiness-lock.js";
+import * as localPlatform from "../../../lib/agent-runner-platform.js";
 import * as heartbeatModule from "../../../services/heartbeat.js";
 
 const createLifecycleStore = (db: Db) => createStore(db, createAgentLifecycleEffects());
@@ -310,18 +311,222 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(created.status, JSON.stringify(created.body)).toBe(201);
     expect(created.body.adapterConfig.env.SETUP_LABEL).toEqual({ type: "plain", value: "***REDACTED***" });
     const probe = vi.spyOn(requireServerAdapter("proprio_runner"), "testEnvironment").mockResolvedValue({ adapterType: "proprio_runner", status: "pass", checks: [], testedAt: new Date().toISOString() });
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    let setupVerificationProof: string | undefined;
     try {
+      Object.defineProperty(process, "platform", { ...originalPlatform, value: "linux" });
       const tested = await request(app).post(`/api/companies/${companyId}/adapters/codex_local/test-environment`).send({
         agentId: setupId, runner: "proprio", adapterConfig: created.body.adapterConfig,
       });
       expect(tested.status, JSON.stringify(tested.body)).toBe(200);
+      setupVerificationProof = tested.body.setupVerificationProof;
       expect(probe).toHaveBeenCalledWith(expect.objectContaining({ config: expect.objectContaining({ env: { SETUP_LABEL: "saved-native-value" } }) }));
-    } finally { probe.mockRestore(); }
+    } finally {
+      Object.defineProperty(process, "platform", originalPlatform);
+      probe.mockRestore();
+    }
     const finished = await request(app).post(`/api/companies/${companyId}/agent-hires`).send({ setupAgentId: setupId, name: "Native saved setup",
       adapterType: "codex_local", runner: "proprio", adapterConfig: created.body.adapterConfig,
+      setupVerificationProof,
     });
     expect(finished.status, JSON.stringify(finished.body)).toBe(201);
     expect((await current(setupId)).adapterConfig.env).toEqual({ SETUP_LABEL: { type: "plain", value: "saved-native-value" } });
+  });
+
+  it("tests the current automatic runner for a setup draft after local qualification changes", async () => {
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "board", membershipRole: "owner" });
+    await db.insert(principalPermissionGrants).values({ companyId, principalType: "user", principalId: "board", permissionKey: "agents:create" });
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    const localTarget = vi.spyOn(localPlatform, "localAgentRunnerTarget").mockReturnValue({
+      driver: "local", platform: "linux", architecture: "x64", libc: "musl",
+    });
+    const legacyProbe = vi.spyOn(requireServerAdapter("codex_local"), "testEnvironment")
+      .mockResolvedValue({ adapterType: "codex_local", status: "pass", checks: [], testedAt: new Date().toISOString() });
+    const nativeProbe = vi.spyOn(requireServerAdapter("proprio_runner"), "testEnvironment")
+      .mockResolvedValue({ adapterType: "proprio_runner", status: "pass", checks: [], testedAt: new Date().toISOString() });
+    try {
+      const app = express(); app.use(express.json());
+      app.use((req, _res, next) => {
+        req.actor = { type: "board", source: "local_implicit", userId: "board", companyIds: [companyId] };
+        next();
+      });
+      app.use("/api", agentRoutes(db)); app.use(errorHandler);
+      const setupId = randomUUID();
+      const created = await request(app).post(`/api/companies/${companyId}/agents`).send({
+        setupId, name: "Runner selection setup", adapterType: "codex_local",
+      });
+      expect(created.status, JSON.stringify(created.body)).toBe(201);
+      expect(created.body.adapterType).toBe("codex_local");
+
+      localTarget.mockReturnValue({
+        driver: "local", platform: "linux", architecture: "x64", libc: "glibc", glibcVersion: "2.39",
+      });
+      Object.defineProperty(process, "platform", { ...originalPlatform, value: "linux" });
+      const tested = await request(app).post(`/api/companies/${companyId}/adapters/codex_local/test-environment`).send({
+        agentId: setupId, adapterConfig: created.body.adapterConfig,
+      });
+      expect(tested.status, JSON.stringify(tested.body)).toBe(200);
+      expect(tested.body).toMatchObject({
+        adapterType: "proprio_runner",
+        verification: { performed: "runner_test", backend: "proprio", outcome: "passed" },
+      });
+      expect(tested.body.setupVerificationProof).toEqual(expect.any(String));
+      Object.defineProperty(process, "platform", originalPlatform);
+
+      const hireBody = {
+        setupAgentId: setupId, name: "Runner selection setup", adapterType: "codex_local",
+        adapterConfig: created.body.adapterConfig, setupVerificationProof: tested.body.setupVerificationProof,
+      };
+      localTarget.mockReturnValue({ driver: "local", platform: "linux", architecture: "x64", libc: "musl" });
+      const stale = await request(app).post(`/api/companies/${companyId}/agent-hires`).send(hireBody);
+      expect(stale.status, JSON.stringify(stale.body)).toBe(409);
+      expect(stale.body.details?.code ?? stale.body.code).toBe("agent_setup_runner_verification_stale");
+      expect((await current(setupId)).lifecycleHolds).toContain("setup");
+
+      localTarget.mockReturnValue({
+        driver: "local", platform: "linux", architecture: "x64", libc: "glibc", glibcVersion: "2.39",
+      });
+      const staleModel = await request(app).post(`/api/companies/${companyId}/agent-hires`).send({
+        ...hireBody,
+        adapterConfig: { ...created.body.adapterConfig, model: "gpt-5.5" },
+      });
+      expect(staleModel.status, JSON.stringify(staleModel.body)).toBe(409);
+      expect(staleModel.body.details?.code ?? staleModel.body.code).toBe("agent_setup_runner_verification_stale");
+      expect((await current(setupId)).lifecycleHolds).toContain("setup");
+
+      const hired = await request(app).post(`/api/companies/${companyId}/agent-hires`).send(hireBody);
+      expect(hired.status, JSON.stringify(hired.body)).toBe(201);
+      expect(tested.body.adapterType).toBe(hired.body.agent.adapterType);
+      expect(nativeProbe).toHaveBeenCalledTimes(1);
+      expect(legacyProbe).not.toHaveBeenCalled();
+      expect((await current(setupId)).adapterType).toBe("proprio_runner");
+      const retry = await request(app).post(`/api/companies/${companyId}/agent-hires`).send(hireBody);
+      expect(retry.status, JSON.stringify(retry.body)).toBe(200);
+      expect(retry.body.idempotent).toBe(true);
+    } finally {
+      localTarget.mockRestore();
+      legacyProbe.mockRestore();
+      nativeProbe.mockRestore();
+      Object.defineProperty(process, "platform", originalPlatform);
+    }
+  });
+
+  it("preserves an explicit Legacy setup choice after native qualification becomes available", async () => {
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "board", membershipRole: "owner" });
+    await db.insert(principalPermissionGrants).values({ companyId, principalType: "user", principalId: "board", permissionKey: "agents:create" });
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    const localTarget = vi.spyOn(localPlatform, "localAgentRunnerTarget").mockReturnValue({
+      driver: "local", platform: "linux", architecture: "x64", libc: "musl",
+    });
+    const legacyProbe = vi.spyOn(requireServerAdapter("codex_local"), "testEnvironment")
+      .mockResolvedValue({ adapterType: "codex_local", status: "pass", checks: [], testedAt: new Date().toISOString() });
+    const nativeProbe = vi.spyOn(requireServerAdapter("proprio_runner"), "testEnvironment");
+    try {
+      const app = express(); app.use(express.json());
+      app.use((req, _res, next) => {
+        req.actor = { type: "board", source: "local_implicit", userId: "board", companyIds: [companyId] };
+        next();
+      });
+      app.use("/api", agentRoutes(db)); app.use(errorHandler);
+      const setupId = randomUUID();
+      const created = await request(app).post(`/api/companies/${companyId}/agents`).send({
+        setupId, name: "Explicit Legacy setup", adapterType: "codex_local",
+      });
+      expect(created.status, JSON.stringify(created.body)).toBe(201);
+      Object.defineProperty(process, "platform", { ...originalPlatform, value: "linux" });
+      const tested = await request(app).post(`/api/companies/${companyId}/adapters/codex_local/test-environment`).send({
+        agentId: setupId, runner: "legacy", adapterConfig: created.body.adapterConfig,
+      });
+      Object.defineProperty(process, "platform", originalPlatform);
+      expect(tested.status, JSON.stringify(tested.body)).toBe(200);
+      expect(tested.body).toMatchObject({
+        adapterType: "codex_local",
+        verification: { performed: "runner_test", backend: "legacy", outcome: "passed" },
+      });
+      expect(tested.body.setupVerificationProof).toEqual(expect.any(String));
+
+      localTarget.mockReturnValue({
+        driver: "local", platform: "linux", architecture: "x64", libc: "glibc", glibcVersion: "2.39",
+      });
+      const hired = await request(app).post(`/api/companies/${companyId}/agent-hires`).send({
+        setupAgentId: setupId, name: "Explicit Legacy setup", adapterType: "codex_local", runner: "legacy",
+        adapterConfig: created.body.adapterConfig, setupVerificationProof: tested.body.setupVerificationProof,
+      });
+      expect(hired.status, JSON.stringify(hired.body)).toBe(201);
+      expect(hired.body.agent.adapterType).toBe("codex_local");
+      expect(legacyProbe).toHaveBeenCalledTimes(1);
+      expect(nativeProbe).not.toHaveBeenCalled();
+    } finally {
+      localTarget.mockRestore();
+      legacyProbe.mockRestore();
+      nativeProbe.mockRestore();
+      Object.defineProperty(process, "platform", originalPlatform);
+    }
+  });
+
+  it("rejects an explicit native setup test when the selected computer is unqualified", async () => {
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "board", membershipRole: "owner" });
+    await db.insert(principalPermissionGrants).values({ companyId, principalType: "user", principalId: "board", permissionKey: "agents:create" });
+    const localTarget = vi.spyOn(localPlatform, "localAgentRunnerTarget").mockReturnValue({
+      driver: "local", platform: "linux", architecture: "x64", libc: "musl",
+    });
+    const nativeProbe = vi.spyOn(requireServerAdapter("proprio_runner"), "testEnvironment");
+    try {
+      const app = express(); app.use(express.json());
+      app.use((req, _res, next) => {
+        req.actor = { type: "board", source: "local_implicit", userId: "board", companyIds: [companyId] };
+        next();
+      });
+      app.use("/api", agentRoutes(db)); app.use(errorHandler);
+      const setupId = randomUUID();
+      const created = await request(app).post(`/api/companies/${companyId}/agents`).send({
+        setupId, name: "Unqualified setup", adapterType: "codex_local",
+      });
+      expect(created.status, JSON.stringify(created.body)).toBe(201);
+      const tested = await request(app).post(`/api/companies/${companyId}/adapters/codex_local/test-environment`).send({
+        agentId: setupId, runner: "proprio", adapterConfig: created.body.adapterConfig,
+      });
+      expect(tested.status, JSON.stringify(tested.body)).toBe(422);
+      expect(tested.body.details?.code ?? tested.body.code).toBe("agent_runner_unavailable");
+      expect(nativeProbe).not.toHaveBeenCalled();
+      expect((await current(setupId)).lifecycleHolds).toContain("setup");
+    } finally {
+      localTarget.mockRestore();
+      nativeProbe.mockRestore();
+    }
+  });
+
+  it("blocks a saved agent's native harness switch on its selected SSH company environment", async () => {
+    const environmentId = randomUUID();
+    await db.insert(environments).values({
+      id: environmentId, name: "SSH runner selection", driver: "ssh", status: "active", config: {},
+    });
+    const [agent] = await db.insert(agents).values({
+      companyId,
+      name: "Legacy Codex",
+      adapterType: "codex_local",
+      adapterConfig: { model: "gpt-5.6-luna" },
+      defaultEnvironmentId: environmentId,
+    }).returning();
+    const app = express(); app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = { type: "board", source: "local_implicit", userId: "board", companyIds: [companyId] };
+      next();
+    });
+    app.use("/api", agentRoutes(db)); app.use(errorHandler);
+
+    const response = await request(app).patch(`/api/agents/${agent!.id}`).send({
+      adapterType: "proprio_runner",
+      replaceAdapterConfig: true,
+      adapterConfig: { provider: "codex", model: "gpt-5.6-luna" },
+    });
+    expect(response.status, JSON.stringify(response.body)).toBe(422);
+    expect(response.body.details?.code ?? response.body.code).toBe("agent_runner_unavailable");
+    expect(await current(agent!.id)).toMatchObject({
+      adapterType: "codex_local",
+      defaultEnvironmentId: environmentId,
+      adapterConfig: { model: "gpt-5.6-luna" },
+    });
   });
 
   it("holds an incomplete Copilot setup but still requires a model at final hire", async () => {

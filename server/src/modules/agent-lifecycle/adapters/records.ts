@@ -51,7 +51,9 @@ export function agentRecords(db: Db, effects: LifecycleEffects) {
           lifecycleHolds: holds,
           pauseReason: holds[0] ?? null,
           pausedAt: holds.length ? new Date() : null,
-          lifecycleOperation: { id: randomUUID(), hostComplete: false, completedPluginIds: [], attempts: 0, resumeState: "preparing" as const, responsibleUserId: options?.responsibleUserId ?? options?.createdByUserId },
+          lifecycleOperation: { id: randomUUID(), hostComplete: false, completedPluginIds: [], attempts: 0, resumeState: "preparing" as const,
+            ...(options?.setupRunnerTargetFingerprint ? { setupRunnerTargetFingerprint: options.setupRunnerTargetFingerprint } : {}),
+            responsibleUserId: options?.responsibleUserId ?? options?.createdByUserId },
           status: createdStatus,
           companyId,
         };
@@ -124,8 +126,12 @@ export function agentRecords(db: Db, effects: LifecycleEffects) {
     activatePendingApproval: async (id: string, approvedPayload?: Record<string, unknown> | null, requestedByUserId?: string | null) => {
       const activatedAgent = await db.transaction(async (tx) => {
         const txDb = tx as unknown as Db;
-        const existing = await agentRecordQueries(txDb).getById(id);
-        if (!existing || existing.status !== "pending_approval") return null;
+        const [current] = await tx.select().from(agents).where(eq(agents.id, id)).for("update");
+        if (!current || current.status !== "pending_approval") return null;
+        const existing = {
+          ...agentRecordQueries(txDb).normalizeAgentRow(current),
+          lifecycleOperation: current.lifecycleOperation,
+        };
         const patch = await effects.prepareHireApproval(txDb, existing, approvedPayload);
         const [company] = await tx.select({ status: companies.status }).from(companies).where(eq(companies.id, existing.companyId));
         const holds = existing.lifecycleHolds.filter(hold => hold !== "company_paused" && hold !== "company_archived");

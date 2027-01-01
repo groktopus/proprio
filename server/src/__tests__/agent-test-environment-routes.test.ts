@@ -334,6 +334,44 @@ describe("agent test-environment route", () => {
     } finally { unregisterServerAdapter("proprio_runner"); if (previous) registerServerAdapter(previous); }
   });
 
+  it("preserves a saved native SSH runner during reconnect testing without new-selection resolution", async () => {
+    const { getServerAdapter } = await import("../adapters/index.js");
+    const id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const environmentId = "11111111-1111-4111-8111-111111111111";
+    const adapterConfig = { provider: "codex", model: "gpt-5.6-sol" };
+    const target = {
+      kind: "remote", transport: "ssh", remoteCwd: "/workspace",
+      spec: { host: "fixture.invalid", port: 22, username: "fixture", remoteCwd: "/workspace", remoteWorkspacePath: "/workspace", useHostAuth: true },
+    };
+    const probe = vi.spyOn(getServerAdapter("proprio_runner"), "testEnvironment").mockResolvedValue({
+      adapterType: "proprio_runner", status: "pass",
+      checks: [{ code: "proprio_runner_codex_hello_probe_passed", level: "info", message: "Native Codex replied." }],
+      testedAt: new Date(0).toISOString(),
+    });
+    mockAgentService.getById.mockResolvedValue({
+      id, companyId: "company-1", adapterType: "proprio_runner", adapterConfig,
+      runtimeConfig: {}, defaultEnvironmentId: environmentId,
+    });
+    mockEnvironmentService.getById.mockResolvedValue({
+      id: environmentId, companyId: "company-1", name: "Remote SSH", driver: "ssh",
+      status: "active", config: { host: "fixture.invalid", username: "fixture", remoteWorkspacePath: "/workspace" },
+    });
+    mockResolveEnvironmentExecutionTarget.mockResolvedValue(target);
+    try {
+      const response = await request(await createApp())
+        .post("/api/companies/company-1/adapters/proprio_runner/test-environment")
+        .send({ agentId: id, adapterConfig, environmentId });
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      expect(response.body).toMatchObject({ adapterType: "proprio_runner", status: "pass" });
+      expect(probe).toHaveBeenCalledWith(expect.objectContaining({
+        config: expect.objectContaining(adapterConfig),
+        environmentName: "Remote SSH",
+        executionTarget: target,
+      }));
+      expect(mockResolveNewAgentRunnerForCompany).not.toHaveBeenCalled();
+    } finally { probe.mockRestore(); }
+  });
+
   async function mockCursorSwitchProbes() {
     const { getServerAdapter } = await import("../adapters/index.js");
     const legacy = vi.spyOn(getServerAdapter("cursor_cloud"), "testEnvironment").mockImplementation(async () => ({

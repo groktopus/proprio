@@ -14,12 +14,24 @@ import { connectionManagementService, continuingConnectionManagement } from "../
 import { connectionManagementGuard, connectionRequestContext, connectionRequestUserId, aiLoginUserAction } from "./connection-management-authz.js";
 import { cancellationRequestId } from "../services/native-runtime/native-cancellation-request.js";
 import { NATIVE_CLEANUP_SETTLING_MESSAGE } from "../services/native-runtime/completed-turn-cleanup.js";
-import { agentHarnessType, isEnvironmentDriverSupportedForAdapter, normalizeClaudeRunnerOptions, type AgentConfigurationWarning, type AgentRunnerChoice } from "@groktopus/shared";
-import { resolveNewAgentRunnerForCompany } from "../services/agent-runner-selection.js";
+import { agentHarnessType, isEnvironmentDriverSupportedForAdapter, normalizeClaudeRunnerOptions, proprioRunnerProfileForHarness, type AgentConfigurationWarning, type AgentRunnerChoice } from "@groktopus/shared";
+import { agentRunnerTargetFingerprint, resolveNewAgentRunnerForCompany, type RunnerTarget } from "../services/agent-runner-selection.js";
+import {
+  adapterSetupVerification,
+  createAgentSetupRunnerProofContext,
+  isAuthoritativeAgentSetupVerification,
+  isExactPiHelloSetupWarning,
+  sameAgentSetupRunnerProofContext,
+  signAgentSetupRunnerProof,
+  verifyAgentSetupRunnerProof,
+  type AgentSetupRunnerProofContext,
+  type AgentSetupVerificationPerformed,
+} from "../services/agent-setup-runner-verification.js";
 import { PLUGIN_RUNNER_AI_CONNECTION_REQUIRED, pluginEnvironmentRunnerTaskDriver, pluginRunnerAiConnectionRequiredMessage, pluginRunnerAiConnectionRequiredTestResult } from "../services/plugin-runner-ai-connection.js";
 import { agentEnvironmentTestService } from "../services/agent-environment-test.js";
 import { qualifyAgentRunner } from "../services/agent-runner-qualification.js";
 import { createAgentLifecycle } from "../services/agent-lifecycle.js";
+import { applyWarmRunnerLifecycleDefault } from "../services/agent-hiring.js";
 import { isAgentSetupDraft } from "../modules/agent-lifecycle/index.js";
 
 import { agentIdentityService } from "../services/agent-identity.js";
@@ -158,7 +170,7 @@ import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { environmentService } from "../services/environments.js";
 
 import { environmentRuntimeService } from "../services/environment-runtime.js";
-import { pluginSupportsLoginPty, resolvePluginEnvironmentDriver, resolvePluginSandboxProviderDriverByKey } from "../services/plugin-environment-driver.js";
+import { pluginEnvironmentRequiresAgent, pluginSupportsLoginPty, resolvePluginEnvironmentDriver, resolvePluginSandboxProviderDriverByKey } from "../services/plugin-environment-driver.js";
 import type { AdapterExecutionTarget } from "@groktopus/adapter-utils/execution-target";
 import type {
   AdapterEnvironmentCheck,
@@ -3437,10 +3449,7 @@ export function agentRoutes(
       await assertCanCreateAgentsForCompany(req, companyId);
 
       const requestedBinding = req.body.aiConnection ? aiRuntimeConnectionBindingSchema.parse(req.body.aiConnection) : undefined;
-      let aiBinding = requestedBinding?.mode === "router" ? undefined : requestedBinding;
-      if (aiBinding && req.body.testCredentials && Object.keys(req.body.testCredentials).length) throw unprocessable("A managed connection test cannot override its credentials");
       const requestedAdapterConfig = stripUntrustedManagedProbeMarkers((req.body?.adapterConfig ?? {}) as Record<string, unknown>);
-      const inputAdapterConfig = aiBinding ? { ...requestedAdapterConfig, env: stripAiAuthBindings(requestedAdapterConfig.env) } : requestedAdapterConfig;
       const savedAgentId = typeof req.body.agentId === "string" ? req.body.agentId : null;
       const savedAgent = savedAgentId
         ? await getAccessibleResource(req, res, svc.getById(savedAgentId), "Agent not found")
@@ -3452,10 +3461,15 @@ export function agentRoutes(
       }
       const testingSetup = savedAgent ? isAgentSetupDraft(savedAgent) : false;
       let poolBinding = requestedBinding ?? (savedAgent?.runtimeConfig?.aiConnection ? aiRuntimeConnectionBindingSchema.parse(savedAgent.runtimeConfig.aiConnection) : undefined);
+      let aiBinding = requestedBinding?.mode === "router" ? undefined : requestedBinding ?? (poolBinding?.mode === "router" ? undefined : poolBinding);
+      const originalPoolBinding = poolBinding;
+      const originalAiBinding = aiBinding;
+      let inputAdapterConfig = aiBinding ? { ...requestedAdapterConfig, env: stripAiAuthBindings(requestedAdapterConfig.env) } : requestedAdapterConfig;
+      const requestedRunnerChoice = req.body.runnerChoice ?? req.body.runner;
       const prospectiveCursorDefault = type === "cursor_cloud" && !savedAgent
-        && (req.body.runner === undefined || req.body.runner === "auto")
+        && (requestedRunnerChoice === undefined || requestedRunnerChoice === "auto")
         && managedCursorApiDefaultEnabled((await instanceSettings.get()).experimental);
-      const testRunner = prospectiveCursorDefault ? "proprio" : req.body.runner;
+      const testRunner = prospectiveCursorDefault ? "proprio" : requestedRunnerChoice;
       let providerApiTest;
       try {
         // An explicit Legacy switch must resolve its Computer and credentials
@@ -3494,6 +3508,8 @@ export function agentRoutes(
         if (!aiBinding && poolBinding?.mode !== "router") aiBinding = poolBinding;
         if (!aiBinding && !poolBinding) throw unprocessable("Select an AI account for this agent or enable authentication configured on the remote machine in the SSH environment's advanced settings.", { code: "ssh_ai_connection_required" });
       }
+      inputAdapterConfig = aiBinding ? { ...requestedAdapterConfig, env: stripAiAuthBindings(requestedAdapterConfig.env) } : requestedAdapterConfig;
+      if (aiBinding && req.body.testCredentials && Object.keys(req.body.testCredentials).length) throw unprocessable("A managed connection test cannot override its credentials");
       // Agent reads redact every plain environment value. When this is a saved
       // agent test, restore those display-only placeholders from the
       // server-side config before validating or resolving secrets; otherwise
@@ -3516,26 +3532,127 @@ export function agentRoutes(
       // A saved adapter that cannot run on the requested environment re-resolves
       // its runner, so testing a Claude agent on a Runner-only environment
       // tests the Runner configuration a save would produce.
-      const retainsSavedExecution = savedAgent && req.body.runner === undefined
+      const retainsSavedExecution = savedAgent && !testingSetup && requestedRunnerChoice === undefined
         && savedAgent.adapterType === type
         && agentHarnessType(type, adapterConfigForTest) === agentHarnessType(savedAgent.adapterType, savedAgent.adapterConfig)
         && (!requestedEnvironment || isEnvironmentDriverSupportedForAdapter(type, requestedEnvironment.driver));
+      let runnerTarget: RunnerTarget | null = null;
+      let effectiveRunnerEnvironmentId: string | null = null;
+      let effectiveRunnerEnvironmentResolved = false;
       const selection = retainsSavedExecution
         ? { adapterType: type, adapterConfig: adapterConfigForTest }
         : await resolveNewAgentRunnerForCompany(db, companyId, {
           adapterType: type, adapterConfig: adapterConfigForTest,
           runner: testRunner,
           defaultEnvironmentId: requestedEnvironmentId,
+          requireTargetResolution: !retainsSavedExecution,
+          onRunnerTarget: target => { runnerTarget = target; },
+          onEffectiveEnvironmentId: environmentId => {
+            effectiveRunnerEnvironmentId = environmentId;
+            effectiveRunnerEnvironmentResolved = true;
+          },
         });
       type = selection.adapterType;
-      adapterConfigForTest = { ...selection.adapterConfig,
-        ...(type === "proprio_runner" && requestedEnvironment?.driver === "ssh" ? { homeMode: requestedEnvironment.config.useHostAuth === false ? "isolated" : "preconfigured" } : {}) };
-      if (requestedEnvironment) await assertAdapterTestEnvironmentForCompany(companyId, requestedEnvironment.id, type);
+      const selectedEnvironmentId = "defaultEnvironmentId" in selection
+        ? typeof selection.defaultEnvironmentId === "string" ? selection.defaultEnvironmentId : null
+        : requestedEnvironmentId;
+      const effectiveTestEnvironmentId = effectiveRunnerEnvironmentResolved ? effectiveRunnerEnvironmentId : selectedEnvironmentId;
+      const effectiveTestEnvironment = effectiveTestEnvironmentId
+        ? effectiveTestEnvironmentId === requestedEnvironment?.id
+          ? requestedEnvironment
+          : await assertAdapterTestEnvironmentBinding(companyId, effectiveTestEnvironmentId)
+        : null;
+      if (requestedEnvironment?.driver === "ssh" && requestedEnvironment.config.useHostAuth !== false
+        && effectiveTestEnvironment?.driver !== "ssh") {
+        aiBinding = originalAiBinding;
+        poolBinding = originalPoolBinding;
+      }
+      const effectiveAdapterConfigForVerification = aiBinding && requestedEnvironment?.driver === "ssh"
+        && requestedEnvironment.config.useHostAuth !== false && effectiveTestEnvironment?.driver !== "ssh"
+        ? { ...selection.adapterConfig, env: stripAiAuthBindings(selection.adapterConfig.env) }
+        : selection.adapterConfig;
+      let normalizedSelectedAdapterConfig = normalizeProprioRunnerAdapterConfig(type, effectiveAdapterConfigForVerification);
+      if (testingSetup && type === "codex_local") {
+        normalizedSelectedAdapterConfig = applyCreateDefaultsByAdapterType(type, normalizedSelectedAdapterConfig);
+      }
+      if (testingSetup) {
+        normalizedSelectedAdapterConfig = await applyWarmRunnerLifecycleDefault(
+          db,
+          companyId,
+          type,
+          normalizedSelectedAdapterConfig,
+          effectiveTestEnvironmentId,
+        );
+      }
+      adapterConfigForTest = { ...normalizedSelectedAdapterConfig,
+        ...(type === "proprio_runner" && effectiveTestEnvironment?.driver === "ssh"
+          ? { homeMode: effectiveTestEnvironment.config.useHostAuth === false ? "isolated" : "preconfigured" } : {}) };
+      const setupProofEligible = Boolean(testingSetup && savedAgent && req.actor.userId
+        && proprioRunnerProfileForHarness(agentHarnessType(type, normalizedSelectedAdapterConfig))
+        && !(req.body.testCredentials && Object.keys(req.body.testCredentials).length > 0));
+      let setupProofContextAtProbeStart: AgentSetupRunnerProofContext | null = null;
+      const getSetupProofContext = async () => {
+        if (!setupProofEligible || !savedAgent || !req.actor.userId) return null;
+        return createAgentSetupRunnerProofContext(db, {
+          companyId,
+          setupAgentId: savedAgent.id,
+          actorUserId: req.actor.userId,
+          runnerChoice: (requestedRunnerChoice ?? "auto") as AgentRunnerChoice,
+          adapterType: type,
+          adapterConfig: normalizedSelectedAdapterConfig,
+          accountBinding: aiBinding ? { ...aiBinding } : null,
+          defaultEnvironmentId: effectiveTestEnvironmentId,
+          target: runnerTarget,
+          secretOwnerUserId: responsibleUserForAiRequest(req),
+          environmentSnapshot: effectiveTestEnvironment ? {
+            id: effectiveTestEnvironment.id,
+            driver: effectiveTestEnvironment.driver,
+            updatedAt: effectiveTestEnvironment.updatedAt,
+            config: effectiveTestEnvironment.config,
+            envVars: effectiveTestEnvironment.envVars,
+          } : null,
+        });
+      };
+      const respondWithTestResult = async (
+        result: AdapterEnvironmentTestResult,
+        performed: AgentSetupVerificationPerformed,
+        outcomeOverride?: "passed" | "warning" | "failed" | "not_run",
+      ) => {
+        const verification = adapterSetupVerification(performed, type, result.status,
+          outcomeOverride ?? (isExactPiHelloSetupWarning(type, normalizedSelectedAdapterConfig, result) ? "passed" : undefined));
+        let setupVerificationProof: string | undefined;
+        if (setupProofContextAtProbeStart && isAuthoritativeAgentSetupVerification(verification)) {
+          const currentProofContext = await getSetupProofContext();
+          if (currentProofContext && sameAgentSetupRunnerProofContext(setupProofContextAtProbeStart, currentProofContext)) {
+            setupVerificationProof = signAgentSetupRunnerProof(currentProofContext, verification);
+          }
+        }
+        res.json({
+          ...result,
+          verification,
+          ...(setupVerificationProof ? { setupVerificationProof } : {}),
+        });
+      };
+      const resolvedRunnerTargetDriver = (runnerTarget as RunnerTarget | null)?.driver;
+      if (effectiveRunnerEnvironmentResolved && resolvedRunnerTargetDriver !== "local" && !effectiveTestEnvironmentId) {
+        await respondWithTestResult({
+          adapterType: type,
+          status: "fail",
+          testedAt: new Date().toISOString(),
+          checks: [{
+            code: "environment_target_unavailable",
+            level: "error",
+            message: "The effective runner environment is unavailable. The test did not run.",
+          }],
+        }, "environment_readiness", "not_run");
+        return;
+      }
+      if (effectiveTestEnvironment) await assertAdapterTestEnvironmentForCompany(companyId, effectiveTestEnvironment.id, type);
       const adapter = requireServerAdapter(type);
       if (!retainsSavedExecution) await assertSelectableAdapterType(type, adapterConfigForTest, companyId);
       if (poolBinding?.mode === "router") {
-        await validateManagedAgentBinding(req, companyId, savedAgentId ?? "", type, adapterConfigForTest, poolBinding, requestedEnvironmentId, "none", !savedAgentId || testingSetup);
-        res.json({ adapterType: type, status: "warn", testedAt: new Date().toISOString(), checks: [{ code: "ai_connection_pool_task_test_required", level: "warn", message: "Pool configuration is available. Run a task to verify the selected account and harness; this preview does not allocate a task or contact a provider." }] });
+        await validateManagedAgentBinding(req, companyId, savedAgentId ?? "", type, adapterConfigForTest, poolBinding, effectiveTestEnvironmentId, "none", !savedAgentId || testingSetup);
+        await respondWithTestResult({ adapterType: type, status: "warn", testedAt: new Date().toISOString(), checks: [{ code: "ai_connection_pool_task_test_required", level: "warn", message: "Pool configuration is available. Run a task to verify the selected account and harness; this preview does not allocate a task or contact a provider." }] }, "pool_readiness", "not_run");
         return;
       }
       if (type === "proprio_runner" && inputAdapterConfig.provider === "openai_dot") {
@@ -3543,7 +3660,7 @@ export function agentRoutes(
         const binding = savedAgentId ? await dotRunnerBroker(db).bindingForAgent(companyId, savedAgentId) : null;
         let resource: ReturnType<typeof publicMcpConfig> = null;
         try { resource = publicMcpConfig(process.env); } catch { /* diagnostic below */ }
-        let environment = requestedEnvironmentId ? await environmentsSvc.getById(requestedEnvironmentId) : null;
+        let environment = effectiveTestEnvironment;
         const managedOnly = isCloudManagedInstance() || (await instanceSettings.getExperimental()).enableManagedSandboxOnly === true;
         if (managedOnly && (!environment || environment.driver === "local")) {
           environment = await environmentsSvc.findManagedSandboxEnvironment(companyId);
@@ -3560,15 +3677,20 @@ export function agentRoutes(
           ...(environment?.driver === "sandbox" && inputAdapterConfig.dotWorkspaceAccess === true
             ? [{ code: "dot_workspace", level: "error" as const, message: "Managed Dot runners do not expose workspace access. Turn off workspace access before assigning work." }] : []),
         ];
-        res.json({ adapterType: type, status: checks.some(c => c.level === "error") ? "fail" : checks.some(c => c.level === "warn") ? "warn" : "pass", testedAt: new Date().toISOString(), checks });
+        await respondWithTestResult({
+          adapterType: type,
+          status: checks.some(c => c.level === "error") ? "fail" : checks.some(c => c.level === "warn") ? "warn" : "pass",
+          testedAt: new Date().toISOString(),
+          checks,
+        }, "metadata_readiness");
         return;
       }
       // A plugin Runner-task environment runs only managed AI connections in an isolated
       // home. Refuse before secret resolution or a computer allocation it cannot use.
       const preconfiguredTestHome = type === "proprio_runner" && adapterConfigForTest.homeMode === "preconfigured";
-      if (type === "proprio_runner" && requestedEnvironment && (preconfiguredTestHome || !aiBinding)
-        && await pluginEnvironmentRunnerTaskDriver(db, requestedEnvironment)) {
-        res.json(pluginRunnerAiConnectionRequiredTestResult(type, preconfiguredTestHome));
+      if (type === "proprio_runner" && effectiveTestEnvironment && (preconfiguredTestHome || !aiBinding)
+        && await pluginEnvironmentRunnerTaskDriver(db, effectiveTestEnvironment)) {
+        await respondWithTestResult(pluginRunnerAiConnectionRequiredTestResult(type, preconfiguredTestHome), "environment_readiness", "not_run");
         return;
       }
       const releaseInFlight = acquireAdapterTestInFlight(adapterTestRateLimitKey(req));
@@ -3583,15 +3705,26 @@ export function agentRoutes(
       let releaseStatus: "released" | "failed" = "released";
       let releaseExecution: (status?: "released" | "failed") => Promise<void> = async () => {};
       try {
+        setupProofContextAtProbeStart = await getSetupProofContext();
+        if (setupProofEligible && !setupProofContextAtProbeStart) {
+          throw conflict("The selected environment changed while preparing the test. Run Test again.", {
+            code: "agent_setup_runner_verification_stale",
+          });
+        }
+        const selectedRunnerTargetForTest = runnerTarget as RunnerTarget | null;
         const { executionTarget, environmentName, fallbackChecks, sandboxIdentityCheck, release } =
           await resolveAdapterTestExecutionContext({
             companyId,
             agentId: savedAgentId ?? undefined,
             adapterType: type,
-            environmentId: requestedEnvironmentId,
+            environmentId: effectiveTestEnvironmentId,
+            environmentSnapshot: effectiveTestEnvironment?.id === effectiveTestEnvironmentId ? effectiveTestEnvironment : undefined,
+            ...(selectedRunnerTargetForTest?.driver === "sandbox"
+              && selectedRunnerTargetForTest.customImageTemplateIdentity !== undefined
+              ? { expectedCustomImageTemplateIdentity: selectedRunnerTargetForTest.customImageTemplateIdentity } : {}),
           });
         releaseExecution = release;
-        if (req.actor.type === "agent" && requestedEnvironmentId && requestedEnvironment?.driver !== "local" && !executionTarget) {
+        if (req.actor.type === "agent" && effectiveTestEnvironmentId && effectiveTestEnvironment?.driver !== "local" && !executionTarget) {
           const checks = fallbackChecks.length > 0 ? fallbackChecks : [{
             code: "environment_target_unavailable",
             level: "error" as const,
@@ -3603,10 +3736,14 @@ export function agentRoutes(
           // No probe ran: never report a successfully released lease, even if
           // the diagnostic itself is only a warning.
           releaseStatus = "failed";
-          res.json({ adapterType: type, status, testedAt: new Date().toISOString(), checks });
+          await respondWithTestResult({ adapterType: type, status, testedAt: new Date().toISOString(), checks }, "environment_readiness", "not_run");
           return;
         }
-        assertAdapterProbeExecutionAuthorized(req, type, adapterConfigForTest, companyId, executionTarget, adapter);
+        // A readiness result with no execution target will return below without
+        // running a probe, so it needs no authority to start a host process.
+        if (!(effectiveTestEnvironmentId && !executionTarget && fallbackChecks.length > 0)) {
+          assertAdapterProbeExecutionAuthorized(req, type, adapterConfigForTest, companyId, executionTarget, adapter);
+        }
         const normalizedAdapterConfig = await secretsSvc.normalizeAdapterConfigForPersistence(
           companyId,
           adapterConfigForTest,
@@ -3614,15 +3751,14 @@ export function agentRoutes(
         );
         // Prospective, non-persisted config: resolve the acting user's own user
         // secrets in owner_scoped mode (no declaration rows exist for this config).
-        // Record an honest audit consumer — environment:<id> when the caller selected
-        // one, otherwise system:adapter_test — never a fake agent consumer.
+        // Record the effective runner environment or system:adapter_test, never a fake agent consumer.
         const { config: runtimeAdapterConfig } = await secretsSvc.resolveAdapterConfigForRuntime(
           companyId,
           normalizedAdapterConfig,
           buildActorSecretContext(
             req,
-            requestedEnvironmentId
-              ? { consumerType: "environment", consumerId: requestedEnvironmentId }
+            effectiveTestEnvironmentId
+              ? { consumerType: "environment", consumerId: effectiveTestEnvironmentId }
               : { consumerType: "system", consumerId: "adapter_test" },
           ),
           { adapterType: type, userSecretMediation: "owner_scoped" },
@@ -3635,8 +3771,10 @@ export function agentRoutes(
         // real runs receive.
         const environmentEnvChecks: AdapterEnvironmentCheck[] = [];
         let effectiveAdapterConfig = runtimeAdapterConfig;
-        if (requestedEnvironmentId) {
-          const selectedEnvironment = await environmentsSvc.getById(requestedEnvironmentId);
+        if (effectiveTestEnvironmentId) {
+          const selectedEnvironment = effectiveTestEnvironment?.id === effectiveTestEnvironmentId
+            ? effectiveTestEnvironment
+            : await environmentsSvc.getById(effectiveTestEnvironmentId);
           const environmentEnv = Object.fromEntries(
             Object.entries(aiBinding ? stripAiAuthBindings(selectedEnvironment?.envVars) : parseObject(selectedEnvironment?.envVars)).filter(
               ([key]) => !isForbiddenConfigEnvKey(key),
@@ -3645,7 +3783,7 @@ export function agentRoutes(
           if (Object.keys(environmentEnv).length > 0) {
             const environmentSecretContext = buildActorSecretContext(req, {
               consumerType: "environment",
-              consumerId: requestedEnvironmentId,
+              consumerId: effectiveTestEnvironmentId,
             });
             const missingBindings =
               typeof secretsSvc.collectMissingRuntimeBindings === "function"
@@ -3684,10 +3822,9 @@ export function agentRoutes(
           }
         }
 
-        // If the caller explicitly selected an environment, never fall back to
-        // probing the host when we couldn't resolve that environment's
-        // execution target. Surface the diagnostic checks instead.
-        if (requestedEnvironmentId && !executionTarget && fallbackChecks.length > 0) {
+        // Never fall back to probing the host when the effective environment
+        // could not provide an execution target. Surface the diagnostics instead.
+        if (effectiveTestEnvironmentId && !executionTarget && fallbackChecks.length > 0) {
           const combinedChecks = [...fallbackChecks, ...environmentEnvChecks];
           const status: AdapterEnvironmentTestResult["status"] = combinedChecks.some((c) => c.level === "error")
             ? "fail"
@@ -3701,7 +3838,7 @@ export function agentRoutes(
             checks: combinedChecks,
             testedAt: new Date().toISOString(),
           };
-          res.json(synthesized);
+          await respondWithTestResult(synthesized, "environment_readiness", "not_run");
           return;
         }
 
@@ -3736,11 +3873,11 @@ export function agentRoutes(
         // reports fail even when the adapter probe itself passed.
         const status = environmentEnvChecks.some((c) => c.level === "error") ? "fail" : result.status;
         if (status === "fail") releaseStatus = "failed";
-        res.json({
+        await respondWithTestResult({
           ...result,
           status,
           checks: prefixChecks.length > 0 ? [...prefixChecks, ...result.checks] : result.checks,
-        });
+        }, aiBinding || providerApiTest ? "account_model" : "runner_test");
       } catch (err) {
         releaseStatus = "failed";
         throw err;
@@ -4680,7 +4817,9 @@ export function agentRoutes(
       // This intent flag is consumed below and must never reach agent create.
       inheritRuntimeFrom,
       setupAgentId,
+      setupVerificationProof,
       runner: hireRunner,
+      runnerChoice: hireRunnerChoice,
       ...hireInput
     } = req.body;
 
@@ -4720,8 +4859,12 @@ export function agentRoutes(
         === agentHarnessType(setupAgent.adapterType, setupAgent.adapterConfig)) {
         hireInput.adapterConfig = restoreRedactedAgentEnv(hireInput.adapterConfig, setupAgent.adapterConfig);
       }
+      if (hireInput.defaultEnvironmentId === undefined) {
+        hireInput.defaultEnvironmentId = setupAgent.defaultEnvironmentId;
+      }
     }
     const hiredAgentId = setupAgentId ?? randomUUID();
+    const requestedRunnerChoice = hireRunnerChoice ?? hireRunner;
     const requestedHireConfig = (hireInput.adapterConfig ?? {}) as Record<string, unknown>;
     assertProviderTraceSettingTransition(req, hireInput.runtimeConfig);
     assertNoAgentAdapterConfigMutation(req, requestedHireConfig);
@@ -4751,9 +4894,20 @@ export function agentRoutes(
       hireInput.adapterConfig = inheritNativeRunnerAdapterConfig(caller.adapterConfig);
       hireInput.defaultEnvironmentId = caller.defaultEnvironmentId ?? null;
     }
-    if (inheritRuntimeFrom === "caller" && hireRunner !== undefined) throw unprocessable("inheritRuntimeFrom=caller cannot be combined with runner");
+    if (inheritRuntimeFrom === "caller" && (hireRunner !== undefined || hireRunnerChoice !== undefined)) {
+      throw unprocessable("inheritRuntimeFrom=caller cannot be combined with a runner selection");
+    }
     let configurationWarnings: AgentConfigurationWarning[] = [];
-    Object.assign(hireInput, await resolveNewAgentRunnerForCompany(db, companyId, { ...hireInput, runner: hireRunner,
+    let hireRunnerTarget: RunnerTarget | null = null;
+    let hireEffectiveEnvironmentId: string | null = null;
+    let hireEffectiveEnvironmentResolved = false;
+    Object.assign(hireInput, await resolveNewAgentRunnerForCompany(db, companyId, { ...hireInput, runner: requestedRunnerChoice,
+      requireTargetResolution: Boolean(setupAgentId) || hireInput.adapterType === "proprio_runner" || requestedRunnerChoice !== undefined,
+      onRunnerTarget: target => { hireRunnerTarget = target; },
+      onEffectiveEnvironmentId: environmentId => {
+        hireEffectiveEnvironmentId = environmentId;
+        hireEffectiveEnvironmentResolved = true;
+      },
       onConfigurationWarnings: warnings => { configurationWarnings = warnings; } }));
     hireInput.adapterType = await assertSelectableAdapterType(hireInput.adapterType, hireInput.adapterConfig, companyId);
     const rawHireAdapterConfig = (hireInput.adapterConfig ?? {}) as Record<string, unknown>;
@@ -4807,17 +4961,96 @@ export function agentRoutes(
       ),
       "add",
     );
-    const normalizedAdapterConfig = await normalizeMediatedAdapterConfigForPersistence({
+    const normalizedAdapterConfigBase = await normalizeMediatedAdapterConfigForPersistence({
       companyId,
       adapterType: hireInput.adapterType,
       adapterConfig: desiredSkillAssignment.adapterConfig,
     });
+    const normalizedAdapterConfig = await applyWarmRunnerLifecycleDefault(
+      db,
+      companyId,
+      hireInput.adapterType,
+      normalizedAdapterConfigBase,
+      hireEffectiveEnvironmentResolved ? hireEffectiveEnvironmentId : hireInput.defaultEnvironmentId,
+    );
     const normalizedRuntimeConfig = await normalizeCreatedAgentRuntimeConfig(req, companyId, hireInput.adapterType, normalizedAdapterConfig, hireInput.runtimeConfig);
+    const setupAgent = setupAgentId ? await svc.getById(setupAgentId) : null;
+    if (setupAgent?.runtimeConfig?.aiConnection && !normalizedRuntimeConfig.aiConnection) {
+      normalizedRuntimeConfig.aiConnection = setupAgent.runtimeConfig.aiConnection;
+    }
+    const requestedRuntimeBinding = asRecord(normalizedRuntimeConfig.aiConnection)
+      ?? asRecord(setupAgent?.runtimeConfig?.aiConnection);
+    const providerApiHire = resolveProviderApiPlacement({
+      agent: { adapterType: hireInput.adapterType, adapterConfig: rawHireAdapterConfig },
+    });
+    const verificationEnvironmentId = setupAgentId
+      ? providerApiHire
+        ? null
+        : await resolveAdapterTestEnvironmentId(companyId, hireInput.defaultEnvironmentId, requestedRuntimeBinding?.provider === "github")
+      : null;
+    if (setupAgentId && hireInput.defaultEnvironmentId == null && verificationEnvironmentId) {
+      hireInput.defaultEnvironmentId = verificationEnvironmentId;
+    }
     const normalizedHireInput = {
       ...hireInput,
       adapterConfig: normalizedAdapterConfig,
       runtimeConfig: normalizedRuntimeConfig,
     };
+    let setupRunnerVerificationForConsumption: {
+      proof: string;
+      actorUserId: string;
+      runnerChoice: AgentRunnerChoice;
+      secretOwnerUserId: string | null;
+    } | undefined;
+    if (setupAgentId && proprioRunnerProfileForHarness(agentHarnessType(hireInput.adapterType, rawHireAdapterConfig))) {
+      const verificationEnvironment = setupAgent && verificationEnvironmentId
+        && setupAgent.lifecycleState === "paused"
+        && setupAgent.pauseReason === "setup"
+        && company.requireBoardApprovalForNewAgents
+        ? await environmentsSvc.getById(verificationEnvironmentId)
+        : null;
+      const approvalDeferredEnvironment = Boolean(setupAgent && verificationEnvironment?.driver === "plugin"
+        && await pluginEnvironmentRequiresAgent(db, verificationEnvironment));
+      const proofContext = setupAgent && req.actor.userId
+        ? await createAgentSetupRunnerProofContext(db, {
+          companyId,
+          setupAgentId,
+          actorUserId: req.actor.userId,
+          runnerChoice: (hireRunnerChoice ?? hireRunner ?? "auto") as AgentRunnerChoice,
+          adapterType: hireInput.adapterType,
+          adapterConfig: normalizedAdapterConfig,
+          accountBinding: requestedRuntimeBinding,
+          defaultEnvironmentId: hireEffectiveEnvironmentResolved
+            ? hireEffectiveEnvironmentId
+            : typeof normalizedHireInput.defaultEnvironmentId === "string"
+              ? normalizedHireInput.defaultEnvironmentId : null,
+          target: hireRunnerTarget,
+          secretOwnerUserId: responsibleUserForAiRequest(req),
+        })
+        : null;
+      const setupProofValid = Boolean(proofContext && verifyAgentSetupRunnerProof(setupVerificationProof, proofContext));
+      const setupProofSupplied = setupVerificationProof !== undefined;
+      const lifecycleVerifiesBeforeReady = Boolean(setupAgent && (
+        requestedRuntimeBinding?.mode === "router" || providerApiHire?.kind === "provider_api"
+      )) || approvalDeferredEnvironment;
+      // Pools need lifecycle to choose and test a concrete member. Cursor Cloud's
+      // account-only setup test also cannot attest the effective model. An
+      // approval-gated plugin computer cannot run its test before activation.
+      // These paths stay held until the lifecycle verifier establishes readiness.
+      if (setupProofSupplied ? !setupProofValid : !lifecycleVerifiesBeforeReady) {
+        throw conflict("This setup's runner test is missing or stale. Keep the draft, then run Test again before hiring.", {
+          code: "agent_setup_runner_verification_stale",
+        });
+      }
+      if (setupProofValid && typeof setupVerificationProof === "string" && req.actor.userId) {
+        setupRunnerVerificationForConsumption = {
+          proof: setupVerificationProof,
+          actorUserId: req.actor.userId,
+          runnerChoice: (hireRunnerChoice ?? hireRunner ?? "auto") as AgentRunnerChoice,
+          secretOwnerUserId: responsibleUserForAiRequest(req),
+        };
+      }
+    }
     await assertAgentEnvironmentSelection(companyId, hireInput.adapterType, hireInput.defaultEnvironmentId);
     await assertAgentDefaultEnvironmentSelection(companyId, hireInput.defaultEnvironmentId, {
       allowedDrivers: allowedEnvironmentDriversForAgent(hireInput.adapterType),
@@ -4880,6 +5113,8 @@ export function agentRoutes(
           interactionTexts: [JSON.stringify(req.body)],
           ...(req.actor.type === "board" && req.body.budgetMonthlyCents > 0 ? { initialBudgetPolicyUserId: getActorInfo(req).actorId } : {}),
           runnerResolved: true,
+          ...(setupAgentId ? { setupRunnerChoice: (hireRunnerChoice ?? hireRunner ?? "auto") as AgentRunnerChoice } : {}),
+          ...(setupRunnerVerificationForConsumption ? { setupRunnerVerification: setupRunnerVerificationForConsumption } : {}),
           responsibleUserId: responsibleUserForAiRequest(req),
           aiConnectionInstall: managedHireConnection ? { ...managedHireConnection, createdByUserId: responsibleUserForAiRequest(req) } : undefined,
           claudeLogin: {
@@ -5086,6 +5321,7 @@ export function agentRoutes(
     assertExternalInstructionsAdmin(req, { id: agentId, companyId, name: createInput.name, adapterConfig: requestedCreateConfig });
     let configurationWarnings: AgentConfigurationWarning[] = [];
     Object.assign(createInput, await resolveNewAgentRunnerForCompany(db, companyId, { ...createInput, runner: createRunner, setupOnly: Boolean(setupId),
+      requireTargetResolution: true,
       onConfigurationWarnings: warnings => { configurationWarnings = warnings; } }));
     createInput.adapterType = await assertSelectableAdapterType(createInput.adapterType, createInput.adapterConfig, companyId);
     const rawCreateAdapterConfig = (createInput.adapterConfig ?? {}) as Record<string, unknown>;
@@ -5160,7 +5396,7 @@ export function agentRoutes(
         lastHeartbeatAt: null,
       },
       {
-        ...(setupId ? { setupOnly: true } : {}),
+        ...(setupId ? { setupOnly: true, setupRunnerChoice: (createRunner ?? "auto") as AgentRunnerChoice } : {}),
         createdByUserId: req.actor.type === "board" ? req.actor.userId : null,
         createdByAgentId: req.actor.type === "agent" ? req.actor.agentId : null,
         interactionTexts: [JSON.stringify(req.body)],
@@ -5817,14 +6053,50 @@ export function agentRoutes(
     const convertingGrok = existing.adapterType === "grok_local" && patchData.adapterType === "proprio_runner"
       && [undefined, "acpx"].includes(requestedRunnerConfig.provider as string | undefined)
       && [undefined, "grok"].includes(requestedRunnerConfig.acpxAgent as string | undefined);
-    if (runner !== undefined || convertingPi || convertingGrok) {
+    const requestedSelectionAdapterType = convertingPi || convertingGrok
+      ? existing.adapterType
+      : typeof patchData.adapterType === "string" ? patchData.adapterType : existing.adapterType;
+    const requestedSelectionAdapterConfig = hasOwn(patchData, "adapterConfig")
+      ? { ...(replaceAdapterConfig ? {} : existing.adapterConfig), ...asRecord(patchData.adapterConfig) }
+      : existing.adapterConfig;
+    const selectionAdapterConfig = requestedSelectionAdapterType === "proprio_runner"
+      && existing.adapterType !== "proprio_runner"
+      ? resolveProprioRunnerAdapterTransition({
+        previousAdapterType: existing.adapterType,
+        nextAdapterType: requestedSelectionAdapterType,
+        previousAdapterConfig: asRecord(existing.adapterConfig) ?? {},
+        nextAdapterConfig: requestedSelectionAdapterConfig,
+      })
+      : requestedSelectionAdapterConfig;
+    const selectedHarness = agentHarnessType(requestedSelectionAdapterType, selectionAdapterConfig);
+    const existingHarness = agentHarnessType(existing.adapterType, existing.adapterConfig);
+    const selectingNativeRunner = requestedSelectionAdapterType === "proprio_runner"
+      && (existing.adapterType !== "proprio_runner" || selectedHarness !== existingHarness);
+    const preservePersistedNative = requestedSelectionAdapterType === "proprio_runner"
+      && existing.adapterType === "proprio_runner"
+      && selectedHarness === existingHarness
+      && runner !== "legacy" && runner !== "auto";
+    const runnerSelectionRequired = runner !== undefined || convertingPi || convertingGrok || selectingNativeRunner;
+    const selectedRunnerDefaultEnvironmentId = hasOwn(patchData, "defaultEnvironmentId")
+      ? patchData.defaultEnvironmentId as string | null : existing.defaultEnvironmentId;
+    const selectedRunnerChoice = runner ?? "proprio";
+    let selectedRunnerTarget: RunnerTarget | null = null;
+    let selectedEffectiveEnvironmentId: string | null = null;
+    let selectedEffectiveEnvironmentResolved = false;
+    if (runnerSelectionRequired) {
       await assertCanConfigureAgentSetup(req, existing);
-      const config = hasOwn(patchData, "adapterConfig") ? { ...(replaceAdapterConfig ? {} : existing.adapterConfig), ...asRecord(patchData.adapterConfig) } : existing.adapterConfig;
       Object.assign(patchData, await resolveNewAgentRunnerForCompany(db, existing.companyId, {
-        adapterType: convertingPi || convertingGrok ? existing.adapterType : typeof patchData.adapterType === "string" ? patchData.adapterType : existing.adapterType,
-        adapterConfig: config, runner: runner ?? "proprio", setupOnly: existing.lifecycleHolds?.includes("setup"),
+        adapterType: requestedSelectionAdapterType,
+        adapterConfig: selectionAdapterConfig, runner: selectedRunnerChoice, setupOnly: existing.lifecycleHolds?.includes("setup"),
+        preservePersistedNative,
+        requireTargetResolution: true,
+        onRunnerTarget: target => { selectedRunnerTarget = target; },
+        onEffectiveEnvironmentId: environmentId => {
+          selectedEffectiveEnvironmentId = environmentId;
+          selectedEffectiveEnvironmentResolved = true;
+        },
         onConfigurationWarnings: warnings => { configurationWarnings = warnings; },
-        defaultEnvironmentId: hasOwn(patchData, "defaultEnvironmentId") ? patchData.defaultEnvironmentId as string | null : existing.defaultEnvironmentId,
+        defaultEnvironmentId: selectedRunnerDefaultEnvironmentId,
       }));
     }
     const nextAdapterType = hasOwn(patchData, "adapterType")
@@ -6035,8 +6307,24 @@ export function agentRoutes(
     }
 
     const actor = getActorInfo(req);
+    const expectedRunnerTarget = selectedRunnerTarget && selectedEffectiveEnvironmentResolved
+      ? {
+        selection: {
+          adapterType: requestedSelectionAdapterType,
+          adapterConfig: selectionAdapterConfig,
+          runner: selectedRunnerChoice,
+          defaultEnvironmentId: selectedRunnerDefaultEnvironmentId,
+          preservePersistedNative,
+        },
+        fingerprint: agentRunnerTargetFingerprint({
+          effectiveEnvironmentId: selectedEffectiveEnvironmentId,
+          target: selectedRunnerTarget,
+        }),
+      }
+      : undefined;
     const updateOptions = {
       expectedConfigurationRevision,
+      ...(expectedRunnerTarget ? { expectedRunnerTarget } : {}),
       ...(runtimeSettings ? { expectedConfiguration: {
         adapterType: existing.adapterType, adapterConfig: existing.adapterConfig,
         runtimeConfig: existing.runtimeConfig, defaultEnvironmentId: existing.defaultEnvironmentId,

@@ -195,7 +195,12 @@ beforeEach(() => {
   api.list.mockResolvedValue([{ id: "ceo", role: "ceo", status: "idle" }]);
   api.getAdapterAuthSignal.mockResolvedValue({ status: "present" });
   api.getClaudeOAuthTokenStatus.mockRejectedValue(new ApiError("Not found", 404, null));
-  api.testEnvironment.mockResolvedValue(pass);
+  api.testEnvironment.mockImplementation(async (_company, _adapterType, payload) => ({
+    ...pass,
+    ...(payload?.testCredentials && Object.keys(payload.testCredentials).length
+      ? {}
+      : { setupVerificationProof: "synthetic-setup-runner-proof" }),
+  }));
   api.hire.mockImplementation(async (_company, input) => ({
     agent: { ...input, id: input.setupAgentId ?? "new-agent", status: "idle", urlKey: "atlas" },
   }));

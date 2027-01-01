@@ -25,6 +25,7 @@ import { secretService, assertClaudeOAuthBindingInvariant } from "./secrets.js";
 import { agentCredentialService } from "./agent-credentials.js";
 import { clearPrimaryAgent } from "./primary-agent.js";
 import { budgetServiceInTransaction } from "./budgets.js";
+import { agentRunnerTargetFingerprint, resolveNewAgentRunnerForCompany, type RunnerTarget } from "./agent-runner-selection.js";
 
 export async function lockAgentConfigurationInteractions(tx: Db, id: string, data: AgentConfigurationPatch, options?: UpdateAgentOptions) {
   const pluginOrigin = currentPluginInteractionOrigin();
@@ -41,6 +42,30 @@ export async function lockAgentConfigurationInteractions(tx: Db, id: string, dat
 }
 
 export async function prepareAgentConfiguration(db: Db, existing: AgentConfigurationRecord, data: AgentConfigurationPatch, options?: UpdateAgentOptions): Promise<AgentConfigurationPatch> {
+  if (options?.expectedRunnerTarget) {
+    let currentRunnerTarget: RunnerTarget | null = null;
+    let currentEffectiveEnvironmentId: string | null = null;
+    let effectiveEnvironmentResolved = false;
+    await resolveNewAgentRunnerForCompany(db, existing.companyId, {
+      ...options.expectedRunnerTarget.selection,
+      requireTargetResolution: true,
+      lockTargetInputs: true,
+      onRunnerTarget: target => { currentRunnerTarget = target; },
+      onEffectiveEnvironmentId: environmentId => {
+        currentEffectiveEnvironmentId = environmentId;
+        effectiveEnvironmentResolved = true;
+      },
+    });
+    if (!currentRunnerTarget || !effectiveEnvironmentResolved
+      || agentRunnerTargetFingerprint({
+        effectiveEnvironmentId: currentEffectiveEnvironmentId,
+        target: currentRunnerTarget,
+      }) !== options.expectedRunnerTarget.fingerprint) {
+      throw conflict("The runner target changed while saving. Refresh the selection and retry.", {
+        code: "agent_runner_target_changed",
+      });
+    }
+  }
   await assertAgentInteraction(db, { companyId: existing.companyId, actorAgentId: options?.recordRevision?.createdByAgentId,
     operation: "mention", texts: changedConfigurationText(data, existing) });
   if (data.permissions !== undefined) data = { ...data, permissions: preserveAgentInteractionPermissions(existing.permissions, data.permissions) };

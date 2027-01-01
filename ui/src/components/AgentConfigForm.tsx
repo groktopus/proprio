@@ -937,15 +937,36 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     () => environments.find((environment) => environment.id === effectiveLoginEnvironmentId) ?? null,
     [environments, effectiveLoginEnvironmentId],
   );
-  const nativeRunnerAvailability = runnerDiscovery.data?.find(item => item.type === "proprio_runner");
+  const nativeRunnerBlockedBySsh = isRunnerHarness && harnessType !== "cursor_cloud" && effectiveLoginEnvironment?.driver === "ssh";
+  const staleNativeSetupSelection = nativeRunnerBlockedBySsh && runner === "proprio"
+    && (isCreate || props.agent.pauseReason === "setup");
+  useEffect(() => {
+    if (!staleNativeSetupSelection) return;
+    const fallbackRunner = runnerAvailability?.supportedRunners?.includes("legacy") === false ? "auto" : "legacy";
+    if (props.mode === "create") {
+      if (props.values.runner !== fallbackRunner) props.onChange({ runner: fallbackRunner });
+    } else {
+      setOverlay((prev) => prev.runner === fallbackRunner ? prev : { ...prev, runner: fallbackRunner });
+    }
+  }, [staleNativeSetupSelection, runnerAvailability?.supportedRunners, props.mode,
+    props.mode === "create" ? props.values.runner : undefined, props.mode === "create" ? props.onChange : undefined]);
   const upgradeEnvironment = forcedKubernetes ? kubernetesEnvironment : effectiveLoginEnvironment;
   const upgradeEnvironmentId = upgradeEnvironment?.id ?? null;
+  const upgradeRunnerDiscovery = useQuery({
+    queryKey: queryKeys.adapters.availability(selectedCompanyId, upgradeEnvironmentId),
+    queryFn: () => adaptersApi.list({ companyId: selectedCompanyId!, environmentId: upgradeEnvironmentId }),
+    enabled: Boolean(selectedCompanyId) && !isCreate && Boolean(upgradeEnvironment),
+  });
+  const upgradeRunnerDiscoveryView = useQueryView(upgradeRunnerDiscovery);
+  const upgradeRunnerAvailability = upgradeRunnerDiscovery.data?.find(item => item.type === harnessType);
+  const upgradeNativeRunnerAvailability = upgradeRunnerDiscovery.data?.find(item => item.type === "proprio_runner");
   const upgradeEnvironmentChanged = !isCreate && !forcedKubernetes
     && effectiveLoginEnvironmentId !== savedLoginEnvironmentId;
   const canQualifyRunnerUpgrade = upgradeEnvironment?.status === "active"
+    && upgradeEnvironment?.driver !== "ssh"
     && canQualifyRunnerEnvironment(upgradeEnvironment)
-    && Boolean(runnerAvailability && !runnerAvailability.disabled && !runnerAvailability.overriddenBuiltin)
-    && Boolean(nativeRunnerAvailability && !nativeRunnerAvailability.disabled && !nativeRunnerAvailability.overriddenBuiltin);
+    && Boolean(upgradeRunnerAvailability && !upgradeRunnerAvailability.disabled && !upgradeRunnerAvailability.overriddenBuiltin)
+    && Boolean(upgradeNativeRunnerAvailability && !upgradeNativeRunnerAvailability.disabled && !upgradeNativeRunnerAvailability.overriddenBuiltin);
   const upgradeWarnings = harnessType === "claude_local" ? normalizeClaudeRunnerOptions(effectiveConfig).warnings : [];
   const runnerSettingsTargetRef = useRef("");
   const runnerSettingsTarget = JSON.stringify([!isCreate ? props.agent.id : null, selectedCompanyId, adapterType,
@@ -955,8 +976,9 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const showRunnerUpgrade = !isCreate
     && ["codex_local", "claude_local", "grok_local"].includes(props.agent.adapterType)
     && adapterType === props.agent.adapterType
-    && !(runnerDiscoveryView.kind === "error")
-    && (runnerAvailability?.defaultRunner === "proprio" || canQualifyRunnerUpgrade);
+    && upgradeRunnerDiscoveryView.kind !== "error"
+    && upgradeEnvironment?.driver !== "ssh"
+    && (upgradeRunnerAvailability?.defaultRunner === "proprio" || canQualifyRunnerUpgrade);
   const upgradeRunner = async () => {
     if (isCreate || runnerUpgradePending || upgradeEnvironmentChanged) return;
     const agentId = props.agent.id;
@@ -967,7 +989,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
         ? { ...overlay, adapterConfig: { ...overlay.adapterConfig, env: flushedEnv } }
         : overlay;
       const pendingTarget = runnerSettingsTargetRef.current;
-      if (runnerAvailability?.defaultRunner !== "proprio") {
+      if (upgradeRunnerAvailability?.defaultRunner !== "proprio") {
         if (!canQualifyRunnerUpgrade || !upgradeEnvironmentId || !selectedCompanyId) {
           throw new Error("Could not determine which environment to verify. Retry the upgrade.");
         }
@@ -978,7 +1000,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
           isCurrent: () => runnerSettingsTargetRef.current === pendingTarget,
         });
         if (!qualified) throw new Error("Agent settings changed during verification. Retry the upgrade with the current settings.");
-        queryClient.setQueryData(queryKeys.adapters.availability(selectedCompanyId, rawCurrentDefaultEnvironmentId || null), qualified.adapters);
+        queryClient.setQueryData(queryKeys.adapters.availability(selectedCompanyId, upgradeEnvironmentId), qualified.adapters);
         if (qualified.runner !== "proprio") throw new Error("This environment does not support Proprio Runner. Your agent still uses Legacy runner.");
       }
       await props.onSave({ ...buildAgentUpdatePatch(props.agent, nextOverlay), runner: "proprio" });
@@ -1642,7 +1664,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                 Keep your harness, model, account, and compatible settings.
                 New sessions start fresh; past runs stay available.
               </p>
-              {canQualifyRunnerUpgrade && runnerAvailability?.defaultRunner !== "proprio" ? (
+              {canQualifyRunnerUpgrade && upgradeRunnerAvailability?.defaultRunner !== "proprio" ? (
                 <p className="text-xs text-muted-foreground">The upgrade will verify your computer first. This can take a few minutes.</p>
               ) : null}
               {upgradeWarnings.map(warning => <p key={warning.field} className="text-xs text-muted-foreground">{warning.message}</p>)}
@@ -1842,7 +1864,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                 value={isDotRunner ? "openai_dot" : isMuseRunner ? "muse" : isRunnerHarness ? harnessType : adapterType}
                 disabledTypes={adapterPickerDisabledTypes}
                 openAiDotEnabled={experimentalSettings?.enableOpenAiDot === true}
-                nativeRunnerEnabled={experimentalSettings?.enableNativeRunner === true}
+                nativeRunnerEnabled={experimentalSettings?.enableNativeRunner === true && !nativeRunnerBlockedBySsh}
                 museEnabled={experimentalSettings?.enableMuse === true && experimentalSettings?.enableNativeRunner === true}
                 onChange={(choice) => {
                   const dot = choice === "openai_dot";
@@ -1910,6 +1932,11 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                 }}
               />
             </Field>
+          )}
+          {nativeRunnerBlockedBySsh && (
+            <p role="status" className="text-xs text-muted-foreground">
+              SSH environments use the Legacy runner for new selections. Proprio Runner is unavailable until remote runtime readiness can be verified. Choose a non-SSH environment to select Proprio Runner.
+            </p>
           )}
 
           {isRunnerHarness && runnerDiscoveryView.kind === "error" && (

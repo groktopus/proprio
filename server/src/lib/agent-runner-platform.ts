@@ -5,7 +5,7 @@ type LocalRunnerTarget = {
   driver: "local";
   platform: NodeJS.Platform;
   architecture: string;
-  libc?: "glibc" | "unknown";
+  libc?: "glibc" | "musl" | "unknown";
   glibcVersion?: string;
 };
 

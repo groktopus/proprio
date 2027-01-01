@@ -2,8 +2,8 @@ import { connectionIntentService } from "./connection-intents.js";
 import { readAiConnectionConfigurationFailure } from "./ai-connection-configuration-failure.js";
 import { logger } from "../middleware/logger.js";
 import { createHash, createHmac } from "node:crypto";
-import { and, eq, inArray } from "drizzle-orm";
-import { agents, aiConnectionPools, aiConnectionTaskPins, aiProviderDefaults, companies, companySecrets, connectionGrants, environments as environmentRows, toolConnections, type Db } from "@groktopus/db";
+import { and, eq, inArray, isNull } from "drizzle-orm";
+import { agents, aiConnectionPools, aiConnectionTaskPins, aiProviderDefaults, companies, companySecrets, connectionGrants, environments as environmentRows, instanceSettings, toolConnections, userSecretDefinitions, type Db } from "@groktopus/db";
 import type { AdapterEnvironmentTestResult } from "@groktopus/adapter-utils";
 import { ADAPTER_AUTH_MISSING_CHECK_CODE, agentHarnessType, aiRuntimeConnectionBindingSchema } from "@groktopus/shared";
 import { isForbiddenConfigEnvKey, parseObject } from "@groktopus/adapter-utils/server-utils";
@@ -24,6 +24,7 @@ import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import type { LifecycleAgent } from "../modules/agent-lifecycle/index.js";
 import { resolveDecisionSigningSecret } from "./decision-signing.js";
 import { sandboxBinding } from "./environment-probe.js";
+import type { SandboxTemplateIdentity } from "./sandbox-snapshot-qualification.js";
 import { serverVersion } from "../version.js";
 import { agentConfigurationRevision } from "../lib/agent-configuration-revision.js";
 import { lockAgentOnboardingReadiness } from "../lib/agent-onboarding-readiness-lock.js";
@@ -79,16 +80,42 @@ export type HarnessVerificationDependencySnapshot = {
   connections: Array<{ id: string; updatedAt: Date; refs: unknown; config: unknown; externalCredential: unknown;
     connectionPurpose: string; credentialSource: string; credentialPolicy: string; enabled: boolean; status: string; healthStatus: string }>;
   secrets: Array<{ id: string; updatedAt: Date; latestVersion: number; aiSessionEpoch: number }>;
+  userSecrets: Array<{ ownerUserId: string | null; key: string;
+    definition: { id: string; status: string; updatedAt: Date } | null;
+    value: { id: string; status: string; latestVersion: number; aiSessionEpoch: number; updatedAt: Date } | null }>;
   defaults: Array<{ provider: string; userId: string; grantId: string | null; updatedAt: Date }>;
   environment: { id: string; driver: string; updatedAt: Date; config: unknown; envVars: unknown } | null;
+  sandboxBinding: Awaited<ReturnType<typeof sandboxBinding>>;
+  customImageTemplateIdentity: SandboxTemplateIdentity;
   router: { poolId: string; revision: number; updatedAt: Date; config: unknown; selection: unknown; member: unknown; pinnedMember: unknown } | null;
 };
+
+function referencedSecretIds(value: unknown): string[] {
+  if (!value || typeof value !== "object") return [];
+  if (Array.isArray(value)) return value.flatMap(referencedSecretIds);
+  const record = value as Record<string, unknown>;
+  return [
+    ...(record.type === "secret_ref" && typeof record.secretId === "string" ? [record.secretId] : []),
+    ...Object.values(record).flatMap(referencedSecretIds),
+  ];
+}
+
+function referencedUserSecretKeys(value: unknown): string[] {
+  if (!value || typeof value !== "object") return [];
+  if (Array.isArray(value)) return value.flatMap(referencedUserSecretKeys);
+  const record = value as Record<string, unknown>;
+  return [
+    ...(record.type === "user_secret_ref" && typeof record.key === "string" ? [record.key] : []),
+    ...Object.values(record).flatMap(referencedUserSecretKeys),
+  ];
+}
 
 /** Read the persisted inputs used to admit onboarding chat. */
 export async function readHarnessVerificationDependencies(
   db: Db,
   input: { companyId: string; binding: Record<string, unknown> | null; environmentId: string | null; lockRows?: boolean;
-    routerSelection?: { poolId: string; memberId: string } | null; agentId?: string; lifecycleTaskKey?: string },
+    routerSelection?: { poolId: string; memberId: string } | null; agentId?: string; lifecycleTaskKey?: string;
+    adapterConfig?: unknown; secretOwnerUserId?: string | null; lockUserSecrets?: boolean },
 ): Promise<HarnessVerificationDependencySnapshot> {
   const routerPoolId = input.binding?.mode === "router" ? String(input.binding.connectionId ?? "") : "";
   const routerPoolQuery = routerPoolId
@@ -147,9 +174,14 @@ export async function readHarnessVerificationDependencies(
       : Promise.resolve(null),
     routerPinQuery ? (input.lockRows ? routerPinQuery.for("share") : routerPinQuery) : Promise.resolve([]),
   ]);
-  const secretIds = [...new Set([...grants, ...connections].flatMap(row =>
-    (Array.isArray(row.refs) ? row.refs : []).flatMap(ref => ref && typeof ref === "object" && "secretId" in ref
-      ? [String(ref.secretId)] : [])))];
+  const secretIds = [...new Set([
+    ...[...grants, ...connections].flatMap(row =>
+      (Array.isArray(row.refs) ? row.refs : []).flatMap(ref => ref && typeof ref === "object" && "secretId" in ref
+        ? [String(ref.secretId)] : [])),
+    ...referencedSecretIds(input.adapterConfig),
+    ...referencedSecretIds(environment?.config),
+    ...referencedSecretIds(environment?.envVars),
+  ])];
   const secretQuery = secretIds.length
     ? db.select({ id: companySecrets.id, updatedAt: companySecrets.updatedAt,
       latestVersion: companySecrets.latestVersion, aiSessionEpoch: companySecrets.aiSessionEpoch })
@@ -158,6 +190,74 @@ export async function readHarnessVerificationDependencies(
   const secrets = secretQuery
     ? input.lockRows ? await secretQuery.for("share") : await secretQuery
     : [];
+  const userSecretKeys = [...new Set([
+    ...referencedUserSecretKeys(input.adapterConfig),
+    ...referencedUserSecretKeys(environment?.envVars),
+  ])].sort();
+  const userSecretDefinitionQuery = userSecretKeys.length
+    ? db.select({
+      id: userSecretDefinitions.id,
+      key: userSecretDefinitions.key,
+      status: userSecretDefinitions.status,
+      updatedAt: userSecretDefinitions.updatedAt,
+    }).from(userSecretDefinitions).where(and(
+      eq(userSecretDefinitions.companyId, input.companyId),
+      inArray(userSecretDefinitions.key, userSecretKeys),
+      isNull(userSecretDefinitions.deletedAt),
+    ))
+    : null;
+  const lockUserSecretRows = input.lockUserSecrets ?? input.lockRows ?? false;
+  // Definition-before-value is the lock order for this snapshot. FOR UPDATE
+  // also blocks the FK key-share lock needed to insert an absent owner value.
+  const userSecretDefinitionsRows = userSecretDefinitionQuery
+    ? lockUserSecretRows && input.secretOwnerUserId
+      ? await userSecretDefinitionQuery.for("update")
+      : lockUserSecretRows ? await userSecretDefinitionQuery.for("share") : await userSecretDefinitionQuery
+    : [];
+  const definitionIds = userSecretDefinitionsRows.map(row => row.id);
+  const userSecretValueQuery = input.secretOwnerUserId && definitionIds.length
+    ? db.select({
+      id: companySecrets.id,
+      userSecretDefinitionId: companySecrets.userSecretDefinitionId,
+      status: companySecrets.status,
+      latestVersion: companySecrets.latestVersion,
+      aiSessionEpoch: companySecrets.aiSessionEpoch,
+      updatedAt: companySecrets.updatedAt,
+    }).from(companySecrets).where(and(
+      eq(companySecrets.companyId, input.companyId),
+      eq(companySecrets.scope, "user"),
+      eq(companySecrets.ownerUserId, input.secretOwnerUserId),
+      inArray(companySecrets.userSecretDefinitionId, definitionIds),
+      isNull(companySecrets.deletedAt),
+    ))
+    : null;
+  const userSecretValues = userSecretValueQuery
+    ? lockUserSecretRows ? await userSecretValueQuery.for("share") : await userSecretValueQuery
+    : [];
+  const userSecrets = userSecretKeys.map(key => {
+    const definition = userSecretDefinitionsRows.find(row => row.key === key);
+    const value = definition ? userSecretValues.find(row => row.userSecretDefinitionId === definition.id) : null;
+    return {
+      ownerUserId: input.secretOwnerUserId ?? null,
+      key,
+      definition: definition ? { id: definition.id, status: definition.status, updatedAt: definition.updatedAt } : null,
+      value: value ? {
+        id: value.id,
+        status: value.status,
+        latestVersion: value.latestVersion,
+        aiSessionEpoch: value.aiSessionEpoch,
+        updatedAt: value.updatedAt,
+      } : null,
+    };
+  });
+  const sandboxEnvironment = environment?.driver === "sandbox"
+    ? await environmentService(db).getById(environment.id)
+    : null;
+  let customImageTemplateIdentity: SandboxTemplateIdentity = null;
+  const sandboxImageBinding = sandboxEnvironment
+    ? await sandboxBinding(db, sandboxEnvironment, input.companyId, identity => { customImageTemplateIdentity = identity; })
+      .catch(() => null)
+    : null;
   const pool = poolRows[0];
   const pin = pinRows[0];
   const selectedMemberId = input.routerSelection?.memberId
@@ -168,19 +268,29 @@ export async function readHarnessVerificationDependencies(
   const router = pool ? { poolId: pool.id, revision: pool.revision, updatedAt: pool.updatedAt, config: pool.config,
     selection: pin?.selection ?? input.routerSelection ?? null, member: member ?? (input.routerSelection || pin ? null : undefined),
     pinnedMember: pin?.member ?? null } : null;
-  return { grants, connections, secrets, defaults, environment: environment ?? null, router };
+  return {
+    grants, connections, secrets, userSecrets, defaults, environment: environment ?? null,
+    sandboxBinding: sandboxImageBinding, customImageTemplateIdentity, router,
+  };
+}
+
+function canonicalHarnessVerificationValue(value: unknown): string {
+  return JSON.stringify(value, (_key, item: unknown) => item && typeof item === "object" && !Array.isArray(item) && !(item instanceof Date)
+    ? Object.fromEntries(Object.entries(item as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b))) : item) ?? "null";
 }
 
 export function harnessVerificationDependencyRevision(snapshot: HarnessVerificationDependencySnapshot): string {
-  const canonical = JSON.stringify({
+  const canonical = canonicalHarnessVerificationValue({
     grants: [...snapshot.grants].sort((a, b) => a.id.localeCompare(b.id)),
     connections: [...snapshot.connections].sort((a, b) => a.id.localeCompare(b.id)),
     secrets: [...snapshot.secrets].sort((a, b) => a.id.localeCompare(b.id)),
+    userSecrets: [...snapshot.userSecrets].sort((a, b) => a.key.localeCompare(b.key)),
     defaults: [...snapshot.defaults].sort((a, b) => a.provider.localeCompare(b.provider) || a.userId.localeCompare(b.userId)),
     environment: snapshot.environment,
+    sandboxBinding: snapshot.sandboxBinding,
+    customImageTemplateIdentity: snapshot.customImageTemplateIdentity,
     router: snapshot.router,
-  }, (_key, value: unknown) => value && typeof value === "object" && !Array.isArray(value) && !(value instanceof Date)
-    ? Object.fromEntries(Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b))) : value);
+  });
   return createHash("sha256").update(canonical).digest("hex");
 }
 
@@ -267,18 +377,26 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
       config = { ...config, ...selected.runtimeConfig };
     }
     if (binding) config = { ...config, env: stripAiAuthBindings(config.env) };
+    const dependencyAdapterConfig = config;
+    const environmentId = providerApi ? null : await tests.resolveAdapterTestEnvironmentId(agent.companyId, agent.defaultEnvironmentId,
+      agent.adapterType === "proprio_runner" && dependencyAdapterConfig.provider === "acpx" && dependencyAdapterConfig.acpxAgent === "copilot");
+    const initialDependencies = await db.transaction(tx => readHarnessVerificationDependencies(tx as unknown as Db, {
+      companyId: agent.companyId,
+      binding: persistedBinding ? persistedBinding as unknown as Record<string, unknown> : null,
+      environmentId,
+      routerSelection, agentId: agent.id, lifecycleTaskKey: lifecycleTaskKey ?? undefined,
+      adapterConfig: dependencyAdapterConfig, secretOwnerUserId: responsibleUserId,
+    }), { isolationLevel: "repeatable read" });
+    const capturedEnvironment = initialDependencies.environment;
+    let resolvedEnvironmentRevision: Date | null = capturedEnvironment && capturedEnvironment.driver !== "local"
+      ? capturedEnvironment.updatedAt : null;
     config = (await secrets.resolveAdapterConfigForRuntime(agent.companyId, config, context, { adapterType: agent.adapterType })).config;
     let runner: Record<string, unknown> | null = providerApi ? { kind: "provider_api" } : { kind: "local", version: serverVersion };
-    const environmentId = providerApi ? null : await tests.resolveAdapterTestEnvironmentId(agent.companyId, agent.defaultEnvironmentId, agent.adapterType === "proprio_runner" && config.provider === "acpx" && config.acpxAgent === "copilot");
-    let resolvedEnvironmentRevision: Date | null = null;
-    let environmentRowRevision: string | null = null;
     if (environmentId) {
       await tests.assertAdapterTestEnvironmentForCompany(agent.companyId, environmentId, agent.adapterType);
       const environment = await environments.getById(environmentId);
-      environmentRowRevision = environment?.updatedAt.toISOString() ?? null;
       if (environment && environment.driver !== "local") {
-        resolvedEnvironmentRevision = environment.updatedAt;
-        const image = environment.driver === "sandbox" ? await sandboxBinding(db, environment, agent.companyId).catch(() => null) : null;
+        const image = environment.driver === "sandbox" ? initialDependencies.sandboxBinding : null;
         // Only an immutable image digest names the image a test ran in; a snapshot
         // name may be re-pointed without the allocation pinning it, so it never counts.
         const immutable = image && "image" in image;
@@ -296,8 +414,6 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
       const resolved = await secrets.resolveEnvBindings(agent.companyId, env,
         { ...context, consumerType: "environment", consumerId: environmentId });
       config = { ...config, env: { ...resolved.env, ...parseObject(config.env) } };
-    } else {
-      resolvedEnvironmentRevision = null;
     }
     const selectAccount = () => aiConnectionService(db).select({
       companyId: agent.companyId, userId: responsibleUserId, agentId: agent.id,
@@ -328,12 +444,6 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
       credentialSecretRefs: credentialRefs, externalCredential: connection?.externalCredential ?? null,
       credentialVersions } : null;
     const credentialVersions = await readCredentialVersions();
-    const initialDependencies = await readHarnessVerificationDependencies(db, {
-      companyId: agent.companyId,
-      binding: persistedBinding ? persistedBinding as unknown as Record<string, unknown> : null,
-      environmentId,
-      routerSelection, agentId: agent.id, lifecycleTaskKey: lifecycleTaskKey ?? undefined,
-    });
     if (!hasCurrentHarnessRouterSelection(initialDependencies)) {
       throw Object.assign(new Error("The selected AI connection pool member changed"), { code: "ai_connection_router_selection_changed" });
     }
@@ -354,7 +464,12 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
     if (digest && agent.harnessVerifiedDigest === digest) return "complete";
     const target = providerApi
       ? { executionTarget: null, environmentName: null, fallbackChecks: [], release: async (_status?: "released" | "failed") => {} }
-      : await tests.resolveAdapterTestExecutionContext({ agentId: agent.id, companyId: agent.companyId, adapterType: agent.adapterType, environmentId });
+      : await tests.resolveAdapterTestExecutionContext({
+        agentId: agent.id, companyId: agent.companyId, adapterType: agent.adapterType, environmentId,
+        ...(capturedEnvironment?.driver === "sandbox"
+          ? { expectedCustomImageTemplateIdentity: initialDependencies.customImageTemplateIdentity }
+          : {}),
+      });
     let status: "released" | "failed" = "failed";
     // A holder, so the account the probe callback records survives control-flow narrowing.
     const probed: { account: { connectionId: string; grantId: string } | null } = { account: null };
@@ -379,28 +494,46 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
       // pass only for the account it actually tested.
       const sameAccount = !selected || (probed.account?.connectionId === selected.attribution.connectionId
         && probed.account?.grantId === selected.attribution.grantId);
+      let proofRecorded = false;
       if (!unboundHostProbe && sameAccount) {
-        // Revalidate and persist one repeatable-read dependency snapshot. The
-        // stored revision fingerprint catches any dependency change after this
-        // snapshot, even if a caller supplied an older updatedAt value.
-        await db.transaction(async tx => {
+        // Revalidate and persist one locked dependency snapshot. The stored
+        // revision fingerprint catches a dependency change even if a caller
+        // supplied an older updatedAt value.
+        proofRecorded = await db.transaction(async tx => {
           await lockAgentOnboardingReadiness(tx, agent.id);
           const [latestAgent] = await tx.select().from(agents)
             .where(and(eq(agents.id, agent.id), eq(agents.lifecycleVersion, snapshot.lifecycleVersion))).for("share");
-          if (!latestAgent || agentConfigurationRevision(latestAgent) !== configurationRevision) return;
+          if (!latestAgent || agentConfigurationRevision(latestAgent) !== configurationRevision) return false;
+
+          if (!providerApi) {
+            const txDb = tx as unknown as Db;
+            await instanceSettingsService(txDb).get();
+            await tx.select({ id: instanceSettings.id }).from(instanceSettings)
+              .where(eq(instanceSettings.singletonKey, "default")).for("share");
+            const currentEnvironmentId = await agentEnvironmentTestService(txDb, manager)
+              .resolveAdapterTestEnvironmentId(agent.companyId, agent.defaultEnvironmentId,
+                agent.adapterType === "proprio_runner" && dependencyAdapterConfig.provider === "acpx"
+                  && dependencyAdapterConfig.acpxAgent === "copilot");
+            if (currentEnvironmentId !== environmentId) return false;
+          }
 
           const dependencies = await readHarnessVerificationDependencies(tx as unknown as Db, {
             companyId: agent.companyId,
             binding: persistedBinding ? persistedBinding as unknown as Record<string, unknown> : null,
             environmentId,
             routerSelection, agentId: agent.id, lifecycleTaskKey: lifecycleTaskKey ?? undefined,
+            adapterConfig: dependencyAdapterConfig, secretOwnerUserId: responsibleUserId, lockRows: true, lockUserSecrets: true,
           });
-          if (!hasCurrentHarnessRouterSelection(dependencies)) return;
+          if (!hasCurrentHarnessRouterSelection(dependencies)) return false;
           const latestRunnerRevision = dependencies.environment?.driver === "local" ? null
             : dependencies.environment?.updatedAt.toISOString() ?? null;
           const runnerStable = runnerRevision === latestRunnerRevision;
-          const environmentStable = !environmentId || (environmentRowRevision !== null
-            && dependencies.environment?.updatedAt.toISOString() === environmentRowRevision);
+          const sandboxBindingStable = canonicalHarnessVerificationValue(dependencies.sandboxBinding)
+              === canonicalHarnessVerificationValue(initialDependencies.sandboxBinding)
+            && canonicalHarnessVerificationValue(dependencies.customImageTemplateIdentity)
+              === canonicalHarnessVerificationValue(initialDependencies.customImageTemplateIdentity);
+          const environmentStable = !environmentId
+            || canonicalHarnessVerificationValue(dependencies.environment) === canonicalHarnessVerificationValue(initialDependencies.environment);
           const routerStable = JSON.stringify(dependencies.router) === JSON.stringify(initialDependencies.router);
           const currentSelection = selected
             ? await aiConnectionService(tx as unknown as Db).select({
@@ -419,9 +552,20 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
           }) === selectedBindingRevision);
           const currentVersions = dependencies.secrets.filter(row => credentialSecretIds.includes(row.id))
             .sort((a, b) => a.id.localeCompare(b.id));
-          const sameEpochs = currentVersions.length === credentialVersions.length && currentVersions.every((row, index) =>
+          const sameCredentialEpochs = currentVersions.length === credentialVersions.length && currentVersions.every((row, index) =>
             row.id === credentialVersions[index]!.id && row.aiSessionEpoch === credentialVersions[index]!.aiSessionEpoch);
-          if (!sameEpochs || !sameBindingRevision || !runnerStable || !environmentStable || !routerStable) return;
+          const initialDependencySecrets = [...initialDependencies.secrets].sort((a, b) => a.id.localeCompare(b.id));
+          const currentDependencySecrets = [...dependencies.secrets].sort((a, b) => a.id.localeCompare(b.id));
+          const sameDependencySecretRevisions = initialDependencySecrets.length === currentDependencySecrets.length
+            && initialDependencySecrets.every((before, index) => {
+              const current = currentDependencySecrets[index];
+              return current?.id === before.id
+                && current.aiSessionEpoch === before.aiSessionEpoch
+                && current.latestVersion === before.latestVersion;
+            });
+          const sameUserSecretRevisions = JSON.stringify(initialDependencies.userSecrets) === JSON.stringify(dependencies.userSecrets);
+          if (!sameCredentialEpochs || !sameDependencySecretRevisions || !sameUserSecretRevisions || !sameBindingRevision
+            || !runnerStable || !sandboxBindingStable || !environmentStable || !routerStable) return false;
 
           const dependencyRevision = harnessVerificationDependencyRevision(dependencies);
           const verifiedVersions = currentVersions.map(({ id, latestVersion, aiSessionEpoch }) => ({ id, latestVersion, aiSessionEpoch }));
@@ -430,18 +574,24 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
               account: accountWith(verifiedVersions), environmentId, runner, configurationRevision,
               runnerRevision, dependencyRevision })
             : harnessVerificationAdmissionReceipt(configurationRevision, runnerRevision, dependencyRevision);
-          if (!verifiedDigest) return;
+          if (!verifiedDigest) return false;
           await hooks.afterProofDependenciesValidated?.();
           // Record the pass before the lifecycle step completes, so a restart
           // in between reuses it instead of testing again.
-          await tx.update(agents).set({ harnessVerifiedDigest: verifiedDigest, harnessVerifiedAt: new Date() })
-            .where(and(eq(agents.id, agent.id), eq(agents.lifecycleVersion, snapshot.lifecycleVersion)));
-        }, { isolationLevel: "repeatable read" });
+          const [stored] = await tx.update(agents).set({ harnessVerifiedDigest: verifiedDigest, harnessVerifiedAt: new Date() })
+            .where(and(eq(agents.id, agent.id), eq(agents.lifecycleVersion, snapshot.lifecycleVersion)))
+            .returning({ id: agents.id });
+          return Boolean(stored);
+        // Template promotion locks the environment row but does not update it.
+        // READ COMMITTED lets the post-lock binding read see a promotion that
+        // completed while this transaction waited for that row.
+        }, { isolationLevel: "read committed" });
       }
       // A host-only CLI may have authenticated as any account and exposes no
       // persisted identity or rotation revision. Keep onboarding in verification
       // until it has a saved binding whose dependencies can be fenced.
-      return unboundHostProbe ? "waiting" : "complete";
+      if (unboundHostProbe) return "waiting";
+      return proofRecorded ? "complete" : "pending";
     } finally { await target.release(status); }
   }
   return { async verify(snapshot: LifecycleAgent) {

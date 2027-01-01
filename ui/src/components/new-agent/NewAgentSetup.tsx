@@ -83,9 +83,29 @@ const controlClass = nativeSelectClassName;
 const nativeSetupHarnesses: Record<string, string> = {
   codex: "codex_local", claude: "claude_local", opencode: "opencode_local", pi: "pi_local", cursor_cloud: "cursor_cloud",
 };
+const runnerSelectionAdapters = new Set([
+  "codex_local", "claude_local", "opencode_local", "pi_local", "cursor_cloud", "proprio_runner",
+]);
 const blocking = (result: AdapterEnvironmentTestResult) =>
   result.status === "fail" ||
   result.checks.some((check) => check.code === ADAPTER_AUTH_MISSING_CHECK_CODE);
+const cursorCloudLifecycleVerified = (result: AdapterEnvironmentTestResult | null | undefined) =>
+  result?.adapterType === "proprio_runner"
+  && result.status !== "fail"
+  && result.verification?.performed === "account_model"
+  && result.verification.backend === "proprio"
+  && result.checks.some(check => check.code === "cursor_cloud_account_ready" && check.level === "info");
+const approvalDeferredComputerVerification = (result: AdapterEnvironmentTestResult | null | undefined) =>
+  result?.adapterType === "proprio_runner"
+  && result.status === "warn"
+  && result.verification?.performed === "environment_readiness"
+  && result.verification.outcome === "not_run"
+  && result.verification.backend === "proprio"
+  && result.checks.filter(check => check.level === "warn").length === 1
+  && result.checks.every(check => check.level !== "error")
+  && result.checks.some(check => check.code === "environment_agent_approval_required" && check.level === "warn");
+const isRouterAiBinding = (binding: unknown) =>
+  binding !== null && typeof binding === "object" && (binding as { mode?: unknown }).mode === "router";
 
 export function NewAgentSetup() {
   const { selectedCompanyId } = useCompany();
@@ -108,6 +128,7 @@ export function NewAgentSetup() {
       adapterType={params.get("adapterType") === "proprio_runner" && Object.hasOwn(nativeSetupHarnesses, params.get("runnerProvider") ?? "codex") ? nativeSetupHarnesses[params.get("runnerProvider") ?? "codex"] : params.get("adapterType") ?? ""}
       initialRunner={params.get("runner") ?? (params.get("adapterType") === "proprio_runner" && Object.hasOwn(nativeSetupHarnesses, params.get("runnerProvider") ?? "codex") ? "proprio" : params.has("setupAgentId") && ["codex_local", "claude_local", "opencode_local", "pi_local", "cursor_cloud"].includes(params.get("adapterType") ?? "") ? "legacy" : "auto")}
       preserveNativeHarness={params.get("adapterType") === "proprio_runner" && Object.hasOwn(nativeSetupHarnesses, params.get("runnerProvider") ?? "codex")}
+      runnerChoiceExplicit={params.has("runner")}
       runnerProvider={params.get("runnerProvider") ?? "codex"}
       createdAgentId={params.get("createdAgentId")}
       setupAgentId={params.get("setupAgentId")}
@@ -122,6 +143,7 @@ function Setup({
   runnerProvider,
   initialRunner,
   preserveNativeHarness,
+  runnerChoiceExplicit,
   createdAgentId,
   setupAgentId,
 }: {
@@ -131,6 +153,7 @@ function Setup({
   runnerProvider: string;
   initialRunner: string;
   preserveNativeHarness: boolean;
+  runnerChoiceExplicit: boolean;
   createdAgentId: string | null;
   setupAgentId: string | null;
 }) {
@@ -220,8 +243,16 @@ function Setup({
   });
   const created =
     (savedAgent.data?.companyId === companyId ? savedAgent.data : null) ?? currentCreated;
+  const preserveSavedNativeHarness = preserveNativeHarness || Boolean(
+    created?.pauseReason === "setup"
+    && created.adapterType === "proprio_runner"
+    && proprioRunnerProfileForHarness(brandType),
+  );
+  const runnerSelectionPayload = runnerSelectionAdapters.has(adapterType);
   const savedSetupChoice = pendingAgentSetupChoice(created);
-  const resumeSavedChoice = savedSetupChoice && (adapterType !== savedSetupChoice.adapterType || runnerProvider !== savedSetupChoice.runnerProvider);
+  const resumeSavedChoice = savedSetupChoice && (adapterType !== savedSetupChoice.adapterType
+    || (savedSetupChoice.adapterType === "proprio_runner" && runnerProvider !== savedSetupChoice.runnerProvider)
+    || initialRunner !== savedSetupChoice.runner);
   useEffect(() => {
     if (!resumeSavedChoice || !created || !savedSetupChoice) return;
     navigate(`/agents/new?${new URLSearchParams({ name: created.name, setupAgentId: created.id, ...savedSetupChoice })}`, { replace: true });
@@ -237,9 +268,7 @@ function Setup({
     if (Object.values(PROVIDER_ENV_KEYS).some(key => env[key] !== undefined)) return;
     setRuntimeAiBinding(current => current ?? { provider: "openrouter", method: "api_key", mode: "responsible_user" });
   }, [brandType, created?.id, created?.adapterType]);
-  const savedNativeMultiProvider = multiProvider && (Boolean(setupAgentId) || runner === "legacy")
-    && created?.adapterType === "proprio_runner";
-  const requestAdapterType = savedNativeMultiProvider || (preserveNativeHarness && runner === "proprio")
+  const requestAdapterType = preserveSavedNativeHarness && runner === "proprio"
     ? "proprio_runner" : adapterType;
   const [saving, setSaving] = useState(false);
   const [testState, setTestState] = useState<TestState | "warn">("idle");
@@ -250,6 +279,8 @@ function Setup({
   const [environmentSaving, setEnvironmentSaving] = useState(false);
   const [environmentSaveError, setEnvironmentSaveError] = useState<string | null>(null);
   const generation = useRef(0);
+  const testResultRef = useRef<AdapterEnvironmentTestResult | null>(null);
+  const testConfigRef = useRef<Record<string, unknown> | null>(null);
   const qualificationTransition = useRef<{ run: number; companyId: string; environmentId: string | null; runner: AgentRunner } | null>(null);
   const savingRef = useRef(false);
   useEffect(
@@ -261,6 +292,8 @@ function Setup({
   const resetTest = () => {
     qualificationTransition.current = null;
     generation.current++;
+    testResultRef.current = null;
+    testConfigRef.current = null;
     setResult(null);
     setTestState("idle");
     setError(null);
@@ -314,8 +347,23 @@ function Setup({
     envs.data ?? [],
   );
   const managedOnly = experimental.data?.enableManagedSandboxOnly === true;
-  let environmentId: string | null = null;
+  let defaultEnvironmentId: string | null = null;
   let environmentError: string | null = null;
+  try {
+    defaultEnvironmentId = nativeCursorCloud ? null : forced.forced
+      ? (forced.kubernetesEnvironment?.id ?? null)
+      : resolveAdapterTestEnvironmentId({
+          agentDefaultEnvironmentId: null,
+          instanceDefaultEnvironmentId: settings.data?.defaultEnvironmentId ?? null,
+          localDefaultEnvironmentId: resolveLocalDefaultEnvironmentId(envs.data ?? []),
+          managedSandboxOnly: managedOnly,
+          managedSandboxEnvironmentId: resolveManagedSandboxEnvironmentId(envs.data ?? []),
+          visibleEnvironmentIds: (envs.data ?? []).map((env) => env.id),
+        });
+  } catch (cause) {
+    if (!environmentOverride) environmentError = describeError(cause).body;
+  }
+  let environmentId: string | null = null;
   try {
     environmentId = nativeCursorCloud ? null : forced.forced
       ? (forced.kubernetesEnvironment?.id ?? null)
@@ -355,6 +403,11 @@ function Setup({
     if (requestAccountModels) void refreshAccountModels();
   }, [requestAccountModels, accountModelScope, refreshAccountModels]);
   const environment = envs.data?.find((env) => env.id === environmentId);
+  const recoverableSavedNativeSsh = preserveSavedNativeHarness
+    && created?.pauseReason === "setup"
+    && runner === "proprio"
+    && environment?.driver === "ssh"
+    && brandType !== "cursor_cloud";
   const setupEnvironmentKey = JSON.stringify([companyId, environmentId, environment?.config]);
   const setupEnvironmentRef = useRef("");
   setupEnvironmentRef.current = setupEnvironmentKey;
@@ -393,7 +446,7 @@ function Setup({
   );
   const selectedBinding =
     adapterType === "cursor_cloud"
-      ? nativeCursorCloud ? providerBinding : null
+      ? providerBinding
       : (providerBinding ??
         (savedOrganizationKey
           ? {
@@ -453,9 +506,13 @@ function Setup({
   );
   const needsCurrentSetup = ["codex_local", "claude_local", "opencode_local", "pi_local"].includes(adapterType);
   const preparingComputer = created?.pauseReason === "setup" && ["preparing", "pausing"].includes(created.lifecycleState ?? "");
+  const selectedDefaultEnvironmentId = nativeCursorCloud ? null
+    : forced.forced ? forced.kubernetesEnvironment?.id ?? null
+    : environmentOverride || defaultEnvironmentId;
   const environmentSelectionSaved = nativeCursorCloud
-    || (!environmentOverride && created?.defaultEnvironmentId == null)
-      || (created?.defaultEnvironmentId ?? null) === (environmentOverride || (forced.forced || managedOnly ? environmentId : null));
+    || forced.forced
+    || (!forced.forced && !environmentOverride && created?.defaultEnvironmentId == null)
+      || (created?.defaultEnvironmentId ?? null) === selectedDefaultEnvironmentId;
   const ready = (pendingAntigravity || Boolean(created) && environmentSelectionSaved) && !environmentSaving && !preparingComputer && connectionSettingsReady && (!needsCurrentSetup || (
     envs.isSuccess && !envs.isFetching
     && settings.isSuccess && !settings.isFetching
@@ -496,9 +553,9 @@ function Setup({
       ...(profile.provider === "acpx" ? { acpxPermissionMode: "approve-all" } : {}),
       ...(brandType === "pi_local" && effort ? { piThinkingLevel: effort } : {}),
     } : {};
-    const config = getUIAdapter(preserveNativeHarness && runner === "proprio" && brandType !== "pi_local" ? "proprio_runner" : adapterType).buildAdapterConfig(preserveNativeHarness && runner === "proprio" ? { ...values, adapterSchemaValues: nativeSchema } : values,
+    const config = getUIAdapter(preserveSavedNativeHarness && runner === "proprio" && brandType !== "pi_local" ? "proprio_runner" : adapterType).buildAdapterConfig(preserveSavedNativeHarness && runner === "proprio" ? { ...values, adapterSchemaValues: nativeSchema } : values,
       antigravityCandidate ? { candidateHarnesses: [antigravityCandidate] } : undefined);
-    if (preserveNativeHarness && runner === "proprio" && profile) {
+    if (preserveSavedNativeHarness && runner === "proprio" && profile) {
       Object.assign(config, nativeSchema, profile.provider === "opencode" ? { opencodePermissionMode: "allow" } : profile.provider === "codex" ? { codexPermissionMode: "never" } : {}, proprioRunnerCreationLifecycle(profile));
     }
     if (isRunner)
@@ -590,7 +647,7 @@ function Setup({
     return buildConfig(nextConnection, selectedBinding, setupRunner);
   }
   function pendingCredentials(nextConnection = connection) {
-    if (aiBinding || nextConnection?.aiConnection) return {};
+    if (aiBinding || nextConnection?.aiConnection || providerBinding) return {};
     return {
       ...nextConnection?.credentials,
       ...(hasCredentialField && apiKey.trim()
@@ -617,7 +674,7 @@ function Setup({
         provider: ["claude", "grok", "copilot", "pi", "antigravity", "kimi"].includes(runnerProvider) ? "acpx" : runnerProvider,
         ...(["claude", "grok", "copilot", "pi", "antigravity", "kimi"].includes(runnerProvider) ? { acpxAgent: runnerProvider } : {}),
         ...(antigravityCandidate ? { model: antigravityCandidate.model } : {}),
-      } : {}, defaultEnvironmentId: nativeCursorCloud ? null : environmentOverride || (forced.forced || managedOnly ? environmentId : null),
+      } : {}, defaultEnvironmentId: selectedDefaultEnvironmentId,
       runtimeConfig: buildNewAgentRuntimeConfig({ heartbeatEnabled: false }),
     }).then(async agent => {
       await cache.cancelQueries({ queryKey: queryKeys.agents.detail(agent.id) });
@@ -626,7 +683,8 @@ function Setup({
       void cache.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) });
     }).catch(cause => setError(cause instanceof Error ? cause.message : "Could not create the agent."))
       .finally(() => { creating.current = false; });
-  }, [name, adapterType, companyId, connectionSettingsReady, creationAttempt, createdAgentId, setupAgentId, savedAgent.isError, created, pendingAntigravity]);
+  }, [name, adapterType, companyId, connectionSettingsReady, creationAttempt, createdAgentId, setupAgentId, savedAgent.isError,
+    created, pendingAntigravity, selectedDefaultEnvironmentId]);
 
   useEffect(() => {
     if (!savedAgent.data || restored.current === savedAgent.data.id || savedAgent.data.companyId !== companyId) return;
@@ -634,7 +692,9 @@ function Setup({
     const agent = savedAgent.data;
     if (agent.pauseReason !== "setup") { setScreen("saved"); return; }
     const config = agent.adapterConfig;
-    if (multiProvider || adapterType === "cursor_cloud") setRunner(agent.adapterType === "proprio_runner" ? "proprio" : "legacy");
+    if (!runnerChoiceExplicit && (proprioRunnerProfileForHarness(brandType) || adapterType === "cursor_cloud")) {
+      setRunner(agent.adapterType === "proprio_runner" ? "proprio" : "legacy");
+    }
     setModel(typeof config.model === "string" && config.model ? config.model : antigravityCandidate?.model ?? "");
     setEffort(String(config.modelReasoningEffort ?? config.reasoningEffort ?? config.effort ?? config.thinkingEffort ?? config.piThinkingLevel ?? config.thinking ?? ""));
     setEnvironmentOverride(agent.defaultEnvironmentId ?? "");
@@ -656,7 +716,7 @@ function Setup({
     if (binding && connectionAdapter) setConnection({ env: {}, aiConnection: binding });
     else if (binding) setRuntimeAiBinding(binding);
     setScreen(binding || !connectionAdapter ? "runtime" : "connect");
-  }, [savedAgent.data, companyId, connectionAdapter, brandType]);
+  }, [savedAgent.data, companyId, connectionAdapter, brandType, runnerChoiceExplicit]);
 
   async function saveDraft(nextConnection = connection, exit = false, testedConfig?: Record<string, unknown>, selectedEnvironment = environmentOverride) {
     if (pendingAntigravity) return;
@@ -668,6 +728,9 @@ function Setup({
     const rememberCredentials = () => {
       if (!staged.length) return;
       setApiKey("");
+      setConnection(current => current?.credentials
+        ? { ...current, credentials: undefined }
+        : current);
       setProviderBinding((adapterType === "hermes_gateway" ? config.apiKey : (config.env as Record<string, EnvBinding>)?.[envKey]) as EnvBinding);
     };
     try {
@@ -680,9 +743,14 @@ function Setup({
       submitted = true;
       const agent = await agentsApi.update(created.id, {
         adapterType: requestAdapterType, runner, adapterConfig: config,
-        defaultEnvironmentId: nativeCursorCloud ? null : selectedEnvironment || (forced.forced || managedOnly ? environmentId : null),
+        defaultEnvironmentId: nativeCursorCloud ? null : forced.forced
+          ? forced.kubernetesEnvironment?.id ?? null : selectedEnvironment || defaultEnvironmentId,
         runtimeConfig: { ...created.runtimeConfig, ...(binding ? { aiConnection: binding } : {}) },
-        ...(antigravityCandidate ? { metadata: { ...created.metadata, setupAdapterPending: false, setupAdapterChoice: undefined } } : {}),
+        ...(antigravityCandidate
+          ? { metadata: { ...created.metadata, setupAdapterPending: false, setupAdapterChoice: undefined } }
+          : adapterType === "claude_local" && runnerSelectionPayload
+            ? { metadata: { ...created.metadata, setupRunnerChoice: runner } }
+            : {}),
         ...(nextConnection?.applyStoredClaudeLogin ? { applyStoredClaudeLogin: true } : {}),
       }, companyId);
       rememberCredentials();
@@ -727,6 +795,8 @@ function Setup({
     const run = ++generation.current;
     const setupEnvironment = setupEnvironmentRef.current;
     setTestState("running");
+    testResultRef.current = null;
+    testConfigRef.current = null;
     setResult(null);
     setError(null);
     try {
@@ -749,18 +819,27 @@ function Setup({
         agentId: created?.id,
         adapterType: requestAdapterType,
         providerAdapter: brandType,
-        ...(["codex_local", "claude_local", "opencode_local", "pi_local", "cursor_cloud"].includes(adapterType) && (qualified || runner !== "auto") ? { runner: qualified?.runner ?? runner } : {}),
+        ...(runnerSelectionPayload
+          ? {
+              runnerChoice: runner,
+              ...(qualified || runner !== "auto" ? { runner: qualified && runner === "auto" ? qualified.runner : runner } : {}),
+            }
+          : {}),
         adapterConfig: config,
         testCredentials: pendingCredentials(nextConnection),
         aiConnection: runtimeAiBinding ?? nextConnection?.aiConnection,
         environmentId,
       });
     if (run !== generation.current) return null;
+      testResultRef.current = tested;
+      testConfigRef.current = config;
       setResult(tested);
       setTestState(blocking(tested) ? "fail" : tested.status);
       return (
         !blocking(tested) &&
-        (tested.checks.some(check => check.code === "environment_agent_approval_required") || !connectionAdapter ||
+        (approvalDeferredComputerVerification(tested)
+          || tested.verification?.performed === "pool_readiness"
+          || !connectionAdapter ||
           tested.checks.some((check) =>
             check.code.endsWith("hello_probe_passed") || check.code === "ai_connection_api_key_reverified"
             || (brandType === "antigravity_runtime" && check.code === "antigravity_metadata_verified"),
@@ -768,6 +847,7 @@ function Setup({
       ) ? config : null;
     } catch (cause) {
       if (run === generation.current) {
+        testConfigRef.current = null;
         setError(
           describeError(cause).body,
         );
@@ -794,23 +874,39 @@ function Setup({
     setError(null);
     try {
       const credentials = pendingCredentials();
-      const config = (connectionAdapter && testState === "idle") || Object.keys(credentials).length
+      const requiresSetupProof = () => Boolean(proprioRunnerProfileForHarness(brandType)
+        && !isRouterAiBinding(runtimeAiBinding ?? connection?.aiConnection)
+        && !(adapterType === "cursor_cloud" && cursorCloudLifecycleVerified(testResultRef.current))
+        && !approvalDeferredComputerVerification(testResultRef.current));
+      const config = (requiresSetupProof() && !testResultRef.current?.setupVerificationProof)
+        || (connectionAdapter && testState === "idle")
+        || Object.keys(credentials).length
         ? await runTest()
-        : preparedConfig();
+        : testConfigRef.current ?? preparedConfig();
       if (!config) return;
-      if (Object.keys(credentials).length) await saveDraft(connection, false, config);
+      const setupVerificationProof = testResultRef.current?.setupVerificationProof;
+      if (Object.keys(credentials).length) {
+        await saveDraft(connection, false, config);
+      }
+      if (requiresSetupProof() && !setupVerificationProof) {
+        resetTest();
+        setError(Object.keys(credentials).length
+          ? "Credentials were saved. Run Test again using the saved credentials before hiring."
+          : "Run Test again before hiring.");
+        return;
+      }
       const response = await agentsApi.hire(companyId, {
         setupAgentId: created.id,
+        ...(setupVerificationProof ? { setupVerificationProof } : {}),
         name: created.name,
         appearance: created.appearance ?? appearanceDraft.appearance,
         role: created.role,
         reportsTo: created.reportsTo,
         adapterType: requestAdapterType,
-        ...(["codex_local", "claude_local", "opencode_local", "pi_local", "cursor_cloud"].includes(adapterType) && runner !== "auto" ? { runner } : {}),
+        ...(runnerSelectionPayload ? { runnerChoice: runner } : {}),
+        ...(runnerSelectionPayload && runner !== "auto" ? { runner } : {}),
         adapterConfig: config,
-        defaultEnvironmentId: nativeCursorCloud ? null :
-          environmentOverride ||
-          (forced.forced || managedOnly ? environmentId : null),
+        defaultEnvironmentId: selectedDefaultEnvironmentId,
         runtimeConfig: { ...buildNewAgentRuntimeConfig({ heartbeatEnabled: false }), ...(aiBinding ? { aiConnection: aiBinding } : {}) },
         budgetMonthlyCents: 0,
         ...(connection?.storedSessionId
@@ -841,9 +937,25 @@ function Setup({
         }),
       ]);
     } catch (cause) {
-      setError(
-        describeError(cause).body,
-      );
+      const staleRunnerProof = cause instanceof ApiError
+        && (cause.code === "agent_setup_runner_verification_stale"
+          || (cause.body && typeof cause.body === "object"
+            && "details" in cause.body
+            && cause.body.details && typeof cause.body.details === "object"
+            && "code" in cause.body.details
+            && cause.body.details.code === "agent_setup_runner_verification_stale"));
+      if (staleRunnerProof) resetTest();
+      const missingSetupProof = Boolean(proprioRunnerProfileForHarness(brandType)
+        && !isRouterAiBinding(runtimeAiBinding ?? connection?.aiConnection)
+        && !(adapterType === "cursor_cloud" && cursorCloudLifecycleVerified(testResultRef.current))
+        && !approvalDeferredComputerVerification(testResultRef.current)
+        && !testResultRef.current?.setupVerificationProof);
+      if (missingSetupProof && !staleRunnerProof) resetTest();
+      setError(staleRunnerProof
+        ? "The runner selection changed since the test. Run Test again before hiring."
+        : missingSetupProof
+          ? `${describeError(cause).body} Run Test again before hiring.`
+          : describeError(cause).body);
     } finally {
       void cache.invalidateQueries({
         queryKey: queryKeys.secrets.myUserSecrets(companyId),
@@ -916,6 +1028,16 @@ function Setup({
   const confirmationEnvironment = created?.defaultEnvironmentId
     ? envs.data?.find((env) => env.id === created.defaultEnvironmentId)
     : environment;
+  const legacySshRecovery = recoverableSavedNativeSsh ? (
+    <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-border bg-muted/30 p-4">
+      <p role="status" className="min-w-0 flex-1 text-sm text-muted-foreground">
+        This saved setup uses Proprio Runner on SSH. New native SSH selections are unavailable, but you can keep the draft and switch it to Legacy.
+      </p>
+      <Button type="button" variant="outline" onClick={() => { setRunner("legacy"); resetTest(); }}>
+        Use Legacy runner
+      </Button>
+    </div>
+  ) : null;
   const createdKimiModel = (
     created?.adapterConfig?.env as Record<string, unknown> | undefined
   )?.KIMI_MODEL_NAME;
@@ -1066,6 +1188,7 @@ function Setup({
                         center
                       />
                     </div>
+                    {legacySshRecovery}
                     {connectionSettingsReady ? <fieldset disabled={!ready} className="contents"><AgentProviderConnection
                       key={environmentId ?? "local"}
                       companyId={companyId}
@@ -1194,6 +1317,7 @@ function Setup({
                     </h2>
                     <fieldset disabled={busy} className="space-y-8">
                       <section className="space-y-5">
+                        {legacySshRecovery}
                         {isDot && <>
                           <p className="text-sm text-muted-foreground">Create this agent, then copy its pairing prompt to your Dot.</p>
                           <ToggleField label="Allow externally billed provider" hint="Dot does not report token usage or cost. Proprio cannot enforce a provider spend ceiling; known company and agent budget limits still apply."
@@ -1486,7 +1610,7 @@ function Setup({
                           <select
                             aria-label="Environment"
                             className={controlClass}
-                            value={environmentOverride}
+                            value={forced.forced ? selectedDefaultEnvironmentId ?? "" : environmentOverride}
                             disabled={forced.forced}
                             onChange={(event) => {
                               void changeEnvironment(event.target.value);

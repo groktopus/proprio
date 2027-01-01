@@ -27,6 +27,14 @@ function fingerprint(config: Record<string, unknown>): string {
 function isImmutableImage(value: unknown): value is string {
   return typeof value === "string" && /^[^\s@]+@sha256:[a-f0-9]{64}$/.test(value);
 }
+function sameTemplateIdentity(value: unknown, expected: SandboxTemplateIdentity): boolean {
+  if (expected === null) return value == null;
+  const actual = record(value);
+  return actual.id === expected.id
+    && actual.capturedAt === expected.capturedAt
+    && actual.templateKind === expected.templateKind
+    && actual.bindingField === expected.bindingField;
+}
 export function parseSandboxPlatformFacts(output: string): PlatformFacts {
   const [os, arch, libc, version] = output.trim().split(/\r?\n/);
   return { platform: os === "Linux" ? "linux" : os === "Darwin" ? "darwin" : "unknown",
@@ -35,11 +43,19 @@ export function parseSandboxPlatformFacts(output: string): PlatformFacts {
     ...(libc === "glibc" ? { glibcVersion: version?.trim() ?? "unknown" } : {}) };
 }
 /** The immutable runner image or snapshot identity of a sandbox environment, or null. */
-export async function sandboxBinding(db: Db, environment: Environment, companyId: string) {
+export async function sandboxBinding(
+  db: Db,
+  environment: Environment,
+  companyId: string,
+  onResolvedCustomImageTemplate?: (identity: SandboxTemplateIdentity) => void,
+) {
   const selectedTemplate: { value: SandboxTemplateIdentity } = { value: null };
   const parsed = await resolveEnvironmentDriverConfigForRuntime(db, companyId, environment, {
     applyCustomImageTemplate: true, readOnlyCustomImageTemplate: true,
-    onResolvedCustomImageTemplate: identity => { selectedTemplate.value = identity; },
+    onResolvedCustomImageTemplate: identity => {
+      selectedTemplate.value = identity;
+      onResolvedCustomImageTemplate?.(identity);
+    },
   });
   if (parsed.driver !== "sandbox") return null;
   const image = parsed.config.image;
@@ -60,7 +76,7 @@ export async function readSandboxPlatformQualification(db: Db, environment: Envi
   if (!binding || (proof.v === 2 ? !("qualifiedSnapshotId" in binding && binding.qualifiedSnapshotId)
     : !("image" in binding) || proof.image !== binding.image)
     || proof.runtimeConfigFingerprint !== binding.runtimeConfigFingerprint
-    || JSON.stringify(proof.template) !== JSON.stringify(binding.template)) return null;
+    || !sameTemplateIdentity(proof.template, binding.template)) return null;
   const facts = record(proof.facts);
   if (typeof facts.platform !== "string" || typeof facts.architecture !== "string"
     || !["glibc", "musl", "unknown"].includes(String(facts.libc))) return null;

@@ -595,9 +595,22 @@ describe("OnboardingWizard — which step it lands on", () => {
 
       await press(stepCta());
       await pickModelSource();
+      const setupVerificationProof = "fixture-onboarding-runner-proof";
+      mockAgentsApi.testEnvironment.mockResolvedValueOnce({
+        adapterType: "claude_local",
+        status: "pass",
+        checks: [{ code: "claude_hello_probe_passed", level: "info", message: "Claude hello probe succeeded." }],
+        testedAt: new Date("2026-03-02T00:00:00Z").toISOString(),
+        setupVerificationProof,
+      });
       await press(stepCta());
 
       expect(mockAgentsApi.testEnvironment).toHaveBeenCalledTimes(1);
+      const [, , testInput] = mockAgentsApi.testEnvironment.mock.calls[0]!;
+      const setupAgentId = mockAgentsApi.create.mock.calls[0]?.[1].setupId;
+      expect(mockAgentsApi.create).toHaveBeenCalledTimes(1);
+      expect(setupAgentId).toEqual(expect.any(String));
+      expect(testInput.agentId).toBe(setupAgentId);
       const probe = await mockAgentsApi.testEnvironment.mock.results[0]?.value;
       expect(probe.checks).toContainEqual(expect.objectContaining({
         code: "claude_hello_probe_passed",
@@ -607,7 +620,39 @@ describe("OnboardingWizard — which step it lands on", () => {
       const [, payload] = mockAgentsApi.hire.mock.calls.at(-1)!;
       expect(payload.role).toBe("general");
       expect(payload.name).toBe("Ada");
-      expect(payload.setupAgentId).toBe(mockAgentsApi.create.mock.calls[0]?.[1].setupId);
+      expect(payload.setupAgentId).toBe(setupAgentId);
+      expect(payload.setupVerificationProof).toBe(setupVerificationProof);
+    });
+
+    it("keeps SSH onboarding on the supported Legacy path", async () => {
+      mockEnvironmentsApi.list.mockResolvedValue([{
+        id: "ssh-1", name: "Remote SSH", driver: "ssh", status: "active", config: {},
+      }]);
+      mockInstanceSettingsApi.get.mockResolvedValue({ defaultEnvironmentId: "ssh-1" });
+      mockAdaptersApi.list.mockResolvedValue(["claude_local", "codex_local"].map(type => ({
+        type, loaded: true, disabled: false, defaultRunner: "legacy", supportedRunners: ["legacy"],
+      })));
+      await openOnAgentStep();
+      await nameAgent("Ada");
+      await press(stepCta());
+      await pickModelSource();
+      await settle();
+
+      expect(document.body.textContent).toContain("SSH environments use the Legacy runner");
+      mockAgentsApi.testEnvironment.mockResolvedValueOnce({
+        adapterType: "claude_local",
+        status: "pass",
+        checks: [{ code: "claude_hello_probe_passed", level: "info", message: "Claude hello probe succeeded." }],
+        testedAt: new Date("2026-03-02T00:00:00Z").toISOString(),
+        setupVerificationProof: "ssh-legacy-setup-proof",
+      });
+      await press(stepCta());
+
+      const [, , testInput] = mockAgentsApi.testEnvironment.mock.calls.at(-1)!;
+      expect(testInput.environmentId).toBe("ssh-1");
+      expect(testInput.runner).toBeUndefined();
+      const [, hirePayload] = mockAgentsApi.hire.mock.calls.at(-1)!;
+      expect(hirePayload.runner).toBeUndefined();
     });
 
     it("does not offer a way back behind the step it entered on", async () => {

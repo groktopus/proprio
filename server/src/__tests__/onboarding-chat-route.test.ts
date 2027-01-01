@@ -12,6 +12,7 @@ import { secretService } from "../services/secrets.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { documentService } from "../services/documents.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { agentEnvironmentTestService } from "../services/agent-environment-test.js";
 import { ONBOARDING_CHAT_GREETING_REASON } from "../services/onboarding-chat-prompt.js";
 import { lockAgentOnboardingReadiness } from "../lib/agent-onboarding-readiness-lock.js";
 import { agentConfigurationRevision } from "../lib/agent-configuration-revision.js";
@@ -43,8 +44,13 @@ describeEmbeddedPostgres("onboarding chat", () => {
     const rawBinding = agent!.runtimeConfig?.aiConnection;
     const binding = rawBinding && typeof rawBinding === "object" && !Array.isArray(rawBinding)
       ? rawBinding as Record<string, unknown> : null;
+    const environmentId = await agentEnvironmentTestService(ctx.db).resolveAdapterTestEnvironmentId(
+      agent!.companyId,
+      agent!.defaultEnvironmentId,
+      agent!.adapterType === "proprio_runner" && agent!.adapterConfig.provider === "acpx" && agent!.adapterConfig.acpxAgent === "copilot",
+    );
     const dependencies = await readHarnessVerificationDependencies(ctx.db, {
-      companyId: agent!.companyId, binding, environmentId: agent!.defaultEnvironmentId,
+      companyId: agent!.companyId, binding, environmentId,
     });
     const [verified] = await ctx.db.update(agents).set({
       harnessVerifiedDigest: `v4:hmac-sha256:${agentConfigurationRevision(agent!)}:${runnerRevision}:${harnessVerificationDependencyRevision(dependencies)}:${"a".repeat(64)}`,

@@ -24,6 +24,12 @@ import { quotaCredentialRecoveryPath, quotaCredentialRecovery, quotaCredentialHa
 import { reconcileRetainedAiCleanup, retainAiCredentialCleanup } from "../services/retained-ai-credential-cleanup.js";
 import { readAiConnectionConfigurationFailure } from "../services/ai-connection-configuration-failure.js";
 import { aiConnectionService } from "../services/ai-connections.js";
+import {
+  createAgentSetupRunnerProofContext,
+  sameAgentSetupRunnerProofContext,
+  signAgentSetupRunnerProof,
+  verifyAgentSetupRunnerProof,
+} from "../services/agent-setup-runner-verification.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
 import { syncConnectionCredentialBindings } from "../services/connection-credential-bindings.js";
 import * as codexAdapter from "@groktopus/adapter-codex-local/server";
@@ -2871,36 +2877,288 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
 
   it("saves a restricted shared connection during setup and installs it only when setup finishes", async () => {
     const { requireServerAdapter } = await import("../adapters/index.js");
+    const { errorHandler } = await import("../middleware/index.js");
     const setupId = randomUUID();
     const account = await service.save(companyId, "alice", { provider: "anthropic", method: "api_key", ownership: "shared", name: "Shared setup", apiKey: "fixture", agentIds: [], allAgents: false }, "fixture-setup-key");
     const selected = { provider: "anthropic", method: "api_key", mode: "shared", ...account } as const;
     const app = express(); app.use(express.json());
     app.use((req, _res, next) => { req.actor = { type: "board", source: "local_implicit", userId: "alice", companyIds: [companyId] }; next(); });
     app.use("/api", agentRoutes(db));
-    app.use((error: { status?: number; message: string }, _req: express.Request, res: express.Response, _next: express.NextFunction) => { res.status(error.status ?? 500).json({ error: error.message }); });
+    app.use(errorHandler);
     const initial = await request(app).post(`/api/companies/${companyId}/agents`).send({ setupId, name: "Shared setup agent", adapterType: "claude_local", runner: "legacy" });
     expect(initial.status, JSON.stringify(initial.body)).toBe(201);
     const probe = vi.spyOn(requireServerAdapter("claude_local"), "testEnvironment");
     const providerRequest = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 200 }));
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
     try {
       const saved = await request(app).patch(`/api/agents/${setupId}`).send({ runtimeConfig: { aiConnection: selected } });
       expect(saved.status, JSON.stringify(saved.body)).toBe(200);
       expect(saved.body).toMatchObject({ pauseReason: "setup", runtimeConfig: { aiConnection: selected } });
       expect(probe).not.toHaveBeenCalled();
-      probe.mockResolvedValue({ adapterType: "claude_local", status: "pass", checks: [], testedAt: new Date().toISOString() });
+      Object.defineProperty(process, "platform", { ...originalPlatform, value: "linux" });
+      probe.mockResolvedValue({ adapterType: "claude_local", status: "pass", checks: [
+        { code: "claude_hello_probe_passed", level: "info", message: "The selected account completed the Claude hello test." },
+      ], testedAt: new Date().toISOString() });
       const tested = await request(app).post(`/api/companies/${companyId}/adapters/claude_local/test-environment`).send({
-        agentId: setupId, runner: "legacy", adapterConfig: {}, aiConnection: selected,
+        agentId: setupId, runner: "legacy", adapterConfig: {},
       });
       expect(tested.status, JSON.stringify(tested.body)).toBe(200);
+      expect(tested.body, JSON.stringify(tested.body)).toMatchObject({
+        verification: { performed: "account_model", backend: "legacy", outcome: "passed" },
+      });
+      expect(tested.body.checks).toContainEqual(expect.objectContaining({ code: "ai_connection_tested", level: "info" }));
+      expect(probe).toHaveBeenCalledWith(expect.objectContaining({
+        config: expect.objectContaining({
+          managedAiConnection: expect.objectContaining({ connectionId: account.connectionId }),
+        }),
+      }));
       expect(probe).toHaveBeenCalledTimes(1);
       expect(await db.select().from(toolConnectionInstalls).where(eq(toolConnectionInstalls.targetId, setupId))).toHaveLength(0);
+      const missingProof = await request(app).post(`/api/companies/${companyId}/agent-hires`).send({
+        setupAgentId: setupId, name: "Shared setup agent", adapterType: "claude_local", runner: "legacy",
+        runtimeConfig: { aiConnection: selected },
+      });
+      expect(missingProof.status, JSON.stringify(missingProof.body)).toBe(409);
+      expect(missingProof.body.details?.code ?? missingProof.body.code, JSON.stringify(missingProof.body)).toBe("agent_setup_runner_verification_stale");
+      expect((await db.select().from(agents).where(eq(agents.id, setupId)))[0].lifecycleHolds).toContain("setup");
+      const changedChoice = await request(app).post(`/api/companies/${companyId}/agent-hires`).send({
+        setupAgentId: setupId, name: "Shared setup agent", adapterType: "claude_local", runner: "legacy",
+        runnerChoice: "auto", runtimeConfig: { aiConnection: selected }, setupVerificationProof: tested.body.setupVerificationProof,
+      });
+      expect(changedChoice.status, JSON.stringify(changedChoice.body)).toBe(409);
+      expect(changedChoice.body.details?.code ?? changedChoice.body.code).toBe("agent_setup_runner_verification_stale");
+      expect((await db.select().from(agents).where(eq(agents.id, setupId)))[0].lifecycleHolds).toContain("setup");
       const finished = await request(app).post(`/api/companies/${companyId}/agent-hires`).send({
-        setupAgentId: setupId, name: "Shared setup agent", adapterType: "claude_local", runner: "legacy", runtimeConfig: { aiConnection: selected },
+        setupAgentId: setupId, name: "Shared setup agent", adapterType: "claude_local", runner: "legacy",
+        runtimeConfig: { aiConnection: selected }, setupVerificationProof: tested.body.setupVerificationProof,
       });
       expect(finished.status, JSON.stringify(finished.body)).toBe(201);
       expect(finished.body.agent.id).toBe(setupId);
       expect(await db.select().from(toolConnectionInstalls).where(and(eq(toolConnectionInstalls.connectionId, account.connectionId), eq(toolConnectionInstalls.targetId, setupId)))).toHaveLength(1);
-    } finally { probe.mockRestore(); providerRequest.mockRestore(); }
+    } finally {
+      Object.defineProperty(process, "platform", originalPlatform);
+      probe.mockRestore();
+      providerRequest.mockRestore();
+    }
+  });
+
+  it("does not bind a setup test to a shared connection revision changed during the probe", async () => {
+    const { requireServerAdapter } = await import("../adapters/index.js");
+    const { errorHandler } = await import("../middleware/index.js");
+    const setupId = randomUUID();
+    const account = await service.save(companyId, "alice", { provider: "anthropic", method: "api_key", ownership: "shared", name: "Concurrent setup", apiKey: "fixture", agentIds: [], allAgents: false }, "fixture-concurrent-setup-key");
+    const selected = { provider: "anthropic", method: "api_key", mode: "shared", ...account } as const;
+    const app = express(); app.use(express.json());
+    app.use((req, _res, next) => { req.actor = { type: "board", source: "local_implicit", userId: "alice", companyIds: [companyId] }; next(); });
+    app.use("/api", agentRoutes(db));
+    app.use(errorHandler);
+    const initial = await request(app).post(`/api/companies/${companyId}/agents`).send({
+      setupId, name: "Concurrent setup agent", adapterType: "claude_local", runner: "legacy",
+    });
+    expect(initial.status, JSON.stringify(initial.body)).toBe(201);
+    const probe = vi.spyOn(requireServerAdapter("claude_local"), "testEnvironment");
+    const providerRequest = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 200 }));
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    const [connectionBeforeProbe] = await db.select({ updatedAt: toolConnections.updatedAt })
+      .from(toolConnections).where(eq(toolConnections.id, account.connectionId));
+    let mutateDuringProbe = true;
+    try {
+      const saved = await request(app).patch(`/api/agents/${setupId}`).send({ runtimeConfig: { aiConnection: selected } });
+      expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+      const proofContextInput = {
+        companyId, setupAgentId: setupId, actorUserId: "alice", runnerChoice: "legacy" as const,
+        adapterType: "claude_local", adapterConfig: {}, accountBinding: selected,
+        defaultEnvironmentId: null, target: null,
+      };
+      const proofContextBeforeProbe = await createAgentSetupRunnerProofContext(db, proofContextInput);
+      Object.defineProperty(process, "platform", { ...originalPlatform, value: "linux" });
+      probe.mockImplementation(async () => {
+        if (mutateDuringProbe) {
+          mutateDuringProbe = false;
+          await db.update(toolConnections)
+            .set({ updatedAt: new Date(Date.now() + 1000) })
+            .where(eq(toolConnections.id, account.connectionId));
+        }
+        return {
+          adapterType: "claude_local",
+          status: "pass",
+          checks: [{ code: "claude_hello_probe_passed", level: "info", message: "The selected account completed the Claude hello test." }],
+          testedAt: new Date().toISOString(),
+        };
+      });
+      const tested = await request(app).post(`/api/companies/${companyId}/adapters/claude_local/test-environment`).send({
+        agentId: setupId, runner: "legacy", adapterConfig: {}, aiConnection: selected,
+      });
+      expect(tested.status, JSON.stringify(tested.body)).toBe(200);
+      const [connectionAfterProbe] = await db.select({ updatedAt: toolConnections.updatedAt })
+        .from(toolConnections).where(eq(toolConnections.id, account.connectionId));
+      expect(connectionAfterProbe?.updatedAt).not.toEqual(connectionBeforeProbe?.updatedAt);
+      const proofContextAfterProbe = await createAgentSetupRunnerProofContext(db, proofContextInput);
+      expect(proofContextAfterProbe?.dependencyFingerprint)
+        .not.toEqual(proofContextBeforeProbe?.dependencyFingerprint);
+      expect(tested.body.setupVerificationProof).toBeUndefined();
+
+      const stale = await request(app).post(`/api/companies/${companyId}/agent-hires`).send({
+        setupAgentId: setupId,
+        name: "Concurrent setup agent",
+        adapterType: "claude_local",
+        runner: "legacy",
+        runtimeConfig: { aiConnection: selected },
+        setupVerificationProof: tested.body.setupVerificationProof,
+      });
+      expect(stale.status, JSON.stringify(stale.body)).toBe(409);
+      expect(stale.body.details?.code ?? stale.body.code).toBe("agent_setup_runner_verification_stale");
+      expect((await db.select().from(agents).where(eq(agents.id, setupId)))[0].lifecycleHolds).toContain("setup");
+      expect(await db.select().from(toolConnectionInstalls).where(eq(toolConnectionInstalls.targetId, setupId))).toHaveLength(0);
+
+      const retested = await request(app).post(`/api/companies/${companyId}/adapters/claude_local/test-environment`).send({
+        agentId: setupId, runner: "legacy", adapterConfig: {}, aiConnection: selected,
+      });
+      expect(retested.status, JSON.stringify(retested.body)).toBe(200);
+      expect(retested.body.setupVerificationProof).toEqual(expect.any(String));
+      const hired = await request(app).post(`/api/companies/${companyId}/agent-hires`).send({
+        setupAgentId: setupId,
+        name: "Concurrent setup agent",
+        adapterType: "claude_local",
+        runner: "legacy",
+        runtimeConfig: { aiConnection: selected },
+        setupVerificationProof: retested.body.setupVerificationProof,
+      });
+      expect(hired.status, JSON.stringify(hired.body)).toBe(201);
+      expect(await db.select().from(toolConnectionInstalls).where(eq(toolConnectionInstalls.targetId, setupId))).toHaveLength(1);
+    } finally {
+      Object.defineProperty(process, "platform", originalPlatform);
+      probe.mockRestore();
+      providerRequest.mockRestore();
+    }
+  });
+
+  it("does not issue a runner proof when SSH host-auth policy changes during Test", async () => {
+    const { requireServerAdapter } = await import("../adapters/index.js");
+    const { instanceSettingsService } = await import("../services/instance-settings.js");
+    const targetModule = await import("../services/environment-execution-target.js");
+    const setupId = randomUUID();
+    const [environment] = await db.insert(environments).values({
+      name: `SSH host-auth setup ${randomUUID()}`,
+      driver: "ssh",
+      status: "active",
+      config: {
+        host: "fixture.example.test",
+        port: 22,
+        username: "fixture",
+        remoteWorkspacePath: "/srv/proprio",
+        useHostAuth: true,
+      },
+    }).returning();
+    await db.insert(agents).values({
+      id: setupId, companyId, createdByUserId: "alice", name: "SSH setup", adapterType: "proprio_runner",
+      adapterConfig: { provider: "codex", model: "gpt-5.6" }, defaultEnvironmentId: environment.id,
+      status: "paused", lifecycleState: "paused", pauseReason: "setup", lifecycleHolds: ["setup"],
+    });
+    const settings = instanceSettingsService(db);
+    const previousSettings = await settings.get();
+    const app = express(); app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = { type: "board", source: "local_implicit", userId: "alice", companyIds: [companyId] };
+      next();
+    });
+    app.use("/api", agentRoutes(db));
+    app.use((error: { status?: number; message: string }, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+      res.status(error.status ?? 500).json({ error: error.message });
+    });
+    const selectionModule = await import("../services/agent-runner-selection.js");
+    const selection = vi.spyOn(selectionModule, "resolveNewAgentRunnerForCompany").mockImplementation(async (_db, _companyId, input) => {
+      input.onRunnerTarget?.({ driver: "ssh", platform: "linux", architecture: "x64" });
+      return { adapterType: "proprio_runner", adapterConfig: { ...input.adapterConfig, provider: "codex", model: "gpt-5.6" } };
+    });
+    const sshExecutionTarget = {
+      kind: "remote", transport: "ssh", remoteCwd: "/srv/proprio",
+      spec: {
+        host: "fixture.example.test", port: 22, username: "fixture", remoteCwd: "/srv/proprio",
+        remoteWorkspacePath: "/srv/proprio", useHostAuth: true,
+      },
+    };
+    const resolveTarget = vi.spyOn(targetModule, "resolveEnvironmentExecutionTarget").mockResolvedValue(sshExecutionTarget as never);
+    const probe = vi.spyOn(requireServerAdapter("proprio_runner"), "testEnvironment").mockImplementation(async context => {
+      expect(context.config.homeMode).toBe("preconfigured");
+      await db.update(environments).set({
+        config: { ...environment.config, useHostAuth: false },
+        updatedAt: new Date(Date.now() + 1000),
+      }).where(eq(environments.id, environment.id));
+      return { adapterType: "proprio_runner", status: "pass", checks: [], testedAt: new Date().toISOString() };
+    });
+    try {
+      await settings.updateExperimental({ enableNativeRunner: true });
+      const tested = await request(app).post(`/api/companies/${companyId}/adapters/codex_local/test-environment`).send({
+        agentId: setupId, runner: "proprio", adapterConfig: { provider: "codex", model: "gpt-5.6" },
+      });
+      expect(tested.status, JSON.stringify(tested.body)).toBe(200);
+      expect(tested.body.setupVerificationProof).toBeUndefined();
+      expect(probe).toHaveBeenCalledOnce();
+    } finally {
+      await settings.updateExperimental(previousSettings.experimental);
+      await db.delete(agents).where(eq(agents.id, setupId));
+      await db.delete(environments).where(eq(environments.id, environment.id));
+      probe.mockRestore();
+      resolveTarget.mockRestore();
+      selection.mockRestore();
+    }
+  });
+
+  it("invalidates setup proof when the responsible user's referenced secret rotates", async () => {
+    const vault = secretService(db);
+    const definition = await vault.createUserSecretDefinition(companyId, {
+      key: `setup-secret-${randomUUID()}`,
+      name: "Setup account key",
+      provider: "local_encrypted",
+    }, { userId: "alice" });
+    const initialValue = "setup-secret-before-rotation";
+    const replacementValue = "setup-secret-after-rotation";
+    const secret = await vault.createCurrentUserSecretValue(companyId, "alice", {
+      definitionId: definition.id,
+      value: initialValue,
+    }, { userId: "alice" });
+    const input = {
+      companyId,
+      setupAgentId: randomUUID(),
+      actorUserId: "alice",
+      runnerChoice: "proprio" as const,
+      adapterType: "proprio_runner",
+      adapterConfig: {
+        provider: "codex",
+        model: "gpt-5.6",
+        env: {
+          OPENAI_API_KEY: {
+            type: "user_secret_ref",
+            key: definition.key,
+            version: "latest",
+            required: true,
+          },
+        },
+      },
+      accountBinding: null,
+      defaultEnvironmentId: null,
+      target: null,
+    };
+    const testedContext = await createAgentSetupRunnerProofContext(db, input);
+    if (!testedContext) throw new Error("Expected the initial setup proof context to be available");
+    const proof = signAgentSetupRunnerProof(testedContext, {
+      performed: "runner_test",
+      backend: "proprio",
+      outcome: "passed",
+    });
+    const proofPayload = Buffer.from(proof.split(".")[0]!, "base64url").toString("utf8");
+
+    await vault.rotateCurrentUserSecretValue(companyId, "alice", secret.id, {
+      value: replacementValue,
+    }, { userId: "alice" });
+
+    const currentContext = await createAgentSetupRunnerProofContext(db, input);
+    if (!currentContext) throw new Error("Expected the setup proof context to remain available without an environment snapshot");
+    expect(sameAgentSetupRunnerProofContext(testedContext, currentContext)).toBe(false);
+    expect(verifyAgentSetupRunnerProof(proof, currentContext)).toBe(false);
+    expect(proofPayload).not.toContain(initialValue);
+    expect(proofPayload).not.toContain(replacementValue);
   });
 
   it.each([["responsible_user", "codex_local"], ["shared", "codex_local"], ["responsible_user", "claude_local"]] as const)("drops a superseded saved %s connection when %s setup changes authentication", async (mode, adapterType) => {

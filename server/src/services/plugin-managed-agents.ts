@@ -663,6 +663,7 @@ export function pluginManagedAgentService(
         adapterConfig: resetAdapterConfig,
         defaultEnvironmentId: reconciled.agent.defaultEnvironmentId,
         runner: sameCodexHarness ? agentRunner(reconciled.agent.adapterType) : undefined,
+        requireTargetResolution: !retainedNative,
       });
       // Reset content through the canonical CAS path before changing defaults.
       // A conflict must leave the existing adapter configuration untouched.

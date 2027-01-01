@@ -8,6 +8,11 @@ describe("held agent setup choice", () => {
     expect(pendingAgentSetupChoice(draft)).toEqual(choice);
     expect(pendingAgentSetupDisplayAdapter(draft)).toBe("antigravity_runtime");
   });
+  it.each(["auto", "legacy"] as const)("restores Claude's saved %s runner intent without changing its adapter", runner => {
+    const draft = { pauseReason: "setup", adapterType: "claude_local", metadata: { setupRunnerChoice: runner } };
+    expect(pendingAgentSetupChoice(draft)).toEqual({ adapterType: "claude_local", runnerProvider: "claude", runner });
+    expect(pendingAgentSetupDisplayAdapter(draft)).toBeUndefined();
+  });
   it.each([
     { pauseReason: null, metadata: { setupAdapterPending: true, setupAdapterChoice: choice } },
     { pauseReason: "setup", metadata: { setupAdapterPending: false, setupAdapterChoice: choice } },

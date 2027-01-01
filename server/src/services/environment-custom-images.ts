@@ -7,6 +7,7 @@ import type { Db } from "@groktopus/db";
 import {
   environmentCustomImageSetupSessions,
   environmentCustomImageTemplates,
+  environments,
 } from "@groktopus/db";
 import {
   ENVIRONMENT_CUSTOM_IMAGE_SETUP_CONNECTION_TYPES,
@@ -66,6 +67,14 @@ import { logActivity } from "./activity-log.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 
 const ACTIVE_SETUP_STATUSES = ["starting", "waiting_for_user", "capturing"] as const;
+
+async function lockEnvironmentForTemplateMutation(db: Pick<Db, "select">, environmentId: string) {
+  const [environment] = await db.select({ id: environments.id })
+    .from(environments)
+    .where(eq(environments.id, environmentId))
+    .for("update");
+  if (!environment) throw notFound("Environment not found");
+}
 const DEFAULT_SETUP_TTL_SECONDS = 60 * 60;
 const DEFAULT_CONNECTION_EXPIRES_IN_MINUTES = 15;
 const SETUP_RPC_COMPANY_ID_METADATA_KEY = "setupRpcCompanyId";
@@ -1028,6 +1037,7 @@ export function environmentCustomImageService(
           : baseTemplateMetadata;
         const now = input.now ?? new Date();
         const templateRow = await db.transaction(async (tx) => {
+          await lockEnvironmentForTemplateMutation(tx, session.environmentId);
           const templateId = randomUUID();
           const supersededRows = await tx
             .update(environmentCustomImageTemplates)
@@ -1189,15 +1199,23 @@ export function environmentCustomImageService(
           ...secretRefExcludePaths,
         ],
       });
-      const row = await db
-        .update(environmentCustomImageTemplates)
-        .set({ sourceEnvironmentConfigFingerprint: nextFingerprint, updatedAt: now })
-        .where(eq(environmentCustomImageTemplates.id, template.id))
-        .returning()
-        .then((rows) => rows[0] ?? null);
+      const row = await db.transaction(async (tx) => {
+        await lockEnvironmentForTemplateMutation(tx, input.environmentId);
+        return tx
+          .update(environmentCustomImageTemplates)
+          .set({ sourceEnvironmentConfigFingerprint: nextFingerprint, updatedAt: now })
+          .where(and(
+            eq(environmentCustomImageTemplates.id, template.id),
+            eq(environmentCustomImageTemplates.environmentId, input.environmentId),
+            eq(environmentCustomImageTemplates.status, "active"),
+          ))
+          .returning()
+          .then((rows) => rows[0] ?? null);
+      });
+      if (!row) return { action: "none" };
       return {
         action: "relinked",
-        template: row ? environmentCustomImageTemplateFromRow(row) : template,
+        template: environmentCustomImageTemplateFromRow(row),
       };
     },
 
@@ -1298,6 +1316,7 @@ export function environmentCustomImageService(
       };
 
       const row = await db.transaction(async (tx) => {
+        await lockEnvironmentForTemplateMutation(tx, input.environmentId);
         const updated = await tx
           .update(environmentCustomImageTemplates)
           .set({ sourceEnvironmentConfigFingerprint: nextFingerprint, updatedAt: now })
@@ -1357,6 +1376,7 @@ export function environmentCustomImageService(
       if (!previousRow) throw notFound("Previous environment customImage template not found");
       const now = input.now ?? new Date();
       const [supersededRow, activeRow] = await db.transaction(async (tx) => {
+        await lockEnvironmentForTemplateMutation(tx, input.environmentId);
         const [nextSuperseded] = await tx
           .update(environmentCustomImageTemplates)
           .set({
@@ -1364,7 +1384,11 @@ export function environmentCustomImageService(
             supersededByTemplateId: previousRow.id,
             updatedAt: now,
           })
-          .where(eq(environmentCustomImageTemplates.id, active.id))
+          .where(and(
+            eq(environmentCustomImageTemplates.id, active.id),
+            eq(environmentCustomImageTemplates.environmentId, input.environmentId),
+            eq(environmentCustomImageTemplates.status, "active"),
+          ))
           .returning();
         const [nextActive] = await tx
           .update(environmentCustomImageTemplates)
@@ -1373,7 +1397,12 @@ export function environmentCustomImageService(
             supersededByTemplateId: null,
             updatedAt: now,
           })
-          .where(eq(environmentCustomImageTemplates.id, previousRow.id))
+          .where(and(
+            eq(environmentCustomImageTemplates.id, previousRow.id),
+            eq(environmentCustomImageTemplates.environmentId, input.environmentId),
+            eq(environmentCustomImageTemplates.status, "superseded"),
+            eq(environmentCustomImageTemplates.supersededByTemplateId, active.id),
+          ))
           .returning();
         return [nextSuperseded, nextActive] as const;
       });
@@ -1396,12 +1425,19 @@ export function environmentCustomImageService(
         ? await resolveTemplateDeleteProvider(active)
         : null;
       const now = input.now ?? new Date();
-      const row = await db
-        .update(environmentCustomImageTemplates)
-        .set({ status: "revoked", updatedAt: now })
-        .where(eq(environmentCustomImageTemplates.id, active.id))
-        .returning()
-        .then((rows) => rows[0] ?? null);
+      const row = await db.transaction(async (tx) => {
+        await lockEnvironmentForTemplateMutation(tx, input.environmentId);
+        return tx
+          .update(environmentCustomImageTemplates)
+          .set({ status: "revoked", updatedAt: now })
+          .where(and(
+            eq(environmentCustomImageTemplates.id, active.id),
+            eq(environmentCustomImageTemplates.environmentId, input.environmentId),
+            eq(environmentCustomImageTemplates.status, "active"),
+          ))
+          .returning()
+          .then((rows) => rows[0] ?? null);
+      });
       if (!row) throw notFound("Active environment customImage template not found");
       const template = environmentCustomImageTemplateFromRow(row);
       if (deleteProvider) {

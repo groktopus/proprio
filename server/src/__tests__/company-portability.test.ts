@@ -8,12 +8,22 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { CompanyPortabilityFileEntry } from "@groktopus/shared";
 import { runnerApiResponseReservations } from "@groktopus/db";
 
-const runnerTarget = vi.hoisted(() => ({ driver: "local", platform: "linux", architecture: "x64" }));
+const runnerTarget = vi.hoisted(() => ({
+  driver: "local" as "local" | "ssh",
+  platform: "linux",
+  architecture: "x64",
+}));
 
 vi.mock("../services/agent-runner-selection.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../services/agent-runner-selection.js")>();
-  return { ...actual, resolveNewAgentRunnerForCompany: vi.fn(async (...[_db, _companyId, input]: Parameters<typeof actual.resolveNewAgentRunnerForCompany>) =>
-    actual.resolveNewAgentRunner({ ...input, target: runnerTarget })) };
+  return {
+    ...actual,
+    resolveAgentRunnerEnvironmentForCompany: vi.fn(async () => ({ environment: null, driver: runnerTarget.driver })),
+    resolveNewAgentRunnerForCompany: vi.fn(async (...[_db, _companyId, input]: Parameters<typeof actual.resolveNewAgentRunnerForCompany>) => {
+      const preservesNative = input.preservePersistedNative === true;
+      return actual.resolveNewAgentRunner(preservesNative ? input : { ...input, target: runnerTarget });
+    }),
+  };
 });
 
 const companySvc = {
@@ -241,6 +251,7 @@ describe("company portability", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    runnerTarget.driver = "local";
     runnerTarget.platform = "linux";
     runnerTarget.architecture = "x64";
     agentSvc.getById.mockImplementation(async (id: string) => (await agentSvc.list()).find((agent: { id: string }) => agent.id === id) ?? null);
@@ -6134,6 +6145,71 @@ describe("company portability", () => {
     expect(agentSvc.create).toHaveBeenCalledWith("company-1", expect.objectContaining({ adapterType: runner === "legacy" ? "codex_local" : "proprio_runner", runner, adapterConfig: expect.objectContaining(runner === "proprio" ? { provider: "codex", model: "gpt-5.4" } : { model: "gpt-5.4" }) }), { createdByUserId: "user-1" });
     await portability.importBundle({ source: { type: "inline", rootPath: exported.rootPath, files: exported.files }, include: { company: false, agents: true, projects: false, issues: false }, target: { mode: "existing_company", companyId: "company-1" }, agents: "all", collisionStrategy: "rename", adapterOverrides: { claudecoder: { adapterType: "codex_local", adapterConfig: { model: "gpt-5.5" } } } }, "user-1");
     expect(agentSvc.create).toHaveBeenLastCalledWith("company-1", expect.objectContaining({ adapterType: runner === "legacy" ? "codex_local" : "proprio_runner", runner, adapterConfig: expect.objectContaining({ model: "gpt-5.5" }) }), { createdByUserId: "user-1" });
+  });
+
+  it("rejects a new native SSH import while preserving a matching native agent and Legacy imports", async () => {
+    runnerTarget.driver = "ssh";
+    const [baseAgent] = await agentSvc.list();
+    const nativeAgent = {
+      ...baseAgent!,
+      adapterType: "proprio_runner",
+      adapterConfig: { provider: "codex", model: "gpt-5.4" },
+    };
+    agentSvc.list.mockResolvedValue([nativeAgent]);
+    const portability = companyPortabilityService({} as any);
+    const nativeExport = await portability.exportBundle("company-1", {
+      include: { company: false, agents: true, projects: false, issues: false },
+    });
+    const nativeImport = {
+      source: { type: "inline" as const, rootPath: nativeExport.rootPath, files: nativeExport.files },
+      include: { company: false, agents: true, projects: false, issues: false },
+      target: { mode: "existing_company" as const, companyId: "company-1" },
+      agents: "all" as const,
+      collisionStrategy: "rename" as const,
+    };
+
+    agentSvc.list.mockResolvedValue([]);
+    agentSvc.create.mockImplementation(async (_companyId: string, input: Record<string, unknown>) => ({
+      id: "agent-imported",
+      ...input,
+    }));
+    await expect(portability.importBundle(nativeImport, "user-1")).rejects.toMatchObject({
+      status: 422,
+      details: { code: "agent_runner_unavailable" },
+    });
+    expect(agentSvc.create).not.toHaveBeenCalled();
+
+    agentSvc.list.mockResolvedValue([nativeAgent]);
+    agentSvc.update.mockImplementation(async (id: string, input: Record<string, unknown>) => ({
+      id,
+      ...nativeAgent,
+      ...input,
+    }));
+    await portability.importBundle({ ...nativeImport, collisionStrategy: "replace" }, "user-1");
+    expect(agentSvc.update).toHaveBeenCalledWith(nativeAgent.id, expect.objectContaining({
+      adapterType: "proprio_runner",
+      adapterConfig: expect.objectContaining({ provider: "codex", model: "gpt-5.4" }),
+    }));
+
+    const legacyAgent = {
+      ...baseAgent!,
+      adapterType: "codex_local",
+      adapterConfig: { model: "gpt-5.4" },
+    };
+    agentSvc.list.mockResolvedValue([legacyAgent]);
+    const legacyExport = await portability.exportBundle("company-1", {
+      include: { company: false, agents: true, projects: false, issues: false },
+    });
+    agentSvc.list.mockResolvedValue([]);
+    await portability.importBundle({
+      ...nativeImport,
+      source: { type: "inline", rootPath: legacyExport.rootPath, files: legacyExport.files },
+    }, "user-1");
+    expect(agentSvc.create).toHaveBeenLastCalledWith("company-1", expect.objectContaining({
+      adapterType: "codex_local",
+      runner: "legacy",
+      adapterConfig: expect.objectContaining({ model: "gpt-5.4" }),
+    }), { createdByUserId: "user-1" });
   });
 
   it("rejects an invalid package runner without selecting a default or creating an agent", async () => {

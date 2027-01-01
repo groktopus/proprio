@@ -146,6 +146,8 @@ export type BuiltInAgentReset = z.infer<typeof builtInAgentResetSchema>;
 
 export const createAgentHireSchema = createAgentSchema.omit({ setupId: true }).extend({
   setupAgentId: z.string().guid().optional(),
+  runnerChoice: z.enum(["auto", "proprio", "legacy"]).optional(),
+  setupVerificationProof: z.string().max(16_384).optional(),
   sourceIssueId: z.string().guid().optional().nullable(),
   sourceIssueIds: z.array(z.string().guid()).optional(),
   // Agent-authored hires may explicitly request the caller's native runner
@@ -286,6 +288,7 @@ export type ResetAgentSession = z.infer<typeof resetAgentSessionSchema>;
 
 export const testAdapterEnvironmentSchema = z.object({
   runner: z.enum(["auto", "proprio", "legacy"]).optional(),
+  runnerChoice: z.enum(["auto", "proprio", "legacy"]).optional(),
   aiConnection: aiConnectionBindingSchema.optional(),
   /** Saved agent whose redacted environment entries are restored for this probe. */
   agentId: z.string().guid().optional(),

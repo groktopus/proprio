@@ -198,6 +198,10 @@ function hasSuccessfulInference(
     && nativeSelected;
   const nativeClaudeProbePassed = nativeClaudeSelected && result.checks.some((check) =>
     check.level === "info" && check.code === "claude_hello_probe_passed");
+  const nativeCodexProbePassed = result.adapterType === "proprio_runner"
+    && selectedHarness === "codex_local"
+    && nativeSelected
+    && result.checks.some((check) => check.level === "info" && check.code === "codex_hello_probe_passed");
   const acceptedPrefixes = nativeClaudeSelected
     ? []
     : result.adapterType === "proprio_runner" && nativeSelected
@@ -205,7 +209,7 @@ function hasSuccessfulInference(
     : result.adapterType === "proprio_runner"
       ? [selectedHarness, harnessProbePrefix]
     : [result.adapterType, result.adapterType.endsWith("_local") ? result.adapterType.slice(0, -"_local".length) : result.adapterType];
-  return result.status !== "fail" && (nativeClaudeProbePassed || (!nativeClaudeSelected && result.checks.some((check) =>
+  return result.status !== "fail" && (nativeClaudeProbePassed || nativeCodexProbePassed || (!nativeClaudeSelected && result.checks.some((check) =>
     check.level === "info" && acceptedPrefixes.some((prefix) =>
       check.code === `${prefix}_hello_probe_passed`))));
 }
@@ -866,9 +870,6 @@ function OnboardingWizardInner({
     connectedSelectionRef.current = { agentId, selection: connectionSelection,
       defaultRevision: defaultSelectionsRef.current.get(JSON.stringify([createdCompanyId, managedProvider]))?.revision ?? 0 };
   }
-  if (createdAgentId && connectedSelectionRef.current?.agentId !== createdAgentId) {
-    rememberConnectedSelection(createdAgentId);
-  }
   const gatewayLookupFailed = hasGatewaySelection && !connectionModelState.refreshing
     && Boolean(connectionModelState.error || (!connectionModels && !connectionModelState.loading));
   const connectionModelReady = (!hasGatewaySelection && !connectionModels) || Boolean(connectionModels
@@ -1090,7 +1091,7 @@ function OnboardingWizardInner({
     queryKey: queryKeys.adapters.availability(createdCompanyId, resolvedLoginEnvironmentId),
     queryFn: () => adaptersApi.list({ companyId: createdCompanyId!, environmentId: resolvedLoginEnvironmentId }),
     enabled: Boolean(createdCompanyId) && effectiveOnboardingOpen && step === 4
-      && loginEnvironmentSettingsReady,
+      && loginEnvironmentSettingsReady && !createdAgentId,
   });
   const runnerDiscoveryView = useQueryView(runnerDiscovery);
   const {
@@ -1107,7 +1108,8 @@ function OnboardingWizardInner({
   // silently falls back to legacy on Windows, keeping the same onboarding UI.
   // When Windows native execution is qualified, enable it in
   // proprioRunnerSupportsPlatform so Windows onboarding defaults to native too.
-  const needsRunnerDiscovery = ["codex_local", "claude_local", "opencode_local", "pi_local"].includes(adapterType) && runner === "auto";
+  const needsRunnerDiscovery = ["codex_local", "claude_local", "opencode_local", "pi_local"].includes(adapterType)
+    && (runner === "auto" || runner === "proprio");
   const discoveredAdapter = runnerDiscovery.data?.find(item => item.type === adapterType);
   const resolvedRunner = runner === "auto"
     ? discoveredAdapter?.defaultRunner
@@ -1118,17 +1120,29 @@ function OnboardingWizardInner({
     && !discoveredAdapter.supportedRunners.includes(resolvedRunner);
   const runnerDiscoveryReady = !needsRunnerDiscovery
     || (loginEnvironmentSettingsReady
-      && runnerDiscovery.isSuccess && !runnerDiscovery.isFetching
-      && resolvedRunner !== undefined && !unsupportedResolvedRunner);
-  const runnerDiscoveryError = needsRunnerDiscovery && (loginEnvironmentsFailed || loginSettingsFailed || loginPolicyFailed)
+      && (Boolean(createdAgentId) || (runnerDiscovery.isSuccess && !runnerDiscovery.isFetching
+        && resolvedRunner !== undefined && !unsupportedResolvedRunner)));
+  const runnerDiscoveryError = !createdAgentId && needsRunnerDiscovery && (loginEnvironmentsFailed || loginSettingsFailed || loginPolicyFailed)
     ? "Could not load execution environment settings. Retry setup."
-    : needsRunnerDiscovery && (runnerDiscoveryView.kind === "error")
+    : !createdAgentId && needsRunnerDiscovery && (runnerDiscoveryView.kind === "error")
       ? "Could not load runner availability. Retry setup."
-    : unsupportedResolvedRunner
+    : !createdAgentId && unsupportedResolvedRunner
       ? "The selected runner is not available for this harness. Retry setup."
-    : needsRunnerDiscovery && runnerDiscovery.isSuccess && resolvedRunner === undefined
+    : !createdAgentId && needsRunnerDiscovery && runnerDiscovery.isSuccess && resolvedRunner === undefined
       ? "Runner availability is missing for this harness. Retry setup."
       : null;
+  const sshNativeRunnerUnavailable = ["codex_local", "claude_local", "opencode_local", "pi_local"].includes(adapterType)
+    && loginEnvironmentList.some(environment => environment.id === resolvedLoginEnvironmentId && environment.driver === "ssh");
+  const restoredNativeSshDraft = Boolean(
+    setupAgentId
+    && restoredSetup?.id === setupAgentId
+    && restoredSetup.pauseReason === "setup"
+    && restoredSetup.adapterType === "proprio_runner"
+    && agentHarnessType(restoredSetup.adapterType, restoredSetup.adapterConfig) === adapterType,
+  );
+  useEffect(() => {
+    if (sshNativeRunnerUnavailable && runner === "proprio" && setupPrepared && !createdAgentId && !restoredNativeSshDraft) setRunner("legacy");
+  }, [sshNativeRunnerUnavailable, runner, setupPrepared, createdAgentId, restoredNativeSshDraft]);
   async function retryRunnerAvailability() {
     if (!loginEnvironmentSettingsReady) {
       await Promise.all([refetchLoginEnvironments(), refetchLoginSettings(), refetchLoginPolicy()]);
@@ -2274,9 +2288,18 @@ function OnboardingWizardInner({
     }
     const selection = adapterSetupSelectionRef.current;
     const savedAgent = existingAgent ?? restoredSetup;
-    let testedResolvedRunner = resolvedRunner;
-    const testRunner = existingAgent && runner === "auto" && agentHarnessType(existingAgent.adapterType, existingAgent.adapterConfig) === adapterType
-      ? agentRunner(existingAgent.adapterType) : runner;
+    const testAgentId = savedAgent?.companyId === createdCompanyId
+      ? savedAgent.id
+      : createdAgentId ?? setupAgentId ?? undefined;
+    const sameExistingHarness = existingAgent
+      && agentHarnessType(existingAgent.adapterType, existingAgent.adapterConfig) === agentHarnessType(adapterType);
+    const preservesExistingNativeRunner = sameExistingHarness && existingAgent.adapterType === "proprio_runner";
+    let testedResolvedRunner = preservesExistingNativeRunner ? "proprio" : resolvedRunner;
+    const testRunner = preservesExistingNativeRunner
+      ? "proprio"
+      : existingAgent && runner === "auto" && sameExistingHarness
+        ? agentRunner(existingAgent.adapterType) : runner;
+    const testAdapterType = preservesExistingNativeRunner ? existingAgent.adapterType : adapterType;
     const selectionIsCurrent = () => isCurrent() && adapterSetupSelectionRef.current === selection;
     adapterEnvErrorSelectionRef.current = null;
     setAdapterEnvLoading(true);
@@ -2396,11 +2419,13 @@ function OnboardingWizardInner({
         }
         const result = await agentsApi.testEnvironment(
           createdCompanyId,
-          adapterType,
+          testAdapterType,
           {
             adapterConfig: testedConfig,
-            ...(savedAgent?.companyId === createdCompanyId ? { agentId: savedAgent.id } : {}),
-            ...(["codex_local", "claude_local", "opencode_local", "pi_local"].includes(adapterType) && testRunner !== "auto" ? { runner: testRunner } : {}),
+            ...(testAgentId ? { agentId: testAgentId } : {}),
+            ...(!preservesExistingNativeRunner
+              && ["codex_local", "claude_local", "opencode_local", "pi_local"].includes(adapterType)
+              && testRunner !== "auto" ? { runner: testRunner } : {}),
             ...(managedBindingForStep() ? { aiConnection: managedBindingForStep() } : {}),
             environmentId,
           },
@@ -2496,6 +2521,7 @@ function OnboardingWizardInner({
     setError(null);
     let qualifiedDiscovery: { adapters: AdapterInfo[]; environmentId: string | null } | undefined;
     let testedResolvedRunner = resolvedRunner;
+    let setupVerificationProof: string | undefined;
     try {
       if (adapterType === "opencode_local") {
         const selectedModelId = model.trim();
@@ -2570,8 +2596,14 @@ function OnboardingWizardInner({
       if (existingAgent?.runtimeConfig.aiConnection && credentialMode === "api" && selectedApiKey?.binding && !managedBinding) {
         throw new Error("Choose a connected API account or Enter a new API key to replace this agent’s connected account.");
       }
-      const existingRunner = existingAgent && runner === "auto" && agentHarnessType(existingAgent.adapterType, existingAgent.adapterConfig) === adapterType
-        ? agentRunner(existingAgent.adapterType) : undefined;
+      const sameExistingHarness = existingAgent
+        && agentHarnessType(existingAgent.adapterType, existingAgent.adapterConfig) === agentHarnessType(adapterType);
+      const preservesExistingNativeRunner = sameExistingHarness && existingAgent.adapterType === "proprio_runner";
+      const existingRunner = preservesExistingNativeRunner
+        ? "proprio"
+        : existingAgent && runner === "auto" && sameExistingHarness
+          ? agentRunner(existingAgent.adapterType) : undefined;
+      if (preservesExistingNativeRunner) testedResolvedRunner = "proprio";
       const baseAdapterConfig = buildAdapterConfig(apiKeyStored, existingRunner, existingAgent);
       let storedClaudeLogin: ClaudeOAuthTokenStatusResponse | null = null;
       if (
@@ -2634,6 +2666,7 @@ function OnboardingWizardInner({
               if (runner === "auto") testedResolvedRunner = resolvedRunner ?? testedResolvedRunner;
             }));
         if (!result || !isCurrent()) return;
+        setupVerificationProof = result.setupVerificationProof;
         // A successful status alone can mean the CLI or credentials were
         // detected without ever making an inference request. Require the
         // adapter's positive hello-probe check for this exact tested config.
@@ -2657,9 +2690,11 @@ function OnboardingWizardInner({
         await setupSave.current.catch(() => {});
         if (!isCurrent()) return;
         await agentsApi.update(createdAgentId, {
-          adapterType,
+          adapterType: preservesExistingNativeRunner ? existingAgent.adapterType : adapterType,
           adapterConfig: hireAdapterConfig,
-          ...(["codex_local", "claude_local", "opencode_local", "pi_local"].includes(adapterType) && (runner !== "auto" || existingRunner) ? { runner: existingRunner ?? runner } : {}),
+          ...(!preservesExistingNativeRunner
+            && ["codex_local", "claude_local", "opencode_local", "pi_local"].includes(adapterType)
+            && (runner !== "auto" || existingRunner) ? { runner: existingRunner ?? runner } : {}),
           runtimeConfig: buildSetupRuntimeConfig(true, existingAgent),
         }, createdCompanyId);
         if (!isCurrent()) return;
@@ -2703,6 +2738,7 @@ function OnboardingWizardInner({
       if (!isCurrent()) return;
       const hire = await agentsApi.hire(createdCompanyId, {
         ...(setupAgentId ? { setupAgentId } : {}),
+        ...(setupVerificationProof !== undefined ? { setupVerificationProof } : {}),
         // The name is optional; an agent that reaches here without one is
         // named for the job it was hired to do rather than left blank.
         name: hireName,
@@ -2746,7 +2782,21 @@ function OnboardingWizardInner({
       setStep(5);
     } catch (err) {
       if (!isCurrent()) return;
-      setError(err instanceof Error ? err.message : "Failed to create agent");
+      const staleRunnerProof = err instanceof ApiError
+        && (err.code === "agent_setup_runner_verification_stale"
+          || (err.body && typeof err.body === "object"
+            && "details" in err.body
+            && err.body.details && typeof err.body.details === "object"
+            && "code" in err.body.details
+            && err.body.details.code === "agent_setup_runner_verification_stale"));
+      if (staleRunnerProof) {
+        setAdapterEnvResult(null);
+        adapterEnvResultSelectionKeyRef.current = null;
+        adapterEnvResultAppliedStoredLoginRef.current = false;
+        setError("The runner selection changed since the test. Connect again to verify the current settings.");
+      } else {
+        setError(err instanceof Error ? err.message : "Failed to create agent");
+      }
     } finally {
       if (hiringAgentRef.current === attempt) hiringAgentRef.current = null;
       if (activeClaudeQualification.current?.attempt === attempt) activeClaudeQualification.current = null;
@@ -3468,6 +3518,29 @@ function OnboardingWizardInner({
                   )}
 
                   {/* Conditional adapter fields */}
+
+                  {isLocalAdapter && sshNativeRunnerUnavailable && (
+                    <div role="status" className="flex flex-wrap items-center justify-between gap-3 text-xs text-muted-foreground">
+                      <p className="min-w-0 flex-1">
+                        {restoredNativeSshDraft && runner === "proprio"
+                          ? "This saved setup still uses Proprio Runner on SSH. Switch it to Legacy to continue, or choose a non-SSH environment."
+                          : createdAgentId && runner === "proprio"
+                            ? "This existing agent keeps its saved Proprio Runner selection."
+                            : "SSH environments use the Legacy runner for new selections. Proprio Runner is unavailable until remote runtime readiness can be verified."}
+                      </p>
+                      {restoredNativeSshDraft && runner === "proprio" && (
+                        <Button type="button" variant="outline" onClick={() => {
+                          setRunner("legacy");
+                          setAdapterEnvResult(null);
+                          adapterEnvResultSelectionKeyRef.current = null;
+                          adapterEnvResultAppliedStoredLoginRef.current = false;
+                          setError(null);
+                        }}>
+                          Use Legacy runner
+                        </Button>
+                      )}
+                    </div>
+                  )}
 
                   {/* Progress is shown above; failed checks remain actionable here. */}
                   {/* Not while the hire is in flight. The probe's result lands

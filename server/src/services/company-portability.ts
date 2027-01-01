@@ -3705,18 +3705,23 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       ? [manifestAgent, existingImportAgent].find((agent) => agent?.adapterType === "proprio_runner"
         && agentHarnessType(agent.adapterType, agent.adapterConfig) === selectedHarness)
       : undefined;
+    const retainedPersistedNative = runner === "proprio"
+      && existingImportAgent?.adapterType === "proprio_runner"
+      && agentHarnessType(existingImportAgent.adapterType, existingImportAgent.adapterConfig) === selectedHarness;
     if (retainedNative) {
       selectedAdapterType = "proprio_runner";
       for (const field of ["provider", "acpxAgent", "acpxMode"]) {
         if (retainedNative.adapterConfig[field] !== undefined) baseAdapterConfig[field] = retainedNative.adapterConfig[field];
       }
     }
-    const resolved = await resolveNewAgentRunnerForCompany(db, companyId, {
+    const runnerInput = {
       adapterType: selectedAdapterType,
       adapterConfig: baseAdapterConfig,
       runner,
       defaultEnvironmentId: existingImportAgent?.defaultEnvironmentId,
-    });
+      preservePersistedNative: retainedPersistedNative,
+    };
+    const resolved = await resolveNewAgentRunnerForCompany(db, companyId, runnerInput);
     const adapterType = assertKnownImportAdapterType(resolved.adapterType);
     if (mode === "agent_safe" && IMPORT_FORBIDDEN_ADAPTER_TYPES.has(adapterType)) {
       throw forbidden(`Adapter type "${adapterType}" is not allowed in safe imports`);

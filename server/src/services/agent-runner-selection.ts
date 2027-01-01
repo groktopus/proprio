@@ -1,5 +1,6 @@
 import { assertProviderApiPlacementPolicy, managedCursorApiDefaultEnabled, resolveProviderApiPlacement } from "./native-runtime/provider-api-placement.js";
-import type { Db } from "@groktopus/db";
+import { eq } from "drizzle-orm";
+import { environments, instanceSettings, type Db } from "@groktopus/db";
 import { agentHarnessType, proprioRunnerProfileForHarness, isEnvironmentDriverSupportedForAdapter, proprioRunnerSupportsPlatform, type AgentRunnerChoice, type AgentRunnerAvailability } from "@groktopus/shared";
 import { normalizeLegacyRunnerProvider, PROPRIO_RUNNER_DEFAULT_MODELS } from "@groktopus/adapter-utils";
 import { resolveClaudeModel } from "@groktopus/adapter-claude-local";
@@ -10,31 +11,47 @@ import { adapterSettingsService, effectiveDisabledAdapterTypes } from "./adapter
 import { listServerAdapters } from "../adapters/registry.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
 import { claudeRunnerUnsupportedSettings, ProprioRunnerProviderProfileError, resolveProprioRunnerNativeProviderInput } from "./native-runtime/provider-profile.js";
-import { forbidden, unprocessable } from "../errors.js";
-import { runSshCommand } from "@groktopus/adapter-utils/ssh";
-import { parseEnvironmentDriverConfig, resolveEnvironmentDriverConfigForRuntime, resolveSandboxProviderSecretRefPaths } from "./environment-config.js";
+import { conflict, forbidden, unprocessable } from "../errors.js";
+import { parseEnvironmentDriverConfig, resolveSandboxProviderSecretRefPaths } from "./environment-config.js";
 import { localAgentRunnerTarget } from "../lib/agent-runner-platform.js";
 import { normalizeClaudeRunnerOptions, type AgentConfigurationWarning } from "@groktopus/shared";
-import { usesManagedCloudSandboxImage } from "./sandbox-snapshot-qualification.js";
-import { environmentCustomImageTemplateMatchesBaseConfig } from "./environment-custom-image-runtime.js";
+import { usesManagedCloudSandboxImage, type SandboxTemplateIdentity } from "./sandbox-snapshot-qualification.js";
+import {
+  environmentCustomImageTemplateMatchesBaseConfig,
+  resolveEnvironmentCustomImageRuntimeConfigBinding,
+} from "./environment-custom-image-runtime.js";
 import type { ExecutionPolicy } from "./execution-allowlist.js";
 import { pluginEnvironmentRunnerTaskDriver } from "./plugin-runner-ai-connection.js";
+import { signDecisionSpec } from "./decision-signing.js";
 
 export type RunnerTarget = {
   driver: string; platform?: string; architecture?: string; libc?: "glibc" | "musl" | "unknown"; glibcVersion?: string;
+  environmentConfigFingerprint?: string;
   /** A plugin environment whose driver declares Runner task execution. It runs agents only through Proprio Runner. */
   runnerTasks?: boolean;
   managedCloudImage?: boolean;
+  customImageTemplateIdentity?: SandboxTemplateIdentity;
   warmTaskVersion?: 1;
   executionMode?: ExecutionPolicy["executionMode"];
 };
-export const AGENT_RUNNER_SSH_PLATFORM_COMMAND = "uname -s; uname -m; if proprio_glibc_version=$(getconf GNU_LIBC_VERSION 2>/dev/null) && [ -n \"$proprio_glibc_version\" ]; then printf 'glibc\\n%s\\n' \"$proprio_glibc_version\"; else case \"$(ldd --version 2>&1)\" in *musl*) printf 'musl\\n' ;; *) printf 'unknown\\n' ;; esac; fi";
+export function agentRunnerTargetFingerprint(input: { effectiveEnvironmentId: string | null; target: RunnerTarget }) {
+  return signDecisionSpec({ effectiveEnvironmentId: input.effectiveEnvironmentId, target: input.target });
+}
 export interface AgentRunnerSelection {
   adapterType?: string | null;
   disabledTypes?: string[];
   adapterConfig?: Record<string, unknown>;
   runner?: AgentRunnerChoice;
   target?: RunnerTarget;
+  onRunnerTarget?: (target: RunnerTarget) => void;
+  /** New setup paths resolve the selected target even when the stored adapter is already native. */
+  requireTargetResolution?: boolean;
+  /** The selected runner target may differ from the saved environment override. */
+  onEffectiveEnvironmentId?: (environmentId: string | null) => void;
+  /** Existing agents keep their persisted native choice; this is not a new selection. */
+  preservePersistedNative?: boolean;
+  /** Lock the policy and selected environment rows before resolving at a write boundary. */
+  lockTargetInputs?: boolean;
   /** Server-owned inactive setup drafts may precede model selection. Never use for a hire or run. */
   setupOnly?: boolean;
   onConfigurationWarnings?: (warnings: AgentConfigurationWarning[]) => void;
@@ -65,6 +82,7 @@ export function agentRunnerAvailability(harness: string, target: RunnerTarget = 
       defaultRunner: legacy || !supported ? "legacy" : "proprio" };
   }
   if (target.driver === "unavailable") return { supportedRunners: [], defaultRunner: "legacy" };
+  if (target.driver === "ssh") return { supportedRunners: ["legacy"], defaultRunner: "legacy" };
   if (target.runnerTasks || target.managedCloudImage) {
     return runnerAdaptersAvailable(harness, target.driver, disabledTypes)
       ? { supportedRunners: target.runnerTasks ? ["proprio"] : ["proprio", "legacy"], defaultRunner: "proprio" }
@@ -193,10 +211,30 @@ function resolveAgentRunner(input: AgentRunnerSelection): { adapterType: string;
   const disabledTypes = input.disabledTypes ?? localDisabledTypes();
   const harness = agentHarnessType(adapterType, config);
   const native = adapterType === "proprio_runner";
-  if (proprioRunnerProfileForHarness(adapterType) && disabledTypes.includes(adapterType)) throw unprocessable(`${adapterType === "grok_local" ? "Grok Build" : adapterType === "pi_local" ? "Pi" : adapterType === "opencode_local" ? "OpenCode" : adapterType === "claude_local" ? "Claude" : "Codex"} is disabled on this instance. Enable its adapter or choose another harness.`, { code: "agent_runner_unavailable" });
-  if (native && (input.runner === undefined || input.runner === "proprio" || (harness !== "codex_local" && input.runner !== "legacy"))) return { adapterType, adapterConfig: normalizeLegacyRunnerProvider(config) };
+  const profile = proprioRunnerProfileForHarness(harness);
+  const preservingNative = native && input.preservePersistedNative === true;
+  const nativeRunnerUnavailableForSsh = !preservingNative && input.target?.driver === "ssh"
+    && harness !== "cursor_cloud"
+    && (native || input.runner === "proprio");
+  const nativeChoiceOnSsh = input.runner === "proprio"
+    || (native && input.runner === undefined)
+    || (native && !profile && input.runner === "auto");
+  if (profile && disabledTypes.includes(harness)) throw unprocessable(`${harness === "grok_local" ? "Grok Build" : harness === "pi_local" ? "Pi" : harness === "opencode_local" ? "OpenCode" : harness === "claude_local" ? "Claude" : "Codex"} is disabled on this instance. Enable its adapter or choose another harness.`, { code: "agent_runner_unavailable" });
+  if (native && !preservingNative && disabledTypes.includes("proprio_runner")) throw unprocessable("Proprio Runner is disabled on this instance. Choose another runner.", { code: "agent_runner_unavailable" });
+  if (nativeRunnerUnavailableForSsh && nativeChoiceOnSsh) throw unprocessable(
+    "Proprio Runner is unavailable for SSH environments until remote runtime readiness can be verified. Choose Legacy Runner or a supported non-SSH environment.",
+    { code: "agent_runner_unavailable" },
+  );
+  if (preservingNative) return { adapterType, adapterConfig: normalizeLegacyRunnerProvider(config) };
+  if (native && input.target === undefined && input.runner === undefined) {
+    return { adapterType, adapterConfig: normalizeLegacyRunnerProvider(config) };
+  }
+  // ACPX-native-only harnesses (for example Copilot) have no legacy profile
+  // mapping. Resolve their environment first, then preserve their native form
+  // only on non-SSH targets.
+  if (native && !profile && input.runner !== "legacy") return { adapterType, adapterConfig: normalizeLegacyRunnerProvider(config) };
   const availability = agentRunnerAvailability(harness, input.target, disabledTypes);
-  const choice = input.runner ?? "auto";
+  const choice = input.runner ?? (native ? "proprio" : "auto");
   const useNative = choice === "proprio" || (choice === "auto" && harness !== "cursor_cloud" && availability.defaultRunner === "proprio");
   if (!useNative) {
     if (harness === "cursor_cloud") {
@@ -261,8 +299,9 @@ function resolveAgentRunner(input: AgentRunnerSelection): { adapterType: string;
     for (const key of ["provider", "codexPermissionMode", "opencodePermissionMode", "acpxPermissionMode", "lifecycleMode", "idleTimeoutMs"]) delete config[key];
     return { adapterType: "codex_local", adapterConfig: { ...config, dangerouslyBypassApprovalsAndSandbox: config.dangerouslyBypassApprovalsAndSandbox ?? true } };
   }
-  if (native && harness !== "codex_local" && choice === "proprio") return { adapterType, adapterConfig: normalizeLegacyRunnerProvider(config) };
-  if (!availability.supportedRunners.includes("proprio")) throw unprocessable(input.target?.driver === "sandbox"
+  if (!availability.supportedRunners.includes("proprio")) throw unprocessable(input.target?.driver === "ssh"
+    ? "Proprio Runner is unavailable for SSH environments until remote runtime readiness can be verified. Choose Legacy Runner or a supported non-SSH environment."
+    : input.target?.driver === "sandbox"
     ? "Proprio Runner is unavailable for this sandbox. Choose an immutable OCI image digest and run its environment connection probe to qualify the OS, architecture and libc."
     : "Proprio Runner is unavailable for this harness and environment. Choose a supported harness or environment.", { code: "agent_runner_unavailable" });
   if (native) return { adapterType, adapterConfig: normalizeLegacyRunnerProvider(config) };
@@ -379,6 +418,7 @@ function resolveAgentRunner(input: AgentRunnerSelection): { adapterType: string;
 }
 
 export async function resolveNewAgentRunnerForCompany(db: Db, companyId: string, input: AgentRunnerSelection & { defaultEnvironmentId?: string | null }) {
+  if (input.lockTargetInputs) await lockRunnerTargetPolicy(db);
   const disabledTypes = await adapterSettingsService(db).getDisabledTypes();
   input = { ...input, disabledTypes };
   const cursor = agentHarnessType(input.adapterType ?? "process", input.adapterConfig) === "cursor_cloud";
@@ -397,7 +437,10 @@ export async function resolveNewAgentRunnerForCompany(db: Db, companyId: string,
         throw unprocessable("Cursor Cloud is disabled on this instance. Enable its adapter or choose another harness.", { code: "agent_runner_unavailable" });
       }
       assertProviderApiPlacementPolicy(settings.general ?? {});
-      const selected = resolveNewAgentRunner({ ...input, ...(useSetupDefault ? { runner: "proprio" as const } : {}), target: localAgentRunnerTarget() });
+      const target = localAgentRunnerTarget();
+      input.onRunnerTarget?.(target);
+      input.onEffectiveEnvironmentId?.(null);
+      const selected = resolveNewAgentRunner({ ...input, ...(useSetupDefault ? { runner: "proprio" as const } : {}), target });
       try { if (!input.setupOnly) resolveProviderApiPlacement({ agent: selected }); }
       catch (error) {
         if (error instanceof ProprioRunnerProviderProfileError) throw unprocessable(error.message, { code: error.code });
@@ -406,16 +449,84 @@ export async function resolveNewAgentRunnerForCompany(db: Db, companyId: string,
       return { ...selected, defaultEnvironmentId: null };
     }
   }
-  if (!proprioRunnerProfileForHarness(agentHarnessType(input.adapterType ?? "process", input.adapterConfig))
-    || input.runner === "legacy" || (input.adapterType === "proprio_runner" && (input.runner === undefined || input.runner === "proprio"))) return resolveNewAgentRunner(input);
-  const target = await resolveAgentRunnerTargetForCompany(db, companyId, input.defaultEnvironmentId, input.disabledTypes);
+  const native = input.adapterType === "proprio_runner";
+  const preservingNative = native && input.preservePersistedNative === true;
+  const newNativeChoice = native && input.runner !== "legacy";
+  if ((preservingNative && !input.requireTargetResolution) || (input.runner === "legacy" && !input.requireTargetResolution)
+    || (!input.requireTargetResolution && !newNativeChoice
+      && !proprioRunnerProfileForHarness(agentHarnessType(input.adapterType ?? "process", input.adapterConfig)))) {
+    return resolveNewAgentRunner(input);
+  }
+  const resolvedTarget = input.lockTargetInputs
+    ? await resolveLockedRunnerTargetForCompany(db, companyId, input.defaultEnvironmentId, input.disabledTypes)
+    : await resolveRunnerTarget(db, companyId, input.defaultEnvironmentId, input.disabledTypes);
+  const { target, effectiveEnvironmentId } = resolvedTarget;
+  input.onEffectiveEnvironmentId?.(effectiveEnvironmentId);
+  input.onRunnerTarget?.(target);
   return resolveNewAgentRunner({ ...input, target });
 }
 
-export async function resolveAgentRunnerTargetForCompany(db: Db, companyId: string, defaultEnvironmentId?: string | null, disabledTypes?: string[]): Promise<RunnerTarget> {
+async function lockRunnerTargetPolicy(db: Db) {
+  if (!("nestedIndex" in db)) throw new Error("Runner target write fences require a database transaction");
+  const { instanceSettingsService } = await import("./instance-settings.js");
+  await instanceSettingsService(db).get();
+  const [settings] = await db.select({ id: instanceSettings.id }).from(instanceSettings)
+    .where(eq(instanceSettings.singletonKey, "default")).for("share");
+  if (!settings) throw new Error("Runner target policy row is unavailable");
+}
+
+async function resolveRunnerTarget(
+  db: Db,
+  companyId: string,
+  defaultEnvironmentId?: string | null,
+  disabledTypes?: string[],
+) {
+  let effectiveEnvironmentId: string | null = null;
+  const target = await resolveAgentRunnerTargetForCompany(db, companyId, defaultEnvironmentId, disabledTypes,
+    environmentId => { effectiveEnvironmentId = environmentId; });
+  return { target, effectiveEnvironmentId };
+}
+
+async function resolveLockedRunnerTargetForCompany(
+  db: Db,
+  companyId: string,
+  defaultEnvironmentId?: string | null,
+  disabledTypes?: string[],
+) {
+  let resolved = await resolveRunnerTarget(db, companyId, defaultEnvironmentId, disabledTypes);
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const environmentId = resolved.effectiveEnvironmentId;
+    if (!environmentId) return resolved;
+    await db.select({ id: environments.id }).from(environments).where(eq(environments.id, environmentId)).for("share");
+    const current = await resolveRunnerTarget(db, companyId, defaultEnvironmentId, disabledTypes);
+    if (current.effectiveEnvironmentId === environmentId) return current;
+    resolved = current;
+  }
+  throw conflict("The runner target changed while saving. Refresh the selection and retry.", {
+    code: "agent_runner_target_changed",
+  });
+}
+
+export async function resolveAgentRunnerTargetForCompany(
+  db: Db,
+  companyId: string,
+  defaultEnvironmentId?: string | null,
+  disabledTypes?: string[],
+  onEffectiveEnvironmentId?: (environmentId: string | null) => void,
+): Promise<RunnerTarget> {
   await waitForExternalAdapters();
   const { environment, driver, executionMode } = await resolveAgentRunnerEnvironmentForCompany(db, companyId, defaultEnvironmentId);
-  const withPolicy = (value: RunnerTarget): RunnerTarget => ({ ...value, ...(executionMode ? { executionMode } : {}) });
+  onEffectiveEnvironmentId?.(environment?.id ?? null);
+  const withPolicy = (value: RunnerTarget): RunnerTarget => ({
+    ...value,
+    ...(environment ? {
+      environmentConfigFingerprint: signDecisionSpec({
+        driver: environment.driver,
+        config: environment.config,
+      }),
+    } : {}),
+    ...(executionMode ? { executionMode } : {}),
+  });
   let target: RunnerTarget = driver === "local" ? localAgentRunnerTarget()
     : { driver };
   if (driver === "plugin" && environment) {
@@ -423,38 +534,39 @@ export async function resolveAgentRunnerTargetForCompany(db: Db, companyId: stri
     if (taskDriver) target = { driver, runnerTasks: true, ...(taskDriver.warmTaskVersion === 1 ? { warmTaskVersion: 1 as const } : {}) };
   }
   if (driver === "sandbox" && environment) {
-    if (usesManagedCloudSandboxImage(environment, null)) {
-      const { environmentCustomImageService } = await import("./environment-custom-images.js");
-      const template = await environmentCustomImageService(db).getActiveTemplate({
-        environmentId: environment.id,
-        provider: typeof environment.config.provider === "string" ? environment.config.provider : null,
-      });
-      if (!template?.templateRef) return withPolicy({ driver, managedCloudImage: true });
+    const { environmentCustomImageService } = await import("./environment-custom-images.js");
+    const template = await environmentCustomImageService(db).getActiveTemplate({
+      environmentId: environment.id,
+      provider: typeof environment.config.provider === "string" ? environment.config.provider : null,
+    });
+    let customImageTemplateIdentity: SandboxTemplateIdentity = null;
+    let templateResolutionFailed = false;
+    if (template?.templateRef) {
       try {
         const parsed = parseEnvironmentDriverConfig(environment);
-        if (parsed.driver === "sandbox" && !environmentCustomImageTemplateMatchesBaseConfig({
+        if (parsed.driver === "sandbox" && await environmentCustomImageTemplateMatchesBaseConfig({
           template,
           baseConfig: parsed.config,
           secretRefExcludePaths: await resolveSandboxProviderSecretRefPaths(db, template.provider),
-        })) return withPolicy({ driver, managedCloudImage: true });
+        })) {
+          customImageTemplateIdentity = {
+            id: template.id,
+            capturedAt: template.capturedAt ? new Date(template.capturedAt).toISOString() : null,
+            templateKind: template.templateKind,
+            bindingField: resolveEnvironmentCustomImageRuntimeConfigBinding(template).field,
+          };
+        }
       } catch {
-        return withPolicy({ driver });
+        templateResolutionFailed = true;
       }
+    }
+    if (templateResolutionFailed) return withPolicy({ driver, customImageTemplateIdentity: null });
+    if (usesManagedCloudSandboxImage(environment, customImageTemplateIdentity)) {
+      return withPolicy({ driver, managedCloudImage: true, customImageTemplateIdentity: null });
     }
     const { readSandboxPlatformQualification } = await import("./environment-probe.js");
     const qualified = await readSandboxPlatformQualification(db, environment, companyId);
-    if (qualified) target = { driver, ...qualified };
-  }
-  const disabledForSsh = driver === "ssh" && environment
-    ? disabledTypes ?? await adapterSettingsService(db).getDisabledTypes() : [];
-  if (driver === "ssh" && environment && ["codex_local", "claude_local", "opencode_local", "pi_local", "grok_local"].some(harness => runnerAdaptersAvailable(harness, driver, disabledForSsh))) {
-    const parsed = await resolveEnvironmentDriverConfigForRuntime(db, companyId, environment);
-    if (parsed.driver !== "ssh") throw unprocessable("The selected SSH environment is unavailable.");
-    let output: string;
-    try { output = (await runSshCommand(parsed.config, AGENT_RUNNER_SSH_PLATFORM_COMMAND, { timeoutMs: 10_000 })).stdout; }
-    catch { throw unprocessable("Could not check the SSH host's platform. Check its connection and retry.", { code: "agent_runner_platform_probe_failed" }); }
-    const [os = "", arch = "", libc, glibcVersion] = output.trim().split(/\r?\n/);
-    target = { driver, platform: os === "Linux" ? "linux" : os === "Darwin" ? "darwin" : "unknown", architecture: arch === "x86_64" ? "x64" : ["aarch64", "arm64"].includes(arch) ? "arm64" : arch, ...(os === "Linux" && libc !== undefined ? { libc: libc === "glibc" || libc === "musl" ? libc : "unknown", ...(libc === "glibc" && glibcVersion !== undefined ? { glibcVersion } : {}) } : {}) };
+    target = { driver, customImageTemplateIdentity, ...(qualified ?? {}) };
   }
   return withPolicy(target);
 }

@@ -3,8 +3,8 @@ import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { eq } from "drizzle-orm";
-import { agents, agentWakeupRequests, aiConnectionPools, aiProviderDefaults, authUsers, companies, companyMemberships, connectionGrants, createDb, environments, heartbeatRuns, issues, plugins, toolConnections } from "@groktopus/db";
+import { eq, sql } from "drizzle-orm";
+import { agents, agentWakeupRequests, aiConnectionPools, aiProviderDefaults, authUsers, companies, companyMemberships, companySecrets, connectionGrants, createDb, environmentCustomImageTemplates, environments, heartbeatRuns, issues, plugins, toolConnections } from "@groktopus/db";
 import type { AiConnectionPoolMember } from "@groktopus/shared";
 import type { AdapterEnvironmentTestResult } from "@groktopus/adapter-utils";
 import { agentHarnessVerificationService, harnessRunnerRevisionHash, harnessVerificationDependencyRevision,
@@ -19,16 +19,41 @@ import { ONBOARDING_CHAT_GREETING_REASON } from "../services/onboarding-chat-pro
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { environmentService } from "../services/environments.js";
 import { secretService } from "../services/secrets.js";
+import * as secretModule from "../services/secrets.js";
 import { readAiConnectionConfigurationFailure } from "../services/ai-connection-configuration-failure.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { agentConfigurationRevision } from "../lib/agent-configuration-revision.js";
+import { createAgentSetupRunnerProofContext } from "../services/agent-setup-runner-verification.js";
+import { sameAgentSetupRunnerProofContext } from "../services/agent-setup-runner-verification.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { configureAgentLifecycle, createAgentLifecycle } from "../services/agent-lifecycle.js";
 import { registerServerAdapter, unregisterServerAdapter, type AdapterExecutionContext } from "../adapters/index.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const describePostgres = support.supported ? describe : describe.skip;
 const realEnvironmentTests = environmentTests.agentEnvironmentTestService;
+const realSecretService = secretService;
+
+function waitForConsumptionReady(readiness: Promise<void>, consumption: Promise<unknown>): Promise<void> {
+  let readinessSignaled = false;
+  const ready = readiness.then(() => { readinessSignaled = true; });
+  const completed = consumption.then(() => {
+    if (!readinessSignaled) {
+      throw new Error("Proof-consumption transaction finished before readiness was signaled.");
+    }
+  });
+  return Promise.race([ready, completed]);
+}
+
+describe("waitForConsumptionReady", () => {
+  it("propagates a proof-consumption failure before the readiness signal", async () => {
+    const failure = new Error("locked proof context failed");
+    const readiness = new Promise<void>(() => {});
+
+    await expect(waitForConsumptionReady(readiness, Promise.reject(failure))).rejects.toBe(failure);
+  });
+});
 
 describePostgres("saved harness account preflight", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -37,6 +62,7 @@ describePostgres("saved harness account preflight", () => {
   let agent: typeof agents.$inferSelect;
   let userId: string;
   let account: { connectionId: string; grantId: string };
+  let customEnvironmentUnderTestId: string | null = null;
   let localEnvironmentBeforeTest: typeof environments.$inferSelect | null = null;
   let localEnvironmentUnderTestId: string | null = null;
   let fixtureNumber = 0;
@@ -66,6 +92,7 @@ describePostgres("saved harness account preflight", () => {
       executionTarget: null, environmentName: "Fixture execution target", fallbackChecks: [], release,
     });
     probe.mockReset().mockResolvedValue(passed);
+    await instanceSettingsService(db).updateExperimental({ enableManagedSandboxOnly: false });
     vi.spyOn(environmentTests, "agentEnvironmentTestService").mockImplementation((database, manager) => ({
       ...realEnvironmentTests(database, manager),
       resolveAdapterTestEnvironmentId: vi.fn().mockResolvedValue(null),
@@ -95,6 +122,104 @@ describePostgres("saved harness account preflight", () => {
     const environment = await environmentService(db).ensureLocalEnvironment(agent.companyId);
     localEnvironmentUnderTestId = environment.id;
     return environment;
+  }
+
+  async function customImageHarnessEnvironment(options: {
+    managedByProprio?: boolean;
+    selectedEnvironmentId?: string;
+    resolveEffectiveSelection?: boolean;
+  } = {}) {
+    const environmentId = randomUUID();
+    customEnvironmentUnderTestId = environmentId;
+    const imageRef = (character: string) => `registry.example.test/proprio/custom@sha256:${character.repeat(64)}`;
+    const capturedAt = new Date("2020-01-01T00:00:00.000Z");
+    const [environment] = await db.insert(environments).values({
+      id: environmentId,
+      name: `Custom image harness ${environmentId.slice(0, 8)}`,
+      driver: "sandbox",
+      status: "active",
+      config: { provider: "kubernetes", backend: "job", inCluster: true, image: imageRef("a") },
+      envVars: {},
+      metadata: options.managedByProprio ? { managedByProprio: true } : { managedKubernetesSandbox: true },
+    }).returning();
+    const [template] = await db.insert(environmentCustomImageTemplates).values({
+      environmentId,
+      provider: "kubernetes",
+      templateKind: "image",
+      templateRef: imageRef("b"),
+      sourceEnvironmentConfigFingerprint: null,
+      status: "active",
+      capturedAt,
+      createdAt: capturedAt,
+      updatedAt: capturedAt,
+    }).returning();
+    [agent] = await db.update(agents).set({ defaultEnvironmentId: options.selectedEnvironmentId ?? environmentId })
+      .where(eq(agents.id, agent.id)).returning();
+    vi.mocked(environmentTests.agentEnvironmentTestService).mockImplementation((database, manager) => ({
+      ...realEnvironmentTests(database, manager),
+      ...(!options.resolveEffectiveSelection ? { resolveAdapterTestEnvironmentId: vi.fn().mockResolvedValue(environmentId) } : {}),
+      assertAdapterTestEnvironmentForCompany: vi.fn().mockResolvedValue(undefined),
+      resolveAdapterTestExecutionContext: allocate,
+      testManagedEnvironment: probe,
+    }));
+    return { environment: environment!, template: template! };
+  }
+
+  async function managedSandboxOnlyLocalOverrideHarnessEnvironment() {
+    const localEnvironment = await localHarnessEnvironment();
+    const fixture = await customImageHarnessEnvironment({
+      managedByProprio: true,
+      selectedEnvironmentId: localEnvironment.id,
+      resolveEffectiveSelection: true,
+    });
+    await instanceSettingsService(db).updateExperimental({ enableManagedSandboxOnly: true });
+    return { ...fixture, localEnvironment };
+  }
+
+  async function promoteCustomImageTemplate(environmentId: string, oldTemplateId: string, imageCharacter: string) {
+    const newTemplateId = randomUUID();
+    const now = new Date();
+    await db.transaction(async tx => {
+      await tx.select({ id: environments.id }).from(environments).where(eq(environments.id, environmentId)).for("update");
+      await tx.insert(environmentCustomImageTemplates).values({
+        id: newTemplateId,
+        environmentId,
+        provider: "kubernetes",
+        templateKind: "image",
+        templateRef: `registry.example.test/proprio/custom@sha256:${imageCharacter.repeat(64)}`,
+        sourceEnvironmentConfigFingerprint: null,
+        status: "superseded",
+        capturedAt: now,
+        createdAt: now,
+        updatedAt: now,
+      });
+      await tx.update(environmentCustomImageTemplates).set({
+        status: "superseded",
+        supersededByTemplateId: newTemplateId,
+        updatedAt: now,
+      }).where(eq(environmentCustomImageTemplates.id, oldTemplateId));
+      await tx.update(environmentCustomImageTemplates).set({
+        status: "active",
+        supersededByTemplateId: null,
+        updatedAt: now,
+      }).where(eq(environmentCustomImageTemplates.id, newTemplateId));
+    });
+  }
+
+  async function waitForBlockedSecretStatements(minimum: number, statement: "insert" | "update") {
+    for (let attempt = 0; attempt < 80; attempt += 1) {
+      const [waiting] = await db.execute<{ waiting: boolean }>(sql`
+        SELECT count(*) >= ${minimum} AS waiting
+          FROM pg_stat_activity
+          WHERE state = 'active'
+            AND wait_event_type = 'Lock'
+            AND query ILIKE '%company_secrets%'
+            AND query ILIKE ${`%${statement}%`}
+      `);
+      if (waiting?.waiting) return true;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    return false;
   }
 
   async function useRouterPool(multiMember = false) {
@@ -134,6 +259,10 @@ describePostgres("saved harness account preflight", () => {
 
   afterEach(async () => {
     vi.restoreAllMocks();
+    if (customEnvironmentUnderTestId) {
+      await db.delete(environments).where(eq(environments.id, customEnvironmentUnderTestId));
+    }
+    customEnvironmentUnderTestId = null;
     if (localEnvironmentUnderTestId) {
       if (localEnvironmentBeforeTest) {
         await db.update(environments).set({ envVars: localEnvironmentBeforeTest.envVars, metadata: localEnvironmentBeforeTest.metadata,
@@ -200,6 +329,164 @@ describePostgres("saved harness account preflight", () => {
     expect(verified!.harnessVerifiedDigest).toMatch(
       new RegExp(`^v4:hmac-sha256:${agentConfigurationRevision(verified!)}:${harnessRunnerRevisionHash(null)}:[a-f0-9]{64}:[a-f0-9]{64}$`),
     );
+  });
+
+  it("binds a stable custom-image identity through the lease", async () => {
+    const { template } = await customImageHarnessEnvironment();
+    const expectedIdentity = {
+      id: template.id,
+      capturedAt: template.capturedAt!.toISOString(),
+      templateKind: "image",
+      bindingField: "image",
+    };
+
+    await expect(verify()).resolves.toBe("complete");
+    expect(allocate).toHaveBeenCalledWith(expect.objectContaining({
+      expectedCustomImageTemplateIdentity: expectedIdentity,
+    }));
+  });
+
+  it("rejects onboarding admission after a successful custom-image proof is promoted", async () => {
+    const { environment, template } = await customImageHarnessEnvironment();
+    await expect(verify()).resolves.toBe("complete");
+    [agent] = await db.update(agents).set({ lifecycleState: "ready", status: "idle" }).where(eq(agents.id, agent.id)).returning();
+    await expect(assertOnboardingAgentReady(db, { companyId: agent.companyId, agentId: agent.id })).resolves.toBeDefined();
+
+    await promoteCustomImageTemplate(environment.id, template.id, "c");
+    await expect(assertOnboardingAgentReady(db, { companyId: agent.companyId, agentId: agent.id }))
+      .rejects.toMatchObject({ details: { reason: "harness_unverified" } });
+  });
+
+  it("does not record lifecycle proof when the custom image is promoted during the probe", async () => {
+    const { environment, template } = await customImageHarnessEnvironment();
+    let enterProbe!: () => void;
+    let releaseProbe!: () => void;
+    const probeEntered = new Promise<void>(resolve => { enterProbe = resolve; });
+    const probeBarrier = new Promise<void>(resolve => { releaseProbe = resolve; });
+    probe.mockImplementationOnce(async () => {
+      enterProbe();
+      await probeBarrier;
+      return passed;
+    });
+
+    const verifying = verify();
+    await probeEntered;
+    await promoteCustomImageTemplate(environment.id, template.id, "c");
+    releaseProbe();
+
+    await expect(verifying).resolves.toBe("pending");
+    const [verified] = await db.select().from(agents).where(eq(agents.id, agent.id));
+    expect(verified!.harnessVerifiedDigest).toBeNull();
+  });
+
+  it("binds a managed-only Local override to the stable managed sandbox image", async () => {
+    const { environment, template, localEnvironment } = await managedSandboxOnlyLocalOverrideHarnessEnvironment();
+    const expectedIdentity = {
+      id: template.id,
+      capturedAt: template.capturedAt!.toISOString(),
+      templateKind: "image",
+      bindingField: "image",
+    };
+
+    await expect(verify()).resolves.toBe("complete");
+
+    expect(agent.defaultEnvironmentId).toBe(localEnvironment.id);
+    expect(allocate).toHaveBeenCalledWith(expect.objectContaining({
+      environmentId: environment.id,
+      expectedCustomImageTemplateIdentity: expectedIdentity,
+    }));
+    [agent] = await db.update(agents).set({ lifecycleState: "ready", status: "idle" }).where(eq(agents.id, agent.id)).returning();
+    await expect(assertOnboardingAgentReady(db, { companyId: agent.companyId, agentId: agent.id })).resolves.toBeDefined();
+  });
+
+  it("does not credit a managed-only Local override when the effective image is promoted during the probe", async () => {
+    const { environment, template } = await managedSandboxOnlyLocalOverrideHarnessEnvironment();
+    let enterProbe!: () => void;
+    let releaseProbe!: () => void;
+    const probeEntered = new Promise<void>(resolve => { enterProbe = resolve; });
+    const probeBarrier = new Promise<void>(resolve => { releaseProbe = resolve; });
+    probe.mockImplementationOnce(async () => {
+      enterProbe();
+      await probeBarrier;
+      return passed;
+    });
+
+    const verifying = verify();
+    await probeEntered;
+    await promoteCustomImageTemplate(environment.id, template.id, "c");
+    releaseProbe();
+
+    await expect(verifying).resolves.toBe("pending");
+    expect(allocate).toHaveBeenCalledWith(expect.objectContaining({
+      environmentId: environment.id,
+      expectedCustomImageTemplateIdentity: expect.objectContaining({ id: template.id }),
+    }));
+    const [verified] = await db.select().from(agents).where(eq(agents.id, agent.id));
+    expect(verified!.harnessVerifiedDigest).toBeNull();
+  });
+
+  it("does not record proof when managed-only policy changes the effective Local override during the probe", async () => {
+    const { environment } = await managedSandboxOnlyLocalOverrideHarnessEnvironment();
+    probe.mockImplementationOnce(async () => {
+      await instanceSettingsService(db).updateExperimental({ enableManagedSandboxOnly: false });
+      return passed;
+    });
+
+    await expect(verify()).resolves.toBe("pending");
+
+    expect(allocate).toHaveBeenCalledWith(expect.objectContaining({ environmentId: environment.id }));
+    const [verified] = await db.select().from(agents).where(eq(agents.id, agent.id));
+    expect(verified!.harnessVerifiedDigest).toBeNull();
+  });
+
+  it("rejects onboarding admission after a managed-only Local override's image proof is promoted", async () => {
+    const { environment, template } = await managedSandboxOnlyLocalOverrideHarnessEnvironment();
+    await expect(verify()).resolves.toBe("complete");
+    [agent] = await db.update(agents).set({ lifecycleState: "ready", status: "idle" }).where(eq(agents.id, agent.id)).returning();
+    await expect(assertOnboardingAgentReady(db, { companyId: agent.companyId, agentId: agent.id })).resolves.toBeDefined();
+
+    await promoteCustomImageTemplate(environment.id, template.id, "c");
+    await expect(assertOnboardingAgentReady(db, { companyId: agent.companyId, agentId: agent.id }))
+      .rejects.toMatchObject({ details: { reason: "harness_unverified" } });
+  });
+
+  it("does not treat an SSH private-key rotation as an allowed managed account refresh", async () => {
+    const secret = await secretService(db).create(agent.companyId, {
+      name: "SSH private key for proof fixture",
+      key: "SSH_PRIVATE_KEY_FOR_PROOF_FIXTURE",
+      provider: "local_encrypted",
+      value: "fixture-ssh-private-key-v1",
+    }, { userId });
+    const [environment] = await db.insert(environments).values({
+      name: "SSH proof fixture",
+      driver: "ssh",
+      status: "active",
+      config: {
+        host: "fixture.example.test",
+        username: "fixture",
+        privateKeySecretRef: { type: "secret_ref", secretId: secret.id, version: "latest" },
+      },
+    }).returning();
+    const proofInput = {
+      companyId: agent.companyId,
+      setupAgentId: agent.id,
+      actorUserId: userId,
+      runnerChoice: "proprio" as const,
+      adapterType: "proprio_runner",
+      adapterConfig: { provider: "codex", model: "gpt-5.6", homeMode: "isolated" },
+      accountBinding: null,
+      defaultEnvironmentId: environment!.id,
+      target: { driver: "ssh" },
+    };
+    const before = await createAgentSetupRunnerProofContext(db, proofInput);
+    expect(before).not.toBeNull();
+    await secretService(db).rotate(secret.id, {
+      expectedLatestVersion: secret.latestVersion,
+      value: "fixture-ssh-private-key-v2",
+    }, { userId });
+    const after = await createAgentSetupRunnerProofContext(db, proofInput);
+    expect(after).not.toBeNull();
+    expect(after!.dependencyFingerprint).not.toEqual(before!.dependencyFingerprint);
   });
 
   it("fingerprints router pool config changes independently of revision and updatedAt", async () => {
@@ -328,12 +615,12 @@ describePostgres("saved harness account preflight", () => {
     await db.update(environments).set({ envVars: { FIXTURE_VALUE: "after" }, updatedAt: new Date(Date.now() + 60_000) })
       .where(eq(environments.id, environment.id));
     releaseProbe();
-    await expect(verifying).resolves.toBe("complete");
+    await expect(verifying).resolves.toBe("pending");
     const [verified] = await db.select().from(agents).where(eq(agents.id, agent.id));
     expect(verified!.harnessVerifiedDigest).toBeNull();
   });
 
-  it("does not admit a proof against a local-environment change at the proof-write boundary", async () => {
+  it("holds environment dependency rows through the lifecycle proof write", async () => {
     const environment = await localHarnessEnvironment();
     await db.update(environments).set({ envVars: { FIXTURE_VALUE: "before" } }).where(eq(environments.id, environment.id));
     vi.mocked(environmentTests.agentEnvironmentTestService).mockImplementation((database, manager) => ({
@@ -364,7 +651,7 @@ describePostgres("saved harness account preflight", () => {
     releaseProofWrite();
     await expect(verifying).resolves.toBe("complete");
     await environmentWrite;
-    expect(environmentWriteBeforeProof).toBe(true);
+    expect(environmentWriteBeforeProof).toBe(false);
 
     [agent] = await db.update(agents).set({ lifecycleState: "ready", status: "idle" }).where(eq(agents.id, agent.id)).returning();
     const [verified] = await db.select().from(agents).where(eq(agents.id, agent.id));
@@ -440,7 +727,7 @@ describePostgres("saved harness account preflight", () => {
       await db.update(environments).set({ updatedAt: new Date(Date.now() + 60_000) }).where(eq(environments.id, environment.id));
       return passed;
     });
-    await expect(verify()).resolves.toBe("complete");
+    await expect(verify()).resolves.toBe("pending");
     expect((await db.select().from(agents).where(eq(agents.id, agent.id)))[0]!.harnessVerifiedDigest).toBeNull();
   });
 
@@ -461,7 +748,7 @@ describePostgres("saved harness account preflight", () => {
       updatedAt: new Date(Date.now() + 60_000),
     }).where(eq(connectionGrants.id, account.grantId));
     releaseProbe();
-    await expect(verifying).resolves.toBe("complete");
+    await expect(verifying).resolves.toBe("pending");
     const [verified] = await db.select().from(agents).where(eq(agents.id, agent.id));
     expect(verified!.harnessVerifiedDigest).toBeNull();
   });
@@ -510,26 +797,409 @@ describePostgres("saved harness account preflight", () => {
     expect(allocate).toHaveBeenCalledTimes(2);
   });
 
-  it("keeps a pass whose probe refreshed its own credential, never one rotated by a person meanwhile", async () => {
+  it("retries when a credential version changes during the probe without a refresh receipt", async () => {
     const [grant] = await db.select({ refs: connectionGrants.credentialSecretRefs }).from(connectionGrants)
       .where(eq(connectionGrants.id, account.grantId));
     const secretId = grant!.refs[0]!.secretId;
-    // The subscription refresh write-back keeps the AI session epoch.
     probe.mockImplementationOnce(async () => {
       await secretService(db).rotate(secretId, { value: "fixture-refreshed-key", preserveAiSessionEpoch: true }, { userId });
       return passed;
     });
+    await expect(verify()).resolves.toBe("pending");
+    expect((await db.select().from(agents).where(eq(agents.id, agent.id)))[0]!.harnessVerifiedDigest).toBeNull();
     await expect(verify()).resolves.toBe("complete");
-    await expect(verify()).resolves.toBe("complete");
-    expect(allocate).toHaveBeenCalledOnce();
-    // A person's rotation during the probe bumps the epoch: nothing is recorded.
+    expect(allocate).toHaveBeenCalledTimes(2);
+    // A person's rotation during the probe also remains uncredited.
     await db.update(agents).set({ harnessVerifiedDigest: null }).where(eq(agents.id, agent.id));
     probe.mockImplementationOnce(async () => {
       await secretService(db).rotate(secretId, { value: "fixture-person-rotated-key" }, { userId });
       return passed;
     });
-    await expect(verify()).resolves.toBe("complete");
+    await expect(verify()).resolves.toBe("pending");
     expect((await db.select().from(agents).where(eq(agents.id, agent.id)))[0]!.harnessVerifiedDigest).toBeNull();
+  });
+
+  it("keeps lifecycle verification held and does not dispatch after an in-flight credential rotation", async () => {
+    const [grant] = await db.select({ refs: connectionGrants.credentialSecretRefs }).from(connectionGrants)
+      .where(eq(connectionGrants.id, account.grantId));
+    const secretId = grant!.refs[0]!.secretId;
+    const candidate = await createAgentLifecycle(db).requestHire(agent.companyId, {
+      name: "Lifecycle rotation race",
+      adapterType: "opencode_local",
+      adapterConfig: { model: "openrouter/anthropic/claude-sonnet-4.5" },
+      runtimeConfig: { aiConnection: binding, heartbeat: { enabled: false } },
+    }, { responsibleUserId: userId });
+    probe.mockImplementationOnce(async () => {
+      await secretService(db).rotate(secretId, { value: "fixture-lifecycle-rotated-key" }, { userId });
+      return passed;
+    });
+    const verification = agentHarnessVerificationService(db, {} as PluginWorkerManager);
+    const onReady = vi.fn();
+    let verificationFailure: unknown;
+    const worker = configureAgentLifecycle(db, {
+      requiredPluginIds: async () => [],
+      runPlugin: async () => "complete" as const,
+      runHost: async lifecycleAgent => {
+        if (lifecycleAgent.lifecycleState !== "verifying") return "complete" as const;
+        try {
+          return await verification.verify(lifecycleAgent);
+        } catch (error) {
+          verificationFailure = error;
+          throw error;
+        }
+      },
+      onReady,
+    });
+    try {
+      await worker.process(candidate.id);
+      expect(verificationFailure, String(verificationFailure)).toBeUndefined();
+      const [held] = await db.select().from(agents).where(eq(agents.id, candidate.id));
+      expect(held).toMatchObject({
+        lifecycleState: "verifying",
+        lifecycleOperation: { pendingReason: "host_step_pending", pendingPasses: 1 },
+        harnessVerifiedDigest: null,
+      });
+      expect(onReady).not.toHaveBeenCalled();
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, candidate.id))).toHaveLength(0);
+    } finally {
+      await worker.stop();
+    }
+  });
+
+  it("keeps lifecycle held when an environment credential rotates after the probe before proof persistence", async () => {
+    const environment = await localHarnessEnvironment();
+    const secret = await secretService(db).create(agent.companyId, {
+      name: "Lifecycle environment credential",
+      key: "LIFECYCLE_ENVIRONMENT_CREDENTIAL",
+      provider: "local_encrypted",
+      value: "fixture-environment-secret-v1",
+    }, { userId });
+    await db.update(environments).set({
+      envVars: {
+        LIFECYCLE_ENVIRONMENT_TOKEN: { type: "secret_ref", secretId: secret.id, version: "latest" },
+      },
+    }).where(eq(environments.id, environment.id));
+    await secretService(db).createBinding({
+      companyId: agent.companyId,
+      secretId: secret.id,
+      targetType: "environment",
+      targetId: environment.id,
+      configPath: "env.LIFECYCLE_ENVIRONMENT_TOKEN",
+    });
+    vi.spyOn(environmentTests, "agentEnvironmentTestService").mockImplementation((database, manager) => ({
+      ...realEnvironmentTests(database, manager),
+      resolveAdapterTestEnvironmentId: vi.fn().mockResolvedValue(environment.id),
+      assertAdapterTestEnvironmentForCompany: vi.fn().mockResolvedValue(undefined),
+      resolveAdapterTestExecutionContext: allocate,
+      testManagedEnvironment: probe,
+    }));
+    const candidate = await createAgentLifecycle(db).requestHire(agent.companyId, {
+      name: "Environment credential rotation race",
+      adapterType: "opencode_local",
+      adapterConfig: { model: "openrouter/anthropic/claude-sonnet-4.5" },
+      runtimeConfig: { aiConnection: binding, heartbeat: { enabled: false } },
+      defaultEnvironmentId: environment.id,
+    }, { responsibleUserId: userId });
+    probe.mockImplementationOnce(async (_adapterType, context) => {
+      expect(context.config.env).toMatchObject({ LIFECYCLE_ENVIRONMENT_TOKEN: "fixture-environment-secret-v1" });
+      await secretService(db).rotate(secret.id, {
+        expectedLatestVersion: secret.latestVersion,
+        value: "fixture-environment-secret-v2",
+      }, { userId });
+      return passed;
+    });
+
+    const verification = agentHarnessVerificationService(db, {} as PluginWorkerManager);
+    const onReady = vi.fn();
+    let verificationFailure: unknown;
+    const worker = configureAgentLifecycle(db, {
+      requiredPluginIds: async () => [],
+      runPlugin: async () => "complete" as const,
+      runHost: async lifecycleAgent => {
+        if (lifecycleAgent.lifecycleState !== "verifying") return "complete" as const;
+        try {
+          return await verification.verify(lifecycleAgent);
+        } catch (error) {
+          verificationFailure = error;
+          throw error;
+        }
+      },
+      onReady,
+    });
+    try {
+      await worker.process(candidate.id);
+      expect(verificationFailure, String(verificationFailure)).toBeUndefined();
+      expect(probe).toHaveBeenCalledOnce();
+      const [held] = await db.select().from(agents).where(eq(agents.id, candidate.id));
+      expect(held).toMatchObject({
+        lifecycleState: "verifying",
+        lifecycleOperation: { pendingReason: "host_step_pending", pendingPasses: 1 },
+        harnessVerifiedDigest: null,
+      });
+      expect(onReady).not.toHaveBeenCalled();
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, candidate.id))).toHaveLength(0);
+    } finally {
+      await worker.stop();
+    }
+  });
+
+  it("does not credit a pass when an adapter secret rotates after input resolution", async () => {
+    const secret = await secretService(db).create(agent.companyId, {
+      name: "Lifecycle adapter credential",
+      key: "LIFECYCLE_ADAPTER_CREDENTIAL",
+      provider: "local_encrypted",
+      value: "fixture-adapter-secret-v1",
+    }, { userId });
+    await secretService(db).createBinding({
+      companyId: agent.companyId,
+      secretId: secret.id,
+      targetType: "agent",
+      targetId: agent.id,
+      configPath: "env.LIFECYCLE_ADAPTER_TOKEN",
+    });
+    [agent] = await db.update(agents).set({
+      adapterConfig: {
+        ...agent.adapterConfig,
+        env: { LIFECYCLE_ADAPTER_TOKEN: { type: "secret_ref", secretId: secret.id, version: "latest" } },
+      },
+    }).where(eq(agents.id, agent.id)).returning();
+
+    let rotatedAfterResolution = false;
+    vi.spyOn(secretModule, "secretService").mockImplementation(database => {
+      const service = realSecretService(database);
+      const resolve = service.resolveAdapterConfigForRuntime;
+      return {
+        ...service,
+        resolveAdapterConfigForRuntime: async (...args) => {
+          const resolved = await resolve(...args);
+          if (!rotatedAfterResolution) {
+            rotatedAfterResolution = true;
+            await realSecretService(db).rotate(secret.id, {
+              expectedLatestVersion: secret.latestVersion,
+              value: "fixture-adapter-secret-v2",
+            }, { userId });
+          }
+          return resolved;
+        },
+      };
+    });
+    probe.mockImplementationOnce(async (_adapterType, context) => {
+      expect(context.config.env).toMatchObject({ LIFECYCLE_ADAPTER_TOKEN: "fixture-adapter-secret-v1" });
+      return passed;
+    });
+
+    await expect(verify()).resolves.toBe("pending");
+    expect(rotatedAfterResolution).toBe(true);
+    expect(probe).toHaveBeenCalledOnce();
+    const [verified] = await db.select().from(agents).where(eq(agents.id, agent.id));
+    expect(verified!.harnessVerifiedDigest).toBeNull();
+    expect(verified!.harnessVerifiedAt).toBeNull();
+  });
+
+  it("keeps lifecycle held when an owner-scoped adapter secret rotates after the probe", async () => {
+    const definition = await secretService(db).createUserSecretDefinition(agent.companyId, {
+      key: `lifecycle_owner_secret_${randomUUID()}`,
+      name: "Lifecycle owner-scoped credential",
+      provider: "local_encrypted",
+    }, { userId });
+    const secret = await secretService(db).createCurrentUserSecretValue(agent.companyId, userId, {
+      definitionId: definition.id,
+      value: "fixture-owner-secret-v1",
+    }, { userId });
+    const candidate = await createAgentLifecycle(db).requestHire(agent.companyId, {
+      name: "Owner-scoped credential rotation race",
+      adapterType: "opencode_local",
+      adapterConfig: {
+        model: "openrouter/anthropic/claude-sonnet-4.5",
+        env: {
+          LIFECYCLE_OWNER_TOKEN: { type: "user_secret_ref", key: definition.key, version: "latest", required: true },
+        },
+      },
+      runtimeConfig: { aiConnection: binding, heartbeat: { enabled: false } },
+    }, { responsibleUserId: userId });
+    await secretService(db).syncUserSecretDeclarationsForTarget(agent.companyId,
+      { targetType: "agent", targetId: candidate.id }, [{
+        definitionKey: definition.key,
+        configPath: "env.LIFECYCLE_OWNER_TOKEN",
+        envKey: "LIFECYCLE_OWNER_TOKEN",
+        required: true,
+      }], { replaceAll: true });
+    probe.mockImplementationOnce(async (_adapterType, context) => {
+      expect(context.config.env).toMatchObject({ LIFECYCLE_OWNER_TOKEN: "fixture-owner-secret-v1" });
+      await secretService(db).rotateCurrentUserSecretValue(agent.companyId, userId, secret.id, {
+        value: "fixture-owner-secret-v2",
+      }, { userId });
+      return passed;
+    });
+
+    const verification = agentHarnessVerificationService(db, {} as PluginWorkerManager);
+    const onReady = vi.fn();
+    let verificationFailure: unknown;
+    const worker = configureAgentLifecycle(db, {
+      requiredPluginIds: async () => [],
+      runPlugin: async () => "complete" as const,
+      runHost: async lifecycleAgent => {
+        if (lifecycleAgent.lifecycleState !== "verifying") return "complete" as const;
+        try {
+          return await verification.verify(lifecycleAgent);
+        } catch (error) {
+          verificationFailure = error;
+          throw error;
+        }
+      },
+      onReady,
+    });
+    try {
+      await worker.process(candidate.id);
+      expect(verificationFailure, String(verificationFailure)).toBeUndefined();
+      expect(probe).toHaveBeenCalledOnce();
+      const [held] = await db.select().from(agents).where(eq(agents.id, candidate.id));
+      expect(held).toMatchObject({
+        lifecycleState: "verifying",
+        lifecycleOperation: { pendingReason: "host_step_pending", pendingPasses: 1 },
+        harnessVerifiedDigest: null,
+      });
+      expect(onReady).not.toHaveBeenCalled();
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, candidate.id))).toHaveLength(0);
+    } finally {
+      await worker.stop();
+    }
+  });
+
+  it("holds adapter and owner-scoped secret rows through setup-proof consumption", async () => {
+    const adapterSecret = await secretService(db).create(agent.companyId, {
+      name: "Setup adapter-config credential",
+      key: `setup_adapter_secret_${randomUUID()}`,
+      provider: "local_encrypted",
+      value: "fixture-setup-adapter-secret-v1",
+    }, { userId });
+    const definition = await secretService(db).createUserSecretDefinition(agent.companyId, {
+      key: `setup_owner_secret_${randomUUID()}`,
+      name: "Setup owner-scoped credential",
+      provider: "local_encrypted",
+    }, { userId });
+    const secret = await secretService(db).createCurrentUserSecretValue(agent.companyId, userId, {
+      definitionId: definition.id,
+      value: "fixture-setup-owner-secret-v1",
+    }, { userId });
+    const proofInput = {
+      companyId: agent.companyId,
+      setupAgentId: agent.id,
+      actorUserId: userId,
+      secretOwnerUserId: userId,
+      runnerChoice: "auto" as const,
+      adapterType: "proprio_runner",
+      adapterConfig: {
+        provider: "codex",
+        model: "gpt-5.6",
+        env: {
+          SETUP_ADAPTER_TOKEN: { type: "secret_ref", secretId: adapterSecret.id, version: "latest" },
+          SETUP_OWNER_TOKEN: { type: "user_secret_ref", key: definition.key, version: "latest", required: true },
+        },
+      },
+      accountBinding: null,
+      defaultEnvironmentId: null,
+      target: null,
+    };
+    const before = await createAgentSetupRunnerProofContext(db, proofInput);
+    expect(before).not.toBeNull();
+
+    let releaseConsumption!: () => void;
+    let signalConsumptionReady!: () => void;
+    const consumptionGate = new Promise<void>(resolve => { releaseConsumption = resolve; });
+    const consumptionReady = new Promise<void>(resolve => { signalConsumptionReady = resolve; });
+    const consumption = db.transaction(async tx => {
+      const locked = await createAgentSetupRunnerProofContext(
+        tx as unknown as Parameters<typeof createAgentSetupRunnerProofContext>[0],
+        { ...proofInput, lockDependencies: true },
+      );
+      expect(locked).not.toBeNull();
+      expect(sameAgentSetupRunnerProofContext(before!, locked!)).toBe(true);
+      signalConsumptionReady();
+      await consumptionGate;
+    });
+    const concurrentMutations: Promise<unknown>[] = [];
+    let adapterRotationFinished = false;
+    let ownerRotationFinished = false;
+    try {
+      await waitForConsumptionReady(consumptionReady, consumption);
+      const adapterRotation = db.update(companySecrets).set({ updatedAt: new Date(Date.now() + 1_000) })
+        .where(eq(companySecrets.id, adapterSecret.id)).then(() => { adapterRotationFinished = true; });
+      const ownerRotation = db.update(companySecrets).set({ updatedAt: new Date(Date.now() + 2_000) })
+        .where(eq(companySecrets.id, secret.id)).then(() => { ownerRotationFinished = true; });
+      concurrentMutations.push(adapterRotation, ownerRotation);
+      expect(await waitForBlockedSecretStatements(2, "update")).toBe(true);
+      expect(adapterRotationFinished).toBe(false);
+      expect(ownerRotationFinished).toBe(false);
+    } finally {
+      releaseConsumption();
+      await Promise.allSettled([consumption, ...concurrentMutations]);
+    }
+    await consumption;
+    await Promise.all(concurrentMutations);
+    expect(adapterRotationFinished).toBe(true);
+    expect(ownerRotationFinished).toBe(true);
+  });
+
+  it("fences a missing optional owner secret while consuming a setup proof", async () => {
+    const definition = await secretService(db).createUserSecretDefinition(agent.companyId, {
+      key: `setup_optional_owner_secret_${randomUUID()}`,
+      name: "Optional setup owner-scoped credential",
+      provider: "local_encrypted",
+    }, { userId });
+    const proofInput = {
+      companyId: agent.companyId,
+      setupAgentId: agent.id,
+      actorUserId: userId,
+      secretOwnerUserId: userId,
+      runnerChoice: "auto" as const,
+      adapterType: "proprio_runner",
+      adapterConfig: {
+        provider: "codex",
+        model: "gpt-5.6",
+        env: {
+          OPTIONAL_SETUP_TOKEN: { type: "user_secret_ref", key: definition.key, version: "latest", required: false },
+        },
+      },
+      accountBinding: null,
+      defaultEnvironmentId: null,
+      target: null,
+    };
+    const before = await createAgentSetupRunnerProofContext(db, proofInput);
+    expect(before).not.toBeNull();
+
+    let releaseConsumption!: () => void;
+    let signalConsumptionReady!: () => void;
+    const consumptionGate = new Promise<void>(resolve => { releaseConsumption = resolve; });
+    const consumptionReady = new Promise<void>(resolve => { signalConsumptionReady = resolve; });
+    const consumption = db.transaction(async tx => {
+      const locked = await createAgentSetupRunnerProofContext(
+        tx as unknown as Parameters<typeof createAgentSetupRunnerProofContext>[0],
+        { ...proofInput, lockDependencies: true },
+      );
+      expect(locked).not.toBeNull();
+      expect(sameAgentSetupRunnerProofContext(before!, locked!)).toBe(true);
+      signalConsumptionReady();
+      await consumptionGate;
+    });
+    const concurrentMutations: Promise<unknown>[] = [];
+    let valueCreated = false;
+    try {
+      await waitForConsumptionReady(consumptionReady, consumption);
+      const valueCreation = secretService(db).createCurrentUserSecretValue(agent.companyId, userId, {
+        definitionId: definition.id,
+        value: "fixture-optional-owner-secret",
+      }, { userId }).then(() => { valueCreated = true; });
+      concurrentMutations.push(valueCreation);
+      expect(await waitForBlockedSecretStatements(1, "insert")).toBe(true);
+      expect(valueCreated).toBe(false);
+    } finally {
+      releaseConsumption();
+      await Promise.allSettled([consumption, ...concurrentMutations]);
+    }
+    await consumption;
+    await Promise.all(concurrentMutations);
+    expect(valueCreated).toBe(true);
   });
 
   it("records nothing when the probe tested a different account than the digest describes (A, then B, then A)", async () => {
@@ -547,7 +1217,7 @@ describePostgres("saved harness account preflight", () => {
       await aiConnectionService(db).setDefault(agent.companyId, userId, account.grantId);
       return passed;
     });
-    await expect(verify()).resolves.toBe("complete");
+    await expect(verify()).resolves.toBe("pending");
     expect((await db.select().from(agents).where(eq(agents.id, agent.id)))[0]!.harnessVerifiedDigest).toBeNull();
   });
 

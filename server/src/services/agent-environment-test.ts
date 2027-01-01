@@ -16,6 +16,7 @@ import { instanceSettingsService } from "./instance-settings.js";
 import { environmentService } from "./environments.js";
 import { environmentRuntimeService } from "./environment-runtime.js";
 import { resolveEnvironmentExecutionTarget } from "./environment-execution-target.js";
+import { resolveAgentRunnerEnvironmentForCompany } from "./agent-runner-selection.js";
 import { prepareManagedAiRuntime, assertManagedAiProjectAuth } from "./ai-connection-runtime.js";
 import { isRunnerRevisionMismatch, runnerRevisionMismatchTestResult } from "./runner-revision-mismatch.js";
 import { aiConnectionService } from "./ai-connections.js";
@@ -24,6 +25,7 @@ import { probeCopilotExecutionTarget } from "./copilot-connection-probe.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { assertEnvironmentSelectionForCompany } from "./environment-selection.js";
 import { pluginEnvironmentRequiresAgent } from "./plugin-environment-driver.js";
+import type { SandboxTemplateIdentity } from "./sandbox-snapshot-qualification.js";
 import { resolveClaudeExecutionEngine } from "@groktopus/adapter-claude-local/server";
 const asRecord = (value: unknown): Record<string, unknown> | null => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 function finishManagedConnectionTest(adapterType: string, context: AdapterEnvironmentTestContext, result: AdapterEnvironmentTestResult): AdapterEnvironmentTestResult {
@@ -43,35 +45,23 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
   const instanceSettings = instanceSettingsService(db);
   const environmentsSvc = environmentService(db);
   const environmentRuntime = environmentRuntimeService(db, { pluginWorkerManager });
-  // A null agent override inherits the instance default, just like dispatch.
-  // Resolve this before secrets or probes so a default remote environment can
-  // never accidentally validate the account on the control-plane host.
+  // Resolve through dispatch's environment selector so a Local override that
+  // lands in a managed sandbox is fingerprinted and probed as that sandbox.
   async function resolveAdapterTestEnvironmentId(companyId: string, environmentId: string | null | undefined, copilot = false) {
     if (copilot && (await instanceSettings.getGeneral()).executionMode === "kubernetes") {
       const kubernetes = await environmentsSvc.findKubernetesEnvironment(companyId);
       if (!kubernetes) throw unprocessable("The Kubernetes execution environment is unavailable.", { code: "copilot_environment_unavailable" });
       return kubernetes.id;
     }
-    if (environmentId) return environmentId;
-    const settings = await instanceSettings.get();
-    if (settings.defaultEnvironmentId) return settings.defaultEnvironmentId;
-    if ((await instanceSettings.getExperimental()).enableManagedSandboxOnly === true) {
-      const managed = await environmentsSvc.findManagedSandboxEnvironment(companyId);
-      if (!managed) {
-        throw unprocessable("The managed sandbox is unavailable. Restore Proprio Sandbox and retry.", {
-          code: "managed_sandbox_unavailable",
-        });
-      }
-      return managed.id;
-    }
-    return null;
+    const { environment } = await resolveAgentRunnerEnvironmentForCompany(db, companyId, environmentId);
+    return environment?.id ?? null;
   }
 
   /**
    * Resolve the execution target the adapter should run its test probes against.
+   * `environmentId` is already the effective target selected by dispatch policy.
    *
-   * - No environmentId / local environment → returns a local target so the
-   *   adapter probes the Proprio host (legacy behavior).
+   * - No environmentId / local effective environment → probes the Proprio host.
    * - SSH environment → builds an SSH execution target from the environment
    *   config so the adapter probes the remote box. No lease is required:
    *   the SSH spec is fully derived from the saved environment config.
@@ -87,7 +77,10 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
     agentId?: string;
     companyId: string;
     adapterType: string;
+    /** Effective runner environment, after dispatch policy and saved override resolution. */
     environmentId: string | null;
+    environmentSnapshot?: Awaited<ReturnType<typeof environmentsSvc.getById>>;
+    expectedCustomImageTemplateIdentity?: SandboxTemplateIdentity;
   }): Promise<{
     executionTarget: AdapterExecutionTarget | null;
     environmentName: string | null;
@@ -106,8 +99,10 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
       };
     }
 
-    const requestedEnvironment = await environmentsSvc.getById(input.environmentId);
-    if (!requestedEnvironment) {
+    const environment = input.environmentSnapshot === undefined
+      ? await environmentsSvc.getById(input.environmentId)
+      : input.environmentSnapshot;
+    if (!environment) {
       return {
         executionTarget: null,
         environmentName: null,
@@ -120,40 +115,6 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
         ],
         release: noopRelease,
       };
-    }
-
-    // Managed-sandbox-only policy: redirect a Test that would run on the local
-    // host onto the platform-managed sandbox, the same as a real run does
-    // (resolveExecutionWorkspaceEnvironmentId in heartbeat). Without this
-    // redirect the Test probes the local host while the run executes in the
-    // managed sandbox, so a passing Test validates the wrong execution target.
-    // With no active managed sandbox the Test fails closed — never local.
-    let environment = requestedEnvironment;
-    if (requestedEnvironment.driver === "local") {
-      const managedSandboxOnly =
-        (await instanceSettings.getExperimental()).enableManagedSandboxOnly === true;
-      if (managedSandboxOnly) {
-        const managedSandboxEnvironment = await environmentsSvc.findManagedSandboxEnvironment(
-          input.companyId,
-        );
-        if (!managedSandboxEnvironment) {
-          return {
-            executionTarget: null,
-            environmentName: requestedEnvironment.name,
-            fallbackChecks: [
-              {
-                code: "managed_sandbox_unavailable",
-                level: "error",
-                message:
-                  "This instance runs agents only in its platform-managed sandbox, but no active managed sandbox environment exists. The test did not run.",
-                hint: "Restore the managed sandbox environment, then test again.",
-              },
-            ],
-            release: noopRelease,
-          };
-        }
-        environment = managedSandboxEnvironment;
-      }
     }
 
     if (environment.driver === "local") {
@@ -283,6 +244,8 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
         // matching what real agent runs use. Without this the test would
         // silently fall back to the base image.
         applyCustomImageTemplate: true,
+        ...(input.expectedCustomImageTemplateIdentity !== undefined
+          ? { expectedCustomImageTemplateIdentity: input.expectedCustomImageTemplateIdentity } : {}),
       });
     } catch (err) {
       return {
