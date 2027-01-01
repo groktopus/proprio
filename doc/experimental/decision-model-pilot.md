@@ -30,8 +30,11 @@ unchanged, including intentional duplicate overrides.
    intakes from every arm. Exclude hidden tasks, generated titles, explicit
    overrides and replayed keys. For each remaining held-out title, pick
    the highest token-set Jaccard match among earlier open tasks in the same
-   company, project and parent within 48 hours. Require current read permission
-   for both. Lowercase, split on non-alphanumeric boundaries, remove empty
+   company, project and parent within 48 hours. Use the original requester’s permissions at intake
+   (or their synthetic equivalent). Require that requester to retain read
+   access to both tasks. Recheck evaluator access and authorization to send
+   both titles to the provider before dispatch. Exclude uncertain cases
+   before sealing and stop on later access loss. Lowercase, split on non-alphanumeric boundaries, remove empty
    tokens and skip empty sets. Break ties by most recent creation then
    ascending ID. Freeze the top pair per intake before labeling and count
    intakes without candidates. This measures classification after retrieval.
@@ -60,8 +63,10 @@ unchanged, including intentional duplicate overrides.
    abstentions, p95 elapsed time, covered charges and manual review minutes.
    Count every assignment. On clear pairs, missing, invalid, late and unsure answers
    each count as an abstention with no flag. Include timeouts at the deadline in p95. Reviewers
-   time the same queue unaided and with proposed flags in counterbalanced
-   order, with different reviewers per pair across conditions. Shadow outputs
+   time the same queue unaided, with rule flags and with model flags in
+   counterbalanced order. Assign different reviewers per pair across
+   conditions. Hide the flag source and keep labelers separate. Report
+   paired time differences against both baselines. Shadow outputs
    stay invisible to task creators and cannot suppress, merge, assign or wake work.
 
 ## Limits and decision
@@ -85,7 +90,7 @@ existing behavior intact.
 
 Only consider a later advisory trial if the model catches at least five
 more true duplicates than the deterministic rule, flags at most one distinct
-request incorrectly, saves at least 10% of unaided review time, has at most
+request incorrectly, saves at least 10% of unaided review time, beats rule-assisted review time, has at most
 10 abstentions on clear pairs, meets the ambiguous-set requirement and
 reconciles every charge. Across all 100 calls require a deadline-capped p95
 wait of at most 1.8 seconds and no more than two missed deadlines.
