@@ -138,10 +138,12 @@ function inspect(dir, seal, spec, schedule, simulate, stamp) {
         save(join(staged, "intent.json"), intent);
         renameSync(staged, workspace);
         try {
-          const result = simulate(structuredClone({
+          const response = simulate(structuredClone({
             ...cell, attemptId, ordinal: i, workspace, session: attemptId,
             input: fixture.input, config: spec.variants[cell.arm], limits: spec.limits,
           }));
+          // Validate and hash the same JSON representation that replay will read.
+          const result = JSON.parse(JSON.stringify(response));
           if (["accepted", "rejected"].includes(result?.outcome) &&
               !hasEvidence(result)) {
             result.outcome = "ungraded";
@@ -201,6 +203,7 @@ export function validateReceipt(r, limits) {
       (r.turns.length && r.usage !== undefined) ||
       r.turns.some(t => !validId(t.actor) || !["production", "coordination", "verification", "rework", "unknown"].includes(t.purpose) ||
         !(t.cents === null || count(t.cents))) || (r.elapsedMs > limits.deadlineMs && r.outcome !== "timed-out") ||
+      ("lateArtifactHash" in r && r.outcome !== "timed-out") ||
       (r.outcome === "no-effect" && (r.confirmedNoEffect !== true ||
         ["artifact", "evidenceKey", "lateArtifactHash", "claimedReady"].some(k => k in r))) ||
       ["queueMs", "reviewWaitMs", "humanMs", "rescue", "requiredDecisions"].some(k => k in r && !count(r[k])) ||

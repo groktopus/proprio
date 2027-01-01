@@ -5,7 +5,7 @@
   "pairs": 16,
   "incomplete": 2,
   "candidateOnly": 4,
-  "baselineOnly": 4,
+  "baselineOnly": 2,
   "difference": 0,
   "interval95": [
     -0.9603227913199207,

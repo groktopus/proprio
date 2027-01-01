@@ -66,7 +66,7 @@ export function summarize(spec, { rows, seal }) {
   return {
     seal, population: spec.version, cases: cases.length, pairs: pairs.length,
     incomplete: pairs.filter(p => p.incomplete).length,
-    candidateOnly: pairs.filter(p => p.diff > 0).length, baselineOnly: pairs.filter(p => p.diff < 0).length,
+    candidateOnly: pairs.filter(p => !p.incomplete && p.diff > 0).length, baselineOnly: pairs.filter(p => !p.incomplete && p.diff < 0).length,
     difference, interval95: [Math.max(-1, difference - radius), Math.min(1, difference + radius)],
     unknownBounds: [difference - baseline.filter(unknown).length / pairs.length,
       difference + candidate.filter(unknown).length / pairs.length],

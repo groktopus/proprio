@@ -256,3 +256,13 @@ test("summaries reject invented usage or a later attempt after loss of supervisi
   ledger.rows[1].attempts.push(receipt("cancelled"));
   assert.throws(() => summarize(spec, ledger), /after stop/);
 });
+
+test("serialized receipt metadata round trips and late delivery cannot be accepted", t => {
+  const { dir, seal } = fixture(t);
+  const rows = replay(dir, seal, () => ({ ...receipt("cancelled"), at: new Date(0) }));
+  assert.deepEqual(replay(dir, seal), rows);
+  const bad = fixture(t);
+  assert.throws(() => replay(bad.dir, bad.seal, () => ({
+    ...receipt("accepted"), artifact: "ok", evidenceKey: digest("ok"), lateArtifactHash: digest("ok"),
+  })), /receipt/);
+});

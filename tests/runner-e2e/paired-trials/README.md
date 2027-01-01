@@ -84,7 +84,8 @@ ledger permits inspection by trial and attempt ID.
 | Stale claims / omitted requirements / unwanted edits graded | 2 / 2 / 0 | 0 / 0 / 2 |
 | Extra reviews / duplicated work / rework turns | 0 / 0 / 0 | 4 / 4 / 8 |
 
-Four pairs favor each arm. The split fixes the stale and incomplete cases,
+Among complete pairs, four favor the split and two favor the single agent.
+The single agent also delivered in both pairs where the split timed out. The split fixes the stale and incomplete cases,
 but acts on the optional suggestion in both families. Two of those responses
 are late and remain ungraded. Both arms preserve the unchanged controls.
 Fourteen pairs have complete judgments. Treating unknowns as unsuccessful
