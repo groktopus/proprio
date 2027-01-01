@@ -28,10 +28,13 @@ const hash = data => createHash("sha256").update(JSON.stringify(data)).digest("h
 const ref = row => row.id + "@" + row.revision;
 export function freeze(rows) {
   const seen = new Set();
-  return rows.filter(row => row.company === scope.company && row.project === scope.project &&
-    row.readable && row.state === "completed" && !row.deleted && !row.superseded).map(row => {
+  const current = rows.filter(row => row.company === scope.company && row.project === scope.project &&
+    !row.deleted && !row.superseded);
+  for (const row of current) {
     if (seen.has(row.id)) throw new Error("Ambiguous current task");
     seen.add(row.id);
+  }
+  return current.filter(row => row.readable && row.state === "completed").map(row => {
     return { evidence: ref(row), signal: row.signal, outcome: row.outcome };
   }).sort((a, b) => a.evidence.localeCompare(b.evidence));
 }

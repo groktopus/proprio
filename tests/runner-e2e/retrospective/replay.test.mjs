@@ -38,3 +38,10 @@ test("citation order is immaterial but a duplicate is not new evidence", () => {
   assert.deepEqual(score([{ ...candidate, support: ["B@1", "A@1"], against: ["I@2", "C@1"] }]), score([candidate]));
   assert.equal(score([{ ...candidate, support: ["A@1", "A@1"] }]).falseOrDuplicate, 1);
 });
+
+test("a second current revision cannot be masked by eligibility filtering", () => {
+  for (const patch of [{ readable: false }, { state: "running" }]) {
+    const conflict = { ...source[1], revision: 2, ...patch };
+    assert.throws(() => review([...source, conflict], true), /Ambiguous/);
+  }
+});
