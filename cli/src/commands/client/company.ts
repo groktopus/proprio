@@ -1,7 +1,7 @@
 import { Command } from "commander";
 import { createHash } from "node:crypto";
 import { constants as fsConstants, type Stats } from "node:fs";
-import { lstat, mkdir, open, readFile, realpath, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, open, readFile, realpath, readdir, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import * as p from "@clack/prompts";
 import pc from "picocolors";
@@ -257,6 +257,9 @@ async function assertTrustedTaskExportParent(parentPath: string): Promise<string
     current = path.join(current, part);
     const info = await lstat(current);
     if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("Task export output parent must use real directories");
+    if (process.getuid && info.uid !== 0 && info.uid !== process.getuid()) {
+      throw new Error("Task export path contains a directory owned by another user");
+    }
     const writableByOther = Boolean(info.mode & 0o022);
     const sticky = Boolean(info.mode & 0o1000);
     if (writableByOther && !sticky) {
@@ -1701,8 +1704,9 @@ export function registerCompanyCommands(program: Command): void {
             downloaded.push(file.name);
           }
           await assertReservedTaskExportDirectory(reservedDirectory, reservationIdentity.device, reservationIdentity.inode);
+          const pendingManifest = taskExportDirectoryPath(directoryHandle, reservedDirectory, ".manifest.pending");
           const manifestFile = await open(
-            taskExportDirectoryPath(directoryHandle, reservedDirectory, "manifest.json"),
+            pendingManifest,
             fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0),
             0o600,
           );
@@ -1711,6 +1715,9 @@ export function registerCompanyCommands(program: Command): void {
           } finally {
             await manifestFile.close();
           }
+          // Publish only a closed, complete manifest without replacing another file.
+          await link(pendingManifest, taskExportDirectoryPath(directoryHandle, reservedDirectory, "manifest.json"));
+          await rm(pendingManifest);
           await directoryHandle.close();
           outputDirectoryHandle = null;
           printOutput({ ok: true, exportId: created.exportId, out: reservedDirectory, files: downloaded, schemaVersion: created.schemaVersion }, { json: ctx.json });

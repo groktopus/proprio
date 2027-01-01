@@ -93,6 +93,8 @@ describe("company task-export CLI", () => {
     expect(await readFile(path.join(output, "tasks.ndjson"), "utf8")).toBe(taskBytes);
     expect(await readFile(path.join(output, "attempts.ndjson"), "utf8")).toBe(attemptBytes);
     expect(JSON.parse(await readFile(path.join(output, "manifest.json"), "utf8"))).toEqual(manifest);
+    expect(await readdir(output)).not.toContain(".manifest.pending");
+    expect((await stat(path.join(output, "manifest.json"))).nlink).toBe(1);
     expect((await stat(output)).mode & 0o077).toBe(0);
     expect(fetchMock).toHaveBeenCalledTimes(9);
     const pageRequest = fetchMock.mock.calls.find(([url, init]) => init?.method === "GET" && String(url).includes("tasks.ndjson"));
