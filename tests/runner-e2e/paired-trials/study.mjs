@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
-import { mkdtempSync, renameSync, readdirSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { linkSync, unlinkSync, mkdtempSync, renameSync, readdirSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ordered } from "./order.mjs";
 
@@ -14,6 +14,30 @@ function canonical(value) {
 export const digest = value => createHash("sha256").update(JSON.stringify(canonical(value))).digest("hex");
 export const read = file => JSON.parse(readFileSync(file, "utf8"));
 export const save = (file, value) => writeFileSync(file, JSON.stringify(value, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+export function publishLedger(dir, ledger) {
+  const temporary = join(dir, "..", ".paired-ledger-" + randomUUID());
+  save(temporary, ledger);
+  try {
+    linkSync(temporary, join(dir, "ledger.json"));
+  } finally {
+    unlinkSync(temporary);
+  }
+}
+
+function hasEvidence(result) {
+  const value = result.artifact;
+  return (typeof value === "string" || (value !== null && typeof value === "object")) &&
+    result.evidenceKey === digest(value);
+}
+
+function fingerprint(dir) {
+  return ["manifest.json", "schedule.json"].map(file => {
+    const s = lstatSync(join(dir, file), { bigint: true });
+    if (!s.isFile()) throw new Error("Invalid sealed file");
+    return [s.dev, s.ino, s.size, s.ctimeNs, s.mtimeNs].join(":");
+  }).join("/");
+}
+
 const validId = id => typeof id === "string" && /^[a-z0-9][a-z0-9._-]{0,99}$/i.test(id);
 const positive = n => Number.isSafeInteger(n) && n > 0;
 const arms = ["baseline", "candidate"];
@@ -25,7 +49,7 @@ export function plan(spec) {
       !positive(limits?.turns) || !positive(limits?.attempts) || limits.attempts > 10 ||
       limits.liveBudgetCents !== 0 || spec.retry !== "confirmed-no-effect" ||
       spec.primary !== "accepted-per-assigned" || spec.interval !== "paired-hoeffding-95" ||
-      spec.stop !== "first-unresolved" || !Array.isArray(cases) || !cases.length || cases.length > 1000 ||
+      spec.stop !== "first-unresolved" || !Array.isArray(cases) || !cases.length || cases.length * repeats * 2 > 1000 ||
       new Set(cases.map(c => c.id)).size !== cases.length ||
       cases.some(c => !validId(c.id) || !validId(c.block) || !c.input || !c.expected ||
         digest(c.input) !== c.inputHash || digest(c.expected) !== c.evidenceHash) ||
@@ -62,18 +86,19 @@ function verified(dir, seal) {
 // A single offline writer publishes the intent before invoking the fixture.
 // Exclusive creation also fences concurrent replays. A torn file fails closed.
 export function replay(dir, seal, simulate) {
+  const stamp = fingerprint(dir);
   const { spec, schedule } = verified(dir, seal);
   // Validate the complete history before deciding which work can start.
   const history = inspect(dir, seal, spec, schedule);
   const snapshot = optional(join(dir, "ledger.json"));
   if (snapshot !== undefined && (history.rows.some(r => ["unstarted", "unresolved"].includes(r.disposition)) || digest(snapshot) !== digest(history))) throw new Error("Ledger snapshot mismatch");
   if (!simulate || snapshot || history.rows.some(row => row.disposition === "unresolved")) return history;
-  const ledger = inspect(dir, seal, spec, schedule, simulate);
+  const ledger = inspect(dir, seal, spec, schedule, simulate, stamp);
   verified(dir, seal);
   return ledger;
 }
 
-function inspect(dir, seal, spec, schedule, simulate) {
+function inspect(dir, seal, spec, schedule, simulate, stamp) {
   const pending = new Set(readdirSync(dir).filter(name => !["manifest.json", "schedule.json", "ledger.json"].includes(name)));
   const rows = [];
   let stopped = false;
@@ -96,7 +121,7 @@ function inspect(dir, seal, spec, schedule, simulate) {
           stopped = true;
           break;
         }
-        verified(dir, seal);
+        if (fingerprint(dir) !== stamp) throw new Error("Study seal changed during dispatch");
         // A process exit before rename leaves only an unpublished sibling.
         const staged = mkdtempSync(join(dir, "..", ".paired-intent-"));
         save(join(staged, "intent.json"), intent);
@@ -107,7 +132,7 @@ function inspect(dir, seal, spec, schedule, simulate) {
             input: fixture.input, config: spec.variants[cell.arm], limits: spec.limits,
           }));
           if (["accepted", "rejected"].includes(result?.outcome) &&
-              (!result.artifact || result.evidenceKey !== digest(result.artifact))) {
+              !hasEvidence(result)) {
             result.outcome = "ungraded";
           }
           save(resultFile, { attemptId, result, checksum: digest([attemptId, result]) });
@@ -167,6 +192,6 @@ export function validateReceipt(r, limits) {
         !(t.cents === null || count(t.cents))) || (r.elapsedMs > limits.deadlineMs && r.outcome !== "timed-out") ||
       (r.outcome === "no-effect" && r.confirmedNoEffect !== true) ||
       ["queueMs", "reviewWaitMs", "humanMs", "rescue", "requiredDecisions"].some(k => k in r && !count(r[k])) ||
-      (["accepted", "rejected"].includes(r.outcome) && (!r.artifact || r.evidenceKey !== digest(r.artifact))) ||
+      (["accepted", "rejected"].includes(r.outcome) && !hasEvidence(r)) ||
       ("attemptId" in r)) throw new Error("Invalid attempt receipt");
 }

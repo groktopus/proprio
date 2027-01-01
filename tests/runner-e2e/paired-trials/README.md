@@ -18,7 +18,7 @@ node ../release-readiness/evidence.test.mjs
 
 ## Reuse
 
-Use a new version for each changed experiment. Pass a JSON manifest like
+Keep each study to 1,000 assignments or fewer. Use a new version for each changed experiment. Pass a JSON manifest like
 `manifest()` to `freeze`. Record the returned seal independently before
 dispatch. The expected seal for this example is
 `aa9c67e9000b713bfeb08673fa5e8eeb2e45bd5d87f102ab661b587d60edfd33`.

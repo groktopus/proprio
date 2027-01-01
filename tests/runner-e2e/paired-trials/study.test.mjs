@@ -193,3 +193,16 @@ test("known cancellation with unavailable usage differs from measured zero", t =
   assert.equal(candidate.missingUsageAttempts, 16);
   assert.equal(candidate.dispositions.cancelled, 16);
 });
+
+test("an empty submitted artifact can carry a real rejection", t => {
+  const { dir, seal } = fixture(t);
+  const ledger = replay(dir, seal, () => ({ ...receipt("rejected"), artifact: "", evidenceKey: digest("") }));
+  assert.ok(ledger.rows.every(r => r.disposition === "rejected"));
+});
+
+test("an interrupted staged ledger leaves the receipts readable", t => {
+  const { dir, seal } = fixture(t);
+  const result = run(dir, seal, true);
+  writeFileSync(join(dir, "..", ".paired-ledger-interrupted"), "{");
+  assert.deepEqual(run(dir, seal, false), result);
+});
