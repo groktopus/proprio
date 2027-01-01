@@ -40,7 +40,8 @@ def load_dataset(folder, *, manifest_bytes=None):
         manifest_bytes = (folder / "manifest.json").read_bytes()
     manifest = json.loads(manifest_bytes)
     require(manifest["schemaVersion"] == 1, "unsupported cohort export version")
-    require(manifest["audience"] == "company-and-current-source-readable", "unsupported export audience")
+    require(type(manifest.get("revision")) is int and manifest["revision"] > 0, "invalid cohort export revision")
+    require(manifest["audience"] == "company-analysis-permission-and-current-source-readable", "unsupported export audience")
     entries = index_unique(manifest["files"], "name")
     require(entries.keys() == {(f"{name}.ndjson",) for name in ROW_KEYS}, "export file set does not match schema v1")
     rows = {}
@@ -319,7 +320,8 @@ def reproduce(fixture, study_path, output):
     (output / "report.md").write_text(render(result), encoding="utf8")
     write_json(output / "sql-result.json", sql)
     write_json(output / "reproduction.json", {
-        "analysisCommit": commit, "datasetSnapshot": manifest["exportId"], "datasetManifestSha256": sha256(manifest_bytes).hexdigest(),
+        "analysisCommit": commit, "datasetSnapshot": manifest["exportId"], "datasetRevision": manifest["revision"],
+        "datasetManifestSha256": sha256(manifest_bytes).hexdigest(),
         "studyIndexSha256": sha256(study_bytes).hexdigest(), "dependencyLock": ".python-version",
         "dependencyLockSha256": digest(HERE / ".python-version"),
         "parameters": {"acceptance": "all selected current reviewers agree", "requiredReviewers": study["requiredReviewers"],

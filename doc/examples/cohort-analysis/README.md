@@ -48,7 +48,8 @@ unstarted. The started task has a failed attempt followed by a retry. Two
 current reviewers agree on the selected evidence revision. A replaced evidence
 revision and a superseded assessment show why the evidence revision and current
 reviewer judgments matter. A correction must point to a judgment in the same
-review history. The tracked approvals, runner artifact references, and persisted
+review history. Acceptance uses corrected current judgments. This example does
+not measure blinded first-submission agreement. The tracked approvals, runner artifact references, and persisted
 status-decision files each contain zero rows.
 
 The [study index](study.json) supplies pair and arm assignments, exact selected
