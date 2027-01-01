@@ -117,9 +117,9 @@ def project(manifest, rows, study):
         require(row["disposition"] in {"accepted", "rejected", "inconclusive"}, "unknown assessment disposition")
         selected.append(row)
     histories = ("companyId", "issueId", "runId", "evidenceKey", "rubricKey", "rubricVersion", "reviewerType", "reviewerId")
-    assessments = index_unique(selected, "id")
+    assessments = index_unique(rows["assessments"], "id")
     replacements = {}
-    for row in selected:
+    for row in rows["assessments"]:
         target_id = row.get("supersedesId")
         if target_id is None:
             continue

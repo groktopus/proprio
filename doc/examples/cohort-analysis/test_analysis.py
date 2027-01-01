@@ -84,6 +84,12 @@ class CohortAnalysisTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "crosses review histories"):
             self.summarize()
 
+    def test_correction_cannot_escape_validation_by_changing_rubric(self):
+        correction = next(row for row in self.rows["assessments"] if row["supersedesId"])
+        correction["rubricVersion"] = "other"
+        with self.assertRaisesRegex(ValueError, "supersession"):
+            self.summarize()
+
     def test_assessment_run_must_belong_to_its_issue(self):
         assessment = self.rows["assessments"][0]
         other_issue_attempt = next(row for row in self.rows["attempts"] if row["issueId"] != assessment["issueId"])
