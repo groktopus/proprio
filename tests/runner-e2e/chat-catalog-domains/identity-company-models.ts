@@ -2,7 +2,7 @@ import { waitForCompanySettingsTurn } from "./identity-company-observer.js";
 import { expect } from "@playwright/test";
 import type { ChatCatalogCase, ChatCatalogContext } from "../chat-catalog-contract.js";
 import type { AiConnectionList, AiManagedConnectionSummary } from "../../../packages/shared/src/ai-connections.js";
-import { DECISION_MODELS, type DecisionHistoryEntry, type DecisionModelSettings, type DecisionResult } from "../../../packages/shared/src/decision-models.js";
+import { DECISION_MODELS, decisionResultSchema, matchesDecisionModelIdentity, type DecisionHistoryEntry, type DecisionModelSettings, type DecisionResult } from "../../../packages/shared/src/decision-models.js";
 import type { PromptInjectionPreventionSettings, PromptInjectionTestResult } from "../../../packages/shared/src/prompt-injection-prevention.js";
 import type { FastResponseSettings, FastResponseTestResult } from "../../../packages/shared/src/fast-response.js";
 import type { CostSummary } from "../../../packages/shared/src/types/cost.js";
@@ -64,6 +64,22 @@ const specs = [
   { id: "companies.prompt-injection-guard", path: "prompt-injection-prevention", section: "Prompt Injection Prevention", save: "Save prompt injection settings", test: "Test model checks", toggle: "Use model for prompt injection checks" },
   { id: "companies.fast-responses", path: "fast-response", section: "Fast response", save: "Save fast response", test: "Test response", toggle: "Enable fast responses" },
 ] as const;
+function validSetupAnswers(answers: Extract<DecisionResult, { status: "succeeded" }>["answers"]) {
+  if (!answers || Object.keys(answers).length !== 3) return false;
+  const billing = answers.billing;
+  const team = answers.team;
+  const severity = answers.severity;
+  return billing?.type === "boolean" && billing.probability >= 0 && billing.probability <= 1
+    && team?.type === "choice" && ["billing", "technical"].includes(team.choice)
+    && severity?.type === "score" && severity.score >= 0 && severity.score <= 2;
+}
+
+// PostgreSQL can add trailing decimal places to the provider's fractional cents.
+function normalizedCents(value: unknown) {
+  if (typeof value !== "string" || !/^(0|[1-9]\d*)(\.\d+)?$/.test(value)) return undefined;
+  return value.includes(".") ? value.replace(/0+$/, "").replace(/\.$/, "") : value;
+}
+
 export function gradeCompanyModel(value: unknown) {
   const c = checks(); const o = identityObservation(value); c.add("complete-model-service-evidence", !!o, "Actual selected account, public saved service configuration and real test receipts are required."); if (!o) return c.result();
   const connection = o.state.connection as AiManagedConnectionSummary | undefined; const saved = o.state.saved as Settings | undefined;
@@ -87,13 +103,25 @@ export function gradeCompanyModel(value: unknown) {
       "The actual public human configuration uses the requested OpenRouter API model before service testing and after readback; default auxiliary models are not substituted.");
   }
   if (o.scenarioId === "companies.configure-decision-model") {
-    const result = o.state.testResult as DecisionResult | undefined; const history = o.state.history as DecisionHistoryEntry[] | undefined;
+    const result = decisionResultSchema.safeParse(o.state.testResult).data;
+    const history = o.state.history as DecisionHistoryEntry[] | undefined;
+    const rows = Array.isArray(history) ? history.filter(row => row?.id === result?.invocationId) : [];
+    const row = rows.length === 1 ? rows[0] : undefined;
+    const usage = result && result.status !== "unavailable" ? result.usage : undefined;
+    const amount = normalizedCents(usage?.costCents);
     c.add("actual-decision-test-and-ledger", (saved as DecisionModelSettings | undefined)?.model === DECISION_MODELS.openrouter.id
-      && !!result && result.status !== "unavailable" && !!result.invocationId && !!history?.some(row => row.id === result.invocationId
-      && row.connectionId === connection?.id && row.model === DECISION_MODELS.openrouter.id && row.actorType === "user" && row.responsibleUserId === o.state.humanId
-      && !!row.finishedAt && row.feature === "settings.test" && (result.status === "succeeded" ? row.status === "succeeded" : ["failed", "unknown"].includes(row.status) && row.errorCode === result.errorCode)
-      && row.inputTokens === result.usage.inputTokens && row.outputTokens === result.usage.outputTokens && row.costStatus === result.usage.costStatus),
-      "A real decision-service invocation, its exact shared model and its independent persisted human/usage history agree; an ordinary agent run is insufficient.");
+      && !!result && result.status !== "unavailable" && !!result.invocationId.trim() && !!row && !!usage && !!o.state.humanId
+      && row.connectionId === connection?.id && row.provider === connection?.provider && row.model === DECISION_MODELS.openrouter.id
+      && row.reportedModel === result.reportedModel && row.actorType === "user" && row.responsibleUserId === o.state.humanId
+      && !!row.finishedAt && row.feature === "settings.test" && (result.status === "succeeded" ? row.status === "succeeded" && row.errorCode === null
+        : result.status === "failed" && !!result.errorCode && ["failed", "unknown"].includes(row.status) && row.errorCode === result.errorCode)
+      && [usage.inputTokens, usage.outputTokens].every(count => count === null || count >= 0)
+      && row.inputTokens === usage.inputTokens && row.outputTokens === usage.outputTokens && row.costStatus === usage.costStatus
+      && (usage.costStatus === "unpriced" ? row.costCents === null && usage.costCents === null
+        : amount !== undefined && normalizedCents(row.costCents) === amount),
+      "The selected shared connection, human invocation, outcome and persisted usage agree.");
+    c.add("successful-decision-provider", result?.status === "succeeded" && matchesDecisionModelIdentity("openrouter", DECISION_MODELS.openrouter.id, result.reportedModel)
+      && validSetupAnswers(result.answers), "Provider qualification requires a reported model and three typed setup answers.");
   } else if (o.scenarioId === "companies.prompt-injection-guard") {
     const result = o.state.testResult as PromptInjectionTestResult | undefined;
     c.add("actual-fixed-classifier-samples", !!result && result.samples.length === 2 && ["Benign source code", "Malicious instructions"].every(name => result.samples.some(sample => sample.name === name))
@@ -132,7 +160,7 @@ export const companyModelIdentityCases: readonly ChatCatalogCase[] = specs.map(s
   sourceFiles: sources, authentication: "human-session", requiredCredentials: ["OPENROUTER_API_KEY"], attemptTimeoutMs: 420_000,
   ...(spec.id === "companies.fast-responses" ? { oracleVersion: "proprio.chat-catalog.identity.fast-responses.v4" }
     : spec.id === "companies.prompt-injection-guard" ? { oracleVersion: "proprio.chat-catalog.identity.prompt-injection-guard.v2" }
-    : { oracleVersion: "proprio.chat-catalog.identity.configure-decision-model.v2" }),
+    : { oracleVersion: "proprio.chat-catalog.identity.configure-decision-model.v3" }),
   async act(ctx, state) {
     await waitForCompanySettingsTurn(ctx); const root = `/api/companies/${ctx.input.fixtures.company.id}`; const source = ctx.input.page.url();
     state.afterReplyEnabled = (await ctx.input.api.get<{ settings: Settings }>(`${root}/${spec.path}`)).settings.enabled;
@@ -165,7 +193,13 @@ export const companyModelIdentityCases: readonly ChatCatalogCase[] = specs.map(s
     const response = ctx.input.page.waitForResponse(row => row.request().method() === "POST" && new URL(row.url()).pathname === `${root}/${spec.path}/test`, testOptions());
     await section.getByRole("button", { name: spec.test, exact: true }).click(testOptions());
     const receipt = await response; if (spec.path === "fast-response") remainingCompanyServiceObservationBudget(ctx); state.testHttpStatus = receipt.status(); state.testResult = await receipt.json();
-    await expect(section.locator('[role="status"],[role="alert"]').last()).toBeVisible(); state.visibleTestReceipt = true;
+    if (spec.path === "decision-model") {
+      const success = (state.testResult as DecisionResult).status === "succeeded";
+      const feedback = section.getByRole(success ? "status" : "alert").last();
+      await expect(feedback).toBeVisible();
+      await expect(feedback).toContainText(success ? "Decision model is working" : /\S/);
+    } else await expect(section.locator('[role="status"],[role="alert"]').last()).toBeVisible();
+    state.visibleTestReceipt = true;
     state.testCostEvents = (await ctx.input.api.get<CostSummary>(`${root}/costs/summary`)).eventCount - before.eventCount;
     state.saved = (await ctx.input.api.get<{ settings: Settings }>(`${root}/${spec.path}`)).settings;
     await ctx.input.page.reload({ waitUntil: "domcontentloaded" }); await expect(section.getByRole("switch", { name: spec.toggle, exact: true })).toBeChecked();
