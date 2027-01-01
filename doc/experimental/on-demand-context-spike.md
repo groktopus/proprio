@@ -26,14 +26,14 @@ Token estimates round up at four bytes per token. They apply to the measured pro
 
 ## Discovery comparison
 
-The acceptance check requires exactly two named, approved tools and both versioned skill prerequisites. The existing scoped listing supplies tool schemas eagerly in the first arm. The candidate sends a compact index and fetches the two exact schemas. The test measures serialized discovery payloads separately from adapter prompts and checks both arms against the same accepted outcome.
+The acceptance check requires exactly two named, approved tools and exactly one reference at the expected revision for each of the two required skills. The eager arm reads tool keys and schemas directly from its serialized scoped listing. The candidate reads only the serialized index during discovery, then resolves the requested keys against a separately read schema snapshot. The test measures serialized discovery payloads separately from adapter prompts and checks both arms against the same accepted outcome.
 
 | Visible tools | Scoped listing bytes | Compact index and exact schemas bytes | Approximate tokens, scoped / compact | Scoped list time |
 | ---: | ---: | ---: | ---: | ---: |
-| 4 | 3,402 | 2,252 | 851 / 563 | 63 ms |
-| 94 | 65,888 | 11,072 | 16,472 / 2,768 | 50 ms |
+| 4 | 3,516 | 2,252 | 879 / 563 | 62 ms |
+| 94 | 68,612 | 11,072 | 17,153 / 2,768 | 60 ms |
 
-Both arms passed both positive cases with zero wrong selections and zero oracle retries. The candidate held each negative control for ambiguity, missing tool, missing skill, stale schema and revoked tool. Each size made one allowed call to the fake upstream and zero calls after revocation. The existing native on-demand binding exposed 1,714 bytes of definitions and returned 1,341 bytes across two exact-schema replies at each size. The two schema lookups took 24 ms and 37 ms in the respective fixtures. The existing binding retained the admitted schema after a catalog edit, while its authorization check rejected revoked access. The candidate declined the stale schema. All costs were zero because the provider boundaries were fakes. Oracle times were below 0.1 ms. These timings are local observations from one execution.
+Both arms passed both positive cases with zero wrong selections and zero oracle retries. The candidate held each negative control for ambiguity, missing tool, missing skill, stale skill, duplicate skill, stale schema and revoked tool. Each size made one allowed call to the fake upstream and zero calls after revocation. The existing native on-demand binding exposed 1,714 bytes of definitions and returned 1,341 bytes across two exact-schema replies at each size. The two schema lookups took 42 ms and 55 ms in the respective fixtures. The existing binding retained the admitted schema after a catalog edit, while its authorization check rejected revoked access. The candidate declined the stale schema. All costs were zero because the provider boundaries were fakes. Oracle times were below 0.2 ms. These timings are local observations from one execution.
 
 ## Decision
 

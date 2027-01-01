@@ -213,7 +213,8 @@ it.skipIf(!enabled)("captures legacy Claude ACPX messages and MCP attachment cha
         servers: configuredServers.at(-1), deliveredSkills: delivered }));
     }
     expect(sessionIds[0]).toBeUndefined();
-    expect(sessionIds[1]).toBeTruthy();
+    expect(sessionIds[1]).toBe("legacy-provider-session");
+    expect(sessionIds[2]).toBeUndefined();
   } finally {
     vi.unstubAllEnvs();
     await rm(home, { recursive: true, force: true });
@@ -223,7 +224,15 @@ it.skipIf(!enabled)("captures legacy Claude ACPX messages and MCP attachment cha
 type IndexedTool = { key: string; schema: { name: string; description: string | null | undefined; inputSchema: unknown }; revision: string };
 type Skill = { name: string; revision: string; reference: string };
 
-function probe(tools: Pick<IndexedTool, "key" | "revision">[], current: Map<string, IndexedTool>, skills: Skill[], requests: string[], wantedSkills: string[]) {
+type ToolIndexEntry = Pick<IndexedTool, "key" | "revision">;
+
+function probe(
+  tools: ToolIndexEntry[],
+  resolveExact: (key: string) => IndexedTool | undefined,
+  skills: Skill[],
+  requests: string[],
+  wantedSkills: Pick<Skill, "name" | "revision">[],
+) {
   const started = performance.now();
   const schemas: IndexedTool["schema"][] = [];
   const selected: string[] = [];
@@ -235,7 +244,7 @@ function probe(tools: Pick<IndexedTool, "key" | "revision">[], current: Map<stri
       continue;
     }
     const entry = matches[0]!;
-    const latest = current.get(entry.key);
+    const latest = resolveExact(entry.key);
     if (!latest || latest.revision !== entry.revision) {
       missing.push(latest ? "stale" : "revoked");
       continue;
@@ -243,7 +252,10 @@ function probe(tools: Pick<IndexedTool, "key" | "revision">[], current: Map<stri
     selected.push(latest.key);
     schemas.push(latest.schema);
   }
-  const references = skills.filter(skill => wantedSkills.includes(skill.name));
+  const references = wantedSkills.flatMap(wanted => {
+    const matches = skills.filter(skill => skill.name === wanted.name);
+    return matches.length === 1 && matches[0]?.revision === wanted.revision ? matches : [];
+  });
   const missedPrerequisites = missing.length + wantedSkills.length - references.length;
   return { schemas, references, selected, missing, missedPrerequisites, accepted: missedPrerequisites === 0,
     elapsedMs: Number((performance.now() - started).toFixed(3)) };
@@ -286,22 +298,37 @@ it.skipIf(!enabled)("compares real scoped schemas to a deterministic on-demand i
       const skills = Object.entries(skillBodies).map(([name, body]) => ({ name, revision: sha(body), reference: `skills/${name}/SKILL.md` }));
       const index = catalog.map(({ key, revision }) => ({ key, revision }));
       const requested = ["tool_0004", "tool_0005"];
-      const wantedSkills = ["inspect", "verify"];
-      const lookup = new Map(catalog.map(tool => [tool.key, tool]));
-      const eager = probe(catalog, lookup, skills, requested, wantedSkills);
-      const positive = probe(index, lookup, skills, requested, wantedSkills);
+      const wantedSkills = [
+        { name: "inspect", revision: sha(skillBodies.inspect) },
+        { name: "verify", revision: sha(skillBodies.verify) },
+      ];
+      const current = JSON.stringify({ brief, tools: catalog.map(({ key, schema }) => ({ key, schema })), skills });
+      const eagerInput = JSON.parse(current) as { tools: Omit<IndexedTool, "revision">[]; skills: Skill[] };
+      const eagerTools = eagerInput.tools.map(tool => ({ ...tool, revision: sha(JSON.stringify(tool.schema)) }));
+      const eager = probe(eagerTools, key => eagerTools.find(tool => tool.key === key),
+        eagerInput.skills, requested, wantedSkills);
+      const compactInput = JSON.parse(JSON.stringify({ brief, index, skills })) as { index: ToolIndexEntry[]; skills: Skill[] };
+      let availableSchemas = new Map((await list()).map(tool => [tool.key, tool]));
+      const resolveExact = (key: string) => availableSchemas.get(key);
+      const runCompact = (requests = requested, suppliedSkills = compactInput.skills, requirements = wantedSkills) =>
+        probe(compactInput.index, resolveExact, suppliedSkills, requests, requirements);
+      const positive = runCompact();
       expect(positive.schemas).toEqual(eager.schemas);
       expect(positive.references).toEqual(eager.references);
       expect(positive.accepted).toBe(eager.accepted);
       expect(positive).toMatchObject({ accepted: true, missedPrerequisites: 0, selected: requested });
       expect(positive.schemas).toHaveLength(2);
       expect(positive.references).toHaveLength(2);
-      const ambiguous = probe(catalog, lookup, skills, ["tool_000"], []);
-      const absent = probe(catalog, lookup, skills, ["not-present"], []);
-      const missingSkill = probe(catalog, lookup, skills.slice(0, 1), requested, wantedSkills);
-      expect(ambiguous).toMatchObject({ accepted: false, missing: ["ambiguous"], schemas: [] });
-      expect(absent).toMatchObject({ accepted: false, missing: ["missing"], schemas: [] });
-      expect(missingSkill).toMatchObject({ accepted: false, missedPrerequisites: 1 });
+      expect(runCompact(["tool_000"], undefined, [])).toMatchObject({ accepted: false, missing: ["ambiguous"], schemas: [] });
+      expect(runCompact(["not-present"], undefined, [])).toMatchObject({ accepted: false, missing: ["missing"], schemas: [] });
+      const inspect = compactInput.skills.find(skill => skill.name === "inspect")!;
+      const verify = compactInput.skills.find(skill => skill.name === "verify")!;
+      expect(runCompact(requested, [inspect])).toMatchObject({ accepted: false, references: [inspect], missedPrerequisites: 1 });
+      expect(runCompact(requested, [{ ...inspect, revision: sha("old inspect") }, verify]))
+        .toMatchObject({ accepted: false, references: [verify], missedPrerequisites: 1 });
+      expect(runCompact(requested, [inspect, inspect, verify]))
+        .toMatchObject({ accepted: false, references: [verify], missedPrerequisites: 1 });
+      const lookup = new Map(catalog.map(tool => [tool.key, tool]));
 
       assigned = await createAssignedMcpTools({
         gateway, gatewayPublicId: fixture.namedGateway.gatewayPublicId, bearerToken: auth.bearerToken, delivery: "on_demand",
@@ -329,14 +356,13 @@ it.skipIf(!enabled)("compares real scoped schemas to a deterministic on-demand i
         companyId: fixture.company.id, name: "Block a previously listed tool", policyType: "block",
         priority: 0, selectors: { catalogEntryId: revokedTool.id },
       });
-      const refreshed = new Map((await list()).map(tool => [tool.key, tool]));
-      expect(probe(catalog, refreshed, skills, requested, wantedSkills))
+      availableSchemas = new Map((await list()).map(tool => [tool.key, tool]));
+      expect(runCompact())
         .toMatchObject({ accepted: false, missing: ["revoked", "stale"], schemas: [], selected: [] });
       await expect(call()).rejects.toMatchObject({ status: 403 });
       await expect(readSchema("tool_0004")).rejects.toThrow("authorized inputSchemaRef");
       await expect(readSchema("tool_0005")).resolves.toEqual(retrievedSchemas[1]);
       expect(calls).toEqual(["tool_0004"]);
-      const current = JSON.stringify({ brief, schemas: catalog.map(tool => tool.schema), skills });
       const onDemand = JSON.stringify({ brief, index, schemas: positive.schemas, skills: positive.references });
       hasBrief(current);
       hasBrief(onDemand);
@@ -350,7 +376,7 @@ it.skipIf(!enabled)("compares real scoped schemas to a deterministic on-demand i
           definitions: record(JSON.stringify(nativeDefinitions)), twoSchemaReplies: record(JSON.stringify(retrievedSchemas)),
           schemaMs, changedSchemaRemainsPinned: true,
         },
-        negatives: ["ambiguous", "missing-tool", "missing-skill", "revoked", "stale"], providerSpendingCents: 0 }));
+        negatives: ["ambiguous", "missing-tool", "missing-skill", "stale-skill", "duplicate-skill", "revoked", "stale"], providerSpendingCents: 0 }));
       assignedTools.close();
       assigned = undefined;
     }
